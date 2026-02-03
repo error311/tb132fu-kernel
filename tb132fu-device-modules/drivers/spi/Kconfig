@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# SPI driver configuration
+#
+
+if SPI
+
+config DEVICE_MODULES_SPI_MT65XX
+	tristate "MediaTek SPI controller"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  This selects the MediaTek(R) SPI bus driver.
+	  If you want to use MediaTek(R) SPI interface,
+	  say Y or M here.If you are not sure, say N.
+	  SPI drivers for Mediatek MT65XX and MT81XX series ARM SoCs.
+
+endif # SPI
+
+config MT6855_TWO_DEVICE_SPI_BUS_SUPPORT
+	tristate "support two device on spi bus"
+	depends on OF
+	depends on DRM_MIPI_DSI
+        default n
+	help
+	  To set spi bus support two device.
+	  set N by default.
+	  If spi bus need support two device on it, set Y in product dts.
