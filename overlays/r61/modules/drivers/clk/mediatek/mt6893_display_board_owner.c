@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Inactive, permanent TB132FU first-display board owner. */
 #include <linux/clk.h>
+#include <linux/delay.h>
 #include <linux/tb132fu_native_screen.h>
 #include <linux/clk-tb132fu.h>
 #include <linux/tb132fu-clock-test-log.h>
@@ -3544,6 +3545,18 @@ static bool tb132fu_native_prefix_refused;
 static bool tb132fu_native_prefix_completed;
 static unsigned int tb132fu_native_prefix_calls;
 
+static const struct {
+	const char *path;
+	const char *driver;
+} tb132fu_native_required_providers[] = {
+	{ "/disp_smi_subcom@14120000", "mtk-smi-common" },
+	{ "/disp_smi_subcom1@14121000", "mtk-smi-common" },
+	{ "/smi_common@1411f000", "mtk-smi-common" },
+	{ "/smi_larb0@14118000", "mtk-smi-larb" },
+	{ "/smi_larb1@14119000", "mtk-smi-larb" },
+	{ "/m4u@1411a000", "mtk-iommu" },
+};
+
 static int __init tb132fu_native_prefix_setup(char *arg)
 {
 	if (tb132fu_native_prefix_seen) {
@@ -3551,7 +3564,7 @@ static int __init tb132fu_native_prefix_setup(char *arg)
 		return 1;
 	}
 	tb132fu_native_prefix_seen = true;
-	/* Five registrars: IOMMU, util, banks, SMI debug, SMI. Not enum value 5. */
+	/* Five registrars: SMI debug, SMI, IOMMU, util and banks. Not enum 5. */
 	if (!arg || strcmp(arg, "5")) {
 		tb132fu_native_prefix_refused = true;
 		return 1;
@@ -3589,22 +3602,48 @@ out_node:
 	return bound;
 }
 
+static bool tb132fu_native_providers_bound(bool report_missing)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(tb132fu_native_required_providers); i++) {
+		if (tb132fu_native_provider_bound(
+				tb132fu_native_required_providers[i].path,
+				tb132fu_native_required_providers[i].driver))
+			continue;
+		if (report_missing)
+			pr_err("TB132FU_NATIVE_SCREEN provider not bound: %s (%s)\n",
+				tb132fu_native_required_providers[i].path,
+				tb132fu_native_required_providers[i].driver);
+		return false;
+	}
+	return true;
+}
+
+static int __init tb132fu_native_wait_providers(void)
+{
+	unsigned int attempt;
+
+	/* R61 entered IOMMU/CMDQ/DRM only after all MM0 SMI suppliers were live.
+	 * Driver registration can return while a deferred probe is still running,
+	 * so enforce that same boundary before any CMDQ, panel or DRM registrar.
+	 */
+	for (attempt = 0; attempt < 50; attempt++) {
+		if (tb132fu_native_providers_bound(false)) {
+			pr_info("TB132FU_NATIVE_SCREEN six providers bound before CMDQ/DRM attempts=%u\n",
+				attempt + 1);
+			return 0;
+		}
+		usleep_range(20000, 25000);
+	}
+	tb132fu_native_providers_bound(true);
+	return -ETIMEDOUT;
+}
+
 static bool tb132fu_native_prefix_complete(void)
 {
-	static const struct {
-		const char *path;
-		const char *driver;
-	} providers[] = {
-		{ "/disp_smi_subcom@14120000", "mtk-smi-common" },
-		{ "/disp_smi_subcom1@14121000", "mtk-smi-common" },
-		{ "/smi_common@1411f000", "mtk-smi-common" },
-		{ "/smi_larb0@14118000", "mtk-smi-larb" },
-		{ "/smi_larb1@14119000", "mtk-smi-larb" },
-		{ "/m4u@1411a000", "mtk-iommu" },
-	};
 	struct tb132fu_screen_stage_state *s = &tb132fu_screen_stage_state;
 	bool complete;
-	unsigned int i;
 
 	if (in_atomic() || irqs_disabled())
 		return false;
@@ -3629,12 +3668,8 @@ static bool tb132fu_native_prefix_complete(void)
 	 * SMI component binding. The legacy bank nodes are owned by MM0, not by
 	 * iommu-secure.c's differently matched, metadata-only bank drivers.
 	 */
-	for (i = 0; i < ARRAY_SIZE(providers); i++) {
-		if (!tb132fu_native_provider_bound(providers[i].path, providers[i].driver)) {
-			pr_info("TB132FU_NATIVE_PREFIX not bound: %s\n", providers[i].path);
-			return false;
-		}
-	}
+	if (!tb132fu_native_providers_bound(true))
+		return false;
 	if (tb132fu_mm0_trace_seen && !tb132fu_mm0_trace_finish())
 		return false;
 	pr_info("TB132FU_NATIVE_PREFIX five registrars returned; six providers bound; no DRM/CMDQ/panel\n");
@@ -3658,16 +3693,15 @@ int __init tb132fu_native_screen_launch(void)
 		enum tb132fu_native_registration owner;
 		int (*register_driver)(void);
 	} registrations[] __initconst = {
+		{ TB132FU_NATIVE_SMI_DEBUG, tb132fu_native_register_smi_debug },
+		/* R61 had the complete MM0 SMI graph bound before IOMMU loaded. */
+		{ TB132FU_NATIVE_SMI, tb132fu_native_register_smi },
 		{ TB132FU_NATIVE_IOMMU, tb132fu_native_register_iommu },
 		{ TB132FU_NATIVE_IOMMU_UTIL, tb132fu_native_register_iommu_util },
 		{ TB132FU_NATIVE_IOMMU_SECURE, tb132fu_native_register_iommu_secure },
-		{ TB132FU_NATIVE_SMI_DEBUG, tb132fu_native_register_smi_debug },
-		{ TB132FU_NATIVE_SMI, tb132fu_native_register_smi },
-		/* Register the panel before DSI/master activation so both DSI hosts
-		 * can resolve the inherited panel during their first probe.
-		 */
-		{ TB132FU_NATIVE_PANEL, tb132fu_native_register_panel },
+		/* R61 initialized both normal GCE owners before loading the panel. */
 		{ TB132FU_NATIVE_CMDQ, tb132fu_native_register_cmdq },
+		{ TB132FU_NATIVE_PANEL, tb132fu_native_register_panel },
 		{ TB132FU_NATIVE_DRM, tb132fu_native_register_drm },
 	};
 	struct tb132fu_screen_stage_state *s = &tb132fu_screen_stage_state;
@@ -3746,6 +3780,11 @@ int __init tb132fu_native_screen_launch(void)
 		mutex_unlock(&mt6893_display_board_lock);
 		pr_info("TB132FU_NATIVE_SCREEN registration=%u returned=%d (not bind/frame proof)\n",
 			registrations[i].owner, ret);
+		if (!ret && i + 1 == 5) {
+			ret = tb132fu_native_wait_providers();
+			pr_info("TB132FU_NATIVE_SCREEN supplier readiness returned=%d\n",
+				ret);
+		}
 		if (ret)
 			break;
 	}
