@@ -21,7 +21,9 @@
 #include <linux/clk.h>
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 #include <linux/clk-provider.h>
+#include <linux/iommu.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/panic.h>
 #include <linux/sizes.h>
 #include <dt-bindings/clock/mt6893-clk.h>
@@ -58,6 +60,7 @@
 #include "mtk_drm_gem.h"
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 #include "../../../../../iommu/mtk_iommu_ext.h"
+#include "../../../../../iommu/arm/arm-smmu-v3/mtk-smmu-v3.h"
 #endif
 #include "mtk_drm_plane.h"
 #include "mtk_writeback.h"
@@ -10729,6 +10732,146 @@ void mtk_bwm_get_compress_ratio(struct drm_crtc *crtc,
 
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static int tb132fu_white_get_ovls(struct mtk_drm_crtc *mtk_crtc,
+		struct mtk_ddp_comp **left_out, struct mtk_ddp_comp **right_out)
+{
+	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
+	struct mtk_ddp_comp *left = priv->ddp_comp[DDP_COMPONENT_OVL0];
+	struct mtk_ddp_comp *right = priv->ddp_comp[DDP_COMPONENT_OVL1];
+
+	if (!left || left->id != DDP_COMPONENT_OVL0 ||
+	    left->regs_pa != 0x14000000 || !right ||
+	    right->id != DDP_COMPONENT_OVL1 || right->regs_pa != 0x14100000 ||
+	    dual_pipe_comp_mapping(priv->data->mmsys_id, left->id) != right->id ||
+	    left->mtk_crtc != mtk_crtc || right->mtk_crtc != mtk_crtc ||
+	    !left->funcs || !left->funcs->layer_config || !left->funcs->io_cmd ||
+	    !right->funcs || !right->funcs->layer_config || !right->funcs->io_cmd ||
+	    !left->dev || !left->dev->of_node || !right->dev ||
+	    !right->dev->of_node || !left->regs || !right->regs ||
+	    left->blank_mode || right->blank_mode ||
+	    !of_device_is_compatible(left->dev->of_node,
+				     "mediatek,mt6885-disp-ovl") ||
+	    !of_device_is_compatible(right->dev->of_node,
+				     "mediatek,mt6885-disp-ovl"))
+		return -ENODEV;
+
+	*left_out = left;
+	*right_out = right;
+	return 0;
+}
+
+static int tb132fu_white_port_preflight(struct mtk_ddp_comp *comp)
+{
+	struct device *larb;
+	struct of_phandle_args iommu;
+	struct resource res;
+	int count, i;
+
+	if (!comp->dev || !comp->dev->of_node)
+		return -ENODEV;
+	larb = comp->larb_dev ? comp->larb_dev :
+		(comp->larb_devs ? comp->larb_devs[0] : NULL);
+	if (IS_ERR_OR_NULL(larb) || !larb->of_node ||
+	    of_address_to_resource(larb->of_node, 0, &res))
+		return -ENODEV;
+	count = of_property_count_u32_elems(comp->dev->of_node, "iommus");
+	if (count < 2 || count & 1)
+		return -EINVAL;
+	for (i = 0; i < count / 2; i++) {
+		if (of_parse_phandle_with_args(comp->dev->of_node, "iommus",
+					       "#iommu-cells", i, &iommu))
+			return -ENODEV;
+		if (iommu.args_count != 1 ||
+		    !of_device_is_compatible(iommu.np,
+					     "mediatek,mt6893-iommu0")) {
+			of_node_put(iommu.np);
+			return -ENODEV;
+		}
+		of_node_put(iommu.np);
+	}
+	return 0;
+}
+
+static int tb132fu_white_map_domain_preflight(struct mtk_drm_crtc *mtk_crtc,
+		struct device **dma_dev_out, struct iommu_domain **domain_out)
+{
+	struct drm_crtc *crtc = &mtk_crtc->base;
+	struct mtk_drm_private *priv = crtc->dev->dev_private;
+	struct mtk_ddp_comp *left, *right;
+	struct device *dma_dev, *left_dma_dev, *right_dma_dev;
+	struct iommu_domain *domain, *left_domain, *right_domain;
+	int ret;
+
+	ret = tb132fu_white_get_ovls(mtk_crtc, &left, &right);
+	if (ret || tb132fu_white_port_preflight(left) ||
+	    tb132fu_white_port_preflight(right))
+		return -ENODEV;
+	ret = mtk_iommu_k52_first_panel_bridge_ready(priv->dma_dev);
+	if (ret)
+		return ret;
+	dma_dev = mtk_smmu_get_shared_device(crtc->dev->dev);
+	left_dma_dev = mtk_smmu_get_shared_device(left->dev);
+	right_dma_dev = mtk_smmu_get_shared_device(right->dev);
+	if (!dma_dev || !left_dma_dev || !right_dma_dev)
+		return -ENODEV;
+	domain = iommu_get_domain_for_dev(dma_dev);
+	left_domain = iommu_get_domain_for_dev(left_dma_dev);
+	right_domain = iommu_get_domain_for_dev(right_dma_dev);
+	if (!domain || left_domain != domain || right_domain != domain)
+		return -EXDEV;
+
+	*dma_dev_out = dma_dev;
+	*domain_out = domain;
+	return 0;
+}
+
+static int tb132fu_white_verify_larb(struct mtk_ddp_comp *comp)
+{
+	struct device *larb = comp->larb_dev ? comp->larb_dev :
+		(comp->larb_devs ? comp->larb_devs[0] : NULL);
+	struct of_phandle_args iommu;
+	void __iomem *base;
+	u32 port, value;
+	int count, i, ret = 0;
+
+	if (IS_ERR_OR_NULL(larb) || !larb->of_node || !comp->dev ||
+	    !comp->dev->of_node)
+		return -ENODEV;
+	base = of_iomap(larb->of_node, 0);
+	if (!base)
+		return -ENOMEM;
+	count = of_property_count_u32_elems(comp->dev->of_node, "iommus");
+	if (count < 2 || count & 1) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < count / 2; i++) {
+		ret = of_parse_phandle_with_args(comp->dev->of_node, "iommus",
+						 "#iommu-cells", i, &iommu);
+		if (ret)
+			goto out;
+		if (iommu.args_count != 1) {
+			of_node_put(iommu.np);
+			ret = -EINVAL;
+			goto out;
+		}
+		port = MTK_M4U_TO_PORT(iommu.args[0]);
+		of_node_put(iommu.np);
+		value = readl(base + 0x380 + port * 4);
+		DDPMSG("TB132FU %s LARB port %u non-sec=%#x\n",
+			mtk_dump_comp_str(comp), port, value);
+		if (!(value & BIT(0))) {
+			ret = -EIO;
+			goto out;
+		}
+	}
+out:
+	iounmap(base);
+	return ret;
+}
+#endif
+
 int mtk_crtc_fill_fb_para(struct mtk_drm_crtc *mtk_crtc)
 {
 	unsigned int vramsize = 0, fps = 0;
@@ -10736,6 +10879,18 @@ int mtk_crtc_fill_fb_para(struct mtk_drm_crtc *mtk_crtc)
 	struct mtk_drm_gem_obj *mtk_gem;
 	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
 	struct mtk_ddp_fb_info *fb_info = &priv->fb_info;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct device *dma_dev;
+	struct iommu_domain *domain;
+	u64 iova, last;
+	int ret;
+
+	if (fb_info->fb_gem)
+		return 0;
+	ret = tb132fu_white_map_domain_preflight(mtk_crtc, &dma_dev, &domain);
+	if (ret)
+		return ret;
+#endif
 
 	if (_parse_tag_videolfb(&vramsize, &fb_base, &fps) < 0) {
 		DDPPR_ERR("Can't access buffer info from dts\n");
@@ -10748,12 +10903,33 @@ int mtk_crtc_fill_fb_para(struct mtk_drm_crtc *mtk_crtc)
 		fb_info->height = ALIGN_TO_32(mtk_crtc->base.mode.vdisplay) * 3;
 		fb_info->pitch = fb_info->width * 4;
 		fb_info->size = fb_info->pitch * fb_info->height;
+		if (!fb_base || !PAGE_ALIGNED(fb_base) ||
+		    vramsize < fb_info->size) {
+			DDPPR_ERR("Invalid inherited framebuffer base/size\n");
+			return -EINVAL;
+		}
 
 		mtk_gem = mtk_drm_fb_gem_insert(mtk_crtc->base.dev,
 					fb_info->size, fb_base, vramsize);
 
 		if (IS_ERR(mtk_gem))
 			return PTR_ERR(mtk_gem);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (!mtk_gem->kvaddr || !mtk_gem->sg || !mtk_gem->dma_addr ||
+		    mtk_gem->size < fb_info->size ||
+		    check_add_overflow((u64)mtk_gem->dma_addr,
+				       (u64)fb_info->size - 1, &last) ||
+		    last > dma_get_mask(dma_dev) || last > U32_MAX)
+			return -ERANGE;
+		for (iova = mtk_gem->dma_addr; iova <= last; iova += PAGE_SIZE) {
+			if (!iommu_iova_to_phys(domain, iova))
+				return -EFAULT;
+			if (last - iova < PAGE_SIZE)
+				break;
+		}
+		if (iova != last && !iommu_iova_to_phys(domain, last))
+			return -EFAULT;
+#endif
 		kmemleak_ignore(mtk_gem);
 		fb_info->fb_gem = mtk_gem;
 	}
@@ -16185,6 +16361,7 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 	struct mtk_crtc_state *mtk_crtc_state = to_mtk_crtc_state(crtc->state);
 	unsigned int cmp_id = DDP_COMPONENT_ID_MAX;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct mtk_ddp_comp *left_ovl = NULL, *right_ovl = NULL;
 	int ret;
 #endif
 
@@ -16603,6 +16780,15 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		ret = tb132fu_white_verify_dsc_route(mtk_crtc);
 		if (ret) {
 			DDPPR_ERR("TB132FU native white DSC route proof failed: %d\n",
+				  ret);
+			cmdq_pkt_destroy(cmdq_handle);
+			return ret;
+		}
+		ret = tb132fu_white_get_ovls(mtk_crtc, &left_ovl, &right_ovl);
+		ret = ret ?: tb132fu_white_verify_larb(left_ovl);
+		ret = ret ?: tb132fu_white_verify_larb(right_ovl);
+		if (ret) {
+			DDPPR_ERR("TB132FU native white LARB proof failed: %d\n",
 				  ret);
 			cmdq_pkt_destroy(cmdq_handle);
 			return ret;
