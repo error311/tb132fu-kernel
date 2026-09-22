@@ -16553,6 +16553,38 @@ static int tb132fu_white_verify_dsc_route(struct mtk_drm_crtc *mtk_crtc)
 	return 0;
 }
 
+static int tb132fu_white_set_dirty_checked(struct mtk_drm_crtc *mtk_crtc)
+{
+	struct cmdq_pkt *cmdq_handle;
+	struct mtk_cmdq_cb_data *cb_data;
+	int ret;
+
+	cb_data = kmalloc(sizeof(*cb_data), GFP_KERNEL);
+	if (!cb_data)
+		return -ENOMEM;
+	mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
+		mtk_crtc->gce_obj.client[CLIENT_CFG]);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		ret = IS_ERR(cmdq_handle) ? PTR_ERR(cmdq_handle) : -ENOMEM;
+		kfree(cb_data);
+		return ret;
+	}
+	ret = cmdq_pkt_set_event(cmdq_handle,
+		mtk_crtc->gce_obj.event[EVENT_STREAM_DIRTY]);
+	if (ret)
+		goto fail;
+	cb_data->cmdq_handle = cmdq_handle;
+	ret = cmdq_pkt_flush_threaded(cmdq_handle, set_dirty_cmdq_cb, cb_data);
+	if (ret < 0)
+		goto fail;
+	return 0;
+
+fail:
+	cmdq_pkt_destroy(cmdq_handle);
+	kfree(cb_data);
+	return ret;
+}
+
 int
 #else
 void
@@ -16862,6 +16894,13 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 			return ret;
 		}
 		mtk_ddp_comp_io_cmd(output_comp, cmdq_handle, IRQ_LEVEL_ALL, NULL);
+		ret = cmdq_pkt_set_event(cmdq_handle,
+			mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+		if (ret) {
+			cmdq_pkt_destroy(cmdq_handle);
+			tb132fu_white_iova = 0;
+			return ret;
+		}
 
 		ret = cmdq_pkt_flush(cmdq_handle);
 		cmdq_pkt_destroy(cmdq_handle);
@@ -16878,7 +16917,14 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		ret = ret ?: tb132fu_white_verify_larb(right_ovl);
 		if (ret)
 			return ret;
-		DDPMSG("TB132FU native white dual OVL programmed; DIRTY not armed\n");
+		CRTC_MMP_MARK(0, set_dirty, FIRST_ENABLE_DDP_CONFIG, __LINE__);
+		ret = tb132fu_white_set_dirty_checked(mtk_crtc);
+		if (ret) {
+			DDPPR_ERR("TB132FU native white DIRTY submit failed: %d\n",
+				  ret);
+			return ret;
+		}
+		DDPMSG("TB132FU native white frame armed on OVL0/OVL1\n");
 		return 0;
 	}
 #endif
