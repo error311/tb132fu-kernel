@@ -10806,7 +10806,6 @@ static int tb132fu_white_map_domain_preflight(struct mtk_drm_crtc *mtk_crtc,
 		struct device **dma_dev_out, struct iommu_domain **domain_out)
 {
 	struct drm_crtc *crtc = &mtk_crtc->base;
-	struct mtk_drm_private *priv = crtc->dev->dev_private;
 	struct mtk_ddp_comp *left, *right;
 	struct device *dma_dev, *left_dma_dev, *right_dma_dev;
 	struct iommu_domain *domain, *left_domain, *right_domain;
