@@ -5370,6 +5370,56 @@ other:
 		}
 		break;
 	}
+	case OVL_TB132FU_WHITE_STATUS: {
+		struct mtk_tb132fu_ovl_status *status = params;
+
+		if (!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) ||
+		    !of_machine_is_compatible("lenovo,tb132fu") ||
+		    !of_machine_is_compatible("mediatek,MT6893") ||
+		    (comp->id != DDP_COMPONENT_OVL0 &&
+		     comp->id != DDP_COMPONENT_OVL1) ||
+		    (comp->regs_pa != 0x14000000 &&
+		     comp->regs_pa != 0x14100000) ||
+		    !status || !comp->regs)
+			return -EINVAL;
+		status->observed_addr = read_phy_layer_addr(comp, 1);
+		status->en = readl(comp->regs + DISP_REG_OVL_EN);
+		status->roi_size = readl(comp->regs + DISP_REG_OVL_ROI_SIZE);
+		status->src_con = readl(comp->regs + DISP_REG_OVL_SRC_CON);
+		status->con = readl(comp->regs + DISP_REG_OVL_CON(1));
+		status->src_size = readl(comp->regs + DISP_REG_OVL_SRC_SIZE(1));
+		status->offset = readl(comp->regs + DISP_REG_OVL_OFFSET(1));
+		status->pitch_msb = readl(comp->regs + DISP_REG_OVL_PITCH_MSB(1));
+		status->pitch = readl(comp->regs + DISP_REG_OVL_PITCH(1));
+		status->clip = readl(comp->regs + DISP_REG_OVL_CLIP(1));
+		status->rdma_ctrl = readl(comp->regs + DISP_REG_OVL_RDMA_CTRL(1));
+		status->datapath_con = readl(comp->regs + DISP_REG_OVL_DATAPATH_CON);
+		status->datapath_ext_con =
+			readl(comp->regs + DISP_REG_OVL_DATAPATH_EXT_CON);
+		status->clrfmt_ext = readl(comp->regs + DISP_REG_OVL_CLRFMT_EXT);
+		status->sysram_cfg = readl(comp->regs + DISP_REG_OVL_SYSRAM_CFG(1));
+		status->sysram_buf0 =
+			readl(comp->regs + DISP_REG_OVL_SYSRAM_BUF0_ADDR(1));
+		status->sysram_buf1 =
+			readl(comp->regs + DISP_REG_OVL_SYSRAM_BUF1_ADDR(1));
+		status->secure = readl(comp->regs + OVL_SECURE);
+		status->domain = readl(comp->regs + OVL_LAYER_DOMAIN);
+		if (!status->verify)
+			break;
+		if (status->observed_addr != status->expected_addr ||
+		    status->en != 1 || status->roi_size != 0x06000500 ||
+		    status->src_con != (BIT(1) | DISP_OVL_FORCE_RELAY_MODE) ||
+		    status->con != 0x000021ff ||
+		    status->src_size != 0x06000500 || status->offset ||
+		    status->pitch_msb || status->pitch != 0x10002800 ||
+		    status->clip || status->rdma_ctrl != 1 ||
+		    (status->datapath_con & BIT(5)) || status->datapath_ext_con ||
+		    (status->clrfmt_ext & GENMASK(5, 4)) || status->sysram_cfg ||
+		    status->sysram_buf0 || status->sysram_buf1 || status->secure ||
+		    (status->domain & GENMASK(12, 8)))
+			return -EIO;
+		break;
+	}
 	case OVL_REPLACE_BOOTUP_MVA: {
 		struct mtk_ddp_fb_info *fb_info =
 			(struct mtk_ddp_fb_info *)params;

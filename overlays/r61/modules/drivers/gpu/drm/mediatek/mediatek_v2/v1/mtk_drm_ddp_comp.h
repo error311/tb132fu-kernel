@@ -1313,6 +1313,7 @@ enum mtk_ddp_io_cmd {
 	PMQOS_UPDATE_BW,
 	PMQOS_GET_LARB_PORT_HRT_BW,
 	OVL_REPLACE_BOOTUP_MVA,
+	OVL_TB132FU_WHITE_STATUS,
 	BACKUP_INFO_CMP,
 	LCM_RESET,
 	LCM_CUST_FUNC,
@@ -1416,6 +1417,31 @@ enum mtk_ddp_io_cmd {
 	DSI_PANEL_FEATURE_SET,
 	DSI_PANEL_FEATURE_GET,
 	PANEL_HBM_WAITFOR_FPS_VALID,
+};
+
+/* Snapshot or verify physical layer one for the checked TB132FU handoff. */
+struct mtk_tb132fu_ovl_status {
+	bool verify;
+	dma_addr_t expected_addr;
+	dma_addr_t observed_addr;
+	u32 en;
+	u32 roi_size;
+	u32 src_con;
+	u32 con;
+	u32 src_size;
+	u32 offset;
+	u32 pitch_msb;
+	u32 pitch;
+	u32 clip;
+	u32 rdma_ctrl;
+	u32 datapath_con;
+	u32 datapath_ext_con;
+	u32 clrfmt_ext;
+	u32 sysram_cfg;
+	u32 sysram_buf0;
+	u32 sysram_buf1;
+	u32 secure;
+	u32 domain;
 };
 
 enum mtk_ddp_comp_apsrc_crtc_id {
