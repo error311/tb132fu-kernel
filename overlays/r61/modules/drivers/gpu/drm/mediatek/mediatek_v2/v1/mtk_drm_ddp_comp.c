@@ -1945,7 +1945,8 @@ unsigned int mtk_drm_find_possible_crtc_by_comp(struct drm_device *drm,
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG)
+#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG) && \
+	!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 static int mtk_ddp_iommu_callback(int port, dma_addr_t mva, void *data)
 {
 	struct mtk_ddp_comp *comp = (struct mtk_ddp_comp *)data;
@@ -2118,7 +2119,8 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node,
 	/* handle larb resources */
 	mtk_ddp_comp_set_larb(dev, node, comp);
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG)
+#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG) && \
+	!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	mtk_ddp_comp_iommu_register(comp);
 	if (mtk_ddp_comp_get_type(comp->id) == MTK_DISP_OVL)
 		mtk_ddp_ovl_iommu_register(comp);
