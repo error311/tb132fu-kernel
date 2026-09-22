@@ -274,37 +274,49 @@ static void ufs_mtk_host_reset(struct ufs_hba *hba)
 static int ufs_mtk_tb132fu_host_reset(struct ufs_hba *hba)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	int cleanup_ret;
 	int ret;
 
 	ret = reset_control_assert(host->hci_reset);
 	if (ret)
-		return ret;
+		goto release_all;
 	ret = reset_control_assert(host->crypto_reset);
 	if (ret)
-		goto release_hci;
+		goto release_all;
 	ret = reset_control_assert(host->unipro_reset);
 	if (ret)
-		goto release_crypto;
+		goto release_all;
 
 	usleep_range(100, 110);
 
 	ret = reset_control_deassert(host->unipro_reset);
 	if (ret)
-		return ret;
+		goto release_all;
 	ret = reset_control_deassert(host->crypto_reset);
 	if (ret)
-		return ret;
+		goto release_all;
 	ret = reset_control_deassert(host->hci_reset);
 	if (ret)
-		return ret;
+		goto release_all;
 
 	dev_info(hba->dev, "TB132FU_612_UFS_HOST_RESET complete\n");
 	return 0;
-
-release_crypto:
-	reset_control_deassert(host->crypto_reset);
-release_hci:
-	reset_control_deassert(host->hci_reset);
+release_all:
+	cleanup_ret = reset_control_deassert(host->unipro_reset);
+	if (cleanup_ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_HOST_RESET unipro release failed: %d\n",
+			cleanup_ret);
+	cleanup_ret = reset_control_deassert(host->crypto_reset);
+	if (cleanup_ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_HOST_RESET crypto release failed: %d\n",
+			cleanup_ret);
+	cleanup_ret = reset_control_deassert(host->hci_reset);
+	if (cleanup_ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_HOST_RESET hci release failed: %d\n",
+			cleanup_ret);
 	return ret;
 }
 
@@ -445,69 +457,134 @@ static int ufs_mtk_bind_mphy(struct ufs_hba *hba)
 	return err;
 }
 
+static int ufs_mtk_tb132fu_ref_clk_notify(struct ufs_hba *hba, bool on,
+					  unsigned long *fw_status)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_UFS_CONTROL,
+		      UFS_MTK_SIP_REF_CLK_NOTIFICATION,
+		      on, 0, 0, 0, 0, 0, &res);
+	*fw_status = res.a0;
+	if (res.a0) {
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_REFCLK firmware notify on=%u failed: %#lx\n",
+			on, res.a0);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int ufs_mtk_tb132fu_ref_clk_request(struct ufs_hba *hba, bool on,
+					   u32 *last_value)
+{
+	ktime_t timeout, time_checked;
+	u32 expected = on ? REFCLK_REQUEST : REFCLK_RELEASE;
+	u32 value;
+
+	ufshcd_writel(hba, expected, REG_UFS_REFCLK_CTRL);
+	/* Complete the MMIO write before validating request and acknowledge. */
+	mb();
+	timeout = ktime_add_us(ktime_get(), REFCLK_REQ_TIMEOUT_US);
+	do {
+		time_checked = ktime_get();
+		value = ufshcd_readl(hba, REG_UFS_REFCLK_CTRL);
+		if ((value & REFCLK_REQUEST) == expected &&
+		    !!(value & REFCLK_ACK) == on) {
+			*last_value = value;
+			return 0;
+		}
+		usleep_range(100, 200);
+	} while (ktime_before(time_checked, timeout));
+
+	*last_value = value;
+	return -ETIMEDOUT;
+}
+
+/*
+ * Restore the K52 one-notification state machine without consulting the
+ * software state.  Failure paths use this helper because the failed MMIO or
+ * firmware operation may have left hardware ahead of host->ref_clk_enabled.
+ */
+static int ufs_mtk_tb132fu_restore_ref_clk(struct ufs_hba *hba, bool on)
+{
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	unsigned long fw_status = 0;
+	u32 value = 0;
+	int ret;
+
+	if (on) {
+		ret = ufs_mtk_tb132fu_ref_clk_notify(hba, true, &fw_status);
+		if (ret)
+			return ret;
+		ufshcd_delay_us(host->ref_clk_ungating_wait_us, 10);
+		ret = ufs_mtk_tb132fu_ref_clk_request(hba, true, &value);
+	} else {
+		ret = ufs_mtk_tb132fu_ref_clk_request(hba, false, &value);
+		if (!ret) {
+			ufshcd_delay_us(host->ref_clk_gating_wait_us, 10);
+			ret = ufs_mtk_tb132fu_ref_clk_notify(hba, false, &fw_status);
+		}
+	}
+
+	if (ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_REFCLK rollback on=%u failed=%d fw=%#lx reg=%#x\n",
+			on, ret, fw_status, value);
+	return ret;
+}
+
 static int ufs_mtk_setup_ref_clk(struct ufs_hba *hba, bool on)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct arm_smccc_res res;
 	ktime_t timeout, time_checked;
-	u32 value;
+	u32 value = 0;
 
 	if (host->ref_clk_enabled == on)
 		return 0;
 
 	if (ufs_mtk_is_tb132fu_k52(hba)) {
-		unsigned long notify_ret;
+		unsigned long fw_status = 0;
+		int ret;
+		int rollback_ret;
 
 		/*
 		 * Lenovo K52 uses service 0x276 with only command and on/off;
-		 * every remaining argument is zero.  It sends one notification,
+		 * every remaining argument is zero. It sends one notification,
 		 * before an ON request and after an acknowledged OFF release.
 		 */
 		if (on) {
-			arm_smccc_smc(MTK_SIP_UFS_CONTROL,
-				      UFS_MTK_SIP_REF_CLK_NOTIFICATION,
-				      1, 0, 0, 0, 0, 0, &res);
-			notify_ret = res.a0;
+			ret = ufs_mtk_tb132fu_ref_clk_notify(hba, true, &fw_status);
+			if (ret)
+				goto tb132fu_rollback;
 			ufshcd_delay_us(host->ref_clk_ungating_wait_us, 10);
-			ufshcd_writel(hba, REFCLK_REQUEST,
-				      REG_UFS_REFCLK_CTRL);
+			ret = ufs_mtk_tb132fu_ref_clk_request(hba, true, &value);
 		} else {
-			notify_ret = 0;
-			ufshcd_writel(hba, REFCLK_RELEASE,
-				      REG_UFS_REFCLK_CTRL);
+			ret = ufs_mtk_tb132fu_ref_clk_request(hba, false, &value);
+			if (!ret) {
+				ufshcd_delay_us(host->ref_clk_gating_wait_us, 10);
+				ret = ufs_mtk_tb132fu_ref_clk_notify(hba, false, &fw_status);
+			}
 		}
+		if (ret)
+			goto tb132fu_rollback;
 
-		timeout = ktime_add_us(ktime_get(), REFCLK_REQ_TIMEOUT_US);
-		do {
-			time_checked = ktime_get();
-			value = ufshcd_readl(hba, REG_UFS_REFCLK_CTRL);
-			if (((value & REFCLK_ACK) >> 1) ==
-			    (value & REFCLK_REQUEST))
-				goto tb132fu_out;
-			usleep_range(100, 200);
-		} while (ktime_before(time_checked, timeout));
-
-		dev_err(hba->dev,
-			"TB132FU_612_UFS_REFCLK timeout on=%u reg=%#x\n",
-			on, value);
-		arm_smccc_smc(MTK_SIP_UFS_CONTROL,
-			      UFS_MTK_SIP_REF_CLK_NOTIFICATION,
-			      host->ref_clk_enabled, 0, 0, 0, 0, 0, &res);
-		return -ETIMEDOUT;
-
-tb132fu_out:
 		host->ref_clk_enabled = on;
-		if (!on) {
-			ufshcd_delay_us(host->ref_clk_gating_wait_us, 10);
-			arm_smccc_smc(MTK_SIP_UFS_CONTROL,
-				      UFS_MTK_SIP_REF_CLK_NOTIFICATION,
-				      0, 0, 0, 0, 0, 0, &res);
-			notify_ret = res.a0;
-		}
 		dev_info(hba->dev,
 			 "TB132FU_612_UFS_REFCLK on=%u notify=%#lx reg=%#x\n",
-			 on, notify_ret, value);
+			 on, fw_status, value);
 		return 0;
+
+ tb132fu_rollback:
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_REFCLK transition on=%u failed=%d fw=%#lx reg=%#x\n",
+			on, ret, fw_status, value);
+		rollback_ret = ufs_mtk_tb132fu_restore_ref_clk(hba, !on);
+		if (!rollback_ret)
+			host->ref_clk_enabled = !on;
+		return ret;
 	}
 
 	ufs_mtk_ref_clk_notify(on, PRE_CHANGE, res);
@@ -549,7 +626,8 @@ out:
 }
 
 static void ufs_mtk_setup_ref_clk_wait_us(struct ufs_hba *hba,
-					  u16 gating_us)
+					  u16 gating_us,
+					  u16 ungating_us)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 
@@ -560,7 +638,7 @@ static void ufs_mtk_setup_ref_clk_wait_us(struct ufs_hba *hba,
 		host->ref_clk_gating_wait_us = gating_us;
 	}
 
-	host->ref_clk_ungating_wait_us = REFCLK_DEFAULT_WAIT_US;
+	host->ref_clk_ungating_wait_us = ungating_us;
 }
 
 static void ufs_mtk_dbg_sel(struct ufs_hba *hba)
@@ -1171,6 +1249,7 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	struct ufs_mtk_host *host;
 	struct Scsi_Host *shost = hba->host;
 	bool tb132fu_k52;
+	int cleanup_err;
 	int err = 0;
 	struct arm_smccc_res res;
 
@@ -1281,8 +1360,18 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	}
 
 	err = ufs_mtk_setup_clocks(hba, true, POST_CHANGE);
-	if (err)
+	if (err) {
+		if (tb132fu_k52) {
+			cleanup_err = ufs_mtk_tb132fu_restore_ref_clk(hba, false);
+			if (!cleanup_err)
+				host->ref_clk_enabled = false;
+			else
+				dev_err(hba->dev,
+					"TB132FU_612_UFS_REFCLK final cleanup failed: %d\n",
+					cleanup_err);
+		}
 		goto out_variant_clear;
+	}
 
 	host->ip_ver = ufshcd_readl(hba, REG_UFS_MTK_IP_VER);
 
@@ -1775,13 +1864,14 @@ static int ufs_mtk_apply_dev_quirks(struct ufs_hba *hba)
 	 * requirements.
 	 */
 	if (mid == UFS_VENDOR_SAMSUNG)
-		ufs_mtk_setup_ref_clk_wait_us(hba, 1);
+		ufs_mtk_setup_ref_clk_wait_us(hba, 1, 32);
 	else if (mid == UFS_VENDOR_SKHYNIX)
-		ufs_mtk_setup_ref_clk_wait_us(hba, 30);
+		ufs_mtk_setup_ref_clk_wait_us(hba, 30, 30);
 	else if (mid == UFS_VENDOR_TOSHIBA)
-		ufs_mtk_setup_ref_clk_wait_us(hba, 100);
+		ufs_mtk_setup_ref_clk_wait_us(hba, 100, 32);
 	else
 		ufs_mtk_setup_ref_clk_wait_us(hba,
+					      REFCLK_DEFAULT_WAIT_US,
 					      REFCLK_DEFAULT_WAIT_US);
 
 	if (ufs_mtk_is_tb132fu_k52(hba))
