@@ -3971,7 +3971,8 @@ static int cmdq_mbox_enable_internal(void *chan, bool checked)
 #else
 	struct cmdq *cmdq;
 	struct mbox_chan *mbox_chan = chan;
-	bool strict_pm = false, strict_clock = false, strict_timer = false;
+	bool strict_pm = false, strict_mminfra_vote = false;
+	bool strict_clock = false, strict_timer = false;
 	const char *phase = "admission";
 	int strict_err = 0;
 	struct cmdq_thread *thread;
@@ -4008,12 +4009,14 @@ static int cmdq_mbox_enable_internal(void *chan, bool checked)
 		return checked ? -EINVAL : 0;
 	}
 	/* Acquire every fallible power/clock prerequisite before counters or
-	 * GCE MMIO. The qualified TB132FU path uses the ordinary DISP/MDP
-	 * runtime domain, never fast MTCMOS or mminfra vote control.
+	 * GCE MMIO. Use the backend selected by cmdq_genpd_init(): older trees
+	 * attach a runtime-PM domain, while this 6.12 DT intentionally selects
+	 * the mminfra vote API when it has no power-domains property.
 	 */
 	if (checked) {
-		if (cmdq->fast_mtcmos || cmdq->pwr_control_by_mminfra ||
-		    !cmdq->pd_mminfra_1 || !cmdq->clock || !cmdq->clock_timer) {
+		if (cmdq->fast_mtcmos ||
+		    (!cmdq->pwr_control_by_mminfra && !cmdq->pd_mminfra_1) ||
+		    !cmdq->clock || !cmdq->clock_timer) {
 			strict_err = -ENODEV;
 			goto strict_fail;
 		}
@@ -4022,11 +4025,24 @@ static int cmdq_mbox_enable_internal(void *chan, bool checked)
 			goto strict_fail;
 		}
 		if (!usage) {
-			phase = "runtime-pm";
-			strict_err = pm_runtime_resume_and_get(cmdq->pd_mminfra_1);
-			if (strict_err < 0)
-				goto strict_fail;
-			strict_pm = true;
+			if (cmdq->pwr_control_by_mminfra) {
+				phase = "mminfra-vote";
+#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+				strict_err = mtk_mminfra_on_off(true,
+					cmdq->mminfra_all_on_pwr_idx, MM_TYPE_CMDQ);
+#else
+				strict_err = 0;
+#endif
+				if (strict_err)
+					goto strict_fail;
+				strict_mminfra_vote = true;
+			} else {
+				phase = "runtime-pm";
+				strict_err = pm_runtime_resume_and_get(cmdq->pd_mminfra_1);
+				if (strict_err < 0)
+					goto strict_fail;
+				strict_pm = true;
+			}
 			if (mminfra_power_cb && !mminfra_power_cb()) {
 				strict_err = -EIO;
 				goto strict_fail;
@@ -4207,9 +4223,21 @@ strict_fail:
 		clk_disable_unprepare(cmdq->clock);
 	if (strict_pm)
 		pm_runtime_put_sync(cmdq->pd_mminfra_1);
+	if (strict_mminfra_vote) {
+#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+		ret = mtk_mminfra_on_off(false,
+			cmdq->mminfra_all_on_pwr_idx, MM_TYPE_CMDQ);
+		if (ret)
+			dev_err(cmdq->mbox.dev,
+				"TB132FU_CMDQ_ROLLBACK_FAIL hwid=%u err=%d\n",
+				cmdq->hwid, ret);
+#endif
+	}
 	dev_err(cmdq->mbox.dev,
-		"TB132FU_CMDQ_ENABLE_FAIL hwid=%u phase=%s err=%d\n",
-		cmdq->hwid, phase, strict_err);
+		"TB132FU_CMDQ_ENABLE_FAIL hwid=%u phase=%s err=%d backend=%s idx=%u\n",
+		cmdq->hwid, phase, strict_err,
+		cmdq->pwr_control_by_mminfra ? "mminfra" : "runtime-pm",
+		cmdq->mminfra_all_on_pwr_idx);
 	mutex_unlock(&cmdq->mbox_mutex);
 	return strict_err;
 #endif
