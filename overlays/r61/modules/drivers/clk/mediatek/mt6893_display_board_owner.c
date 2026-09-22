@@ -3576,6 +3576,7 @@ late_initcall_sync(tb132fu_return_late_init);
 #include <linux/sched.h>
 
 static bool tb132fu_native_launch_started;
+static bool tb132fu_native_panel_registered;
 static bool tb132fu_native_registration_token;
 static enum tb132fu_native_registration tb132fu_native_registration_expected =
 	TB132FU_NATIVE_COUNT;
@@ -3610,17 +3611,17 @@ bool tb132fu_native_inherited_panel_ready(void)
 	if (in_atomic() || irqs_disabled())
 		return false;
 	mutex_lock(&mt6893_display_board_lock);
-	/* registration_allowed() has already consumed the one-shot PANEL token.
-	 * Admit only the synchronous probe issued by that exact registration.
+	/* The MIPI panel device does not exist when its driver is registered.
+	 * It is created later by the DSI host, potentially on the deferred-probe
+	 * worker.  Require the completed one-shot panel-driver registration and
+	 * the durable retired-owner state instead of the registrar's task token.
 	 */
 	ready = mt6893_display_board.committed && mt6893_display_board.ready &&
-		tb132fu_native_launch_started && s->retired && !s->ready &&
+		tb132fu_native_launch_started && tb132fu_native_panel_registered &&
+		s->retired && !s->ready &&
 		!s->inflight && !s->poisoned && !tb132fu_scanout_window_open &&
 		s->phase == TB132FU_SCREEN_BEFORE_NATIVE &&
-		s->next == TB132FU_SCREEN_BEFORE_NATIVE + 1 &&
-		tb132fu_native_registration_task == current &&
-		!tb132fu_native_registration_token &&
-		tb132fu_native_registration_expected == TB132FU_NATIVE_PANEL;
+		s->next == TB132FU_SCREEN_BEFORE_NATIVE + 1;
 	mutex_unlock(&mt6893_display_board_lock);
 	return ready;
 }
@@ -3903,6 +3904,8 @@ int __init tb132fu_native_screen_launch(void)
 		if (tb132fu_native_registration_token && !ret)
 			ret = -EPROTO;
 		tb132fu_native_registration_token = false;
+		if (!ret && registrations[i].owner == TB132FU_NATIVE_PANEL)
+			tb132fu_native_panel_registered = true;
 		tb132fu_native_registration_expected = TB132FU_NATIVE_COUNT;
 		if (tb132fu_native_prefix_enabled && !ret)
 			tb132fu_native_prefix_calls++;
