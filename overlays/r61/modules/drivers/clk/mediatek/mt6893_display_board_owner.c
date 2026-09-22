@@ -1118,7 +1118,9 @@ static int tb132fu_screen_stage_locked(enum tb132fu_screen_phase phase)
 	if ((unsigned int)phase > TB132FU_SCREEN_BEFORE_NATIVE ||
 	    (unsigned int)phase != s->next || s->attempts >= 14 || s->inflight ||
 	    system_state != SYSTEM_SCHEDULING ||
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	    (!phase && !tb132fu_scanout_window_open) ||
+#endif
 	    (phase && (!s->ready || !tb132fu_screen_clocks_retained()))) {
 		s->poisoned = true;
 		return -EINVAL;
@@ -1126,7 +1128,16 @@ static int tb132fu_screen_stage_locked(enum tb132fu_screen_phase phase)
 	s->attempts++;
 	s->phase = phase;
 	s->inflight = true;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* R61 has no legacy framebuffer checkpoint renderer. Preserve the
+	 * prerequisite ordering ledger, but leave the inherited OLED untouched
+	 * until the native DRM transaction owns it.
+	 */
+	pr_info("TB132FU_SCREEN_STAGE checkpoint=%u bookkeeping-only\n", phase);
+	ret = 0;
+#else
 	ret = tb132fu_screen_transaction(&mt6893_display_board, !phase);
+#endif
 	s->inflight = false;
 	if (ret) {
 		s->poisoned = true;
