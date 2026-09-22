@@ -3451,6 +3451,29 @@ bool tb132fu_native_screen_registration_allowed(enum tb132fu_native_registration
 	return allowed;
 }
 
+bool tb132fu_native_inherited_panel_ready(void)
+{
+	struct tb132fu_screen_stage_state *s = &tb132fu_screen_stage_state;
+	bool ready;
+
+	if (in_atomic() || irqs_disabled())
+		return false;
+	mutex_lock(&mt6893_display_board_lock);
+	/* registration_allowed() has already consumed the one-shot PANEL token.
+	 * Admit only the synchronous probe issued by that exact registration.
+	 */
+	ready = mt6893_display_board.committed && mt6893_display_board.ready &&
+		tb132fu_native_launch_started && s->retired && !s->ready &&
+		!s->inflight && !s->poisoned && !tb132fu_scanout_window_open &&
+		s->phase == TB132FU_SCREEN_BEFORE_NATIVE &&
+		s->next == TB132FU_SCREEN_BEFORE_NATIVE + 1 &&
+		tb132fu_native_registration_task == current &&
+		!tb132fu_native_registration_token &&
+		tb132fu_native_registration_expected == TB132FU_NATIVE_PANEL;
+	mutex_unlock(&mt6893_display_board_lock);
+	return ready;
+}
+
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Diagnostic isolation only: no native initialization is claimed by a hold.
  * Keep the successful Trial037 retirement boundary and all retained owners.
