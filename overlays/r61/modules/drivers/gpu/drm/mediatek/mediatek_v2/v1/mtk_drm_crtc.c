@@ -10816,9 +10816,6 @@ static int tb132fu_white_map_domain_preflight(struct mtk_drm_crtc *mtk_crtc,
 	if (ret || tb132fu_white_port_preflight(left) ||
 	    tb132fu_white_port_preflight(right))
 		return -ENODEV;
-	ret = mtk_iommu_k52_first_panel_bridge_ready(priv->dma_dev);
-	if (ret)
-		return ret;
 	dma_dev = mtk_smmu_get_shared_device(crtc->dev->dev);
 	left_dma_dev = mtk_smmu_get_shared_device(left->dev);
 	right_dma_dev = mtk_smmu_get_shared_device(right->dev);
@@ -10888,18 +10885,9 @@ int mtk_crtc_fill_fb_para(struct mtk_drm_crtc *mtk_crtc)
 	struct mtk_drm_gem_obj *mtk_gem;
 	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
 	struct mtk_ddp_fb_info *fb_info = &priv->fb_info;
-#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-	struct device *dma_dev;
-	struct iommu_domain *domain;
-	u64 iova, last;
-	int ret;
 
 	if (fb_info->fb_gem)
 		return 0;
-	ret = tb132fu_white_map_domain_preflight(mtk_crtc, &dma_dev, &domain);
-	if (ret)
-		return ret;
-#endif
 
 	if (_parse_tag_videolfb(&vramsize, &fb_base, &fps) < 0) {
 		DDPPR_ERR("Can't access buffer info from dts\n");
@@ -10923,22 +10911,6 @@ int mtk_crtc_fill_fb_para(struct mtk_drm_crtc *mtk_crtc)
 
 		if (IS_ERR(mtk_gem))
 			return PTR_ERR(mtk_gem);
-#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-		if (!mtk_gem->kvaddr || !mtk_gem->sg || !mtk_gem->dma_addr ||
-		    mtk_gem->size < fb_info->size ||
-		    check_add_overflow((u64)mtk_gem->dma_addr,
-				       (u64)fb_info->size - 1, &last) ||
-		    last > dma_get_mask(dma_dev) || last > U32_MAX)
-			return -ERANGE;
-		for (iova = mtk_gem->dma_addr; iova <= last; iova += PAGE_SIZE) {
-			if (!iommu_iova_to_phys(domain, iova))
-				return -EFAULT;
-			if (last - iova < PAGE_SIZE)
-				break;
-		}
-		if (iova != last && !iommu_iova_to_phys(domain, last))
-			return -EFAULT;
-#endif
 		kmemleak_ignore(mtk_gem);
 		fb_info->fb_gem = mtk_gem;
 	}
@@ -11179,40 +11151,14 @@ void mtk_crtc_exec_atf_prebuilt_instr(struct mtk_drm_crtc *mtk_crtc,
 #endif
 
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* The first fixed primary path, not alternate-mode or writeback bring-up. */
+/* The exact R61 direct normal-port handoff for the fixed primary path. */
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-static int tb132fu_native_component_preflight(struct mtk_ddp_comp *comp,
-		struct mtk_ddp_fb_info *fb)
-{
-	int ret;
-
-	ret = mtk_ddp_comp_native_iommu(comp, NULL);
-	if (ret)
-		return ret;
-	if (mtk_ddp_comp_get_type(comp->id) == MTK_DISP_OVL)
-		return mtk_ddp_comp_io_cmd(comp, NULL, OVL_REPLACE_BOOTUP_MVA, fb);
-	return 0;
-}
-
-static int tb132fu_native_component_queue(struct mtk_ddp_comp *comp,
-		struct cmdq_pkt *handle, struct mtk_ddp_fb_info *fb)
-{
-	int ret;
-
-	ret = mtk_ddp_comp_native_iommu(comp, handle);
-	if (ret)
-		return ret;
-	if (mtk_ddp_comp_get_type(comp->id) == MTK_DISP_OVL)
-		return mtk_ddp_comp_io_cmd(comp, handle, OVL_REPLACE_BOOTUP_MVA, fb);
-	return 0;
-}
-
 static int tb132fu_native_crtc_takeover(struct mtk_drm_crtc *mtk_crtc,
 		struct cmdq_pkt *handle)
 {
 	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
 	struct mtk_ddp_comp *comp;
-	int i, j, ret;
+	int i, j;
 
 	if (!handle || drm_crtc_index(&mtk_crtc->base) != 0 ||
 	    mtk_crtc->ddp_mode != DDP_MAJOR ||
@@ -11221,51 +11167,19 @@ static int tb132fu_native_crtc_takeover(struct mtk_drm_crtc *mtk_crtc,
 		"lenovo,native-display-first-test") ||
 	    !mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_USE_M4U))
 		return -EOPNOTSUPP;
-	ret = mtk_iommu_k52_first_panel_bridge_ready(priv->dma_dev);
-	if (ret)
-		return ret;
 
-	/* No firmware call or new queued port/address command before ALL admission. */
-	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
-		ret = tb132fu_native_component_preflight(comp, &priv->fb_info);
-		if (ret)
-			goto refused;
-	}
+	mtk_crtc_enable_iommu(mtk_crtc, handle);
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)
+		mtk_ddp_comp_io_cmd(comp, handle, OVL_REPLACE_BOOTUP_MVA,
+				    &priv->fb_info);
 	if (mtk_crtc->is_dual_pipe) {
-		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
-			ret = tb132fu_native_component_preflight(comp, &priv->fb_info);
-			if (ret)
-				goto refused;
-		}
-	}
-
-	/* The unchanged Lenovo firmware uses K52's direct normal-port handoff.
-	 * Lyriq's DISP_VA prebuilt firmware events are absent from this board DT;
-	 * do not request that newer transaction or manufacture completion tokens.
-	 * All admission above and the real checked CMDQ flush remain mandatory.
-	 */
-	/* Old addresses remain valid via the DIRECT bridge while ports switch. */
-	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
-		ret = tb132fu_native_component_queue(comp, handle, &priv->fb_info);
-		if (ret)
-			goto refused;
-	}
-	if (mtk_crtc->is_dual_pipe) {
-		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
-			ret = tb132fu_native_component_queue(comp, handle, &priv->fb_info);
-			if (ret)
-				goto refused;
-		}
+		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j)
+			mtk_ddp_comp_io_cmd(comp, handle,
+				OVL_REPLACE_BOOTUP_MVA, &priv->fb_info);
 	}
 	dev_info(mtk_crtc->base.dev->dev,
-		"native display takeover queued; awaiting checked first-enable flush\n");
+		"R61 direct display takeover queued; awaiting checked flush\n");
 	return 0;
-
-refused:
-	dev_err(mtk_crtc->base.dev->dev,
-		"native display takeover component %d refused: %d; packet not submitted\n",
-		comp->id, ret);
-	return ret;
 }
 #endif
 
@@ -12720,18 +12634,19 @@ void mtk_crtc_start_trig_loop(struct drm_crtc *crtc)
 		return;
 	}
 
-#if IS_ENABLED(CONFIG_DRM_MEDIATEK_AUTO_YCT)
-	if (!mtk_crtc->gce_obj.client[CLIENT_TRIG_LOOP]) {
-		DDPMSG("%s CRTC%d has no triger loop client\n", __func__, crtc_id);
+	if (IS_ERR_OR_NULL(mtk_crtc->gce_obj.client[CLIENT_TRIG_LOOP])) {
+		DDPPR_ERR("%s: CRTC%ld has no usable trigger-loop client\n",
+			  __func__, crtc_id);
 		return;
 	}
-#endif
 
 	mtk_crtc->trig_loop_cmdq_handle = cmdq_pkt_create(
 		mtk_crtc->gce_obj.client[CLIENT_TRIG_LOOP]);
 	cmdq_handle = mtk_crtc->trig_loop_cmdq_handle;
-	if (!cmdq_handle) {
-		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
+		DDPPR_ERR("%s:%d invalid cmdq handle: %ld\n", __func__,
+			  __LINE__, IS_ERR(cmdq_handle) ? PTR_ERR(cmdq_handle) : 0L);
+		mtk_crtc->trig_loop_cmdq_handle = NULL;
 		return;
 	}
 	GCE_COND_ASSIGN(cmdq_handle, CMDQ_THR_SPR_IDX1, CMDQ_GPR_R07);
@@ -16818,10 +16733,10 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 	mtk_crtc_pkt_create(&cmdq_handle, &mtk_crtc->base,
 		mtk_crtc->gce_obj.client[CLIENT_CFG]);
 
-	if (!cmdq_handle) {
+	if (IS_ERR_OR_NULL(cmdq_handle)) {
 		DDPPR_ERR("%s:%d NULL cmdq handle\n", __func__, __LINE__);
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-		panic("TB132FU first-panel CMDQ allocation failed");
+		return IS_ERR(cmdq_handle) ? PTR_ERR(cmdq_handle) : -ENOMEM;
 #else
 		return;
 #endif
@@ -16856,11 +16771,6 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 			atomic_set(&mtk_crtc->pq_data->pipe_info_filled, 1);
 			DDPMSG("TB132FU R61 PQ pipe ready before native first config\n");
 		}
-		ret = tb132fu_white_source_bpc(mtk_crtc, cmdq_handle, &cfg);
-		if (ret) {
-			cmdq_pkt_destroy(cmdq_handle);
-			return ret;
-		}
 		cfg.tile_overhead.is_support = false;
 		cfg.tile_overhead.left_in_width = cfg.w / 2;
 		cfg.tile_overhead.right_in_width = cfg.w / 2;
@@ -16876,6 +16786,13 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 			mtk_ddp_comp_io_cmd(comp, cmdq_handle, IRQ_LEVEL_ALL, NULL);
 			mtk_ddp_comp_io_cmd(comp, cmdq_handle,
 					MTK_IO_CMD_RDMA_GOLDEN_SETTING, &cfg);
+			if (mtk_ddp_comp_get_type(comp->id) == MTK_DISP_OVL ||
+			    mtk_ddp_comp_get_type(comp->id) == MTK_OVL_EXDMA) {
+				cfg.source_bpc = mtk_ddp_comp_io_cmd(comp, cmdq_handle,
+						OVL_GET_SOURCE_BPC, NULL);
+				DDPMSG("TB132FU R61 source_bpc=%u from %s\n",
+					cfg.source_bpc, mtk_dump_comp_str(comp));
+			}
 		}
 		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
 			mtk_ddp_comp_first_cfg(comp, &cfg, cmdq_handle);
@@ -16952,11 +16869,8 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		DDPINFO("%s crtc%u, enable iommu\n", __func__, drm_crtc_index(crtc));
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 		ret = mtk_crtc_enable_iommu_runtime(mtk_crtc, cmdq_handle);
-		if (ret) {
-			/* Trigger loops are live; retain the unsubmitted packet and stop. */
-			panic("TB132FU first-panel IOMMU runtime admission failed (%d); packet retained",
-				ret);
-		}
+		if (ret)
+			return ret;
 #else
 		mtk_crtc_enable_iommu_runtime(mtk_crtc, cmdq_handle);
 #endif
@@ -17119,9 +17033,8 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	ret = cmdq_pkt_flush(cmdq_handle);
 	if (ret) {
-		/* Async-submit errors return before wait; execution is ambiguous. */
-		panic("TB132FU first-panel CMDQ flush failed (%d); packet retained",
-			ret);
+		DDPPR_ERR("TB132FU first-panel CMDQ flush failed: %d\n", ret);
+		return ret < 0 ? ret : -EIO;
 	}
 	if (tb132fu_native_first_frame(mtk_crtc)) {
 		ret = tb132fu_white_verify_dsc_route(mtk_crtc);
@@ -17157,196 +17070,6 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 #endif
 }
 
-/* SPDX-License-Identifier: GPL-2.0-only */
-/* Permanent first-panel leaf-clock lease; included by mtk_drm_crtc.c. */
-#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-#define TB132FU_NATIVE_LEAF_MAX 20U
-
-struct tb132fu_native_leaf_clock_lease {
-	struct mutex lock;
-	struct mtk_drm_crtc *owner;
-	unsigned int held;
-	bool attempted;
-	bool complete;
-};
-
-static struct tb132fu_native_leaf_clock_lease tb132fu_native_leaf_lease = {
-	.lock = __MUTEX_INITIALIZER(tb132fu_native_leaf_lease.lock),
-};
-
-static int tb132fu_native_leaf_clock_id(enum mtk_ddp_comp_id id)
-{
-	switch (id) {
-	case DDP_COMPONENT_OVL0: return CLK_MM_DISP_OVL0;
-	case DDP_COMPONENT_OVL0_2L: return CLK_MM_DISP_OVL0_2L;
-	case DDP_COMPONENT_OVL1: return CLK_MM_DISP_OVL1;
-	case DDP_COMPONENT_OVL1_2L: return CLK_MM_DISP_OVL1_2L;
-	case DDP_COMPONENT_RDMA0: return CLK_MM_DISP_RDMA0;
-	case DDP_COMPONENT_RDMA1: return CLK_MM_DISP_RDMA1;
-	case DDP_COMPONENT_POSTMASK0: return CLK_MM_DISP_POSTMASK0;
-	case DDP_COMPONENT_POSTMASK1: return CLK_MM_DISP_POSTMASK1;
-	case DDP_COMPONENT_COLOR0: return CLK_MM_DISP_COLOR0;
-	case DDP_COMPONENT_COLOR1: return CLK_MM_DISP_COLOR1;
-	case DDP_COMPONENT_CCORR0: return CLK_MM_DISP_CCORR0;
-	case DDP_COMPONENT_CCORR1: return CLK_MM_DISP_CCORR1;
-	case DDP_COMPONENT_DMDP_AAL0: return CLK_MM_MDP_AAL4;
-	case DDP_COMPONENT_DMDP_AAL1: return CLK_MM_MDP_AAL5;
-	case DDP_COMPONENT_AAL0: return CLK_MM_DISP_AAL0;
-	case DDP_COMPONENT_AAL1: return CLK_MM_DISP_AAL1;
-	case DDP_COMPONENT_GAMMA0: return CLK_MM_DISP_GAMMA0;
-	case DDP_COMPONENT_GAMMA1: return CLK_MM_DISP_GAMMA1;
-	case DDP_COMPONENT_DITHER0: return CLK_MM_DISP_DITHER0;
-	case DDP_COMPONENT_DITHER1: return CLK_MM_DISP_DITHER1;
-	default: return -EOPNOTSUPP;
-	}
-}
-
-static int tb132fu_native_leaf_provider_admit(struct device_node *provider)
-{
-	struct device_node *board = NULL, *related = NULL;
-	struct resource resource, extra;
-	u32 cells;
-	int length, ret = -EINVAL;
-
-	if (!provider || of_node_check_flag(provider, OF_DYNAMIC) ||
-	    !of_device_is_available(provider) ||
-	    !of_device_is_compatible(provider, "mediatek,mt6893-mmsys") ||
-	    !of_device_is_compatible(provider, "syscon") ||
-	    !of_find_property(provider, "lenovo,static-display-first-test", &length) ||
-	    length || of_property_read_u32(provider, "#clock-cells", &cells) ||
-	    cells != 1 ||
-	    of_property_count_u32_elems(provider, "pwr-regmap") != 1 ||
-	    of_address_to_resource(provider, 0, &resource) ||
-	    resource.start != 0x14116000 || resource_size(&resource) != SZ_4K ||
-	    !of_address_to_resource(provider, 1, &extra))
-		return -ENODEV;
-	board = of_parse_phandle(provider, "pwr-regmap", 0);
-	if (!board || of_node_check_flag(board, OF_DYNAMIC) ||
-	    !of_device_is_available(board) ||
-	    !of_device_is_compatible(board,
-				"lenovo,tb132fu-display-power-first-test") ||
-	    !of_device_is_compatible(board, "mediatek,mt6893-scpsys") ||
-	    !of_find_property(board, "lenovo,static-display-first-test", &length) ||
-	    length || of_property_count_u32_elems(board,
-				"lenovo,display-clock-controller") != 1)
-		goto out;
-	related = of_parse_phandle(board, "lenovo,display-clock-controller", 0);
-	ret = related == provider ? 0 : -EXDEV;
-out:
-	of_node_put(related);
-	of_node_put(board);
-	return ret;
-}
-
-static int tb132fu_native_leaf_add(struct mtk_ddp_comp **components,
-		unsigned int *count, struct mtk_ddp_comp *comp)
-{
-	struct of_phandle_args args;
-	struct clk *resolved;
-	unsigned int i;
-	int expected, ret, type;
-
-	if (!comp)
-		return -EINVAL;
-	type = mtk_ddp_comp_get_type(comp->id);
-	if (type != MTK_DISP_OVL && type != MTK_DISP_RDMA &&
-	    type != MTK_DISP_POSTMASK && type != MTK_DISP_COLOR &&
-	    type != MTK_DISP_CCORR && type != MTK_DMDP_AAL &&
-	    type != MTK_DISP_AAL && type != MTK_DISP_GAMMA &&
-	    type != MTK_DISP_DITHER)
-		return 0;
-	expected = tb132fu_native_leaf_clock_id(comp->id);
-	if (expected < 0)
-		return expected;
-	for (i = 0; i < *count; i++)
-		if (components[i] == comp)
-			return 0;
-	/* comp->clk is obtained by index zero, including named DMDP AAL
-	 * clocks. Require one clock entry and the exact provider/id/handle;
-	 * a clock-name label is not a different clock-routing contract.
-	 */
-	if (*count == TB132FU_NATIVE_LEAF_MAX || !comp->dev ||
-	    !comp->dev->of_node || IS_ERR_OR_NULL(comp->clk) ||
-	    of_count_phandle_with_args(comp->dev->of_node,
-					"clocks", "#clock-cells") != 1)
-		return -ENODEV;
-	ret = of_parse_phandle_with_args(comp->dev->of_node, "clocks",
-					"#clock-cells", 0, &args);
-	if (ret)
-		return ret;
-	if (args.args_count != 1 || args.args[0] != expected) {
-		ret = -EXDEV;
-		goto out;
-	}
-	ret = tb132fu_native_leaf_provider_admit(args.np);
-	if (ret)
-		goto out;
-	resolved = of_clk_get_from_provider(&args);
-	if (IS_ERR(resolved)) {
-		ret = PTR_ERR(resolved);
-		goto out;
-	}
-	ret = clk_is_match(resolved, comp->clk) ? 0 : -EXDEV;
-	clk_put(resolved);
-	if (!ret)
-		components[(*count)++] = comp;
-out:
-	of_node_put(args.np);
-	return ret;
-}
-
-static int tb132fu_native_leaf_clocks_hold(struct mtk_drm_crtc *mtk_crtc)
-{
-	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
-	struct mtk_ddp_comp *components[TB132FU_NATIVE_LEAF_MAX] = { };
-	struct mtk_ddp_comp *comp;
-	unsigned int count = 0, n;
-	int i, j, ret = 0;
-
-	if (drm_crtc_index(&mtk_crtc->base) != 0 ||
-	    mtk_crtc->ddp_mode != DDP_MAJOR ||
-	    priv->data->mmsys_id != MMSYS_MT6885 ||
-	    !of_machine_is_compatible("lenovo,tb132fu") ||
-	    !of_property_read_bool(mtk_crtc->base.dev->dev->of_node,
-					 "lenovo,native-display-first-test"))
-		return -EOPNOTSUPP;
-	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
-		ret = tb132fu_native_leaf_add(components, &count, comp);
-		if (ret)
-			return ret;
-	}
-	if (mtk_crtc->is_dual_pipe) {
-		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
-			ret = tb132fu_native_leaf_add(components, &count, comp);
-			if (ret)
-				return ret;
-		}
-	}
-	if (!count)
-		return -ENODEV;
-
-	mutex_lock(&tb132fu_native_leaf_lease.lock);
-	if (tb132fu_native_leaf_lease.attempted) {
-		ret = tb132fu_native_leaf_lease.complete &&
-			tb132fu_native_leaf_lease.owner == mtk_crtc ? 0 : -EALREADY;
-		goto out;
-	}
-	tb132fu_native_leaf_lease.attempted = true;
-	tb132fu_native_leaf_lease.owner = mtk_crtc;
-	for (n = 0; n < count; n++) {
-		ret = clk_prepare_enable(components[n]->clk);
-		if (ret)
-			panic("TB132FU native leaf clock %d failed (%d); %u holds retained",
-				components[n]->id, ret, tb132fu_native_leaf_lease.held);
-		tb132fu_native_leaf_lease.held++;
-	}
-	tb132fu_native_leaf_lease.complete = true;
-out:
-	mutex_unlock(&tb132fu_native_leaf_lease.lock);
-	return ret;
-}
-#endif
-
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 int
 #else
@@ -17378,7 +17101,12 @@ mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 	if (IS_ERR_OR_NULL(mtk_crtc->gce_obj.client[CLIENT_CFG]) ||
 	    !mtk_crtc->gce_obj.client[CLIENT_CFG]->chan)
 		return -ENODEV;
-	cmdq_mbox_enable(mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
+	ret = tb132fu_cmdq_mbox_enable_checked(
+		mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
+	if (ret) {
+		DDPPR_ERR("TB132FU first CMDQ enable rejected: %d\n", ret);
+		return ret;
+	}
 #endif
 #else
 #ifndef DRM_CMDQ_DISABLE
@@ -17392,25 +17120,8 @@ mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 	/*for dual pipe*/
 	mtk_crtc_prepare_dual_pipe(mtk_crtc);
 	mtk_drm_crtc_init_para(crtc);
-#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-	if (crtc_id == 0 && mtk_drm_helper_get_opt(priv->helper_opt,
-			MTK_DRM_OPT_USE_M4U)) {
-		ret = mtk_crtc_fill_fb_para(mtk_crtc);
-		if (ret) {
-			DDPPR_ERR("boot framebuffer import rejected: %d\n", ret);
-			return ret;
-		}
-	}
-#endif
-
 	/* for ap res switch */
 	mtk_crtc_divide_default_path_by_rsz(mtk_crtc);
-#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-	ret = tb132fu_native_leaf_clocks_hold(mtk_crtc);
-	if (ret)
-		panic("TB132FU native leaf-clock admission failed (%d); "
-		      "permanent display holds retained", ret);
-#endif
 
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 	if (output_comp)
@@ -17435,9 +17146,8 @@ mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 	/* 3. Regsister configuration */
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	ret = mtk_crtc_first_enable_ddp_config(mtk_crtc);
-	if (ret) {
-		panic("TB132FU first-panel configuration returned after side effects (%d)", ret);
-	}
+	if (ret)
+		return ret;
 #else
 	mtk_crtc_first_enable_ddp_config(mtk_crtc);
 #endif

@@ -10332,6 +10332,25 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	atomic_set(&private->rollback_all, 0);
 	mtk_drm_svp_init(drm);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		dev_info(drm->dev,
+			 "TB132FU running R61-ordered synchronous first enable\n");
+		ret = mtk_drm_first_enable(drm);
+		if (ret) {
+			/* The transaction can have touched live display state. Keep all
+			 * initialization holds instead of unwinding uncertain hardware.
+			 */
+			dev_err(drm->dev,
+				"TB132FU synchronous first enable failed: %d\n", ret);
+			return 0;
+		}
+		dev_info(drm->dev,
+			 "TB132FU synchronous native first enable completed\n");
+		return 0;
+	}
+#endif
+
 	DDPINFO("%s-\n", __func__);
 
 #if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
@@ -11312,20 +11331,7 @@ static int mtk_drm_bind(struct device *dev)
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-	if (tb132fu_native_white_test(private)) {
-		/* R61's first frame is one ordered transaction.  Run it only after
-		 * the final fallible DRM registration, and never unwind hardware
-		 * already touched by a failed first-enable.
-		 */
-		ret = mtk_drm_first_enable(drm);
-		if (ret) {
-			dev_err(dev,
-				"TB132FU synchronous first-enable failed (%d); state retained\n",
-				ret);
-			return 0;
-		}
-		dev_info(dev, "TB132FU synchronous first-enable complete\n");
-	} else {
+	if (!tb132fu_native_white_test(private)) {
 		private->lateinit.worker = kthread_create_worker(0, "mtk_drm_bind");
 		if (IS_ERR_OR_NULL(private->lateinit.worker)) {
 			ret = private->lateinit.worker ?
