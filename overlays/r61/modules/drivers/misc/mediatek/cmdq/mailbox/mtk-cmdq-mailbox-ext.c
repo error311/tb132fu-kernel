@@ -3899,15 +3899,20 @@ static __init int cmdq_drv_init(void)
 	int ret, cleanup_ret;
 
 	/* Enforce the source-proven built-in registration/error path. */
-	if (THIS_MODULE || cmdq_drv.driver.groups || cmdq_drv.driver.mod_name)
+	if (THIS_MODULE || cmdq_drv.driver.groups || cmdq_drv.driver.mod_name) {
+		pr_err("TB132FU_CMDQ_INIT phase=builtin-admission err=%d\n", -EINVAL);
 		return -EINVAL;
+	}
 	ret = cmdq_helper_init();
-	if (ret)
+	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=helper-prepare err=%d\n", ret);
 		return ret;
+	}
 	/* One selected initcall owns platform, utility, normal and secure ordering. */
 	cmdq_platform_initial_init();
 	ret = cmdq_util_init();
 	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=utility err=%d\n", ret);
 		cleanup_ret = cmdq_helper_initial_abort();
 		if (cleanup_ret)
 			cmdq_err("initial helper state retained after abort refusal:%d", cleanup_ret);
@@ -3915,11 +3920,13 @@ static __init int cmdq_drv_init(void)
 	}
 	ret = cmdq_helper_initial_start();
 	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=helper-start err=%d\n", ret);
 		cmdq_err("published utility state retained after worker start error:%d", ret);
 		return ret;
 	}
 	ret = platform_driver_register(&cmdq_drv);
 	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=platform-register err=%d\n", ret);
 		cmdq_err("platform registration failed:%d; exposed built-in state retained", ret);
 		return ret;
 	}
@@ -3930,6 +3937,7 @@ static __init int cmdq_drv_init(void)
 #else
 	cmdq_msg("first-panel normal-only CMDQ: secure commands unavailable");
 #endif
+	pr_info("TB132FU_CMDQ_INIT complete ret=%d\n", ret);
 	/* Negative registration is not success/readiness and is not retry-safe. */
 	return ret;
 }
