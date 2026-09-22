@@ -57,6 +57,7 @@ static DEFINE_MUTEX(mt6893_display_board_lock);
 #define TB132FU_WDT_LENGTH_KEY		0x8
 #define TB132FU_WDT_RELOAD_KEY		0x1971
 #define TB132FU_WDT_LENGTH_TIMEOUT(n)	((n) << 5)
+#define TB132FU_WDT_HANDOFF_TIMEOUT_S	30
 
 /* of_iomap() deliberately shares the common watchdog driver's resource.
  * The mapping and raw-register lock live until this diagnostic reboots.
@@ -184,6 +185,55 @@ int tb132fu_native_watchdog_arm(enum tb132fu_native_watchdog_stage stage)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(tb132fu_native_watchdog_arm);
+
+int tb132fu_native_watchdog_handoff(void)
+{
+	void __iomem *base;
+	unsigned long flags;
+	u32 mode, observed;
+	int ret;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893"))
+		return -ENODEV;
+
+	ret = tb132fu_native_watchdog_map();
+	if (ret)
+		return ret;
+	base = READ_ONCE(tb132fu_wdt_base);
+	if (!base)
+		return -ENODEV;
+
+	/* The decreasing stage timer has completed its job once native scanout is
+	 * live. Reload the same running watchdog to the driver's normal 30-second
+	 * userspace-takeover window. Keeping it enabled preserves watchdog-core
+	 * WDOG_HW_RUNNING state, so a later /dev/watchdog open takes over by pinging
+	 * the device instead of racing a second start sequence.
+	 */
+	raw_spin_lock_irqsave(&tb132fu_wdt_reg_lock, flags);
+	mode = readl(base + TB132FU_WDT_MODE);
+	writel(TB132FU_WDT_LENGTH_TIMEOUT(
+		       TB132FU_WDT_HANDOFF_TIMEOUT_S << 6) |
+	       TB132FU_WDT_LENGTH_KEY, base + TB132FU_WDT_LENGTH);
+	writel(TB132FU_WDT_RELOAD_KEY, base + TB132FU_WDT_RELOAD);
+	mode &= ~(TB132FU_WDT_MODE_IRQ_ENABLE | TB132FU_WDT_MODE_DUAL_ENABLE);
+	mode |= TB132FU_WDT_MODE_ENABLE | TB132FU_WDT_MODE_KEY;
+	writel(mode, base + TB132FU_WDT_MODE);
+	observed = readl(base + TB132FU_WDT_MODE);
+	if (!(observed & TB132FU_WDT_MODE_ENABLE) ||
+	    (observed & (TB132FU_WDT_MODE_IRQ_ENABLE |
+			 TB132FU_WDT_MODE_DUAL_ENABLE))) {
+		ret = -EIO;
+	} else {
+		tb132fu_wdt_current_timeout = TB132FU_WDT_HANDOFF_TIMEOUT_S;
+		ret = 0;
+	}
+	raw_spin_unlock_irqrestore(&tb132fu_wdt_reg_lock, flags);
+	pr_emerg("TB132FU_612_V13_WDT_HANDOFF timeout_s=%u ret=%d mode=%#x\n",
+		 TB132FU_WDT_HANDOFF_TIMEOUT_S, ret, observed);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_native_watchdog_handoff);
 
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*

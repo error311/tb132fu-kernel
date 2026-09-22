@@ -17217,8 +17217,7 @@ mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 	/* move power off mtcmos to kms init flow for multiple display in LK */
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	if (tb132fu_first) {
-		ret = tb132fu_native_watchdog_arm(
-			TB132FU_NATIVE_WDT_FIRST_ENABLE_DONE);
+		ret = tb132fu_native_watchdog_handoff();
 		if (ret)
 			return ret;
 	}

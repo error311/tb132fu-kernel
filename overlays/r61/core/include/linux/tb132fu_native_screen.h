@@ -52,6 +52,7 @@ enum tb132fu_native_watchdog_stage {
 bool tb132fu_native_screen_registration_allowed(enum tb132fu_native_registration owner);
 bool tb132fu_native_inherited_panel_ready(void);
 int tb132fu_native_watchdog_arm(enum tb132fu_native_watchdog_stage stage);
+int tb132fu_native_watchdog_handoff(void);
 int __init tb132fu_native_register_iommu(void);
 int __init tb132fu_native_register_iommu_util(void);
 int __init tb132fu_native_register_iommu_secure(void);
