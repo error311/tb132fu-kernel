@@ -7494,6 +7494,11 @@ static void mtk_dsi_config_trigger(struct mtk_ddp_comp *comp,
 	if (mtk_crtc->base.dev)
 		priv = mtk_crtc->base.dev->dev_private;
 
+	if (!dsi->driver_data) {
+		DDPPR_ERR("%s: dsi->driver_data is NULL\n", __func__);
+		return;
+	}
+
 	switch (flag) {
 	case MTK_TRIG_FLAG_PRE_TRIGGER:
 
@@ -7513,6 +7518,42 @@ static void mtk_dsi_config_trigger(struct mtk_ddp_comp *comp,
 				comp->regs_pa + DSI_CON_CTRL(dsi->driver_data), 0, DSI_RESET);
 
 			bdg_cmd_mode_trigger(dsi, handle);
+		}
+		/* R61 starts the inherited MT6885 dual-port transaction directly.
+		 * The generic idle poll uses the no-timeout sentinel and can wait
+		 * forever while LK still owns the inherited BUSY state.
+		 */
+		if (priv && priv->data && priv->data->mmsys_id == MMSYS_MT6885 &&
+		    dsi->slave_dsi && dsi->slave_dsi->driver_data && ext &&
+		    ext->params &&
+		    ext->params->lcm_cmd_if == MTK_PANEL_DUAL_PORT) {
+			struct mtk_dsi *slave = dsi->slave_dsi;
+
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->mtk_crtc->config_regs_pa + 0xF0, 0x1, 0x1);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + dsi->driver_data->reg_cmdq0_ofs,
+				       0x002c3909, ~0);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data),
+				       1, ~0);
+			cmdq_pkt_write(handle, slave->ddp_comp.cmdq_base,
+				       slave->ddp_comp.regs_pa +
+				       slave->driver_data->reg_cmdq0_ofs,
+				       0x002c3909, ~0);
+			cmdq_pkt_write(handle, slave->ddp_comp.cmdq_base,
+				       slave->ddp_comp.regs_pa +
+				       DSI_CMDQ_CON(slave->driver_data),
+				       1, ~0);
+			cmdq_pkt_write(handle, slave->ddp_comp.cmdq_base,
+				       slave->ddp_comp.regs_pa +
+				       DSI_CON_CTRL(slave->driver_data),
+				       DSI_DUAL_EN, DSI_DUAL_EN);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + DSI_START, 0, ~0);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + DSI_START, 1, ~0);
+			break;
 		}
 		mtk_dsi_poll_for_idle(dsi, handle);
 		/* TODO: avoid hardcode: 0xF0 register offset  */
