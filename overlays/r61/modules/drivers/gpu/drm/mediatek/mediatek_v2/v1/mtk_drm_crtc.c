@@ -26,6 +26,7 @@
 #include <linux/overflow.h>
 #include <linux/panic.h>
 #include <linux/sizes.h>
+#include <linux/tb132fu_native_screen.h>
 #include <dt-bindings/clock/mt6893-clk.h>
 #endif
 #include <linux/pm_runtime.h>
@@ -17082,6 +17083,16 @@ mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 	struct mtk_ddp_comp *output_comp;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	int ret;
+	bool tb132fu_first = tb132fu_native_first_frame(mtk_crtc);
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_first) {
+		ret = tb132fu_native_watchdog_arm(
+			TB132FU_NATIVE_WDT_FIRST_ENABLE_ENTRY);
+		if (ret)
+			return ret;
+	}
 #endif
 
 	if (mtk_crtc->enabled) {
@@ -17205,6 +17216,12 @@ mtk_drm_crtc_first_enable(struct drm_crtc *crtc)
 
 	/* move power off mtcmos to kms init flow for multiple display in LK */
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_first) {
+		ret = tb132fu_native_watchdog_arm(
+			TB132FU_NATIVE_WDT_FIRST_ENABLE_DONE);
+		if (ret)
+			return ret;
+	}
 	return 0;
 #endif
 }

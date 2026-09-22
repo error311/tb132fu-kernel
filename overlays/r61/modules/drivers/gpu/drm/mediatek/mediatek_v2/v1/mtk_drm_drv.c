@@ -7113,6 +7113,15 @@ static bool tb132fu_native_white_test(struct mtk_drm_private *private)
 				      "lenovo,native-display-first-test");
 }
 
+static int tb132fu_native_watchdog_stage(
+		enum tb132fu_native_watchdog_stage stage)
+{
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893"))
+		return 0;
+	return tb132fu_native_watchdog_arm(stage);
+}
+
 static bool tb132fu_native_white_component(enum mtk_ddp_comp_id comp_id)
 {
 	switch (comp_id) {
@@ -10120,6 +10129,15 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	int ret, i;
 	u32 condition_num;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		ret = tb132fu_native_watchdog_stage(
+			TB132FU_NATIVE_WDT_DRM_KMS_ENTRY);
+		if (ret)
+			return ret;
+	}
+#endif
+
 	if (mtk_drm_helper_get_opt(private->helper_opt,
 			MTK_DRM_OPT_USE_M4U)) {
 		if (!iommu_present(&platform_bus_type)) {
@@ -11307,6 +11325,15 @@ static int mtk_drm_bind(struct device *dev)
 	struct mtk_drm_private *private = dev_get_drvdata(dev);
 	struct drm_device *drm;
 	int ret;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		ret = tb132fu_native_watchdog_stage(
+			TB132FU_NATIVE_WDT_DRM_BIND_ENTRY);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	DDPINFO("%s+\n", __func__);
 	drm = drm_dev_alloc(&mtk_drm_driver, dev);
@@ -13177,6 +13204,17 @@ SKIP_OVLSYS_CONFIG:
 
 	memcpy(&mydev, pdev, sizeof(mydev));
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		ret = tb132fu_native_watchdog_stage(
+			TB132FU_NATIVE_WDT_DRM_PROBE_DONE);
+		if (ret) {
+			component_master_del(dev, &mtk_drm_ops);
+			goto err_pm;
+		}
+	}
+#endif
+
 	return 0;
 
 err_pm:
@@ -13462,6 +13500,13 @@ static int __init mtk_drm_init(void)
 	int ret;
 	int i;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = tb132fu_native_watchdog_stage(
+		TB132FU_NATIVE_WDT_DRM_REGISTRATION);
+	if (ret)
+		return ret;
+#endif
+
 	DDPINFO("%s+\n", __func__);
 	for (i = 0; i < ARRAY_SIZE(mtk_drm_drivers); i++) {
 		DDPINFO("%s register %s driver\n",
@@ -13473,6 +13518,12 @@ static int __init mtk_drm_init(void)
 			goto err;
 		}
 	}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = tb132fu_native_watchdog_stage(
+		TB132FU_NATIVE_WDT_DRM_DRIVERS_DONE);
+	if (ret)
+		goto err;
+#endif
 	DDPINFO("%s-\n", __func__);
 
 	return 0;

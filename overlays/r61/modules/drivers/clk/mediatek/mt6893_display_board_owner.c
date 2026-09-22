@@ -6,6 +6,7 @@
 #include <linux/tb132fu-clock-test-log.h>
 #include <linux/err.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -14,6 +15,7 @@
 #include <linux/panic.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <linux/spinlock.h>
 
 #include "mt6893_display_power_clock.h"
 #include "mt6893_display_mm_hold.h"
@@ -44,6 +46,144 @@ struct mt6893_display_board {
 
 static struct mt6893_display_board mt6893_display_board;
 static DEFINE_MUTEX(mt6893_display_board_lock);
+
+#define TB132FU_WDT_MODE		0x00
+#define TB132FU_WDT_LENGTH		0x04
+#define TB132FU_WDT_RELOAD		0x08
+#define TB132FU_WDT_MODE_ENABLE		BIT(0)
+#define TB132FU_WDT_MODE_IRQ_ENABLE	BIT(3)
+#define TB132FU_WDT_MODE_DUAL_ENABLE	BIT(6)
+#define TB132FU_WDT_MODE_KEY		0x22000000
+#define TB132FU_WDT_LENGTH_KEY		0x8
+#define TB132FU_WDT_RELOAD_KEY		0x1971
+#define TB132FU_WDT_LENGTH_TIMEOUT(n)	((n) << 5)
+
+/* of_iomap() deliberately shares the common watchdog driver's resource.
+ * The mapping and raw-register lock live until this diagnostic reboots.
+ */
+static DEFINE_MUTEX(tb132fu_wdt_map_lock);
+static DEFINE_RAW_SPINLOCK(tb132fu_wdt_reg_lock);
+static void __iomem *tb132fu_wdt_base;
+static u32 tb132fu_wdt_current_timeout;
+
+static bool tb132fu_native_watchdog_stage_valid(
+		enum tb132fu_native_watchdog_stage stage)
+{
+	switch (stage) {
+	case TB132FU_NATIVE_WDT_LAUNCH_ENTRY:
+	case TB132FU_NATIVE_WDT_RENDERER_RETIRED:
+	case TB132FU_NATIVE_WDT_BEFORE_IOMMU:
+	case TB132FU_NATIVE_WDT_BEFORE_IOMMU_UTIL:
+	case TB132FU_NATIVE_WDT_BEFORE_IOMMU_SECURE:
+	case TB132FU_NATIVE_WDT_BEFORE_SMI_DEBUG:
+	case TB132FU_NATIVE_WDT_BEFORE_SMI:
+	case TB132FU_NATIVE_WDT_BEFORE_PANEL:
+	case TB132FU_NATIVE_WDT_BEFORE_CMDQ:
+	case TB132FU_NATIVE_WDT_BEFORE_DRM:
+	case TB132FU_NATIVE_WDT_DRM_REGISTRATION:
+	case TB132FU_NATIVE_WDT_DRM_PROBE_DONE:
+	case TB132FU_NATIVE_WDT_DRM_DRIVERS_DONE:
+	case TB132FU_NATIVE_WDT_DRM_BIND_ENTRY:
+	case TB132FU_NATIVE_WDT_DRM_KMS_ENTRY:
+	case TB132FU_NATIVE_WDT_FIRST_ENABLE_ENTRY:
+	case TB132FU_NATIVE_WDT_FIRST_ENABLE_DONE:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static int tb132fu_native_watchdog_map(void)
+{
+	struct device_node *node = NULL;
+	struct resource res;
+	void __iomem *base;
+	int ret = -EINVAL;
+
+	if (READ_ONCE(tb132fu_wdt_base))
+		return 0;
+
+	mutex_lock(&tb132fu_wdt_map_lock);
+	if (tb132fu_wdt_base)
+		goto out_ok;
+	node = of_find_node_by_path("/watchdog@10007000");
+	if (!node)
+		goto out_unlock;
+	if (of_node_check_flag(node, OF_DYNAMIC) ||
+	    !of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "mediatek,mt6893-wdt") ||
+	    !of_device_is_compatible(node, "mediatek,mt6589-wdt") ||
+	    !of_device_is_compatible(node, "mediatek,toprgu") ||
+	    !of_device_is_compatible(node, "syscon") ||
+	    !of_device_is_compatible(node, "simple-mfd") ||
+	    of_address_to_resource(node, 0, &res) ||
+	    !(res.flags & IORESOURCE_MEM) || res.start != 0x10007000 ||
+	    resource_size(&res) != 0x1000)
+		goto out_node;
+
+	base = of_iomap(node, 0);
+	if (!base) {
+		ret = -ENOMEM;
+		goto out_node;
+	}
+	WRITE_ONCE(tb132fu_wdt_base, base);
+out_ok:
+	ret = 0;
+out_node:
+	of_node_put(node);
+out_unlock:
+	mutex_unlock(&tb132fu_wdt_map_lock);
+	return ret;
+}
+
+int tb132fu_native_watchdog_arm(enum tb132fu_native_watchdog_stage stage)
+{
+	void __iomem *base;
+	unsigned long flags;
+	u32 mode, observed;
+	int ret;
+
+	if (!tb132fu_native_watchdog_stage_valid(stage))
+		return -EINVAL;
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893"))
+		return -ENODEV;
+
+	ret = tb132fu_native_watchdog_map();
+	if (ret)
+		return ret;
+	base = READ_ONCE(tb132fu_wdt_base);
+	if (!base)
+		return -ENODEV;
+
+	raw_spin_lock_irqsave(&tb132fu_wdt_reg_lock, flags);
+	if (tb132fu_wdt_current_timeout &&
+	    (u32)stage >= tb132fu_wdt_current_timeout) {
+		raw_spin_unlock_irqrestore(&tb132fu_wdt_reg_lock, flags);
+		return 0;
+	}
+	mode = readl(base + TB132FU_WDT_MODE);
+	writel(TB132FU_WDT_LENGTH_TIMEOUT((u32)stage << 6) |
+	       TB132FU_WDT_LENGTH_KEY, base + TB132FU_WDT_LENGTH);
+	writel(TB132FU_WDT_RELOAD_KEY, base + TB132FU_WDT_RELOAD);
+	mode &= ~(TB132FU_WDT_MODE_IRQ_ENABLE | TB132FU_WDT_MODE_DUAL_ENABLE);
+	mode |= TB132FU_WDT_MODE_ENABLE | TB132FU_WDT_MODE_KEY;
+	writel(mode, base + TB132FU_WDT_MODE);
+	observed = readl(base + TB132FU_WDT_MODE);
+	if (!(observed & TB132FU_WDT_MODE_ENABLE) ||
+	    (observed & (TB132FU_WDT_MODE_IRQ_ENABLE |
+			 TB132FU_WDT_MODE_DUAL_ENABLE))) {
+		ret = -EIO;
+	} else {
+		tb132fu_wdt_current_timeout = (u32)stage;
+		ret = 0;
+	}
+	raw_spin_unlock_irqrestore(&tb132fu_wdt_reg_lock, flags);
+	pr_emerg("TB132FU_612_V10_WDT stage=%u timeout_s=%u ret=%d mode=%#x\n",
+		 (u32)stage, (u32)stage, ret, observed);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_native_watchdog_arm);
 
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
@@ -3656,25 +3796,37 @@ int __init tb132fu_native_screen_launch(void)
 {
 	static const struct {
 		enum tb132fu_native_registration owner;
+		enum tb132fu_native_watchdog_stage watchdog_stage;
 		int (*register_driver)(void);
 	} registrations[] __initconst = {
-		{ TB132FU_NATIVE_IOMMU, tb132fu_native_register_iommu },
-		{ TB132FU_NATIVE_IOMMU_UTIL, tb132fu_native_register_iommu_util },
-		{ TB132FU_NATIVE_IOMMU_SECURE, tb132fu_native_register_iommu_secure },
-		{ TB132FU_NATIVE_SMI_DEBUG, tb132fu_native_register_smi_debug },
-		{ TB132FU_NATIVE_SMI, tb132fu_native_register_smi },
+		{ TB132FU_NATIVE_IOMMU, TB132FU_NATIVE_WDT_BEFORE_IOMMU,
+		  tb132fu_native_register_iommu },
+		{ TB132FU_NATIVE_IOMMU_UTIL, TB132FU_NATIVE_WDT_BEFORE_IOMMU_UTIL,
+		  tb132fu_native_register_iommu_util },
+		{ TB132FU_NATIVE_IOMMU_SECURE, TB132FU_NATIVE_WDT_BEFORE_IOMMU_SECURE,
+		  tb132fu_native_register_iommu_secure },
+		{ TB132FU_NATIVE_SMI_DEBUG, TB132FU_NATIVE_WDT_BEFORE_SMI_DEBUG,
+		  tb132fu_native_register_smi_debug },
+		{ TB132FU_NATIVE_SMI, TB132FU_NATIVE_WDT_BEFORE_SMI,
+		  tb132fu_native_register_smi },
 		/* Register the panel before DSI/master activation so both DSI hosts
 		 * can resolve the inherited panel during their first probe.
 		 */
-		{ TB132FU_NATIVE_PANEL, tb132fu_native_register_panel },
-		{ TB132FU_NATIVE_CMDQ, tb132fu_native_register_cmdq },
-		{ TB132FU_NATIVE_DRM, tb132fu_native_register_drm },
+		{ TB132FU_NATIVE_PANEL, TB132FU_NATIVE_WDT_BEFORE_PANEL,
+		  tb132fu_native_register_panel },
+		{ TB132FU_NATIVE_CMDQ, TB132FU_NATIVE_WDT_BEFORE_CMDQ,
+		  tb132fu_native_register_cmdq },
+		{ TB132FU_NATIVE_DRM, TB132FU_NATIVE_WDT_BEFORE_DRM,
+		  tb132fu_native_register_drm },
 	};
 	struct tb132fu_screen_stage_state *s = &tb132fu_screen_stage_state;
 	unsigned int i, limit = ARRAY_SIZE(registrations);
 	int ret;
 
 	BUILD_BUG_ON(ARRAY_SIZE(registrations) != TB132FU_NATIVE_COUNT);
+	ret = tb132fu_native_watchdog_arm(TB132FU_NATIVE_WDT_LAUNCH_ENTRY);
+	if (ret)
+		return ret;
 	if (tb132fu_mm0_trace_seen && !tb132fu_mm0_trace_requested())
 		return -EINVAL;
 	if (tb132fu_native_hold_refused || tb132fu_native_prefix_refused ||
@@ -3726,15 +3878,26 @@ int __init tb132fu_native_screen_launch(void)
 		return 0;
 	}
 	mutex_unlock(&mt6893_display_board_lock);
-	pr_info("TB132FU_NATIVE_SCREEN renderer_retired=%u; registering selected cohort\n",
-		!tb132fu_mm0_trace_requested());
+	ret = tb132fu_native_watchdog_arm(TB132FU_NATIVE_WDT_RENDERER_RETIRED);
+	if (ret) {
+		mutex_lock(&mt6893_display_board_lock);
+		tb132fu_native_registration_task = NULL;
+		mutex_unlock(&mt6893_display_board_lock);
+		return ret;
+	}
+	pr_emerg("TB132FU_NATIVE_SCREEN renderer_retired=%u; registering selected cohort\n",
+		 !tb132fu_mm0_trace_requested());
 
 	for (i = 0; i < limit; i++) {
+		ret = tb132fu_native_watchdog_arm(registrations[i].watchdog_stage);
+		if (ret)
+			break;
 		mutex_lock(&mt6893_display_board_lock);
 		tb132fu_native_registration_expected = registrations[i].owner;
 		tb132fu_native_registration_token = true;
 		mutex_unlock(&mt6893_display_board_lock);
-		pr_info("TB132FU_NATIVE_SCREEN registration=%u begin\n", registrations[i].owner);
+		pr_emerg("TB132FU_NATIVE_SCREEN registration=%u begin\n",
+			 registrations[i].owner);
 		ret = registrations[i].register_driver();
 		mutex_lock(&mt6893_display_board_lock);
 		if (tb132fu_native_registration_token && !ret)
@@ -3744,8 +3907,8 @@ int __init tb132fu_native_screen_launch(void)
 		if (tb132fu_native_prefix_enabled && !ret)
 			tb132fu_native_prefix_calls++;
 		mutex_unlock(&mt6893_display_board_lock);
-		pr_info("TB132FU_NATIVE_SCREEN registration=%u returned=%d (not bind/frame proof)\n",
-			registrations[i].owner, ret);
+		pr_emerg("TB132FU_NATIVE_SCREEN registration=%u returned=%d (not bind/frame proof)\n",
+			 registrations[i].owner, ret);
 		if (ret)
 			break;
 	}

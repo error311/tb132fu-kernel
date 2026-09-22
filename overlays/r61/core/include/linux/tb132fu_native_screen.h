@@ -25,8 +25,33 @@ enum tb132fu_native_registration {
 	TB132FU_NATIVE_COUNT,
 };
 
+/* A successful arm uses the value as a watchdog timeout.  The strictly
+ * decreasing values make the last entered display boundary recoverable from
+ * the reset interval even when ramoops contains no usable console.
+ */
+enum tb132fu_native_watchdog_stage {
+	TB132FU_NATIVE_WDT_LAUNCH_ENTRY = 30,
+	TB132FU_NATIVE_WDT_RENDERER_RETIRED = 29,
+	TB132FU_NATIVE_WDT_BEFORE_IOMMU = 28,
+	TB132FU_NATIVE_WDT_BEFORE_IOMMU_UTIL = 27,
+	TB132FU_NATIVE_WDT_BEFORE_IOMMU_SECURE = 26,
+	TB132FU_NATIVE_WDT_BEFORE_SMI_DEBUG = 25,
+	TB132FU_NATIVE_WDT_BEFORE_SMI = 24,
+	TB132FU_NATIVE_WDT_BEFORE_PANEL = 23,
+	TB132FU_NATIVE_WDT_BEFORE_CMDQ = 22,
+	TB132FU_NATIVE_WDT_BEFORE_DRM = 21,
+	TB132FU_NATIVE_WDT_DRM_REGISTRATION = 20,
+	TB132FU_NATIVE_WDT_DRM_PROBE_DONE = 18,
+	TB132FU_NATIVE_WDT_DRM_DRIVERS_DONE = 16,
+	TB132FU_NATIVE_WDT_DRM_BIND_ENTRY = 14,
+	TB132FU_NATIVE_WDT_DRM_KMS_ENTRY = 12,
+	TB132FU_NATIVE_WDT_FIRST_ENABLE_ENTRY = 10,
+	TB132FU_NATIVE_WDT_FIRST_ENABLE_DONE = 6,
+};
+
 bool tb132fu_native_screen_registration_allowed(enum tb132fu_native_registration owner);
 bool tb132fu_native_inherited_panel_ready(void);
+int tb132fu_native_watchdog_arm(enum tb132fu_native_watchdog_stage stage);
 int __init tb132fu_native_register_iommu(void);
 int __init tb132fu_native_register_iommu_util(void);
 int __init tb132fu_native_register_iommu_secure(void);
