@@ -16090,6 +16090,85 @@ void mtk_drm_crtc_init_para(struct drm_crtc *crtc)
 }
 
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static bool tb132fu_native_first_frame(struct mtk_drm_crtc *mtk_crtc)
+{
+	struct mtk_drm_private *priv;
+
+	if (!mtk_crtc || !mtk_crtc->base.dev)
+		return false;
+	priv = mtk_crtc->base.dev->dev_private;
+	return priv && priv->data && drm_crtc_index(&mtk_crtc->base) == 0 &&
+		mtk_crtc->ddp_mode == DDP_MAJOR &&
+		priv->data->mmsys_id == MMSYS_MT6885 &&
+		of_machine_is_compatible("lenovo,tb132fu") &&
+		of_machine_is_compatible("mediatek,MT6893") &&
+		of_property_read_bool(mtk_crtc->base.dev->dev->of_node,
+				      "lenovo,native-display-first-test");
+}
+
+static int tb132fu_white_source_bpc(struct mtk_drm_crtc *mtk_crtc,
+		struct cmdq_pkt *handle, struct mtk_ddp_config *cfg)
+{
+	struct mtk_ddp_comp *comp;
+	int left = 0, right = 0;
+	int i, j;
+
+	if (!mtk_crtc->is_dual_pipe)
+		return -EINVAL;
+
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
+		if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL &&
+		    mtk_ddp_comp_get_type(comp->id) != MTK_OVL_EXDMA)
+			continue;
+		left = mtk_ddp_comp_io_cmd(comp, handle, OVL_GET_SOURCE_BPC, NULL);
+		break;
+	}
+	for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
+		if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL &&
+		    mtk_ddp_comp_get_type(comp->id) != MTK_OVL_EXDMA)
+			continue;
+		right = mtk_ddp_comp_io_cmd(comp, handle, OVL_GET_SOURCE_BPC, NULL);
+		break;
+	}
+	if (left != 8 || right != 8)
+		return -EINVAL;
+	cfg->source_bpc = left;
+	DDPMSG("TB132FU R61 source_bpc=[%d,%d] before first_cfg\n",
+		left, right);
+	return 0;
+}
+
+static int tb132fu_white_verify_dsc_route(struct mtk_drm_crtc *mtk_crtc)
+{
+	static const struct {
+		u32 offset, mask, expected;
+	} route[] = {
+		{ 0xf50, BIT(0) | BIT(3), BIT(3) },
+		{ 0xff8, ~0U, 1 },
+		{ 0xf88, ~0U, 1 },
+		{ 0xf80, ~0U, 1 },
+		{ 0xf48, ~0U, 0 },
+		{ 0xf54, ~0U, 3 },
+		{ 0xfe4, BIT(0) | BIT(2), BIT(2) },
+		{ 0xfe8, ~0U, 1 },
+		{ 0xf8c, ~0U, 1 },
+		{ 0xff0, ~0U, 3 },
+	};
+	unsigned int i;
+
+	if (!mtk_crtc->config_regs)
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(route); i++) {
+		u32 value = readl(mtk_crtc->config_regs + route[i].offset);
+
+		DDPMSG("TB132FU DSC route offset=%#x value=%#x mask=%#x expected=%#x\n",
+			route[i].offset, value, route[i].mask, route[i].expected);
+		if ((value & route[i].mask) != route[i].expected)
+			return -EBUSY;
+	}
+	return 0;
+}
+
 int
 #else
 void
@@ -16373,7 +16452,9 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 	/*4. Calculate total overhead */
 	for_each_comp_in_crtc_path_reverse(comp, mtk_crtc, i, j) {
 		/* Fill PQ COMP INFO */
-		mtk_ddp_comp_io_cmd(comp, cmdq_handle, PQ_FILL_COMP_PIPE_INFO, NULL);
+		if (atomic_read(&mtk_crtc->pq_data->pipe_info_filled) != 1)
+			mtk_ddp_comp_io_cmd(comp, NULL,
+					PQ_FILL_COMP_PIPE_INFO, NULL);
 		mtk_ddp_comp_config_overhead(comp, &cfg);
 		DDPINFO("%s:comp %s width L:%d R:%d, overhead L:%d R:%d\n",
 			__func__, mtk_dump_comp_str(comp),
@@ -16382,7 +16463,24 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 			cfg.tile_overhead.left_overhead,
 			cfg.tile_overhead.right_overhead);
 	}
-	atomic_set(&mtk_crtc->pq_data->pipe_info_filled, 1);
+	if (atomic_read(&mtk_crtc->pq_data->pipe_info_filled) != 1) {
+		atomic_set(&mtk_crtc->pq_data->pipe_info_filled, 1);
+		DDPMSG("TB132FU R61 PQ pipe ready before native first config\n");
+	}
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_first_frame(mtk_crtc)) {
+		ret = tb132fu_white_source_bpc(mtk_crtc, cmdq_handle, &cfg);
+		if (ret) {
+			cmdq_pkt_destroy(cmdq_handle);
+			return ret;
+		}
+		/* K52 programs these ten DSC selectors before the first plane and
+		 * before STREAM_DIRTY. Keep the same operation in this packet.
+		 */
+		mtk_ddp_insert_dsc_prim_MT6885(mtk_crtc, cmdq_handle);
+	}
+#endif
 
 	/*5. Enable Frame done IRQ &  process first config */
 	mtk_crtc->total_srt = 0;
@@ -16432,7 +16530,7 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		mtk_ddp_comp_io_cmd(comp, cmdq_handle,
 			MTK_IO_CMD_RDMA_GOLDEN_SETTING, &cfg);
 		if ((mtk_ddp_comp_get_type(comp->id) == MTK_DISP_OVL) ||
-			(mtk_ddp_comp_get_type(comp->id) == MTK_OVL_EXDMA))
+		    (mtk_ddp_comp_get_type(comp->id) == MTK_OVL_EXDMA))
 			cfg.source_bpc = mtk_ddp_comp_io_cmd(comp, cmdq_handle,
 				OVL_GET_SOURCE_BPC, NULL);
 		/* update SRT BW */
@@ -16500,6 +16598,15 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		/* Async-submit errors return before wait; execution is ambiguous. */
 		panic("TB132FU first-panel CMDQ flush failed (%d); packet retained",
 			ret);
+	}
+	if (tb132fu_native_first_frame(mtk_crtc)) {
+		ret = tb132fu_white_verify_dsc_route(mtk_crtc);
+		if (ret) {
+			DDPPR_ERR("TB132FU native white DSC route proof failed: %d\n",
+				  ret);
+			cmdq_pkt_destroy(cmdq_handle);
+			return ret;
+		}
 	}
 	dev_info(crtc->dev->dev, "TB132FU native takeover CMDQ completed; visual confirmation pending\n");
 	cmdq_pkt_destroy(cmdq_handle);
