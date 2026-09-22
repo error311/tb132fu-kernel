@@ -57,7 +57,7 @@ static DEFINE_MUTEX(mt6893_display_board_lock);
 #define TB132FU_WDT_LENGTH_KEY		0x8
 #define TB132FU_WDT_RELOAD_KEY		0x1971
 #define TB132FU_WDT_LENGTH_TIMEOUT(n)	((n) << 5)
-#define TB132FU_WDT_HANDOFF_TIMEOUT_S	30
+#define TB132FU_WDT_HANDOFF_TIMEOUT_S	120
 
 /* of_iomap() deliberately shares the common watchdog driver's resource.
  * The mapping and raw-register lock live until this diagnostic reboots.
@@ -205,8 +205,8 @@ int tb132fu_native_watchdog_handoff(void)
 		return -ENODEV;
 
 	/* The decreasing stage timer has completed its job once native scanout is
-	 * live. Reload the same running watchdog to the driver's normal 30-second
-	 * userspace-takeover window. Keeping it enabled preserves watchdog-core
+	 * live. Reload the same running watchdog to a bounded 120-second Android
+	 * userspace observation window. Keeping it enabled preserves watchdog-core
 	 * WDOG_HW_RUNNING state, so a later /dev/watchdog open takes over by pinging
 	 * the device instead of racing a second start sequence.
 	 */
@@ -229,7 +229,7 @@ int tb132fu_native_watchdog_handoff(void)
 		ret = 0;
 	}
 	raw_spin_unlock_irqrestore(&tb132fu_wdt_reg_lock, flags);
-	pr_emerg("TB132FU_612_V13_WDT_HANDOFF timeout_s=%u ret=%d mode=%#x\n",
+	pr_emerg("TB132FU_612_V17_WDT_HANDOFF timeout_s=%u ret=%d mode=%#x\n",
 		 TB132FU_WDT_HANDOFF_TIMEOUT_S, ret, observed);
 	return ret;
 }
