@@ -229,7 +229,7 @@ int tb132fu_native_watchdog_handoff(void)
 		ret = 0;
 	}
 	raw_spin_unlock_irqrestore(&tb132fu_wdt_reg_lock, flags);
-	pr_emerg("TB132FU_612_V20_WDT_HANDOFF timeout_s=%u ret=%d mode=%#x\n",
+	pr_emerg("TB132FU_612_V21_GPU_CLOCK timeout_s=%u ret=%d mode=%#x\n",
 		 TB132FU_WDT_HANDOFF_TIMEOUT_S, ret, observed);
 	return ret;
 }
