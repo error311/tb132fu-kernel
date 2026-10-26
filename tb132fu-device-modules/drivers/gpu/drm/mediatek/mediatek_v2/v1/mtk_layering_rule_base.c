@@ -31,6 +31,7 @@
 #endif
 #include "mtk_layering_rule.h"
 #include "mtk_drm_drv.h"
+#include "mtk_drm_crtc.h"
 #include "mtk_drm_ddp_comp.h"
 #include "mtk_drm_plane.h"
 #include "mtk_drm_assert.h"
@@ -76,6 +77,12 @@ static bool have_gpu_cached;
 static int last_fbt_weight;
 
 static DEFINE_MUTEX(layering_info_lock);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#define TB132FU_LAYERING_OWNED 2
+static DEFINE_MUTEX(tb132fu_layering_lock);
+static bool tb132fu_layering_owned_active;
+extern bool mtk_tb132fu_legacy_layering_active(struct drm_device *dev);
+#endif
 
 #define DISP_MML_LAYER_LIMIT 1
 #define DISP_LAYER_RULE_MAX_NUM 1024
@@ -1798,7 +1805,7 @@ static int get_layer_weight(struct drm_device *dev, int disp_idx,
 				last_fbt_weight = weight;
 				DDPDBG_BWM("GPUC: fbt layer frame_idx:%u key:%llu\n",
 					frame_idx, key_value);
-				DDPDBG_BWM("GPUC: ratio:%u weight:%lu\n",
+				DDPDBG_BWM("GPUC: ratio:%u weight:%llu\n",
 					fbt_layer_compress_ratio_tb[i].peak_ratio, weight);
 
 				if (disp_info->disp_caps[HRT_PRIMARY] & MTK_GLES_FBT_UNCHANGED) {
@@ -1811,11 +1818,11 @@ static int get_layer_weight(struct drm_device *dev, int disp_idx,
 				index = (fbt_layer_compress_ratio_tb[i].peak_ratio*256)/(1000*16);
 				if (index) {
 					weight = div_u64(weight*10000, emi_eff_tb[index-1]);
-					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%lu\n",
+					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%llu\n",
 						__LINE__, index, emi_eff_tb[index-1], weight);
 				} else {
 					weight = div_u64(weight*10000, emi_eff_tb[0]);
-					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%lu\n",
+					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%llu\n",
 							__LINE__, index, emi_eff_tb[0], weight);
 				}
 				return weight * bpp;
@@ -1862,7 +1869,7 @@ static int get_layer_weight(struct drm_device *dev, int disp_idx,
 					weight *= peak_ratio;
 
 				do_div(weight, 1000);
-				DDPDBG_BWM("BWM: unchgd f_idx:%u allocid:%llu ratio:%u weight:%lu\n",
+				DDPDBG_BWM("BWM: unchgd f_idx:%u allocid:%llu ratio:%u weight:%llu\n",
 					frame_idx, layer_info->buffer_alloc_id,
 					peak_ratio, weight);
 
@@ -1870,11 +1877,11 @@ static int get_layer_weight(struct drm_device *dev, int disp_idx,
 				index = (peak_ratio * 256) / (1000 * 16);
 				if (index) {
 					weight = div_u64(weight*10000, emi_eff_tb[index-1]);
-					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%lu\n",
+					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%llu\n",
 						__LINE__, index, emi_eff_tb[index-1], weight);
 				} else {
 					weight = div_u64(weight*10000, emi_eff_tb[0]);
-					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%lu\n",
+					DDPDBG_BWM("%d BWM:index:%u eff:%u weight:%llu\n",
 						__LINE__, index, emi_eff_tb[0], weight);
 				}
 				layer_info->layer_caps |= MTK_DISP_UNCHANGED_RATIO_VALID;
@@ -1908,18 +1915,18 @@ static int get_layer_weight(struct drm_device *dev, int disp_idx,
 					weight *= peak_ratio;
 
 				do_div(weight, 1000);
-				DDPDBG_BWM("BWM:fidx:%u allocid:%llu key:%llu ratio:%u weight:%lu\n",
+				DDPDBG_BWM("BWM:fidx:%u allocid:%llu key:%llu ratio:%u weight:%llu\n",
 					frame_idx, layer_info->buffer_alloc_id, key_value,
 					peak_ratio, weight);
 
 				index = (peak_ratio * 256) / (1000 * 16);
 				if (index) {
 					weight = div_u64(weight*10000, emi_eff_tb[index-1]);
-					DDPDBG("%d BWM:index:%u eff:%u weight:%lu\n",
+					DDPDBG("%d BWM:index:%u eff:%u weight:%llu\n",
 						__LINE__, index, emi_eff_tb[index-1], weight);
 				} else {
 					weight = div_u64(weight*10000, emi_eff_tb[0]);
-					DDPDBG("%d BWM:index:%u eff:%u weight:%lu\n",
+					DDPDBG("%d BWM:index:%u eff:%u weight:%llu\n",
 						__LINE__, index, emi_eff_tb[0], weight);
 				}
 				layer_info->layer_caps |= MTK_DISP_UNCHANGED_RATIO_VALID;
@@ -2792,23 +2799,43 @@ static int ext_layer_grouping(struct drm_device *dev,
 	return available_layers;
 }
 
-void lye_add_lye_priv_blob(struct mtk_plane_comp_state *comp_state,
+static int lye_add_lye_priv_blob(struct mtk_plane_comp_state *comp_state,
 			   struct mtk_drm_lyeblob_ids *lyeblob_ids,
 			   int plane_idx, int disp_idx,
 			   struct drm_device *drm_dev)
 {
 	struct drm_property_blob *blob;
 
+	if (disp_idx < 0 || disp_idx >= ARRAY_SIZE(lyeblob_ids->lye_plane_blob_id) ||
+	    plane_idx < 0 ||
+	    plane_idx >= ARRAY_SIZE(lyeblob_ids->lye_plane_blob_id[0]))
+		return -EINVAL;
 	blob = drm_property_create_blob(
 		drm_dev, sizeof(struct mtk_plane_comp_state), comp_state);
-
-	if (disp_idx >= LYE_CRTC || disp_idx < 0) {
-		DDPPR_ERR("%s[%d]:disp_idx:%d\n", __func__, __LINE__, disp_idx);
-		return;
-	}
-
-
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
 	lyeblob_ids->lye_plane_blob_id[disp_idx][plane_idx] = blob->base.id;
+	return 0;
+}
+
+/* Only for a newly allocated, not-yet-published placement transaction. */
+static void drop_unlinked_lyeblob_ids(struct drm_device *dev,
+				    struct mtk_drm_lyeblob_ids *ids)
+{
+	struct drm_property_blob *blob;
+	int d, i;
+
+	for (d = 0; d < ARRAY_SIZE(ids->lye_plane_blob_id); d++)
+		for (i = 0; i < ARRAY_SIZE(ids->lye_plane_blob_id[0]); i++) {
+			if (!ids->lye_plane_blob_id[d][i])
+				continue;
+			blob = drm_property_lookup_blob(dev, ids->lye_plane_blob_id[d][i]);
+			if (blob) {
+				drm_property_blob_put(blob); /* lookup reference */
+				drm_property_blob_put(blob); /* producer reference */
+			}
+		}
+	kfree(ids);
 }
 
 static int mtk_lye_get_comp_id(int disp_idx, int disp_list, struct drm_device *drm_dev,
@@ -3331,7 +3358,8 @@ static int _dispatch_lye_blob_idx(struct drm_mtk_layering_info *disp_info,
 {
 	struct drm_mtk_layer_config *layer_info;
 	int ext_cnt = 0, plane_idx = 0, layer_map_idx = 0;
-	struct mtk_plane_comp_state comp_state;
+	int ret;
+	struct mtk_plane_comp_state comp_state = {0};
 	int prev_comp_id = -1;
 	int i;
 	int clear_idx = -1;
@@ -3347,7 +3375,6 @@ static int _dispatch_lye_blob_idx(struct drm_mtk_layering_info *disp_info,
 	int fun_lye = 0, rsz_lye = 0;
 	int blender_lye = 0;
 	int mml_decouple2 = 0;
-	int last_blender = 0;
 
 	mml_decouple2 = (mtk_drm_get_mml_mode_caps() & MTK_MML_DISP_DECOUPLE2_LAYER?1:0);
 
@@ -3393,6 +3420,7 @@ static int _dispatch_lye_blob_idx(struct drm_mtk_layering_info *disp_info,
 	for (i = 0; i < disp_info->layer_num[idx]; i++) {
 
 		layer_info = &disp_info->input_config[idx][i];
+		memset(&comp_state, 0, sizeof(comp_state));
 
 		if (clear_idx < 0 &&
 		    mtk_has_layer_cap(layer_info, MTK_DISP_CLIENT_CLEAR_LAYER))
@@ -3561,8 +3589,10 @@ static int _dispatch_lye_blob_idx(struct drm_mtk_layering_info *disp_info,
 		}
 
 		comp_state.layer_caps = layer_info->layer_caps;
-		lye_add_lye_priv_blob(&comp_state, lyeblob_ids, plane_idx,
+		ret = lye_add_lye_priv_blob(&comp_state, lyeblob_ids, plane_idx,
 				      disp_idx, drm_dev);
+		if (ret)
+			return ret;
 
 		layer_info->ovl_id = plane_idx;
 		plane_idx++;
@@ -3597,7 +3627,6 @@ static int dispatch_gles_range(struct drm_mtk_layering_info *disp_info,
 {
 	int disp_idx;
 	bool no_disp = true;
-	struct mtk_drm_private *priv = drm_dev->dev_private;
 	unsigned int disp = 0;
 	int comp_hrt_added = 0;
 
@@ -3667,7 +3696,7 @@ static int dispatch_ovl_id(struct drm_mtk_layering_info *disp_info,
 {
 
 	bool no_disp = true;
-	int disp_idx, idx;
+	int disp_idx, idx, ret;
 
 	for (idx = 0; idx < HRT_DISP_TYPE_NUM; idx++)
 		if (disp_info->layer_num[idx] > 0) {
@@ -3711,8 +3740,10 @@ static int dispatch_ovl_id(struct drm_mtk_layering_info *disp_info,
 		layer_map = l_rule_ops->get_mapping_table(
 			drm_dev, disp_idx, disp_info->disp_list, DISP_HW_LAYER_TB, ovl_cnt);
 
-		_dispatch_lye_blob_idx(disp_info, layer_map,
+		ret = _dispatch_lye_blob_idx(disp_info, layer_map,
 			disp_idx, lyeblob_ids, drm_dev, lye_state);
+		if (ret)
+			return ret;
 
 		if (get_layering_opt(LYE_OPT_SPHRT))
 			break;
@@ -3841,6 +3872,10 @@ _copy_layer_info_from_disp(struct drm_mtk_layering_info *disp_info_user,
 		return 0;
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (debug_mode == TB132FU_LAYERING_OWNED)
+		return 0; /* Already copied into adapter-owned kernel arrays. */
+#endif
 	layer_num = l_info->layer_num[disp_idx];
 	layer_size = sizeof(struct drm_mtk_layer_config) * layer_num;
 	l_info->input_config[disp_idx] = vzalloc(layer_size);
@@ -3897,6 +3932,10 @@ static int set_disp_info(struct drm_mtk_layering_info *disp_info_user,
 	mutex_lock(&layering_info_lock);
 	memcpy(&layering_info, disp_info_user,
 		sizeof(struct drm_mtk_layering_info));
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (debug_mode == TB132FU_LAYERING_OWNED)
+		tb132fu_layering_owned_active = true;
+#endif
 
 
 	for (i = 0; i < HRT_DISP_TYPE_NUM; i++) {
@@ -3928,6 +3967,10 @@ _copy_layer_info_by_disp(struct drm_mtk_layering_info *disp_info_user,
 	disp_info_user->gles_tail[disp_idx] = l_info->gles_tail[disp_idx];
 	disp_info_user->disp_caps[disp_idx] = l_info->disp_caps[disp_idx];
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (debug_mode == TB132FU_LAYERING_OWNED)
+		return 0; /* Output fields already reside in the owned arrays. */
+#endif
 	layer_size = sizeof(struct drm_mtk_layer_config) *
 		     disp_info_user->layer_num[disp_idx];
 
@@ -4010,7 +4053,7 @@ void mtk_register_layering_rule_ops(struct layering_rule_ops *ops,
 	l_rule_info = info;
 }
 
-void lye_add_blob_ids(struct drm_mtk_layering_info *l_info,
+static int lye_add_blob_ids(struct drm_mtk_layering_info *l_info,
 		      struct mtk_drm_lyeblob_ids *lyeblob_ids,
 		      struct drm_device *drm_dev,
 		      int crtc_num, int crtc_mask,
@@ -4044,11 +4087,13 @@ void lye_add_blob_ids(struct drm_mtk_layering_info *l_info,
 		mtk_crtc = to_mtk_crtc(crtc);
 	} else {
 		DDPPR_ERR("%s:%d can't get mtk_crtc\n", __func__, __LINE__);
-		return;
+		return -ENODEV;
 	}
 
 	blob = drm_property_create_blob(
 		drm_dev, sizeof(struct mtk_lye_ddp_state), lye_state);
+	if (IS_ERR(blob))
+		return PTR_ERR(blob);
 
 	lyeblob_ids->lye_idx = _layering_rule_get_hrt_idx(disp_idx);
 	lyeblob_ids->frame_weight = l_info->hrt_weight;
@@ -4070,6 +4115,7 @@ void lye_add_blob_ids(struct drm_mtk_layering_info *l_info,
 
 	DRM_MMP_MARK(layering_blob, lyeblob_ids->lye_idx, lyeblob_ids->frame_weight);
 	mutex_unlock(&priv->lyeblob_list_mutex);
+	return 0;
 }
 
 static bool is_rsz_valid(struct drm_mtk_layer_config *c)
@@ -4294,8 +4340,8 @@ static int RPO_rule(struct drm_crtc *crtc,
 			continue;
 
 		if (!(!(mtk_crtc->is_dual_pipe) &&
-			(i == 0 && private && private->data &&
-			(private->data->mmsys_id == MMSYS_MT6789) ||
+			((i == 0 && private && private->data &&
+			(private->data->mmsys_id == MMSYS_MT6789)) ||
 			(private->data->mmsys_id == MMSYS_MT6855)))) {
 			if (same_ratio_limitation(crtc, c, RATIO_LIMIT,
 				disp_w, disp_h))
@@ -4414,11 +4460,9 @@ static enum mml_mode query_mml_mode(struct drm_device *dev, struct drm_crtc *crt
 					enum mml_mode query_mode)
 {
 	enum mml_mode mode = MML_MODE_UNKNOWN;
-	enum MTK_LAYERING_CAPS ret = MTK_MML_DISP_NOT_SUPPORT;
 	struct mtk_drm_crtc *mtk_crtc = NULL;
 	struct mtk_drm_private *priv = NULL;
 	struct drm_crtc *crtcx = NULL;
-	struct mml_drm_ctx *mml_ctx = NULL;
 	int mml_decouple2 = 0;
 	int reason = 0;
 
@@ -4466,11 +4510,13 @@ static enum MTK_LAYERING_CAPS query_MML(struct drm_device *dev, struct drm_crtc 
 					struct mml_frame_info *mml_info, const u32 line_time_ns,
 					enum mml_mode query_mode)
 {
+#if !IS_ENABLED(CONFIG_MTK_MML) && !IS_ENABLED(CONFIG_MTK_MML_LEGACY)
+	return MTK_MML_DISP_NOT_SUPPORT;
+#else
 	enum mml_mode mode = MML_MODE_UNKNOWN;
 	enum MTK_LAYERING_CAPS ret = MTK_MML_DISP_NOT_SUPPORT;
 	struct mtk_drm_crtc *mtk_crtc = NULL;
 	struct mtk_drm_private *priv = NULL;
-	struct drm_crtc *crtcx = NULL;
 	struct mml_drm_ctx *mml_ctx = NULL;
 
 	if (!dev || !crtc) {
@@ -4509,6 +4555,7 @@ static enum MTK_LAYERING_CAPS query_MML(struct drm_device *dev, struct drm_crtc 
 	ret = mml_mode_mapping(mode);
 
 	return ret;
+#endif
 }
 
 static void check_is_mml_layer(const int disp_idx,
@@ -4660,7 +4707,13 @@ static void check_is_mml_layer(const int disp_idx,
 			vfree(multi_mml_info);
 			return;
 		}
+#if IS_ENABLED(CONFIG_MTK_MML) || IS_ENABLED(CONFIG_MTK_MML_LEGACY)
 		mml_drm_query_multi_layer(mml_ctx, multi_mml_info, mml_cnt, mml_duration);
+#else
+		rollback_all_to_GPU(&layering_info, HRT_PRIMARY);
+		vfree(multi_mml_info);
+		return;
+#endif
 	}
 
 	for (i = 0; i < disp_info->layer_num[disp_idx]; i++) {
@@ -4867,18 +4920,16 @@ static void check_is_mml_layer(const int disp_idx,
 
 static int get_crtc_num(
 	struct drm_mtk_layering_info *disp_info_user,
-	int *crtc_mask)
+	int *crtc_mask, int debug_mode)
 {
 	int i;
 	int crtc_num;
 	int input_config_num;
-
 	if (!crtc_mask) {
 		DDPPR_ERR("%s:%d null crtc_mask\n",
 				__func__, __LINE__);
 		return 0;
 	}
-
 	switch (disp_info_user->disp_mode[0]) {
 	case MTK_DRM_SESSION_DL:
 	case MTK_DRM_SESSION_DC_MIRROR:
@@ -4894,7 +4945,6 @@ static int get_crtc_num(
 		crtc_num = 0;
 		break;
 	}
-
 	/*
 	 * when CRTC 0 disabled, disp_mode[0] would be 0,
 	 * but it might still exist other display.
@@ -4905,7 +4955,6 @@ static int get_crtc_num(
 		for (i = 0 ; i < HRT_DISP_TYPE_NUM; i++)
 			crtc_num += !!disp_info_user->disp_mode[i];
 	}
-
 	/* check input config number */
 	input_config_num = 0;
 	*crtc_mask = 0;
@@ -4915,7 +4964,11 @@ static int get_crtc_num(
 			input_config_num++;
 		}
 	}
-
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Legacy combined slots each retain their own placement consumer. */
+	if (debug_mode == TB132FU_LAYERING_OWNED)
+		return input_config_num;
+#endif
 	if (get_layering_opt(LYE_OPT_SPHRT)) {
 		int disp_idx;
 
@@ -5106,6 +5159,8 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 	check_gles_change(&dbg_gles, __LINE__, false);
 
 	lyeblob_ids = kzalloc(sizeof(struct mtk_drm_lyeblob_ids), GFP_KERNEL);
+	if (!lyeblob_ids)
+		return -ENOMEM;
 
 	/*
 	 * 2.Overlapping
@@ -5168,6 +5223,14 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 
 		roll_gpu_for_idle = 1;
 		rollback_all_to_GPU(&layering_info, HRT_PRIMARY);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		mtk_tb132fu_repaint_gpu_plan(dev,
+			layering_info.layer_num[HRT_PRIMARY],
+			layering_info.gles_head[HRT_PRIMARY],
+			layering_info.gles_tail[HRT_PRIMARY]);
+		if (layering_info.layer_num[HRT_PRIMARY] > 0)
+			mtk_tb132fu_repaint_consume_rollback(dev);
+#endif
 		/* TODO: assume resize layer would be 2 */
 		for (i = 0 ; i < layering_info.layer_num[HRT_PRIMARY] ; i++) {
 			c = &layering_info.input_config[HRT_PRIMARY][i];
@@ -5223,6 +5286,10 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 	/* Double Check GLES adjustment and ext layer checking */
 	ret = filter_by_ovl_cnt(dev, &layering_info);
 	ret = dispatch_ovl_id(&layering_info, lyeblob_ids, dev, &lye_state);
+	if (ret) {
+		drop_unlinked_lyeblob_ids(dev, lyeblob_ids);
+		return ret;
+	}
 
 	layering_info.hrt_idx = _layering_rule_get_hrt_idx(disp_idx);
 	HRT_SET_AEE_FLAG(layering_info.hrt_num, l_rule_info->dal_enable);
@@ -5239,8 +5306,13 @@ static int layering_rule_start(struct drm_mtk_layering_info *disp_info_user,
 	 *		 (layering_info.layer_num[0] << 8) |
 	 *		 layering_info.layer_num[1]);
 	 */
-	crtc_num = get_crtc_num(disp_info_user, &crtc_mask);
-	lye_add_blob_ids(&layering_info, lyeblob_ids, dev, crtc_num, crtc_mask, &lye_state);
+	crtc_num = get_crtc_num(disp_info_user, &crtc_mask, debug_mode);
+	ret = lye_add_blob_ids(&layering_info, lyeblob_ids, dev,
+			       crtc_num, crtc_mask, &lye_state);
+	if (ret) {
+		drop_unlinked_lyeblob_ids(dev, lyeblob_ids);
+		return ret;
+	}
 
 	for (disp_idx = 0; disp_idx < HRT_DISP_TYPE_NUM; disp_idx++)
 		DRM_MMP_MARK(layering, layering_info.hrt_num,
@@ -5659,12 +5731,169 @@ static int gen_hrt_pattern(struct drm_device *dev)
 
 /**** UT Program end ****/
 
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* K52's 64-bit HWC ABI: do not change the modern internal UAPI or array stride. */
+struct tb132fu_k52_layer {
+	u32 ovl_id, src_fmt;
+	s32 dataspace;
+	u32 dst_offset_x, dst_offset_y, dst_width, dst_height;
+	s32 ext_sel_layer;
+	u32 src_offset_x, src_offset_y, src_width, src_height;
+	u32 layer_caps, clip;
+	u8 compress, secure;
+	u8 pad[2];
+};
+struct tb132fu_k52_layering {
+	u64 input_config[LYE_CRTC];
+	s32 disp_mode[LYE_CRTC], disp_mode_idx[LYE_CRTC];
+	s32 layer_num[LYE_CRTC], gles_head[LYE_CRTC], gles_tail[LYE_CRTC];
+	s32 hrt_num;
+	u32 disp_idx, disp_list;
+	s32 res_idx;
+	u32 hrt_weight, hrt_idx;
+	u64 mml_cfg[LYE_CRTC];
+};
+static_assert(sizeof(struct tb132fu_k52_layer) == 60);
+static_assert(offsetof(struct tb132fu_k52_layer, compress) == 56);
+static_assert(sizeof(struct tb132fu_k52_layering) == 168);
+static_assert(offsetof(struct tb132fu_k52_layering, hrt_idx) == 132);
+static_assert(offsetof(struct tb132fu_k52_layering, mml_cfg) == 136);
+
+#define TB132FU_COPY_LAYER_FIELDS(X) \
+	X(ovl_id) X(src_fmt) X(dataspace) \
+	X(dst_offset_x) X(dst_offset_y) X(dst_width) X(dst_height) \
+	X(ext_sel_layer) X(src_offset_x) X(src_offset_y) X(src_width) \
+	X(src_height) X(layer_caps) X(clip) X(compress) X(secure)
+
+static int tb132fu_k52_layering_ioctl(struct drm_device *dev, void *data);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#endif
+
 int mtk_layering_rule_ioctl(struct drm_device *dev, void *data,
 			    struct drm_file *file_priv)
 {
 	struct drm_mtk_layering_info *disp_info_user = data;
 	int ret;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (mtk_tb132fu_legacy_layering_active(dev))
+		return tb132fu_k52_layering_ioctl(dev, data);
+#endif
 	ret = layering_rule_start(disp_info_user, 0, dev);
 	if (ret < 0)
 		DDPPR_ERR("layering_rule_start error:%d\n", ret);
@@ -5749,4 +5978,139 @@ int mtk_layering_rule_ioctl_compat(struct file *file, unsigned int cmd,
 
 	return 0;
 }
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static int tb132fu_k52_layering_ioctl(struct drm_device *dev, void *data)
+{
+	struct tb132fu_k52_layering *old = data;
+	struct drm_mtk_layering_info info = {0};
+	struct tb132fu_k52_layer *layers[2] = {0};
+	struct drm_mtk_layer_config *native_layers[2] = {0};
+	struct mml_frame_info *mml[2] = {0};
+	struct mtk_drm_private *priv = dev->dev_private;
+	int d, i, count, ret;
+
+	if (!priv->crtc[0] || get_layering_opt(LYE_OPT_SPHRT) ||
+	    get_layering_opt(LYE_OPT_RPO) || get_layering_opt(LYE_OPT_EXT_LAYER) ||
+	    mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_MML_PRIMARY))
+		return -EOPNOTSUPP;
+	for (d = 0; d < LYE_CRTC; d++) {
+		count = old->layer_num[d];
+		if (count < 0 || count >= DISP_LAYER_RULE_MAX_NUM)
+			return -EINVAL;
+		if (d >= ARRAY_SIZE(layers) && count)
+			return -EOPNOTSUPP;
+		if (count && !old->input_config[d])
+			return -EINVAL;
+		info.disp_mode[d] = old->disp_mode[d];
+		info.disp_mode_idx[d] = old->disp_mode_idx[d];
+		info.layer_num[d] = count;
+		info.gles_head[d] = old->gles_head[d];
+		info.gles_tail[d] = old->gles_tail[d];
+	}
+	/* K52 has three HRT slots in this four-pointer ABI. It does not
+	 * initialize GLES slot 3, nor consume disp_idx or disp_list. Keep
+	 * combined indices (0=primary, 1=external), with SPHRT disabled.
+	 */
+	info.gles_head[3] = -1;
+	info.gles_tail[3] = -1;
+	info.hrt_num = old->hrt_num;
+	info.res_idx = old->res_idx;
+	info.hrt_weight = old->hrt_weight;
+	info.hrt_idx = old->hrt_idx;
+
+	for (d = 0; d < ARRAY_SIZE(layers); d++) {
+		count = info.layer_num[d];
+		if (!old->input_config[d])
+			continue;
+		if (!priv->crtc[d]) {
+			ret = -ENODEV;
+			goto out;
+		}
+		/* A non-NULL zero-layer slot is still a K52 blob consumer.
+		 * Preserve its presence without dereferencing its user pointer.
+		 */
+		native_layers[d] = kvcalloc(max(count, 1), sizeof(*native_layers[d]), GFP_KERNEL);
+		mml[d] = kvcalloc(max(count, 1), sizeof(*mml[d]), GFP_KERNEL);
+		if (count)
+			layers[d] = kvmalloc_array(count, sizeof(*layers[d]), GFP_KERNEL);
+		if (!native_layers[d] || !mml[d] || (count && !layers[d])) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		if (count && copy_from_user(layers[d], u64_to_user_ptr(old->input_config[d]),
+					   count * sizeof(*layers[d]))) {
+			ret = -EFAULT;
+			goto out;
+		}
+		for (i = 0; i < count; i++) {
+			/* No legacy MML, secure or unknown-capability translation. */
+			if ((layers[d][i].layer_caps & (DISP_MML_CAPS_MASK | ~0x7fffu)) ||
+			    layers[d][i].secure || layers[d][i].compress > 1) {
+				ret = -EOPNOTSUPP;
+				goto out;
+			}
+#define COPY_IN(field) native_layers[d][i].field = layers[d][i].field;
+			TB132FU_COPY_LAYER_FIELDS(COPY_IN)
+#undef COPY_IN
+		}
+		info.input_config[d] = native_layers[d];
+		info.mml_cfg[d] = mml[d];
+		info.disp_list |= BIT(d);
+	}
+	if (check_disp_info(&info) < 0) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	mutex_lock(&tb132fu_layering_lock);
+	tb132fu_layering_owned_active = false;
+	ret = layering_rule_start(&info, TB132FU_LAYERING_OWNED, dev);
+	if (tb132fu_layering_owned_active) {
+		/* All arrays are borrowed scratch, never planner/DMA ownership. */
+		for (d = 0; d < LYE_CRTC; d++) {
+			layering_info.input_config[d] = NULL;
+			layering_info.mml_cfg[d] = NULL;
+		}
+		tb132fu_layering_owned_active = false;
+	}
+	mutex_unlock(&tb132fu_layering_lock);
+	if (ret)
+		goto out;
+
+	/* Published blobs remain list-owned if user copyback fails. The real
+	 * per-CRTC advance/disable retires them; never free published metadata
+	 * as if it were an unlinked transaction or release DMA backing here.
+	 */
+	for (d = 0; d < ARRAY_SIZE(layers); d++) {
+		count = info.layer_num[d];
+		for (i = 0; i < count; i++) {
+#define COPY_OUT(field) layers[d][i].field = native_layers[d][i].field;
+			TB132FU_COPY_LAYER_FIELDS(COPY_OUT)
+#undef COPY_OUT
+		}
+		if (count && copy_to_user(u64_to_user_ptr(old->input_config[d]), layers[d],
+					 count * sizeof(*layers[d]))) {
+			ret = -EFAULT;
+			goto out;
+		}
+	}
+	for (d = 0; d < 3; d++) {
+		old->gles_head[d] = info.gles_head[d];
+		old->gles_tail[d] = info.gles_tail[d];
+	}
+	old->hrt_num = info.hrt_num;
+	old->hrt_weight = info.hrt_weight;
+	old->hrt_idx = info.hrt_idx;
+	/* Input and MML user pointer bytes are left unchanged. */
+out:
+	for (d = 0; d < ARRAY_SIZE(layers); d++) {
+		kvfree(mml[d]);
+		kvfree(native_layers[d]);
+		kvfree(layers[d]);
+	}
+	return ret;
+}
+#undef TB132FU_COPY_LAYER_FIELDS
 #endif

@@ -3,6 +3,10 @@
  * Copyright (c) 2019, The Linux Foundation. All rights reserved.
  */
 
+#ifdef TB132FU_LEGACY_ION_CLIENT
+#error "Legacy client-local ION must not include the modern fd-only ion.h"
+#endif
+
 #ifndef _ION_KERNEL_H
 #define _ION_KERNEL_H
 

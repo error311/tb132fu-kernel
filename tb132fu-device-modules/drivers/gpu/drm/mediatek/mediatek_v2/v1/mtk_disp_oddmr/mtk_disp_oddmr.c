@@ -32,6 +32,7 @@
 #include "../mtk_drm_fb.h"
 #include "mtk_disp_oddmr.h"
 #include "mtk_disp_oddmr_tuning.h"
+#include "mtk-smi-dbg.h"
 
 #include "scp.h"
 #include <linux/iommu.h>
@@ -465,7 +466,6 @@
 #define DISP_ODDMR_REG_DMR_AREAL_DBI_COMP_B (0x1FB0)//bit 0-7
 
 /* ODDMR Reg for Partial Update */
-#define DISP_ODDMR_REG_DMR_Y_INI			(0xE30)//bit 0-12
 #define DISP_ODDMR_REG_Y_IDX2_INI			(0x3D0)//bit 0-12
 #define DISP_ODDMR_REG_Y_REMAIN2_INI		(0x3D4)//bit 0-12
 //#define DISP_ODDMR_TOP_CRP_BYPASS			(0x1DB)//bit 0
@@ -787,7 +787,7 @@ static uint32_t g_od_udma_merge_lines_cand[] = {
 	1, 2, 4, 6, 8, 10, 12, 14, 16,
 };
 
-#define MIN(a,b) (((a)<(b))?(a):(b))
+#define ODDMR_MIN(a,b) (((a)<(b))?(a):(b))
 
 
 static unsigned char lookup[16] = {
@@ -878,7 +878,10 @@ static void mtk_oddmr_dbi_dbv_table_cfg(struct mtk_ddp_comp *comp,
 static void mtk_oddmr_dbi_gain_cfg(struct mtk_ddp_comp *comp,
 		struct cmdq_pkt *pkg, unsigned int dbv_node, unsigned int fps_node,
 		struct mtk_drm_dbi_cfg_info *cfg_info, unsigned int gain_ratio);
+#if !IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT) && \
+	(!defined(SCP_HAS_DBI_RESERVED_MEMORY) || SCP_HAS_DBI_RESERVED_MEMORY)
 static int mtk_dbi_scp_set_semaphore_noirq(struct mtk_ddp_comp *comp, bool lock);
+#endif
 
 static void mtk_oddmr_dbi_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg);
 static inline struct mtk_disp_oddmr *comp_to_oddmr(struct mtk_ddp_comp *comp);
@@ -897,7 +900,7 @@ static inline unsigned int mtk_oddmr_read(struct mtk_ddp_comp *comp,
 	if (oddmr_data->data->dbi_version == MTK_DBI_V2)
 		max_offset = 0x20000;
 
-		if (offset >= max_offset || (offset % 4) != 0) {
+	if (offset >= max_offset || (offset % 4) != 0) {
 			DDPPR_ERR("%s: invalid addr 0x%x\n",
 					__func__, offset);
 		return 0;
@@ -1088,6 +1091,12 @@ mtk_oddmr_load_buffer(struct drm_crtc *crtc,
 				crtc->dev, size, true);
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (IS_ERR(gem)) {
+		DDPMSG("%s gem create fail: %ld\n", __func__, PTR_ERR(gem));
+		return NULL;
+	}
+#endif
 	if (!gem) {
 		DDPMSG("%s gem create fail\n", __func__);
 		return NULL;
@@ -1301,7 +1310,6 @@ static int disp_oddmr_get_slc_uid(enum DISP_ODDMR_SLC_IDX idx)
 static int disp_oddmr_slc_request(struct mtk_ddp_comp *comp, enum DISP_ODDMR_SLC_IDX idx)
 {
 	struct slbc_gid_data data = {0};
-	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	int uid, gid;
 	int ret = -1;
 
@@ -1324,7 +1332,6 @@ static int disp_oddmr_slc_request(struct mtk_ddp_comp *comp, enum DISP_ODDMR_SLC
 
 static int disp_oddmr_slc_valid(struct mtk_ddp_comp *comp, enum DISP_ODDMR_SLC_IDX idx)
 {
-	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	int uid;
 	int ret = -1;
 
@@ -1345,7 +1352,6 @@ static int disp_oddmr_slc_valid(struct mtk_ddp_comp *comp, enum DISP_ODDMR_SLC_I
 
 static int disp_oddmr_slc_invalid(struct mtk_ddp_comp *comp, enum DISP_ODDMR_SLC_IDX idx)
 {
-	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	int uid;
 	int ret = -1;
 
@@ -2032,7 +2038,6 @@ static void mtk_oddmr_od_srt_cal(struct mtk_ddp_comp *comp, int en)
 static void mtk_oddmr_dbi_srt_cal(struct mtk_ddp_comp *comp, int en)
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
-	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
 	unsigned int table_size = oddmr_data->dbi_data.table_size;
 	uint32_t vrefresh;
 	uint32_t srt = 0;
@@ -2289,7 +2294,7 @@ static void mtk_oddmr_od_prepare(struct mtk_ddp_comp *comp, struct cmdq_pkt *han
 	}
 }
 
-static void mtk_oddmr_spr2rgb_prepare(struct mtk_ddp_comp *comp)
+static __maybe_unused void mtk_oddmr_spr2rgb_prepare(struct mtk_ddp_comp *comp)
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 
@@ -2619,10 +2624,8 @@ static void mtk_oddmr_first_cfg(struct mtk_ddp_comp *comp,
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	struct mtk_ddp_comp *out_comp = NULL;
 	int crtc_idx;
-	struct drm_display_mode *mode;
 	unsigned int postalign_en;
 	bool dmr_support, od_support, dbi_support;
-	uint32_t value = 0, mask = 0;
 
 	DDPMSG("%s+\n", __func__);
 	dmr_support = oddmr_data->primary_data->dmr_support;
@@ -3148,7 +3151,7 @@ static void mtk_oddmr_dbi_config(struct mtk_ddp_comp *comp, struct cmdq_pkt *han
 					mask = 0;
 					SET_VAL_MASK(value, mask, 1, MT6991_REG_DBI_V_CROP_EN_R);
 					SET_VAL_MASK(value, mask, 0, MT6991_REG_DBI_V_ST_R);
-					SET_VAL_MASK(value, mask, oddmr_data->roi_height + overhead_v * 2,
+					SET_VAL_MASK(value, mask, (oddmr_data->roi_height + overhead_v * 2),
 						MT6991_REG_DBI_V_LENGTH_R);
 					mtk_oddmr_write(comp, value,
 						MT6991_DISP_ODDMR_REG_DBI_V_CROP_EN_R, handle);
@@ -3156,7 +3159,7 @@ static void mtk_oddmr_dbi_config(struct mtk_ddp_comp *comp, struct cmdq_pkt *han
 					mask = 0;
 					SET_VAL_MASK(value, mask, 1, MT6991_REG_DBI_V_CROP_EN_G);
 					SET_VAL_MASK(value, mask, 0, MT6991_REG_DBI_V_ST_G);
-					SET_VAL_MASK(value, mask, oddmr_data->roi_height + overhead_v * 2,
+					SET_VAL_MASK(value, mask, (oddmr_data->roi_height + overhead_v * 2),
 						MT6991_REG_DBI_V_LENGTH_G);
 					mtk_oddmr_write(comp, value,
 						MT6991_DISP_ODDMR_REG_DBI_V_CROP_EN_G, handle);
@@ -3164,7 +3167,7 @@ static void mtk_oddmr_dbi_config(struct mtk_ddp_comp *comp, struct cmdq_pkt *han
 					mask = 0;
 					SET_VAL_MASK(value, mask, 1, MT6991_REG_DBI_V_CROP_EN_B);
 					SET_VAL_MASK(value, mask, 0, MT6991_REG_DBI_V_ST_B);
-					SET_VAL_MASK(value, mask, oddmr_data->roi_height + overhead_v * 2,
+					SET_VAL_MASK(value, mask, (oddmr_data->roi_height + overhead_v * 2),
 						MT6991_REG_DBI_V_LENGTH_B);
 					mtk_oddmr_write(comp, value,
 						MT6991_DISP_ODDMR_REG_DBI_V_CROP_EN_B, handle);
@@ -3288,8 +3291,6 @@ static void mtk_oddmr_od_config(struct mtk_ddp_comp *comp,
 	struct cmdq_pkt *cmdq_handle1 = NULL;
 	struct cmdq_client *client = NULL;
 	bool od_support;
-	struct mtk_drm_dmr_cfg_info *dmr_cfg_data = &oddmr_data->primary_data->dmr_cfg_info;
-	unsigned int postalign_en = 0;
 	uint32_t value = 0, mask = 0;
 
 
@@ -3475,9 +3476,7 @@ static void mtk_oddmr_config(struct mtk_ddp_comp *comp,
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
-	struct mtk_drm_dmr_cfg_info *dmr_cfg_data = &oddmr_data->primary_data->dmr_cfg_info;
 	unsigned int postalign_en = 0;
-	uint32_t value = 0, mask = 0;
 	bool dmr_support, od_support;
 
 	if (!comp->mtk_crtc || !comp->mtk_crtc->panel_ext || oddmr_data == NULL) {
@@ -4762,7 +4761,7 @@ static void mtk_oddmr_od_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pk
 	}
 }
 
-static void mtk_oddmr_dmr_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg)
+static __maybe_unused void mtk_oddmr_dmr_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg)
 {
 	mtk_oddmr_dmr_smi(comp, pkg);
 	if (comp->mtk_crtc->is_dual_pipe) {
@@ -4773,7 +4772,7 @@ static void mtk_oddmr_dmr_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *p
 	}
 }
 
-static void mtk_oddmr_dbi_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg)
+static __maybe_unused void mtk_oddmr_dbi_smi_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg)
 {
 	mtk_oddmr_dbi_smi(comp, pkg);
 	if (comp->mtk_crtc->is_dual_pipe) {
@@ -4847,6 +4846,13 @@ static int mtk_oddmr_dmr_alloc_table(struct mtk_ddp_comp *comp, unsigned int idx
 					DDPPR_ERR("%s dmr table size does not align to ln_offset\n", __func__);
 				gem = mtk_drm_gem_create(comp->mtk_crtc->base.dev,
 					dma_buffer_size, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+				if (IS_ERR(gem)) {
+					ret = PTR_ERR(gem);
+					mtk_oddmr_dmr_free_table(idx, comp, dmr_cfg_info);
+					return ret;
+				}
+#endif
 				if (!gem) {
 					DDPPR_ERR("%s gem create fail\n", __func__);
 					return -EFAULT;
@@ -4860,8 +4866,13 @@ static int mtk_oddmr_dmr_alloc_table(struct mtk_ddp_comp *comp, unsigned int idx
 				oddmr_data->dmr_data.mura_table[idx][i][j] = mtk_oddmr_load_buffer(
 					&comp->mtk_crtc->base, size, addr, false);
 			}
-			if(!(oddmr_data->dmr_data.mura_table[idx][i][j]))
+			if (!(oddmr_data->dmr_data.mura_table[idx][i][j])) {
 				ODDMRFLOW_LOG("%s alloc dmr table fail dbv:%d,fps:%d\n", __func__, i,j);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+				mtk_oddmr_dmr_free_table(idx, comp, dmr_cfg_info);
+				return -ENOMEM;
+#endif
+			}
 		}
 	}
 	if(dmr_cfg_info->table_index.DC_table_flag) {
@@ -5338,11 +5349,6 @@ static unsigned int mtk_oddmr_dmr_binset_check(struct mtk_ddp_comp *comp, unsign
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	struct mtk_drm_dmr_cfg_info *dmr_cfg_data;
 	struct mtk_drm_oddmr_binset_info *dmr_binset;
-	unsigned int dbv_table_idx = 0;
-	unsigned int dbv_node = 0;
-	unsigned int fps_table_idx = 0;
-	unsigned int fps_node = 0;
-	dma_addr_t addr = 0;
 	unsigned int new_bin_idx;
 	unsigned int cur_binset_idx;
 	unsigned int cur_bin_idx;
@@ -6604,8 +6610,11 @@ static void mtk_oddmr_od_table_chg_by_timing(struct mtk_ddp_comp *comp, struct c
 		}
 	} else if (od_fps_mode == 1) {
 		oddmr_data->od_force_off2 =false;
-		if (comp->mtk_crtc->is_dual_pipe)
+		if (comp->mtk_crtc->is_dual_pipe) {
+			comp1 = oddmr_data->companion;
+			oddmr1_data = comp_to_oddmr(comp1);
 			oddmr1_data->od_force_off2 = false;
+		}
 	}
 }
 
@@ -6616,10 +6625,6 @@ static void mtk_oddmr_od_table_chg_by_timing(struct mtk_ddp_comp *comp, struct c
 static void mtk_oddmr_od_table_chg(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
-	struct mtk_ddp_comp *comp1;
-	struct mtk_disp_oddmr *oddmr1_data;
-	uint32_t weight = 0;
-	int table_idx,ret;
 	struct mtk_oddmr_timing *current_timing = &oddmr_data->primary_data->current_timing;
 	struct mtk_oddmr_timing *od_content_timing = &oddmr_data->primary_data->od_content_timing;
 
@@ -6766,7 +6771,6 @@ static void mtk_oddmr_set_dmr_enable(struct mtk_ddp_comp *comp, uint32_t enable,
 	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
 	uint32_t reg_val;
 	unsigned int dsi_line_time = 0;
-	unsigned int stash_lead_time = 12;
 	unsigned int stash_lead_cnt = 0;
 	uint32_t value = 0, mask = 0;
 	bool dmr_support;
@@ -6927,7 +6931,6 @@ static void mtk_oddmr_set_dbi_enable(struct mtk_ddp_comp *comp, uint32_t enable,
 	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
 	uint32_t reg_val;
 	unsigned int dsi_line_time = 0;
-	unsigned int stash_lead_time = 12;
 	unsigned int stash_lead_cnt = 0;
 	uint32_t value = 0, mask = 0;
 
@@ -7309,7 +7312,7 @@ static void disp_oddmr_on_start_of_frame(struct mtk_ddp_comp *comp)
 static void disp_oddmr_sof_handle(struct mtk_ddp_comp *comp)
 {
 	uint32_t weight;
-	int ret = 0, sel = 0;
+	int sel = 0;
 	bool frame_req_trig;
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	atomic_t *od_weight_trigger = &oddmr_data->primary_data->od_weight_trigger;
@@ -7433,7 +7436,7 @@ static int disp_oddmr_sof_kthread(void *data)
 					disp_oddmr_sof_handle(comp);
 			}
 		} else
-			ODDMRLOW_LOG("sof_irq_available already 1, skip\n", ret);
+			ODDMRLOW_LOG("sof_irq_available already 1, skip\n");
 		atomic_set(&oddmr_data->primary_data->sof_irq_available, 0);
 	}
 	return 0;
@@ -7497,7 +7500,6 @@ static int mtk_oddmr_od_init(struct mtk_ddp_comp *comp, void *data)
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
 	struct mtk_oddmr_od_param *od_param = &oddmr_data->primary_data->od_param;
-	struct mtk_drm_private *priv = comp->mtk_crtc->base.dev->dev_private;
 	struct mtk_drm_crtc *mtk_crtc;
 	int ret, table_idx, pm_ret = 0;
 	struct cmdq_client *client = NULL;
@@ -7812,7 +7814,7 @@ static void mtk_oddmr_dmr_common_init(struct mtk_ddp_comp *comp, struct cmdq_pkt
 	}
 }
 
-static void mtk_oddmr_dmr_common_init_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg)
+static __maybe_unused void mtk_oddmr_dmr_common_init_dual(struct mtk_ddp_comp *comp, struct cmdq_pkt *pkg)
 {
 	ODDMRAPI_LOG("+\n");
 	mtk_oddmr_dmr_common_init(comp, pkg);
@@ -8108,7 +8110,6 @@ static int mtk_oddmr_get_dmr_cfg_data(struct mtk_ddp_comp *comp,
 	int change_log=10;
 	int table_log = 10;
 	struct mtk_drm_dmr_cfg_info *dmr_cfg_data = &oddmr_data->primary_data->dmr_cfg_info;
-	unsigned int dmr_bin_index = 0;
 
 	if(oddmr_data->data->dmr_version == MTK_DMR_V2)
 		dmr_cfg_data = &oddmr_data->primary_data->dmr_multi_bin[bin_index - 1];
@@ -8524,7 +8525,7 @@ int get_buffer(struct bitstream_buffer *a, int bits)
 	unsigned int read_bits;
 
 	if (res_bits > 0) {
-		read_bits = MIN(8 - res_bits, (unsigned int)bits);
+		read_bits = ODDMR_MIN(8 - res_bits, (unsigned int)bits);
 		data = (a->_buffer[a->read_bit >> 3] >> (8 - res_bits - read_bits)) & ((1 << read_bits) - 1);
 
 		bits -= read_bits;
@@ -8555,7 +8556,7 @@ void put_buffer(struct bitstream_buffer *a, uint32_t data, uint32_t data_bits)
 
 	a->used_bit += data_bits;
 	if (res_bits > 0) {
-		push_bits = MIN(8 - res_bits, data_bits);
+		push_bits = ODDMR_MIN(8 - res_bits, data_bits);
 		a->_buffer[bytes] = a->_buffer[bytes] | (
 			(((1 << push_bits) - 1) & (data >> (data_bits - push_bits))
 				) << (8 - res_bits - push_bits)
@@ -9476,13 +9477,10 @@ static int mtk_oddmr_dmr_binset_init (struct mtk_ddp_comp *comp,
 static int mtk_oddmr_dmr_init(struct mtk_ddp_comp *comp, struct mtk_drm_dmr_cfg_info *cfg_info)
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
-	struct mtk_drm_crtc *mtk_crtc;
 	struct mtk_drm_dmr_cfg_info *dmr_cfg_data = NULL;
 	int ret = 0;
-	dma_addr_t addr = 0;
 	struct mtk_oddmr_panelid expect_panel_id = {0};
 	struct mtk_drm_oddmr_binset_info *dmr_binset = NULL;
-	unsigned int cur_bin_idx;
 	unsigned int cur_dbv;
 	int i = 0;
 	static unsigned int load_bin_num;
@@ -9630,7 +9628,6 @@ static int mtk_oddmr_reg_tuning_init(struct mtk_ddp_comp *comp, struct mtk_drm_o
 	void *data[20] = {0};
 	int index = 0;
 	int size;
-	int i = 0;
 	struct mtk_drm_oddmr_reg_tuning *reg_tuning_info = &oddmr_data->primary_data->oddmr_reg_tuning_info;
 	unsigned int reg_tuning_en = 0;
 
@@ -9740,6 +9737,8 @@ EXPORT_SYMBOL(mtk_oddmr_scp_status);
 #define OFST_M1_SCP  0x6A0
 #define KEY_HOLE    BIT(7)
 
+#if !IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT) && \
+	(!defined(SCP_HAS_DBI_RESERVED_MEMORY) || SCP_HAS_DBI_RESERVED_MEMORY)
 static int mtk_dbi_scp_set_semaphore_noirq(struct mtk_ddp_comp *comp, bool lock)
 {
 	struct mtk_disp_oddmr *oddmr_data = comp_to_oddmr(comp);
@@ -9790,10 +9789,12 @@ fail:
 
 
 #define share_lifecycle_offset (0x10000)
+#endif
 bool mtk_drm_dbi_backup(struct drm_crtc *crtc, void *get_phys, void *get_virt,
 	void *get_size, unsigned int curr_bl, unsigned int curr_fps, int curr_temp)
 {
-#if !IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT)
+#if !IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT) && \
+	(!defined(SCP_HAS_DBI_RESERVED_MEMORY) || SCP_HAS_DBI_RESERVED_MEMORY)
 	struct iommu_domain *domain;
 	int ret = 0;
 	get_mem_phys = get_phys;
@@ -9804,8 +9805,6 @@ bool mtk_drm_dbi_backup(struct drm_crtc *crtc, void *get_phys, void *get_virt,
 	unsigned int *tmp_addr;
 	unsigned int *tmp_addr1;
 	unsigned int i;
-	void *table_addr;
-	unsigned int j;
 	static bool mem_maped;
 	static bool mem_init;
 	unsigned int map_size;
@@ -10055,7 +10054,7 @@ static void mtk_oddmr_dmr_change_remap_gain(struct mtk_ddp_comp *comp,
 				remap_gain_target_code = (dmr_cfg_data->fps_dbv_node.remap_gain_target_code<<16);
 			}
 		}
-		dmr_remap_gain = MIN((((remap_gain_target_code - (cur_offset * cur_dbv_gain)) / 255) >> 4), 4096);
+		dmr_remap_gain = ODDMR_MIN((((remap_gain_target_code - (cur_offset * cur_dbv_gain)) / 255) >> 4), 4096);
 		ODDMRLOW_LOG("dmr remap gain:0x%x, remap offset:0x%x, remap DBV gain:0x%x remap target code:0x%x\n",
 			dmr_remap_gain, cur_offset, cur_dbv_gain, remap_gain_target_code);
 
@@ -10089,7 +10088,7 @@ static void mtk_oddmr_dbi_change_remap_gain(struct mtk_ddp_comp *comp,
 	if (oddmr_data->primary_data->dbi_state < ODDMR_INIT_DONE) {
 		ODDMRLOW_LOG("dbi off remap_gain_target_code %u\n", dbi_cfg_data->fps_dbv_node.remap_gain_target_code);
 		remap_gain_target_code = (dbi_cfg_data->fps_dbv_node.remap_gain_target_code<<16);
-		remap_gain = MIN(((remap_gain_target_code  / 255) >> 4), 4096);
+		remap_gain = ODDMR_MIN(((remap_gain_target_code  / 255) >> 4), 4096);
 	} else {
 		ODDMRLOW_LOG("cur_max_time %u\n", cur_max_time);
 		ODDMRLOW_LOG("remap_gain_target_code %u\n", dbi_cfg_data->fps_dbv_node.remap_gain_target_code);
@@ -10106,7 +10105,7 @@ static void mtk_oddmr_dbi_change_remap_gain(struct mtk_ddp_comp *comp,
 			dbi_cfg_data->fps_dbv_node.remap_dbv_gain_value, cur_dbv, frac_bit);
 
 		remap_gain_target_code = (dbi_cfg_data->fps_dbv_node.remap_gain_target_code<<16);
-		remap_gain = MIN((((remap_gain_target_code - (cur_offset * cur_dbv_gain)) / 255) >> 4), 4096);
+		remap_gain = ODDMR_MIN((((remap_gain_target_code - (cur_offset * cur_dbv_gain)) / 255) >> 4), 4096);
 
 		ODDMRLOW_LOG("remap gain:0x%x, remap offset:0x%x, remap DBV gain:0x%x\n",
 			remap_gain, cur_offset, cur_dbv_gain);
@@ -10401,8 +10400,7 @@ static int mtk_oddmr_od_read_sw_reg(struct mtk_ddp_comp *comp, void* data,
 		ret = mtk_oddmr_od_status_read(comp, table_idx, sw_reg, &oddmr_data->primary_data->current_timing);
 	else
 		ret = mtk_oddmr_od_tuning_read(comp, table_idx, sw_reg, pparam); 
-	ODDMRFLOW_LOG("reg 0x%x 0x%x 0x%x+\n", sw_reg->reg, sw_reg->val);
-out:
+	ODDMRFLOW_LOG("reg 0x%x 0x%x+\n", sw_reg->reg, sw_reg->val);
 	return ret;
 }
 
@@ -10432,7 +10430,6 @@ static int mtk_oddmr_od_write_sw_reg(struct mtk_ddp_comp *comp, void* data,
 		ret = mtk_oddmr_od_sram_write(comp, table_idx, sw_reg, pparam);
 	else
 		ret = mtk_oddmr_od_tuning_write(comp, table_idx, sw_reg, pparam);
-out:
 	return ret;
 }
 
@@ -10943,12 +10940,13 @@ static int mtk_oddmr_pq_ioctl_transact(struct mtk_ddp_comp *comp,
 			atomic_set(&oddmr_data->dbi_data.enter_scp, 0);
 		break;
 	case PQ_ODDMR_DBI_GET_SCP_LIFECYCLE:
-#if !IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT)
+#if !IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_CM4_SUPPORT) && \
+	(!defined(SCP_HAS_DBI_RESERVED_MEMORY) || SCP_HAS_DBI_RESERVED_MEMORY)
 		ret = 0;
-		DDPMSG("%s, %llx\n", __func__, (unsigned long)(oddmr_data->dbi_data.spm_base));
-		DDPMSG("%s, %llx\n", __func__, (unsigned long)(oddmr_data->dbi_data.scp_lifecycle));
-		DDPMSG("%s, %llx\n", __func__, (unsigned long)(oddmr_data->dbi_data.scp_lifecycle_size));
-		DDPMSG("%s, %llx\n", __func__, (unsigned long)(oddmr_data->dbi_data.support_scp));
+		DDPMSG("%s, %lx\n", __func__, (unsigned long)(oddmr_data->dbi_data.spm_base));
+		DDPMSG("%s, %lx\n", __func__, (unsigned long)(oddmr_data->dbi_data.scp_lifecycle));
+		DDPMSG("%s, %lx\n", __func__, (unsigned long)(oddmr_data->dbi_data.scp_lifecycle_size));
+		DDPMSG("%s, %lx\n", __func__, (unsigned long)(oddmr_data->dbi_data.support_scp));
 		if(!oddmr_data->dbi_data.scp_lifecycle_size){
 			DDPMSG("%s, scp_lifecycle_size is null\n", __func__);
 			return -1;
@@ -10963,7 +10961,7 @@ static int mtk_oddmr_pq_ioctl_transact(struct mtk_ddp_comp *comp,
 			oddmr_data->dbi_data.scp_lifecycle =
 				(void *)(share_lifecycle_offset + get_mem_virt(SCP_DBI_MEM_ID));
 
-			DDPMSG("%s, get semaphore %llx\n", __func__, (unsigned long)(*((void **)params)));
+			DDPMSG("%s, get semaphore %lx\n", __func__, (unsigned long)(*((void **)params)));
 			if (copy_to_user(*((void **)params),
 				oddmr_data->dbi_data.scp_lifecycle, oddmr_data->dbi_data.scp_lifecycle_size)) {
 				DDPPR_ERR("%s:%d, copy_to_user fail\n", __func__, __LINE__);
@@ -11267,7 +11265,7 @@ static int mtk_oddmr_set_partial_update(struct mtk_ddp_comp *comp,
 					mask = 0;
 					SET_VAL_MASK(value, mask, 1, MT6991_REG_DBI_V_CROP_EN_R);
 					SET_VAL_MASK(value, mask, 0, MT6991_REG_DBI_V_ST_R);
-					SET_VAL_MASK(value, mask, partial_roi.height + overhead_v * 2,
+					SET_VAL_MASK(value, mask, (partial_roi.height + overhead_v * 2),
 						MT6991_REG_DBI_V_LENGTH_R);
 					mtk_oddmr_write(comp, value,
 						MT6991_DISP_ODDMR_REG_DBI_V_CROP_EN_R, handle);
@@ -11276,7 +11274,7 @@ static int mtk_oddmr_set_partial_update(struct mtk_ddp_comp *comp,
 					mask = 0;
 					SET_VAL_MASK(value, mask, 1, MT6991_REG_DBI_V_CROP_EN_G);
 					SET_VAL_MASK(value, mask, 0, MT6991_REG_DBI_V_ST_G);
-					SET_VAL_MASK(value, mask, partial_roi.height + overhead_v * 2,
+					SET_VAL_MASK(value, mask, (partial_roi.height + overhead_v * 2),
 						MT6991_REG_DBI_V_LENGTH_G);
 					mtk_oddmr_write(comp, value,
 						MT6991_DISP_ODDMR_REG_DBI_V_CROP_EN_G, handle);
@@ -11285,7 +11283,7 @@ static int mtk_oddmr_set_partial_update(struct mtk_ddp_comp *comp,
 					mask = 0;
 					SET_VAL_MASK(value, mask, 1, MT6991_REG_DBI_V_CROP_EN_B);
 					SET_VAL_MASK(value, mask, 0, MT6991_REG_DBI_V_ST_B);
-					SET_VAL_MASK(value, mask, partial_roi.height + overhead_v * 2,
+					SET_VAL_MASK(value, mask, (partial_roi.height + overhead_v * 2),
 						MT6991_REG_DBI_V_LENGTH_B);
 					mtk_oddmr_write(comp, value,
 						MT6991_DISP_ODDMR_REG_DBI_V_CROP_EN_B, handle);
@@ -11790,12 +11788,10 @@ static int mtk_disp_oddmr_probe(struct platform_device *pdev)
 	struct mtk_disp_oddmr *oddmr_data;
 	enum mtk_ddp_comp_id comp_id;
 	int ret, irq_num, ret_scp;
-	struct sched_param param = {.sched_priority = 85 };
-	struct cpumask mask;
 	struct device_node *smp_node = NULL;
 	struct platform_device *spm_pdev = NULL;
 	struct resource *res = NULL;
-	int count = 0, idx;
+	int count = 0;
 
 	DDPMSG("%s+\n", __func__);
 	oddmr_data = devm_kzalloc(dev, sizeof(*oddmr_data), GFP_KERNEL);

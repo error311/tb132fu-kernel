@@ -14,6 +14,7 @@
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -138,18 +139,26 @@ int tmem_core_ssmr_release(enum TRUSTED_MEM_TYPE mem_type)
 static int min_chunk_size_check(enum TRUSTED_MEM_TYPE mem_type, u32 *size,
 				struct trusted_mem_configs *cfg)
 {
-	if (cfg->minimal_chunk_size < cfg->phys_limit_min_alloc_size) {
+	if (!cfg->minimal_chunk_size ||
+	    cfg->minimal_chunk_size < cfg->phys_limit_min_alloc_size) {
 		pr_err("wrong minimal phys size: 0x%x, expected sz:0x%x\n",
 		       cfg->minimal_chunk_size, cfg->phys_limit_min_alloc_size);
 		return TMEM_INVALID_PHYICAL_MIN_CHUNK_SIZE;
 	}
+	if (!*size)
+		return TMEM_INVALID_ADDR_OR_SIZE;
 
 	if (is_mtee_mchunks(mem_type)) {
-		/* adjust size to multiple of minimal_chunk_size */
-		u32 adjust_size = (((*size - 1) / cfg->minimal_chunk_size) + 1)
-				  * cfg->minimal_chunk_size;
-		pr_debug("change size from 0x%x to 0x%x\n", *size, adjust_size);
-		*size = adjust_size;
+		/* Check the full rounded extent before changing the u32 request. */
+		u64 adjust_size = (((u64)*size - 1) /
+				   cfg->minimal_chunk_size + 1) *
+				  cfg->minimal_chunk_size;
+
+		if (adjust_size > U32_MAX)
+			return TMEM_INVALID_ADDR_OR_SIZE;
+		pr_debug("change size from 0x%x to 0x%x\n", *size,
+			 (u32)adjust_size);
+		*size = (u32)adjust_size;
 	} else if (*size < cfg->minimal_chunk_size) {
 		pr_err("wrong minimal dev size: 0x%x, expected sz:0x%x\n",
 		       *size, cfg->minimal_chunk_size);
@@ -159,48 +168,58 @@ static int min_chunk_size_check(enum TRUSTED_MEM_TYPE mem_type, u32 *size,
 	return TMEM_OK;
 }
 
-static u32 get_ordered_size(enum TRUSTED_MEM_TYPE mem_type, u32 size,
-			    struct trusted_mem_configs *cfg)
+static int get_ordered_size(enum TRUSTED_MEM_TYPE mem_type, u32 size,
+			    struct trusted_mem_configs *cfg, u32 *ordered_size)
 {
-	int order = 0, order_size = 0;
-	int blk_size = cfg->minimal_chunk_size;
+	u64 next = cfg->minimal_chunk_size;
 
-	if (size < cfg->minimal_chunk_size)
-		return cfg->minimal_chunk_size;
+	if (!next)
+		return TMEM_INVALID_PHYICAL_MIN_CHUNK_SIZE;
 
-	if (is_mtee_mchunks(mem_type))
-		return cfg->minimal_chunk_size;
-
-	while (1) {
-		order_size = blk_size << order;
-		if (order_size >= size)
-			break;
-		order++;
+	/* Retain the native minimal-block doubling rule, including non-powers
+	 * of two. A u64 step can represent every possible next u32 bound.
+	 */
+	if (size >= next && !is_mtee_mchunks(mem_type)) {
+		while (next < size)
+			next *= 2;
 	}
-
-	return order_size;
+	if (next > U32_MAX)
+		return TMEM_INVALID_ALIGNMENT_REQUEST;
+	*ordered_size = (u32)next;
+	return TMEM_OK;
 }
 
-static inline void alignment_update(enum TRUSTED_MEM_TYPE mem_type,
-				    u32 *alignment, u32 size,
-				    struct trusted_mem_configs *cfg)
+static inline int alignment_update(enum TRUSTED_MEM_TYPE mem_type,
+				   u32 *alignment, u32 size,
+				   struct trusted_mem_configs *cfg)
 {
-	int ordered_size = get_ordered_size(mem_type, size, cfg);
+	u32 ordered_size;
+	int ret = get_ordered_size(mem_type, size, cfg, &ordered_size);
 
+	if (ret)
+		return ret;
 	pr_debug("change alignment from 0x%x to 0x%x\n", *alignment,
 		 ordered_size);
 	*alignment = ordered_size;
+	return TMEM_OK;
 }
 
 static int alignment_adjust(enum TRUSTED_MEM_TYPE mem_type, u32 *alignment,
 			    u32 size, struct trusted_mem_configs *cfg)
 {
-	if ((*alignment == 0) || (*alignment > size))
-		alignment_update(mem_type, alignment, size, cfg);
+	int ret;
+
+	if ((*alignment == 0) || (*alignment > size)) {
+		ret = alignment_update(mem_type, alignment, size, cfg);
+		if (ret)
+			return ret;
+	}
 
 	if (*alignment < size) {
 #ifdef TMEM_SMALL_ALIGNMENT_AUTO_ADJUST
-		alignment_update(mem_type, alignment, size, cfg);
+		ret = alignment_update(mem_type, alignment, size, cfg);
+		if (ret)
+			return ret;
 #else
 		pr_err("wrong requested alignment: 0x%x, sz:0x%x\n", *alignment,
 		       size);
@@ -271,7 +290,7 @@ static int tmem_core_alloc_chunk_internal(enum TRUSTED_MEM_TYPE mem_type,
 			return ret;
 	}
 
-	ret = regmgr_online(mem_device->reg_mgr, mem_device->mem_type);
+	ret = regmgr_alloc_begin(mgr_desc, mem_device->mem_type);
 	if (unlikely(ret))
 		return ret;
 
@@ -282,11 +301,14 @@ static int tmem_core_alloc_chunk_internal(enum TRUSTED_MEM_TYPE mem_type,
 	if (unlikely(ret)) {
 		pr_info("[%d] alloc handle failed:%d, sz:0x%x, inuse_count=%d\n",
 		       mem_type, ret, size, mgr_desc->valid_ref_count);
-		regmgr_offline(mem_device->reg_mgr);
+		if (ret == TMEM_MGR_SESSION_IS_NOT_READY)
+			regmgr_alloc_finish(mgr_desc, mem_device->mem_type, false);
+		else
+			regmgr_alloc_indeterminate(mgr_desc, mem_device->mem_type);
 		return ret;
 	}
 
-	regmgr_region_ref_inc(mem_device->reg_mgr, mem_device->mem_type);
+	regmgr_alloc_finish(mgr_desc, mem_device->mem_type, true);
 
 	pr_info("[%d] alloc handle = 0x%llx, size = 0x%x, inuse_count=%d\n",
 			mem_type, *sec_handle, size, mgr_desc->valid_ref_count);
@@ -395,13 +417,14 @@ int tmem_core_unref_chunk(enum TRUSTED_MEM_TYPE mem_type, u64 sec_handle,
 	int ret = TMEM_OK;
 	struct trusted_mem_device *mem_device =
 		get_trusted_mem_device(mem_type);
-	struct region_mgr_desc *mgr_desc = mem_device->reg_mgr;
+	struct region_mgr_desc *mgr_desc;
 
 	if (unlikely(is_invalid_hooks(mem_device))) {
 		pr_err("%s:%d %d:mem device may not be registered!\n", __func__,
 		       __LINE__, mem_type);
 		return TMEM_OPERATION_NOT_REGISTERED;
 	}
+	mgr_desc = mem_device->reg_mgr;
 
 	if (unlikely(!is_regmgr_region_on(mem_device->reg_mgr))) {
 		pr_info("[%d] regmgr region is still not online!\n", mem_type);

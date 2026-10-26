@@ -13,6 +13,8 @@
 #include <linux/kernel.h>
 #include <linux/kthread.h>
 #include <linux/module.h>
+#include <linux/lockdep.h>
+#include <linux/limits.h>
 #include <linux/proc_fs.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -34,14 +36,10 @@ static void set_session_ready(struct trusted_peer_session *sess_data,
 	sess_data->opened = ready;
 }
 
-static bool is_session_ready(struct trusted_peer_session *sess_data)
+static bool is_session_ready_locked(struct trusted_peer_session *sess_data)
 {
-	bool ret;
-
-	MGR_SESSION_LOCK();
-	ret = sess_data->opened;
-	MGR_SESSION_UNLOCK();
-	return ret;
+	lockdep_assert_held(&sess_data->lock);
+	return sess_data->opened;
 }
 
 static int peer_mgr_chunk_alloc_locked(
@@ -51,18 +49,35 @@ static int peer_mgr_chunk_alloc_locked(
 {
 	int ret;
 
-	if (!is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_ALLOC_MEM_FAILED;
+	}
+	if (!is_session_ready_locked(sess_data)) {
 		pr_err("%s:%d peer session is still not ready!\n", __func__,
 		       __LINE__);
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_NOT_READY;
 	}
 
-	MGR_SESSION_LOCK();
+
+	/* Account for a successful reply before entering the real provider. */
+	if (sess_data->ref_chunks == U64_MAX) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_ALLOC_MEM_FAILED;
+	}
 
 	ret = drv_ops->memory_alloc(alignment, size, refcount, sec_handle,
 				    owner, id, clean, sess_data->peer_data,
 				    dev_desc);
 	if (ret) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_ALLOC;
+		sess_data->failed_status = ret;
 		pr_err("peer alloc size: 0x%x failed:%d\n", size, ret);
 		MGR_SESSION_UNLOCK();
 		if (ret == -ENOMEM)
@@ -84,26 +99,40 @@ static int peer_mgr_chunk_free_locked(u64 sec_handle, uint8_t *owner, u32 id,
 {
 	int ret;
 
-	if (!is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_FREE_MEM_FAILED;
+	}
+	if (!is_session_ready_locked(sess_data)) {
 		pr_err("%s:%d peer session is still not ready!\n", __func__,
 		       __LINE__);
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_NOT_READY;
 	}
 
-	MGR_SESSION_LOCK();
+
+	/* A remote free must not precede detection of local underflow. */
+	if (!sess_data->ref_chunks) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_FREE_MEM_FAILED;
+	}
 
 	ret = drv_ops->memory_free(sec_handle, owner, id, sess_data->peer_data,
 				   dev_desc);
 	if (ret) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_FREE;
+		sess_data->failed_status = ret;
 		pr_err("peer free chunk memory failed:%d\n", ret);
 		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_FREE_MEM_FAILED;
 	}
 
-	if (IS_ZERO(sess_data->ref_chunks))
-		pr_err("system error, please check! (ref_chunks:0)\n");
-	else
-		sess_data->ref_chunks--;
+	sess_data->ref_chunks--;
 
 	MGR_SESSION_UNLOCK();
 	return TMEM_OK;
@@ -116,16 +145,27 @@ static int peer_mgr_mem_add_locked(u64 pa, u32 size,
 {
 	int ret;
 
-	if (!is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_MEM_ADD_FAILED;
+	}
+	if (!is_session_ready_locked(sess_data)) {
 		pr_err("%s:%d peer session is still not ready!\n", __func__,
 		       __LINE__);
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_NOT_READY;
 	}
 
-	MGR_SESSION_LOCK();
 
 	ret = drv_ops->memory_grant(pa, size, sess_data->peer_data, dev_desc);
 	if (ret != 0) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_GRANT;
+		sess_data->failed_status = ret;
 		pr_err("peer append reg mem failed:%d\n", ret);
 		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_MEM_ADD_FAILED;
@@ -145,16 +185,33 @@ static int peer_mgr_mem_remove_locked(struct trusted_driver_operations *drv_ops,
 {
 	int ret;
 
-	if (!is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_MEM_REMOVE_FAILED;
+	}
+	if (!is_session_ready_locked(sess_data)) {
 		pr_err("%s:%d peer session is still not ready!\n", __func__,
 		       __LINE__);
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_NOT_READY;
 	}
 
-	MGR_SESSION_LOCK();
+
+	/* Keep the backing region while any known chunk remains live. */
+	if (sess_data->ref_chunks) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_MEM_REMOVE_FAILED;
+	}
 
 	ret = drv_ops->memory_reclaim(sess_data->peer_data, dev_desc);
 	if (ret != 0) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_RECLAIM;
+		sess_data->failed_status = ret;
 		pr_err("peer release reg mem failed:%d\n", ret);
 		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_MEM_REMOVE_FAILED;
@@ -174,15 +231,26 @@ peer_mgr_session_open_locked(struct trusted_driver_operations *drv_ops,
 {
 	int ret;
 
-	if (is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_OPEN_SESSION_FAILED;
+	}
+	if (is_session_ready_locked(sess_data)) {
 		pr_err("peer session is already opened!\n");
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_ALREADY_OPEN;
 	}
 
-	MGR_SESSION_LOCK();
 
 	ret = drv_ops->session_open(&sess_data->peer_data, dev_desc);
 	if (ret != 0) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_OPEN;
+		sess_data->failed_status = ret;
 		pr_err("peer open session failed:%d\n", ret);
 		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_OPEN_SESSION_FAILED;
@@ -202,20 +270,39 @@ static int peer_mgr_session_close_locked(
 {
 	int ret;
 
-	if (!is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_CLOSE_SESSION_FAILED;
+	}
+	if (!is_session_ready_locked(sess_data)) {
 		pr_err("peer session is already closed!\n");
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_ALREADY_CLOSE;
 	}
 
 	if (keep_alive) {
 		pr_debug("peer session won't close!\n");
+		MGR_SESSION_UNLOCK();
 		return TMEM_OK;
 	}
 
-	MGR_SESSION_LOCK();
+
+	/* Reclaim the actual region before closing its owning session. */
+	if (sess_data->ref_chunks || sess_data->mem_size ||
+	    sess_data->mem_pa_start) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_CLOSE_SESSION_FAILED;
+	}
 
 	ret = drv_ops->session_close(sess_data->peer_data, dev_desc);
 	if (ret != 0) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_CLOSE;
+		sess_data->failed_status = ret;
 		pr_err("peer close session failed:%d\n", ret);
 		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_CLOSE_SESSION_FAILED;
@@ -235,17 +322,28 @@ static int peer_mgr_session_invoke_cmd_locked(
 {
 	int ret;
 
-	if (!is_session_ready(sess_data)) {
+	MGR_SESSION_LOCK();
+	/* A previous callback failure may have committed remotely. Refuse
+	 * even an already-admitted caller queued on this same session lock.
+	 */
+	if (sess_data->transaction_fault) {
+		MGR_SESSION_UNLOCK();
+		return TMEM_MGR_INVOKE_COMMAND_FAILED;
+	}
+	if (!is_session_ready_locked(sess_data)) {
 		pr_err("%s:%d peer session is still not ready!\n", __func__,
 		       __LINE__);
+		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_SESSION_IS_NOT_READY;
 	}
 
-	MGR_SESSION_LOCK();
 
 	ret = drv_ops->invoke_cmd(invoke_params, sess_data->peer_data,
 				  dev_desc);
 	if (ret != 0) {
+		sess_data->transaction_fault = true;
+		sess_data->failed_operation = TMEM_PEER_FAULT_COMMAND;
+		sess_data->failed_status = ret;
 		pr_err("peer invoke command failed:%d\n", ret);
 		MGR_SESSION_UNLOCK();
 		return TMEM_MGR_INVOKE_COMMAND_FAILED;

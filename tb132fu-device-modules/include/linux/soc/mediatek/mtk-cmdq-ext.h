@@ -397,6 +397,11 @@ struct cmdq_base *cmdq_register_device(struct device *dev);
  * Return: CMDQ mailbox client pointer
  */
 struct cmdq_client *cmdq_mbox_create(struct device *dev, int index);
+/* Same constructor, but preserves exact mbox_request_channel errno. */
+struct cmdq_client *cmdq_mbox_create_checked(struct device *dev, int index);
+/* Private, unexposed never-enabled/submitted probe client ONLY. Negative
+ * return retains all storage. Successful active-job retirement is separate. */
+int cmdq_mbox_vdec_destroy_unused(struct cmdq_client *client);
 void cmdq_mbox_stop(struct cmdq_client *cl);
 
 void cmdq_hw_trace_dump(void *chan);
@@ -713,10 +718,16 @@ s32 cmdq_pkt_finalize_loop(struct cmdq_pkt *pkt);
  */
 s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data);
+/* Admitted=true retains actual mailbox/callback ownership even with errno. */
+s32 cmdq_pkt_flush_async_admitted(struct cmdq_pkt *pkt,
+ cmdq_async_flush_cb cb,void *data,bool *admitted);
 
 void cmdq_dump_summary(struct cmdq_client *client, struct cmdq_pkt *pkt);
 
 int cmdq_pkt_wait_complete(struct cmdq_pkt *pkt);
+
+s32 cmdq_pkt_flush_threaded_admitted(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data, bool *admitted);
 
 s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data);
@@ -779,4 +790,5 @@ struct cmdq_timeout_info {
 	struct cmdq_thread_task_info *timeout_task;
 	struct list_head task_list;
 };
+int cmdq_mbox_vdec_synchronize(struct cmdq_client *client);
 #endif	/* __MTK_CMDQ_H__ */

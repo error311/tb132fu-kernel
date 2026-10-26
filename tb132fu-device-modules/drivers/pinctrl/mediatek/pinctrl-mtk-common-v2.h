@@ -257,6 +257,9 @@ struct mtk_pinctrl;
 
 /* struct mtk_pin_soc - the structure that holds SoC-specific data */
 struct mtk_pin_soc {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	bool k52_resources;
+#endif
 	const struct mtk_pin_reg_calc	*reg_cal;
 	const struct mtk_pin_desc	*pins;
 	unsigned int			npins;
@@ -317,6 +320,9 @@ struct mtk_pin_soc {
 };
 
 struct mtk_pinctrl {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	bool k52_resources;
+#endif
 	struct pinctrl_dev		*pctrl;
 	void __iomem			**base;
 	u8				nbase;
@@ -343,6 +349,9 @@ int mtk_eh_ctrl(struct mtk_pinctrl *hw, const struct mtk_pin_desc *desc,
 		 u16 mode);
 
 int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+int mtk_build_eint_k52(struct mtk_pinctrl *, struct platform_device *, void __iomem *, int);
+#endif
 
 int mtk_pinconf_bias_disable_set(struct mtk_pinctrl *hw,
 				 const struct mtk_pin_desc *desc);

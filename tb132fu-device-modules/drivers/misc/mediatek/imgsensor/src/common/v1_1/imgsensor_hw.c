@@ -5,9 +5,12 @@
 
 #include <linux/delay.h>
 #include <linux/string.h>
+#include <linux/errno.h>
 
 #include "kd_camera_typedef.h"
 #include "kd_camera_feature.h"
+#include "kd_imgsensor.h"
+#include "../../../../../../../include/linux/soc/mediatek/mtk_tb132fu_camera_frontend.h"
 
 #include "imgsensor_sensor.h"
 #include "imgsensor_hw.h"
@@ -54,6 +57,7 @@ enum IMGSENSOR_RETURN imgsensor_hw_init(struct IMGSENSOR_HW *phw)
 	struct device_node *of_node
 		= of_find_compatible_node(NULL, NULL, "mediatek,imgsensor");
 	int ret_snprintf = 0;
+	int ret;
 
 	mutex_init(&phw->common.pinctrl_mutex);
 
@@ -162,13 +166,22 @@ enum IMGSENSOR_RETURN imgsensor_hw_init(struct IMGSENSOR_HW *phw)
 	/* update the imgsensor_custom_cfg by dts END */
 
 	for (i = 0; i < IMGSENSOR_HW_ID_MAX_NUM; i++) {
-		if (hw_open[i] != NULL)
-			(hw_open[i]) (&phw->pdev[i]);
-
-		if (phw->pdev[i]->init != NULL)
-			(phw->pdev[i]->init)(
-				phw->pdev[i]->pinstance, &phw->common);
+		if (!hw_open[i])
+			return -ENODEV;
+		ret = hw_open[i](&phw->pdev[i]);
+		if (ret)
+			return ret;
+		if (!phw->pdev[i] || !phw->pdev[i]->init)
+			return -ENODEV;
+		ret = phw->pdev[i]->init(phw->pdev[i]->pinstance,
+					 &phw->common);
+		if (ret)
+			return ret; /* Retain any prior successful initialization. */
 	}
+
+	for (i = 0; i < IMGSENSOR_SENSOR_IDX_MAX_NUM; i++)
+		for (j = 0; j < IMGSENSOR_HW_PIN_MAX_NUM; j++)
+			phw->sensor_pwr[i].id[j] = IMGSENSOR_HW_ID_MAX_NUM;
 
 	for (i = 0; i < IMGSENSOR_SENSOR_IDX_MAX_NUM; i++) {
 		psensor_pwr = &phw->sensor_pwr[i];
@@ -221,128 +234,92 @@ enum IMGSENSOR_RETURN imgsensor_hw_init(struct IMGSENSOR_HW *phw)
 
 enum IMGSENSOR_RETURN imgsensor_hw_release_all(struct IMGSENSOR_HW *phw)
 {
-	int i;
+	int i, ret;
 
+	if (!phw)
+		return -EINVAL;
 	for (i = 0; i < IMGSENSOR_HW_ID_MAX_NUM; i++) {
-		if (phw->pdev[i]->release != NULL)
-			(phw->pdev[i]->release)(phw->pdev[i]->pinstance);
+		if (!phw->pdev[i])
+			return -ENODEV;
+		if (!phw->pdev[i]->release)
+			continue;
+		ret = phw->pdev[i]->release(phw->pdev[i]->pinstance);
+		if (ret)
+			return ret; /* Stop; never erase or release remaining ownership. */
 	}
 	return IMGSENSOR_RETURN_SUCCESS;
 }
 
 static enum IMGSENSOR_RETURN imgsensor_hw_power_sequence(
-		struct IMGSENSOR_HW             *phw,
-		enum   IMGSENSOR_SENSOR_IDX      sensor_idx,
-		enum   IMGSENSOR_HW_POWER_STATUS pwr_status,
-		struct IMGSENSOR_HW_POWER_SEQ   *ppower_sequence,
+		struct IMGSENSOR_HW *phw,
+		enum IMGSENSOR_SENSOR_IDX sensor_idx,
+		enum IMGSENSOR_HW_POWER_STATUS pwr_status,
+		struct IMGSENSOR_HW_POWER_SEQ *ppower_sequence,
 		char *pcurr_idx)
 {
-	struct IMGSENSOR_HW_SENSOR_POWER *psensor_pwr =
-					&phw->sensor_pwr[sensor_idx];
-	struct IMGSENSOR_HW_POWER_SEQ    *ppwr_seq = ppower_sequence;
-	struct IMGSENSOR_HW_POWER_INFO   *ppwr_info;
-	struct IMGSENSOR_HW_DEVICE       *pdev;
-	int                               pin_cnt = 0;
+	struct IMGSENSOR_HW_POWER_SEQ *seq;
+	struct IMGSENSOR_HW_POWER_INFO *info;
+	struct IMGSENSOR_HW_DEVICE *pdev;
+	int count, step, index, id, ret;
 
-	static DEFINE_RATELIMIT_STATE(ratelimit, 1 * HZ, 30);
-	unsigned int pwr_id_index_unit = 0;
-
-#ifdef CONFIG_FPGA_EARLY_PORTING  /*for FPGA*/
-	if (1) {
-		PK_DBG("FPGA return true for power control\n");
-		return IMGSENSOR_RETURN_SUCCESS;
-	}
+	if (!phw || !ppower_sequence || !pcurr_idx ||
+	    (unsigned int)sensor_idx >= IMGSENSOR_SENSOR_IDX_MAX_NUM ||
+	    (pwr_status != IMGSENSOR_HW_POWER_STATUS_ON &&
+	     pwr_status != IMGSENSOR_HW_POWER_STATUS_OFF))
+		return -EINVAL;
+#ifdef CONFIG_FPGA_EARLY_PORTING
+	return IMGSENSOR_RETURN_SUCCESS;
 #endif
-
-	while (ppwr_seq < ppower_sequence + IMGSENSOR_HW_SENSOR_MAX_NUM &&
-		ppwr_seq->name != NULL) {
-		if (!strcmp(ppwr_seq->name, PLATFORM_POWER_SEQ_NAME)) {
-			if (sensor_idx == ppwr_seq->_idx)
+	for (seq = ppower_sequence;
+	     seq < ppower_sequence + IMGSENSOR_HW_SENSOR_MAX_NUM && seq->name;
+	     seq++) {
+		if (!strcmp(seq->name, PLATFORM_POWER_SEQ_NAME)) {
+			if (sensor_idx == seq->_idx)
 				break;
-		} else {
-			if (!strcmp(ppwr_seq->name, pcurr_idx))
-				break;
+		} else if (!strcmp(seq->name, pcurr_idx)) {
+			break;
 		}
-		ppwr_seq++;
 	}
+	if (seq >= ppower_sequence + IMGSENSOR_HW_SENSOR_MAX_NUM || !seq->name)
+		return -ENOENT;
 
-	if (ppwr_seq->name == NULL)
-		return IMGSENSOR_RETURN_ERROR;
+	/* Validate the complete declared sequence before touching hardware. */
+	for (count = 0; count < IMGSENSOR_HW_POWER_INFO_MAX; count++) {
+		info = &seq->pwr_info[count];
+		if (info->pin == IMGSENSOR_HW_PIN_NONE)
+			break;
+		if (info->pin == IMGSENSOR_HW_PIN_UNDEF)
+			continue;
+		if ((unsigned int)info->pin >= IMGSENSOR_HW_PIN_MAX_NUM)
+			return -EINVAL;
+		id = phw->sensor_pwr[sensor_idx].id[info->pin];
+		if ((unsigned int)id >= IMGSENSOR_HW_ID_MAX_NUM ||
+		    !phw->pdev[id] || !phw->pdev[id]->set)
+			return -ENODEV;
+	}
+	if (count == IMGSENSOR_HW_POWER_INFO_MAX)
+		return -EOVERFLOW;
 
-	ppwr_info = ppwr_seq->pwr_info;
-
-	while (ppwr_info->pin != IMGSENSOR_HW_PIN_NONE &&
-	       ppwr_info->pin < IMGSENSOR_HW_PIN_MAX_NUM &&
-	       ppwr_info < ppwr_seq->pwr_info + IMGSENSOR_HW_POWER_INFO_MAX) {
-
-		if (pwr_status == IMGSENSOR_HW_POWER_STATUS_ON) {
-			if (ppwr_info->pin != IMGSENSOR_HW_PIN_UNDEF) {
-
-				pwr_id_index_unit = (psensor_pwr->id[ppwr_info->pin] < 0)
-				? 0
-				: psensor_pwr->id[ppwr_info->pin];
-
-				if (pwr_id_index_unit != IMGSENSOR_HW_ID_MAX_NUM) {
-					pdev = phw->pdev[pwr_id_index_unit];
-
-					if (__ratelimit(&ratelimit))
-						PK_DBG(
-						"sensor_idx %d, ppwr_info->pin %d, ppwr_info->pin_state_on %d, delay %u",
-						sensor_idx,
-						ppwr_info->pin,
-						ppwr_info->pin_state_on,
-						ppwr_info->pin_on_delay);
-
-					if (pdev->set != NULL)
-						pdev->set(
-							pdev->pinstance,
-							sensor_idx,
-							ppwr_info->pin,
-							ppwr_info->pin_state_on);
-				}
+	for (step = 0; step < count; step++) {
+		index = pwr_status == IMGSENSOR_HW_POWER_STATUS_ON ?
+			step : count - step - 1;
+		info = &seq->pwr_info[index];
+		if (info->pin != IMGSENSOR_HW_PIN_UNDEF) {
+			id = phw->sensor_pwr[sensor_idx].id[info->pin];
+			pdev = phw->pdev[id];
+			ret = pdev->set(pdev->pinstance, sensor_idx, info->pin,
+				pwr_status == IMGSENSOR_HW_POWER_STATUS_ON ?
+				info->pin_state_on : info->pin_state_off);
+			if (ret) {
+				PK_PR_ERR("power sequence %s sensor %u step %d pin %d status %d failed %d; prior ownership retained\n",
+					seq->name, sensor_idx, index, info->pin,
+					pwr_status, ret);
+				return ret;
 			}
-
-			mdelay(ppwr_info->pin_on_delay);
 		}
-
-		ppwr_info++;
-		pin_cnt++;
+		/* Preserve the selected donor's delay, including its OFF delay. */
+		mdelay(info->pin_on_delay);
 	}
-
-	if (pwr_status == IMGSENSOR_HW_POWER_STATUS_OFF) {
-		while (pin_cnt) {
-			ppwr_info--;
-			pin_cnt--;
-
-			if (ppwr_info->pin != IMGSENSOR_HW_PIN_UNDEF) {
-				pwr_id_index_unit = (psensor_pwr->id[ppwr_info->pin] < 0)
-				? 0
-				: psensor_pwr->id[ppwr_info->pin];
-
-				if (pwr_id_index_unit != IMGSENSOR_HW_ID_MAX_NUM) {
-					pdev = phw->pdev[pwr_id_index_unit];
-
-					if (__ratelimit(&ratelimit))
-						PK_DBG(
-						"sensor_idx %d, ppwr_info->pin %d, ppwr_info->pin_state_off %d, delay %u",
-						sensor_idx,
-						ppwr_info->pin,
-						ppwr_info->pin_state_off,
-						ppwr_info->pin_on_delay);
-
-					if (pdev->set != NULL)
-						pdev->set(
-							pdev->pinstance,
-							sensor_idx,
-							ppwr_info->pin,
-							ppwr_info->pin_state_off);
-				}
-			}
-
-			mdelay(ppwr_info->pin_on_delay);
-		}
-	}
-
 	return IMGSENSOR_RETURN_SUCCESS;
 }
 
@@ -351,57 +328,69 @@ enum IMGSENSOR_RETURN imgsensor_hw_power(
 		struct IMGSENSOR_SENSOR *psensor,
 		enum IMGSENSOR_HW_POWER_STATUS pwr_status)
 {
-	int ret = 0;
-	enum IMGSENSOR_SENSOR_IDX sensor_idx = psensor->inst.sensor_idx;
-	char *curr_sensor_name = psensor->inst.psensor_list->name;
+	struct IMGSENSOR_HW_POWER_SEQ *platform;
+	enum IMGSENSOR_SENSOR_IDX sensor_idx;
+	char *name;
 	char str_index[LENGTH_FOR_SNPRINTF];
+	int ret;
+	bool managed = tb132fu_camera_frontend_managed();
 
-	PK_DBG("sensor_idx %d, power %d curr_sensor_name %s, enable list %s\n",
-		sensor_idx,
-		pwr_status,
-		curr_sensor_name,
-		phw->enable_sensor_by_index[(uint32_t)sensor_idx] == NULL
-		? "NULL"
-		: phw->enable_sensor_by_index[(uint32_t)sensor_idx]);
-
-	if (phw->enable_sensor_by_index[(uint32_t)sensor_idx] &&
-	!strstr(phw->enable_sensor_by_index[(uint32_t)sensor_idx], curr_sensor_name))
-		return IMGSENSOR_RETURN_ERROR;
-
+	if (!phw || !psensor || !psensor->inst.psensor_list ||
+	    (unsigned int)psensor->inst.sensor_idx >= IMGSENSOR_SENSOR_IDX_MAX_NUM ||
+	    (pwr_status != IMGSENSOR_HW_POWER_STATUS_ON &&
+	     pwr_status != IMGSENSOR_HW_POWER_STATUS_OFF))
+		return -EINVAL;
+	sensor_idx = psensor->inst.sensor_idx;
+	name = psensor->inst.psensor_list->name;
+	if (!name)
+		return -EINVAL;
+	if (managed &&
+	    (!tb132fu_camera_sensor_owned() ||
+	     (sensor_idx != IMGSENSOR_SENSOR_IDX_MAIN &&
+	      sensor_idx != IMGSENSOR_SENSOR_IDX_SUB)))
+		return -EACCES;
+	if (managed &&
+	    !((psensor->inst.psensor_list->id == 0x00000d42 &&
+	       !strcmp(name, SENSOR_DRVNAME_OV13B10_MIPI_RAW)) ||
+	      (psensor->inst.psensor_list->id == 0x000008a3 &&
+	       !strcmp(name, SENSOR_DRVNAME_GC08A3_MIPI_RAW))))
+		return -ENODEV;
+	if (phw->enable_sensor_by_index[sensor_idx] &&
+	    !strstr(phw->enable_sensor_by_index[sensor_idx], name))
+		return -ENODEV;
 	ret = snprintf(str_index, sizeof(str_index), "%d", sensor_idx);
-	if (ret < 0) {
-		PK_DBG("Error! snprintf allocate 0");
-		ret = IMGSENSOR_RETURN_ERROR;
-		return ret;
-	}
+	if (ret < 0 || (size_t)ret >= sizeof(str_index))
+		return -EINVAL;
 	if (IS_MT6873(phw->g_platform_id) || IS_MT6853(phw->g_platform_id))
-		imgsensor_hw_power_sequence(
-				phw,
-				sensor_idx,
-				pwr_status,
-				platform_power_sequence_for_mipi_switch,
-				str_index);
+		platform = platform_power_sequence_for_mipi_switch;
 	else if (IS_MT6833(phw->g_platform_id))
-		imgsensor_hw_power_sequence(
-				phw,
-				sensor_idx,
-				pwr_status,
-				platform_power_sequence_for_mt6833,
-				str_index);
+		platform = platform_power_sequence_for_mt6833;
 	else
-		imgsensor_hw_power_sequence(
-				phw,
-				sensor_idx,
-				pwr_status,
-				platform_power_sequence,
-				str_index);
+		platform = platform_power_sequence;
 
-	imgsensor_hw_power_sequence(
-			phw,
-			sensor_idx,
-			pwr_status, sensor_power_sequence, curr_sensor_name);
-
-	return IMGSENSOR_RETURN_SUCCESS;
+	/* Reserve the exact pending power lease before the first board step.
+	 * Completion happens once, after the whole sequence or its first error.
+	 */
+	if (managed) {
+		ret = tb132fu_camera_sensor_power_prepare(sensor_idx,
+					pwr_status == IMGSENSOR_HW_POWER_STATUS_ON);
+		if (ret)
+			return ret;
+	}
+	/* An explicitly empty optional platform table declares no operation. */
+	if (platform[0].name) {
+		ret = imgsensor_hw_power_sequence(phw, sensor_idx, pwr_status,
+						 platform, str_index);
+		if (ret)
+			goto complete;
+	}
+	ret = imgsensor_hw_power_sequence(phw, sensor_idx, pwr_status,
+					 sensor_power_sequence, name);
+complete:
+	if (managed)
+		ret = tb132fu_camera_sensor_power_complete(sensor_idx,
+				pwr_status == IMGSENSOR_HW_POWER_STATUS_ON, ret);
+	return ret;
 }
 
 enum IMGSENSOR_RETURN imgsensor_hw_dump(struct IMGSENSOR_HW *phw)
@@ -414,4 +403,3 @@ enum IMGSENSOR_RETURN imgsensor_hw_dump(struct IMGSENSOR_HW *phw)
 	}
 	return IMGSENSOR_RETURN_SUCCESS;
 }
-

@@ -247,4 +247,13 @@ int mtk_smi_dump_all_setting(struct device *dev, bool is_larb)
 
 #endif
 
+/* Paired checked camera MDP ownership; unsupported builds never fake success. */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI) && IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int mtk_smi_tb132fu_camera_larb_enable(struct device *dev);
+int mtk_smi_tb132fu_camera_larb_disable(struct device *dev);
+#else
+static inline int mtk_smi_tb132fu_camera_larb_enable(struct device *dev) { return -EOPNOTSUPP; }
+static inline int mtk_smi_tb132fu_camera_larb_disable(struct device *dev) { return -EOPNOTSUPP; }
+#endif
+
 #endif

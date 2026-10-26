@@ -16,6 +16,17 @@
   */
 
 #include "goodix_ts_core.h"
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* No auxiliary interfaces or firmware/config file requests in this mode. */
+int inspect_module_init(void)
+{
+	return -EOPNOTSUPP;
+}
+void inspect_module_exit(void)
+{
+}
+
+#else
 #include <linux/rtc.h>
 #include <linux/timer.h>
 #include <linux/version.h>
@@ -2991,3 +3002,4 @@ void inspect_module_exit(void)
 	sysfs_remove_file(def_kobj, &dev_attr_get_rawdata.attr);
 	module_initialized = false;
 }
+#endif /* !CONFIG_TB132FU_GOODIX_READ_EXISTING_FW */

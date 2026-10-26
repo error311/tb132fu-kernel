@@ -457,12 +457,22 @@ int mt_cpufreq_get_sched_enable(void)
 	return sched_dvfs_enable;
 }
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* The private builtin profile exports a checked query, never an unsigned
+ * errno or fallback level. Any future caller must accept this signature.
+ */
+int mt_cpufreq_get_cpu_level(unsigned int *level)
+{
+	return mt_cpufreq_get_admitted_level(level);
+}
+#else
 unsigned int mt_cpufreq_get_cpu_level(void)
 {
 	unsigned int lv = _mt_cpufreq_get_cpu_level();
 
 	return lv;
 }
+#endif
 EXPORT_SYMBOL(mt_cpufreq_get_cpu_level);
 #ifdef DFD_WORKAROUND
 void dfd_workaround(void)

@@ -7,6 +7,7 @@
 #include <linux/completion.h>
 #include <linux/errno.h>
 #include <linux/of_address.h>
+#include <linux/of.h>
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
 #include <linux/mailbox_controller.h>
 #include <linux/dma-mapping.h>
@@ -490,7 +491,8 @@ struct cmdq_base *cmdq_register_device(struct device *dev)
 }
 EXPORT_SYMBOL(cmdq_register_device);
 
-struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
+static struct cmdq_client *cmdq_mbox_create_internal(struct device *dev, int index,
+ bool preserve_error)
 {
 	struct cmdq_client *client;
 	struct client_priv *priv;
@@ -507,11 +509,12 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 	client->client.knows_txdone = true;
 	client->chan = mbox_request_channel(&client->client, index);
 	if (IS_ERR(client->chan)) {
+  long error = PTR_ERR(client->chan);
 		cmdq_err("channel request fail:%ld idx:%d",
 			PTR_ERR(client->chan), index);
 		dump_stack();
 		kfree(client);
-		return NULL;
+		return preserve_error ? ERR_PTR(error) : NULL;
 	}
 
 	if (of_property_read_bool(dev->of_node, "gce-skip-fast-mtcmos")) {
@@ -536,11 +539,23 @@ struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
 	priv->flushq = create_singlethread_workqueue("cmdq_flushq");
 	client->cl_priv = (void *)priv;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (!priv->flushq) {
+		cmdq_mbox_destroy(client);
+		return ERR_PTR(-ENOMEM);
+	}
+#endif
+
 	mutex_init(&client->chan_mutex);
 
 	return client;
 }
+struct cmdq_client *cmdq_mbox_create(struct device *dev, int index)
+{ return cmdq_mbox_create_internal(dev, index, false); }
 EXPORT_SYMBOL(cmdq_mbox_create);
+struct cmdq_client *cmdq_mbox_create_checked(struct device *dev, int index)
+{ return cmdq_mbox_create_internal(dev, index, true); }
+EXPORT_SYMBOL_GPL(cmdq_mbox_create_checked);
 
 #if IS_ENABLED(CONFIG_VHOST_CMDQ)
 struct cmdq_client *virtio_cmdq_mbox_create(struct device *dev, int index)
@@ -1349,6 +1364,12 @@ EXPORT_SYMBOL(cmdq_pkt_add_cmd_buffer);
 
 void cmdq_mbox_destroy(struct cmdq_client *client)
 {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct client_priv *priv = client->cl_priv;
+
+	if (priv && priv->flushq)
+		destroy_workqueue(priv->flushq);
+#endif
 	if (client->backup_va)
 		cmdq_mbox_buf_free(client, client->backup_va, client->backup_pa);
 	mbox_free_channel(client->chan);
@@ -1356,6 +1377,31 @@ void cmdq_mbox_destroy(struct cmdq_client *client)
 	kfree(client);
 }
 EXPORT_SYMBOL(cmdq_mbox_destroy);
+int cmdq_mbox_vdec_destroy_unused(struct cmdq_client *client)
+{
+ int ret;
+ if (IS_ERR_OR_NULL(client)) return -EINVAL;
+ /* Caller proves private/unexposed, never enabled/submitted, and no other
+  * users. This is probe-failure cleanup, never active-work retirement. */
+ mutex_lock(&client->chan_mutex);
+ ret = cmdq_mbox_vdec_unused_check(client);
+ mutex_unlock(&client->chan_mutex);
+ if (!ret) cmdq_mbox_destroy(client);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(cmdq_mbox_vdec_destroy_unused);
+
+int cmdq_mbox_venc_destroy_unused(struct cmdq_client *client)
+{
+ int ret;
+ if (IS_ERR_OR_NULL(client)) return -EINVAL;
+ mutex_lock(&client->chan_mutex);
+ ret = cmdq_mbox_venc_unused_check(client);
+ mutex_unlock(&client->chan_mutex);
+ if (!ret) cmdq_mbox_destroy(client);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(cmdq_mbox_venc_destroy_unused);
 
 struct cmdq_pkt *cmdq_pkt_create_with_id(struct cmdq_client *client, u32 debug_id)
 {
@@ -3851,8 +3897,56 @@ done:
 #endif	/* CONFIG_MTK_CMDQ_MBOX_EXT */
 }
 
-s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
-	cmdq_async_flush_cb cb, void *data)
+/* The fitted display uses GCE-D; the camera engine retains its old route. */
+static bool tb132fu_cmdq_fitted_display_client(struct cmdq_client *client)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DISPLAY_BRIGHTNESS)
+	struct device_node *display, *controller, *mailbox;
+	struct of_phandle_args spec;
+	struct resource resource;
+	const char *name;
+	int thread, index;
+	bool allowed = false;
+
+	if (!client || !client->client.dev || !client->chan ||
+	    !client->chan->mbox || !client->chan->mbox->dev ||
+	    !of_machine_is_compatible("lenovo,tb132fu"))
+		return false;
+	thread = cmdq_mbox_chan_id(client->chan);
+	if (thread != 0 && thread != 6)
+		return false;
+	display = of_find_node_by_path("/dispsys_config@14116000");
+	controller = of_find_node_by_path("/gce_mbox@10228000");
+	mailbox = display ? of_parse_phandle(display, "mediatek,mailbox-gce", 0) : NULL;
+	if (!display || !controller || mailbox != controller ||
+	    client->client.dev->of_node != display ||
+	    client->chan->mbox->dev->of_node != controller ||
+	    !of_device_is_available(display) || !of_device_is_available(controller) ||
+	    !of_device_is_compatible(display, "mediatek,dispsys_config") ||
+	    !of_device_is_compatible(controller, "mediatek,mt6885-gce") ||
+	    of_address_to_resource(controller, 0, &resource) ||
+	    resource.start != 0x10228000)
+		goto out;
+	name = thread == 0 ? "CLIENT_CFG0" : "CLIENT_DSI_CFG0";
+	index = of_property_match_string(display, "gce-client-names", name);
+	if (index < 0 || of_parse_phandle_with_args(display, "mboxes",
+						 "#mbox-cells", index, &spec))
+		goto out;
+	allowed = spec.np == controller && spec.args_count == 3 &&
+		spec.args[0] == thread && spec.args[1] == 0 && spec.args[2] == 4;
+	of_node_put(spec.np);
+out:
+	of_node_put(mailbox);
+	of_node_put(controller);
+	of_node_put(display);
+	return allowed;
+#else
+	return false;
+#endif
+}
+
+s32 cmdq_pkt_flush_async_admitted(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data, bool *admitted)
 {
 #if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
 	u64 start = sched_clock(), end[5];
@@ -3867,15 +3961,42 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 #endif
 	struct cmdq_client *client = pkt->cl;
 	s32 err;
+ bool vdec = false;
+ int venc_core = -1;
+
+	if (admitted)
+		*admitted = false;
 
 	if (!client) {
 		cmdq_err("client is NULL");
 		dump_stack();
 		return -EINVAL;
 	}
+ if (admitted) vdec = cmdq_mbox_vdec_client_check(client, false) == 0;
+ if (admitted && !vdec) {
+  unsigned int core;
+  for (core = 0; core < 2; core++)
+   if (!cmdq_mbox_venc_client_check(client, core, false)) {
+    venc_core = core;
+    break;
+   }
+ }
+	if (admitted && (!client->chan || !client->chan->mbox ||
+		!client->chan->mbox->dev ||
+		(!of_device_is_compatible(client->chan->mbox->dev->of_node,
+			"mediatek,mailbox-gce") &&
+		 !tb132fu_cmdq_fitted_display_client(client) && !vdec && venc_core < 0) ||
+		client->client.tx_block || !client->client.knows_txdone ||
+		pkt->sec_data ||
+		(cmdq_mbox_chan_id(client->chan) >= 8 &&
+		 cmdq_mbox_chan_id(client->chan) <= 11)))
+		return -EOPNOTSUPP;
 
 #if IS_ENABLED(CONFIG_VIRTIO_CMDQ)
 	if (is_virtio_client(client)) {
+		/* The virtio helper has no separate admission result. */
+		if (admitted)
+			return -EOPNOTSUPP;
 		item = cmdq_prepare_flush_tiem(pkt);
 		if (IS_ERR(item))
 			return -ENOMEM;
@@ -3883,8 +4004,11 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	}
 #endif
 #if IS_ENABLED(CONFIG_VHOST_CMDQ)
-	if (client->is_virtio)
+	if (client->is_virtio) {
+		if (admitted)
+			return -EOPNOTSUPP;
 		return vhost_cmdq_platform->vhost_cmdq_pkt_flush_async(pkt, cb, data);
+	}
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
@@ -3900,6 +4024,9 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	err = cmdq_pkt_finalize(pkt);
 	if (err < 0)
 		return err;
+	/* The controller's empty-buffer path returns without a callback. */
+	if (list_empty(&pkt->buf))
+		return -EINVAL;
 #if IS_ENABLED(CONFIG_MTK_CMDQ_DEBUG)
 	end[end_cnt++] = sched_clock();
 #endif
@@ -3955,7 +4082,25 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 	end[end_cnt++] = sched_clock();
 #endif
 	mutex_lock(&client->chan_mutex);
+ if (vdec) {
+  /* Same client serialization as checked DEC enable/disable. Recheck real
+   * typed clock ownership at publication, not only at the earlier parser. */
+  err = cmdq_mbox_vdec_client_check(client, true);
+  if (err) { mutex_unlock(&client->chan_mutex); return err; }
+ } else if (venc_core >= 0) {
+  /* Authenticate the exact fitted channel/core and its real counted clock
+   * ownership again under publication serialization, just as for DEC.
+   * Neither a compatible controller nor a passive constructor is sufficient.
+   */
+  err = cmdq_mbox_venc_client_check(client, venc_core, true);
+  if (err) { mutex_unlock(&client->chan_mutex); return err; }
+ }
 	err = mbox_send_message(client->chan, pkt);
+	/* A nonnegative mailbox cookie transfers callback ownership, even when
+	 * the later task_alloc check changes the function result to an error.
+	 */
+	if (admitted)
+		*admitted = err >= 0;
 	if (!pkt->task_alloc) {
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 		if (!pkt->rec_irq)
@@ -3976,6 +4121,13 @@ s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 #endif
 
 	return err;
+}
+EXPORT_SYMBOL(cmdq_pkt_flush_async_admitted);
+
+s32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data)
+{
+	return cmdq_pkt_flush_async_admitted(pkt, cb, data, NULL);
 }
 EXPORT_SYMBOL(cmdq_pkt_flush_async);
 
@@ -4153,6 +4305,45 @@ static void cmdq_pkt_flush_q_cb(struct cmdq_cb_data data)
 	item_q->err = data.err;
 	queue_work(priv->flushq, &item_q->work);
 }
+
+s32 cmdq_pkt_flush_threaded_admitted(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data, bool *admitted);
+
+/* Preserve mailbox ownership separately from a later submit error. */
+s32 cmdq_pkt_flush_threaded_admitted(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data, bool *admitted)
+{
+#if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
+	struct cmdq_flush_item *item_q;
+	struct cmdq_cb_data callback_data;
+	s32 err;
+
+	if (!admitted)
+		return -EINVAL;
+	*admitted = false;
+	item_q = kzalloc(sizeof(*item_q), GFP_KERNEL);
+	if (!item_q)
+		return -ENOMEM;
+	item_q->cb = cb;
+	item_q->data = data;
+	item_q->pkt = pkt;
+	INIT_WORK(&item_q->work, cmdq_pkt_flush_q_wait_work);
+	err = cmdq_pkt_flush_async_admitted(pkt, NULL, NULL, admitted);
+	if (*admitted) {
+		callback_data.data = item_q;
+		callback_data.err = err;
+		cmdq_pkt_flush_q_cb(callback_data);
+	} else {
+		kfree(item_q);
+	}
+	return err;
+#else
+	if (admitted)
+		*admitted = false;
+	return -EOPNOTSUPP;
+#endif
+}
+EXPORT_SYMBOL(cmdq_pkt_flush_threaded_admitted);
 
 s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data)
@@ -4839,6 +5030,20 @@ EXPORT_SYMBOL(cmdq_sec_helper_set_fp);
 #endif
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static DECLARE_WAIT_QUEUE_HEAD(cmdq_buffer_usage_wait);
+
+static int cmdq_record_buffer_usage(void *data)
+{
+	while (!kthread_should_stop()) {
+		cmdq_util_buff_track((u32 *)BUF_SIZE_THRD_MAX, gce_hw_cnt, CMDQ_THR_MAX_COUNT);
+		wait_event_interruptible_timeout(cmdq_buffer_usage_wait,
+			kthread_should_stop(), msecs_to_jiffies(1000 * 60));
+	}
+	return 0;
+}
+
+#else
 static int cmdq_record_buffer_usage(void *data)
 {
 	while (!kthread_should_stop()) {
@@ -4847,6 +5052,7 @@ static int cmdq_record_buffer_usage(void *data)
 	}
 	return 0;
 }
+#endif
 
 void cmdq_set_gce_in_vcp(bool set)
 {
@@ -4858,6 +5064,112 @@ void cmdq_set_gce_in_vcp(bool set)
 }
 EXPORT_SYMBOL(cmdq_set_gce_in_vcp);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* A dormant task is cancellable before utility publication; live state is retained. */
+enum cmdq_helper_initial_state {
+	CMDQ_HELPER_EMPTY,
+	CMDQ_HELPER_PREPARED,
+	CMDQ_HELPER_STARTED,
+};
+static DEFINE_MUTEX(cmdq_helper_initial_lock);
+static enum cmdq_helper_initial_state cmdq_helper_initial_state;
+static struct task_struct *cmdq_buffer_usage_task;
+
+static int cmdq_helper_initial_prepare(void)
+{
+	struct workqueue_struct *power_wq, *destroy_wq;
+	struct task_struct *task;
+	int ret;
+
+	mutex_lock(&cmdq_helper_initial_lock);
+	if (cmdq_helper_initial_state != CMDQ_HELPER_EMPTY) {
+		ret = -EALREADY;
+		goto out;
+	}
+	mutex_init(&vcp.vcp_mutex);
+	mutex_init(&buffer_size_mutex);
+	mutex_init(&pkt_size_mutex);
+	timer_setup(&vcp.vcp_timer, cmdq_vcp_off, 0);
+	INIT_WORK(&vcp.vcp_work, cmdq_vcp_off_work);
+	power_wq = create_singlethread_workqueue("cmdq_vcp_power_handler");
+	if (!power_wq) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	destroy_wq = create_singlethread_workqueue("cmdq_pkt_destroy_wq");
+	if (!destroy_wq) {
+		ret = -ENOMEM;
+		goto free_power;
+	}
+	/* kthread_create does not run the worker; no callback reads partial state. */
+	task = kthread_create(cmdq_record_buffer_usage, NULL, "cmdq_buffer_usage");
+	if (IS_ERR(task)) {
+		ret = PTR_ERR(task);
+		destroy_workqueue(destroy_wq);
+		goto free_power;
+	}
+	vcp.vcp_wq = power_wq;
+	cmdq_pkt_destroy_wq = destroy_wq;
+	cmdq_buffer_usage_task = task;
+	cmdq_helper_initial_state = CMDQ_HELPER_PREPARED;
+	ret = 0;
+	goto out;
+free_power:
+	destroy_workqueue(power_wq);
+out:
+	mutex_unlock(&cmdq_helper_initial_lock);
+	return ret;
+}
+
+int cmdq_helper_initial_abort(void)
+{
+	int ret = 0;
+
+	mutex_lock(&cmdq_helper_initial_lock);
+	if (cmdq_helper_initial_state != CMDQ_HELPER_PREPARED ||
+	    cmdq_util_initial_published()) {
+		ret = -EBUSY;
+		goto out;
+	}
+	/* Sole selected initcall: neither normal nor secure registration has run. */
+	kthread_stop(cmdq_buffer_usage_task);
+	cmdq_buffer_usage_task = NULL;
+	timer_shutdown_sync(&vcp.vcp_timer);
+	cancel_work_sync(&vcp.vcp_work);
+	destroy_workqueue(cmdq_pkt_destroy_wq);
+	cmdq_pkt_destroy_wq = NULL;
+	destroy_workqueue(vcp.vcp_wq);
+	vcp.vcp_wq = NULL;
+	cmdq_helper_initial_state = CMDQ_HELPER_EMPTY;
+out:
+	mutex_unlock(&cmdq_helper_initial_lock);
+	return ret;
+}
+
+int cmdq_helper_initial_start(void)
+{
+	int ret = 0;
+
+	mutex_lock(&cmdq_helper_initial_lock);
+	if (cmdq_helper_initial_state != CMDQ_HELPER_PREPARED ||
+	    !cmdq_util_initial_published()) {
+		ret = -EINVAL;
+		goto out;
+	}
+	cmdq_helper_initial_state = CMDQ_HELPER_STARTED;
+	wake_up_process(cmdq_buffer_usage_task);
+out:
+	mutex_unlock(&cmdq_helper_initial_lock);
+	return ret;
+}
+
+int cmdq_helper_init(void)
+{
+	/* The selected driver starts the prepared worker after utility publication. */
+	return cmdq_helper_initial_prepare();
+}
+
+#else
 int cmdq_helper_init(void)
 {
 	struct task_struct *kthr;
@@ -4883,6 +5195,7 @@ int cmdq_helper_init(void)
 
 	return 0;
 }
+#endif
 EXPORT_SYMBOL(cmdq_helper_init);
 
 MODULE_LICENSE("GPL v2");

@@ -9,6 +9,8 @@
 #include "cmdq_record.h"
 #include "cmdq_reg.h"
 #include "cmdq_virtual.h"
+#include <linux/sched/signal.h>
+#include "tb132fu_mdp_lifetime.h"
 #include "cmdq_helper_ext.h"
 #include "cmdq_device.h"
 #if IS_ENABLED(CONFIG_MMPROFILE)
@@ -1099,14 +1101,30 @@ static void cmdq_task_release_buffer(struct cmdqRecStruct *handle)
 s32 cmdq_task_reset(struct cmdqRecStruct *handle)
 {
 	s32 err;
+ struct tb132fu_mdp_lifetime *old_life;
 
 	if (!handle)
 		return -EFAULT;
 
-	if (handle->running_task)
-		cmdq_task_stop_loop(handle);
+ if (!tb132fu_mdp_lifetime_can_reset(handle->camera_life))
+  return -EBUSY;
+ old_life = handle->camera_life;
+ handle->camera_life = NULL;
+ handle->camera_origin_admitted = false;
+ handle->camera_mdp_path = false;
+ handle->camera_supplier_held = false;
+ handle->camera_common_acquired = false;
+ handle->camera_controller_held = false;
+ handle->camera_engine_retired = false;
+ handle->camera_submitted = false;
+ handle->camera_mbox_acquired = false;
+ handle->camera_larbs = 0;
+ handle->camera_common_clocks = 0;
+ INIT_LIST_HEAD(&handle->camera_quarantine);
+ if (handle->running_task)
+  cmdq_task_stop_loop(handle);
 
-	cmdq_reset_v3_struct(handle);
+ cmdq_reset_v3_struct(handle);
 
 	handle->ctrl = cmdq_core_get_controller();
 	handle->state = TASK_STATE_IDLE;
@@ -1140,6 +1158,7 @@ s32 cmdq_task_reset(struct cmdqRecStruct *handle)
 
 	/* we should have new buffers for new commands */
 	cmdq_task_release_buffer(handle);
+ tb132fu_mdp_lifetime_put_at(old_life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_RESET_HANDLE);
 
 	if (handle->thread != CMDQ_INVALID_THREAD)
 		handle->pkt = cmdq_pkt_create(
@@ -2401,6 +2420,9 @@ void cmdq_task_destroy(struct cmdqRecStruct *handle)
 	kref_put(&handle->use_cnt, cmdq_task_destroy_handle);
 }
 
+static LIST_HEAD(tb132fu_camera_handle_quarantine);
+static DEFINE_SPINLOCK(tb132fu_camera_handle_quarantine_lock);
+
 void cmdq_task_destroy_handle(struct kref *kref)
 {
 	struct cmdqRecStruct *handle;
@@ -2425,8 +2447,24 @@ void cmdq_task_destroy_handle(struct kref *kref)
 	if (handle->running_task)
 		cmdq_task_stop_loop(handle);
 
-	/* free internal buffers */
-	cmdq_task_release_buffer(handle);
+ /* A zero kref is not controller/supplier retirement. Preserve the actual
+  * handle, packet and DMA buffers for the planned reset on failed proof.
+  */
+ if (!tb132fu_mdp_lifetime_can_destroy(handle->camera_life)) {
+  unsigned long flags;
+
+  tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE,
+                          tb132fu_mdp_lifetime_status(handle->camera_life) ?: -EBUSY, TB132FU_MDP_FAULT_DESTROY_CHILDREN_HELD);
+  spin_lock_irqsave(&tb132fu_camera_handle_quarantine_lock, flags);
+  list_add_tail(&handle->camera_quarantine,
+                &tb132fu_camera_handle_quarantine);
+  spin_unlock_irqrestore(&tb132fu_camera_handle_quarantine_lock, flags);
+  CMDQ_SYSTRACE_END();
+  return;
+ }
+
+ /* free internal buffers */
+ cmdq_task_release_buffer(handle);
 
 	/* must release for dynamic thread */
 	if (handle->thd_dispatch == CMDQ_THREAD_ACQUIRE &&
@@ -2436,9 +2474,13 @@ void cmdq_task_destroy_handle(struct kref *kref)
 		handle->thd_dispatch = CMDQ_THREAD_NOTSET;
 	}
 
-	cmdq_task_release_property(handle);
+ cmdq_task_release_property(handle);
+ {
+  struct tb132fu_mdp_lifetime *life = handle->camera_life;
 
-	kfree(handle);
+  kfree(handle);
+  tb132fu_mdp_lifetime_put_at(life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_DESTROY_HANDLE);
+ }
 
 	CMDQ_SYSTRACE_END();
 }

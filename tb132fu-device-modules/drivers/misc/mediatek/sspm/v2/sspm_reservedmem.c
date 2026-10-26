@@ -26,6 +26,7 @@
 #include <linux/ioport.h>
 #include <linux/io.h>
 #include <linux/types.h>
+#include <soc/mediatek/mt6893_sspm_owner.h>
 #include <linux/platform_device.h>
 #include "sspm_define.h"
 #include "sspm_helper.h"
@@ -42,6 +43,9 @@
 static phys_addr_t sspm_mem_base_phys;
 static phys_addr_t sspm_mem_base_virt;
 static phys_addr_t sspm_mem_size;
+static unsigned int sspm_reserved_regions;
+static bool sspm_reserved_protected;
+static bool sspm_reserved_prepared;
 
 #if defined(MODULE)
 static void sspm_reserve_memory_ioremap(struct platform_device *pdev)
@@ -69,6 +73,7 @@ static void sspm_reserve_memory_ioremap(struct platform_device *pdev)
 #elif defined(CONFIG_OF_RESERVED_MEM)
 static int __init sspm_reserve_mem_of_init(struct reserved_mem *rmem)
 {
+	sspm_reserved_regions++;
 	sspm_mem_base_phys = rmem->base;
 	sspm_mem_size      = rmem->size;
 
@@ -87,6 +92,9 @@ RESERVEDMEM_OF_DECLARE(sspm_reservedmem, SSPM_MEM_RESERVED_KEY,
 
 phys_addr_t sspm_reserve_mem_get_phys(unsigned int id)
 {
+	if (!smp_load_acquire(&sspm_reserved_protected))
+		return 0;
+
 	if (id >= NUMS_MEM_ID) {
 		pr_err("[SSPM] no reserve memory for 0x%x", id);
 		return 0;
@@ -97,6 +105,9 @@ EXPORT_SYMBOL_GPL(sspm_reserve_mem_get_phys);
 
 phys_addr_t sspm_reserve_mem_get_virt(unsigned int id)
 {
+	if (!smp_load_acquire(&sspm_reserved_protected))
+		return 0;
+
 	if (id >= NUMS_MEM_ID) {
 		pr_err("[SSPM] no reserve memory for 0x%x", id);
 		return 0;
@@ -107,6 +118,9 @@ EXPORT_SYMBOL_GPL(sspm_reserve_mem_get_virt);
 
 phys_addr_t sspm_reserve_mem_get_size(unsigned int id)
 {
+	if (!smp_load_acquire(&sspm_reserved_protected))
+		return 0;
+
 	if (id >= NUMS_MEM_ID) {
 		pr_err("[SSPM] no reserve memory for 0x%x", id);
 		return 0;
@@ -115,72 +129,115 @@ phys_addr_t sspm_reserve_mem_get_size(unsigned int id)
 }
 EXPORT_SYMBOL_GPL(sspm_reserve_mem_get_size);
 
-int sspm_reserve_memory_init(void)
+int sspm_reserve_memory_init(struct sspm_boot_memory *view)
 {
+	struct device_node *node;
+	struct reserved_mem *rmem;
+	void __iomem *mapping;
+	phys_addr_t base, size, used = 0;
 	unsigned int id;
-	phys_addr_t accumlate_memory_size;
+	int ret;
 
-	if (NUMS_MEM_ID == 0)
-		return 0;
-
-#if defined(MODULE)
-	sspm_reserve_memory_ioremap(sspm_pdev);
-#endif
-
-	if (!sspm_mem_base_phys)
-		return -1;
-
-    /* Phy memory */
-	accumlate_memory_size = 0;
-	for (id = 0; id < NUMS_MEM_ID; id++) {
-		sspm_reserve_mblock[id].start_phys = sspm_mem_base_phys +
-							accumlate_memory_size;
-
-		accumlate_memory_size += sspm_reserve_mblock[id].size;
+	if (!view)
+		return -EINVAL;
+	*view = (struct sspm_boot_memory){};
+	if (!sspm_pdev || !sspm_pdev->dev.of_node ||
+	    !of_machine_is_compatible("lenovo,tb132fu"))
+		return -ENODEV;
+	if (READ_ONCE(sspm_reserved_prepared) ||
+	    smp_load_acquire(&sspm_reserved_protected))
+		return -EALREADY;
+	if (of_property_count_u32_elems(sspm_pdev->dev.of_node, "memory-region") != 1)
+		return -EINVAL;
+	node = of_parse_phandle(sspm_pdev->dev.of_node, "memory-region", 0);
+	if (!node)
+		return -EINVAL;
+	if (of_node_check_flag(node, OF_DYNAMIC) || !of_device_is_available(node) ||
+	    !of_device_is_compatible(node, SSPM_MEM_RESERVED_KEY) ||
+	    !of_find_property(node, "no-map", NULL) ||
+	    of_find_property(node, "reusable", NULL)) {
+		ret = -EINVAL;
+		goto out_put;
 	}
-
-    /* Virt memory */
-	accumlate_memory_size = 0;
-	sspm_mem_base_virt = (phys_addr_t)(uintptr_t)
-			ioremap_wc(sspm_mem_base_phys, sspm_mem_size);
-
-#ifdef DEBUG
-	pr_info("[SSPM]reserve mem: virt:0x%llx - 0x%llx (0x%llx)\n",
-			sspm_mem_base_virt,
-			sspm_mem_base_virt + sspm_mem_size,
-			sspm_mem_size);
-#endif
-
-	for (id = 0; id < NUMS_MEM_ID; id++) {
-		sspm_reserve_mblock[id].start_virt = sspm_mem_base_virt +
-							accumlate_memory_size;
-		accumlate_memory_size += sspm_reserve_mblock[id].size;
+	rmem = of_reserved_mem_lookup(node);
+	if (!rmem) {
+		ret = -ENODEV;
+		goto out_put;
 	}
-	/* the reserved memory should be larger then expected memory
-	 * or sspm_reserve_mblock does not match dts
+	base = rmem->base;
+	size = rmem->size;
+	ret = mt6893_sspm_check_reserved_range(base, size);
+	if (ret)
+		goto out_put;
+	if (sspm_reserved_regions != 1 || base != sspm_mem_base_phys ||
+	    size != sspm_mem_size || !NUMS_MEM_ID) {
+		ret = -EINVAL;
+		goto out_put;
+	}
+	for (id = 0; id < NUMS_MEM_ID; id++) {
+		if (sspm_reserve_mblock[id].num != id ||
+		    !sspm_reserve_mblock[id].size ||
+		    sspm_reserve_mblock[id].size > size - used) {
+			ret = -EINVAL;
+			goto out_put;
+		}
+		used += sspm_reserve_mblock[id].size;
+	}
+	/* Retain the checked mapping privately for the reference-order PLT
+	 * transaction. No shared-memory store occurs before the lifetime guard.
 	 */
-
-	BUG_ON(accumlate_memory_size > sspm_mem_size);
-
-#ifdef DEBUG
-	for (id = 0; id < NUMS_MEM_ID; id++) {
-		pr_info("[SSPM][mem_reserve-%d] ", id);
-		pr_info("phys:0x%llx, virt:0x%llx, size:0x%llx\n",
-			(unsigned long long)sspm_reserve_mem_get_phys(id),
-			(unsigned long long)sspm_reserve_mem_get_virt(id),
-			(unsigned long long)sspm_reserve_mem_get_size(id));
+	mapping = ioremap_wc(base, size);
+	if (!mapping) {
+		ret = -ENOMEM;
+		goto out_put;
 	}
-#endif
+	ret = mt6893_sspm_owner_begin_write(&sspm_pdev->dev);
+	if (ret) {
+		/* No private view or firmware address has escaped on this path. */
+		iounmap(mapping);
+		goto out_put;
+	}
+	sspm_mem_base_virt = (phys_addr_t)(uintptr_t)mapping;
+	WRITE_ONCE(sspm_reserved_prepared, true);
+	view->phys = base;
+	view->virt = mapping;
+	view->size = sspm_reserve_mblock[SSPM_MEM_ID].size;
+	ret = 0;
+out_put:
+	of_node_put(node);
+	return ret;
+}
 
+int sspm_reserve_memory_publish(void)
+{
+	phys_addr_t offset = 0;
+	unsigned int id;
+	int ret;
+
+	/* The firmware has been handed the private mapping. Even a supplier
+	 * defer here is fatal; never unmap, expose readiness or retry it.
+	 */
+	if (!READ_ONCE(sspm_reserved_prepared) ||
+	    smp_load_acquire(&sspm_reserved_protected))
+		panic("SSPM: invalid post-firmware memory publication");
+	ret = sspm_set_emi_mpu(sspm_mem_base_phys, sspm_mem_size);
+	if (ret)
+		panic("SSPM: post-firmware protection failed (%d)", ret);
+	for (id = 0; id < NUMS_MEM_ID; id++) {
+		sspm_reserve_mblock[id].start_phys = sspm_mem_base_phys + offset;
+		sspm_reserve_mblock[id].start_virt = sspm_mem_base_virt + offset;
+		offset += sspm_reserve_mblock[id].size;
+	}
+	smp_store_release(&sspm_reserved_protected, true);
 	return 0;
 }
 
-void sspm_lock_emi_mpu(void)
+int sspm_lock_emi_mpu(void)
 {
-#if SSPM_EMI_PROTECTION_SUPPORT
-	if (sspm_mem_size > 0)
-		sspm_set_emi_mpu(sspm_mem_base_phys, sspm_mem_size);
-#endif
+	/* Legacy name, not a hardware lock operation. The actual unlocked K52
+	 * policy was synchronously programmed before publishing reserved memory.
+	 */
+	return smp_load_acquire(&sspm_reserved_protected) ? 0 : -EACCES;
 }
 
 #ifdef SSPM_SHARE_BUFFER_SUPPORT
@@ -193,7 +250,7 @@ phys_addr_t sspm_sbuf_get(unsigned int offset)
 	}
 
 	if (offset < SSPM_SHARE_REGION_BASE ||
-		offset > SSPM_SHARE_REGION_BASE + SSPM_SHARE_REGION_SIZE) {
+		offset >= SSPM_SHARE_REGION_BASE + SSPM_SHARE_REGION_SIZE) {
 		pr_notice("[SSPM] illegal sbuf request: 0x%x\n", offset);
 		return 0;
 	} else {
@@ -204,17 +261,18 @@ EXPORT_SYMBOL_GPL(sspm_sbuf_get);
 
 int sspm_sbuf_init(void)
 {
-	struct device *dev = &sspm_pdev->dev;
 	struct resource *res;
+	void __iomem *mapping;
 
-	if (sspm_pdev) {
-		res = platform_get_resource_byname(sspm_pdev,
-			IORESOURCE_MEM, "sspm_base");
-		sspm_base = devm_ioremap_resource(dev, res);
-
-		if (IS_ERR((void const *) sspm_base))
-			return -1;
-	}
+	if (!sspm_pdev)
+		return -ENODEV;
+	res = platform_get_resource_byname(sspm_pdev, IORESOURCE_MEM, "sspm_base");
+	if (!res || resource_size(res) < SSPM_SHARE_REGION_BASE + SSPM_SHARE_REGION_SIZE)
+		return -EINVAL;
+	mapping = devm_ioremap_resource(&sspm_pdev->dev, res);
+	if (IS_ERR(mapping))
+		return PTR_ERR(mapping);
+	sspm_base = mapping;
 	return 0;
 }
 #endif

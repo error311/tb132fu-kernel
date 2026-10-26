@@ -8,6 +8,9 @@
 #endif
 #define pr_fmt(fmt)    "mtk_iommu: debug " fmt
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../../iommu/mtk_iommu.h"
+#endif
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/iova.h>
@@ -891,6 +894,14 @@ int mtk_iommu_register_fault_callback(int port,
 	u32 type = is_vpu ? APU_IOMMU : MM_IOMMU;
 	int i, idx, idx_list[] = {-1, -1};
 
+	/* The fault callback API is optional debug plumbing.  A consumer can be
+	 * probed before the matching iommu-debug platform device exists, and some
+	 * legacy board DTs omit that device entirely.  Never turn that ordering or
+	 * DT omission into a NULL dereference during the consumer's probe.
+	 */
+	if (!m4u_data || !m4u_data->plat_data || !m4u_data->m4u_cb)
+		return -ENODEV;
+
 	if (mtk_iommu_port_idx(port, type, idx_list)) {
 		pr_info("%s fail, port=%d\n", __func__, port);
 		return -1;
@@ -916,6 +927,9 @@ int mtk_iommu_unregister_fault_callback(int port, bool is_vpu)
 {
 	u32 type = is_vpu ? APU_IOMMU : MM_IOMMU;
 	int i, idx, idx_list[] = {-1, -1};
+
+	if (!m4u_data || !m4u_data->plat_data || !m4u_data->m4u_cb)
+		return -ENODEV;
 
 	if (mtk_iommu_port_idx(port, type, idx_list)) {
 		pr_info("%s fail, port=%d\n", __func__, port);

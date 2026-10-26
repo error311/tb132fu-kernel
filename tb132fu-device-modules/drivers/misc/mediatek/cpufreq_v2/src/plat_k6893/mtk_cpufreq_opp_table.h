@@ -566,6 +566,13 @@ static struct mt_cpu_freq_method opp_tbl_method_B_26G26G[] = {
 };
 
 static struct mt_cpu_freq_method opp_tbl_method_CCI_26G26G[] = {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Restore native/K52 FY_26G26G CCI row 0 (1700 MHz, post_div=1,
+	 * clk_div=1). The donor's 15 methods correspond to rows 1..15.
+	 * The firmware/PV table and every frequency/voltage remain unchanged.
+	 */
+	FP(1,  1),
+#endif
 	FP(2,  1),
 	FP(2,  1),
 	FP(2,  1),

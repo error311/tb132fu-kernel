@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-2.0
+ifneq ($(filter y m,$(CONFIG_MTK_TB132FU_DRM_V1_COHORT)),)
+ifneq ($(CONFIG_MTK_TB132FU_DRM_V1_COHORT),y)
+$(error TB132FU display cohort must be built in)
+endif
+ifneq ($(CONFIG_TB132FU_MICROTRUST400),y)
+$(error TB132FU display cohort requires CONFIG_TB132FU_MICROTRUST400=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+$(error TB132FU display cohort requires CONFIG_DEVICE_MODULES_ALLOW_BUILTIN=y)
+endif
+ifneq ($(CONFIG_ARM64),y)
+$(error TB132FU display cohort requires CONFIG_ARM64=y)
+endif
+ifneq ($(CONFIG_ARCH_MEDIATEK),y)
+$(error TB132FU display cohort requires CONFIG_ARCH_MEDIATEK=y)
+endif
+ifneq ($(CONFIG_OF),y)
+$(error TB132FU display cohort requires CONFIG_OF=y)
+endif
+ifneq ($(CONFIG_DRM),y)
+$(error TB132FU display cohort requires CONFIG_DRM=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_DRM_MEDIATEK),y)
+$(error TB132FU display cohort requires CONFIG_DEVICE_MODULES_DRM_MEDIATEK=y)
+endif
+ifneq ($(CONFIG_DRM_MEDIATEK_V2),y)
+$(error TB132FU display cohort requires CONFIG_DRM_MEDIATEK_V2=y)
+endif
+ifneq ($(CONFIG_MTK_CMDQ_MBOX_EXT),y)
+$(error TB132FU display cohort requires CONFIG_MTK_CMDQ_MBOX_EXT=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_MTK_SMI),y)
+$(error TB132FU display cohort requires CONFIG_DEVICE_MODULES_MTK_SMI=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_MTK_MMSYS),y)
+$(error TB132FU display cohort requires CONFIG_DEVICE_MODULES_MTK_MMSYS=y)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_DUMMY)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_DUMMY)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_DPTX_AUTO)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_DPTX_AUTO)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_AUTO_YCT)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_AUTO_YCT)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_HDMI)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_HDMI)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_HDMI_HDCP)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_HDMI_HDCP)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_EDPTX_AUTO_SUPPORT)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_EDPTX_AUTO_SUPPORT)
+endif
+ifneq ($(filter y m,$(CONFIG_DRM_MEDIATEK_CEC)),)
+$(error TB132FU display cohort does not qualify CONFIG_DRM_MEDIATEK_CEC)
+endif
+ifneq ($(filter y m,$(CONFIG_MTK_MT6382_BDG)),)
+$(error TB132FU display cohort does not qualify CONFIG_MTK_MT6382_BDG)
+endif
+ifneq ($(filter y m,$(CONFIG_TRUSTONIC_TEE_SUPPORT)),)
+$(error TB132FU display cohort does not qualify CONFIG_TRUSTONIC_TEE_SUPPORT)
+endif
+ifneq ($(KCONFIG_EXT_PREFIX),tb132fu-device-modules/)
+$(error TB132FU display cohort requires the genuine module source prefix)
+endif
+ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/gpu/drm/mediatek/mediatek_v2
+ccflags-y += -I$(DEVICE_MODULES_PATH)/include
+ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include/mt-plat
+CFLAGS_mtk_disp_notify.o += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mme
+obj-y += mtk_panel_ext.o mtk_sync.o mtk_disp_notify.o v1/
+else
+include $(src)/Makefile
+endif

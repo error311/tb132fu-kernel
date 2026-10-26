@@ -1518,313 +1518,82 @@ static unsigned int hf_manager_poll(struct file *filp,
 	return mask;
 }
 
-static long hf_manager_ioctl_request_register(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct common_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	packet.status = test_bit(packet.sensor_type, sensor_list_bitmap);
-	if (copy_to_user(ubuf, &packet, sizeof(packet)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_bias(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct common_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	hf_manager_update_bias(client, packet.sensor_type, packet.status);
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_cali(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct common_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	hf_manager_update_cali(client, packet.sensor_type, packet.status);
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_temp(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct common_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	hf_manager_update_temp(client, packet.sensor_type, packet.status);
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_test(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct common_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	hf_manager_update_test(client, packet.sensor_type, packet.status);
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_info(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct info_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	if (!test_bit(packet.sensor_type, sensor_list_bitmap))
-		return -EINVAL;
-	if (hf_manager_get_sensor_info(client, packet.sensor_type,
-			&packet.info))
-		return -EINVAL;
-	if (copy_to_user(ubuf, &packet, sizeof(packet)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_cust_cmd(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct cust_packet packet;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	if (!test_bit(packet.sensor_type, sensor_list_bitmap))
-		return -EINVAL;
-	if (hf_manager_custom_cmd(client, packet.sensor_type, &packet.cust_cmd))
-		return -EINVAL;
-	if (copy_to_user(ubuf, &packet, sizeof(packet)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_ready(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	void __user *ubuf = (void __user *)arg;
-	struct common_packet packet;
-	struct hf_device *device = NULL;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	mutex_lock(&client->core->device_lock);
-	packet.status = true;
-	list_for_each_entry(device, &client->core->device_list, list) {
-		if (!READ_ONCE(device->ready)) {
-			pr_err_ratelimited("Device:%s not ready\n",
-				device->dev_name);
-			packet.status = false;
-			break;
-		}
-	}
-	mutex_unlock(&client->core->device_lock);
-	if (copy_to_user(ubuf, &packet, sizeof(packet)))
-		return -EFAULT;
-
-	return 0;
-}
-
-static long hf_manager_ioctl_request_debug(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	int ret = 0;
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	struct debug_packet packet;
-	void __user *ubuf = (void __user *)arg;
-	void *rx_buf = NULL;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	if (!test_bit(packet.sensor_type, sensor_list_bitmap))
-		return -EINVAL;
-	if (!packet.rx_buf || !packet.rx_len)
-		return -EINVAL;
-
-	rx_buf = kzalloc(packet.rx_len, GFP_KERNEL);
-	if (!rx_buf)
-		return -ENOMEM;
-	ret = hf_manager_debug(client, packet.sensor_type,
-			rx_buf, packet.rx_len);
-	if (ret < 0)
-		goto err_out;
-	if (copy_to_user(packet.rx_buf, rx_buf, ret)) {
-		ret = -EFAULT;
-		goto err_out;
-	}
-	packet.rx_len = ret;
-	if (copy_to_user(ubuf, &packet, sizeof(packet))) {
-		ret = -EFAULT;
-		goto err_out;
-	}
-
-err_out:
-	kfree(rx_buf);
-	return ret;
-}
-
-static long hf_manager_ioctl_request_cust_data(struct file *filp,
-			unsigned int cmd, unsigned long arg)
-{
-	int ret = 0;
-	struct hf_client *client = filp->private_data;
-	unsigned int size = _IOC_SIZE(cmd);
-	struct inout_packet packet;
-	void __user *ubuf = (void __user *)arg;
-	void *tx_buf = NULL, *rx_buf = NULL;
-	uint8_t tx_len = 0, rx_len = 0;
-
-	if (size != sizeof(packet))
-		return -EINVAL;
-	if (copy_from_user(&packet, ubuf, sizeof(packet)))
-		return -EFAULT;
-	if (unlikely(packet.sensor_type >= SENSOR_TYPE_SENSOR_MAX))
-		return -EINVAL;
-	if (!test_bit(packet.sensor_type, sensor_list_bitmap))
-		return -EINVAL;
-
-	if (packet.tx_buf && packet.tx_len) {
-		tx_buf = kzalloc(packet.tx_len, GFP_KERNEL);
-		if (!tx_buf)
-			return -ENOMEM;
-		if (copy_from_user(tx_buf,
-				packet.tx_buf, packet.tx_len)) {
-			ret = -EFAULT;
-			goto err_out;
-		}
-		tx_len = packet.tx_len;
-	}
-	if (packet.rx_buf && packet.rx_len) {
-		rx_buf = kzalloc(packet.rx_len, GFP_KERNEL);
-		if (!rx_buf)
-			return -ENOMEM;
-		rx_len = packet.rx_len;
-	}
-	ret = hf_manager_custom_data(client,
-			packet.sensor_type, packet.command,
-			tx_buf, tx_len, rx_buf, rx_len);
-	if (ret < 0)
-		goto err_out;
-	if (packet.rx_buf && rx_buf && ret) {
-		if (copy_to_user(packet.rx_buf, rx_buf, ret)) {
-			ret = -EFAULT;
-			goto err_out;
-		}
-	}
-	packet.rx_len = ret;
-	if (copy_to_user(ubuf, &packet, sizeof(packet))) {
-		ret = -EFAULT;
-		goto err_out;
-	}
-
-err_out:
-	kfree(tx_buf);
-	kfree(rx_buf);
-	return ret;
-}
-
 static long hf_manager_ioctl(struct file *filp,
 			unsigned int cmd, unsigned long arg)
 {
+	struct hf_client *client = filp->private_data;
+	unsigned int size = _IOC_SIZE(cmd);
+	void __user *ubuf = (void __user *)arg;
+	uint8_t sensor_type;
+	struct ioctl_packet packet;
+	struct sensor_info info;
+	struct custom_cmd *cust_cmd;
+	struct hf_device *device;
+
+	memset(&packet, 0, sizeof(packet));
+	if (size != sizeof(packet))
+		return -EINVAL;
+	if (copy_from_user(&packet, ubuf, sizeof(packet)))
+		return -EFAULT;
+	sensor_type = packet.sensor_type;
+	if (unlikely(sensor_type >= SENSOR_TYPE_SENSOR_MAX))
+		return -EINVAL;
+
 	switch (cmd) {
 	case HF_MANAGER_REQUEST_REGISTER_STATUS:
-		return hf_manager_ioctl_request_register(filp, cmd, arg);
+		packet.status = test_bit(sensor_type, sensor_list_bitmap);
+		break;
 	case HF_MANAGER_REQUEST_BIAS_DATA:
-		return hf_manager_ioctl_request_bias(filp, cmd, arg);
+		hf_manager_update_bias(client, sensor_type, packet.status);
+		return 0;
 	case HF_MANAGER_REQUEST_CALI_DATA:
-		return hf_manager_ioctl_request_cali(filp, cmd, arg);
+		hf_manager_update_cali(client, sensor_type, packet.status);
+		return 0;
 	case HF_MANAGER_REQUEST_TEMP_DATA:
-		return hf_manager_ioctl_request_temp(filp, cmd, arg);
+		hf_manager_update_temp(client, sensor_type, packet.status);
+		return 0;
 	case HF_MANAGER_REQUEST_TEST_DATA:
-		return hf_manager_ioctl_request_test(filp, cmd, arg);
+		hf_manager_update_test(client, sensor_type, packet.status);
+		return 0;
 	case HF_MANAGER_REQUEST_SENSOR_INFO:
-		return hf_manager_ioctl_request_info(filp, cmd, arg);
-	case HF_MANAGER_REQUEST_CUST_CMD:
-		return hf_manager_ioctl_request_cust_cmd(filp, cmd, arg);
-	case HF_MANAGER_REQUEST_READY_STATUS:
-		return hf_manager_ioctl_request_ready(filp, cmd, arg);
-	case HF_MANAGER_REQUEST_DEBUG_INFO:
-		return hf_manager_ioctl_request_debug(filp, cmd, arg);
+		if (!test_bit(sensor_type, sensor_list_bitmap))
+			return -EINVAL;
+		memset(&info, 0, sizeof(info));
+		if (hf_manager_get_sensor_info(client, sensor_type, &info))
+			return -EINVAL;
+		if (sizeof(packet.byte) < sizeof(info))
+			return -EOVERFLOW;
+		memcpy(packet.byte, &info, sizeof(info));
+		break;
 	case HF_MANAGER_REQUEST_CUST_DATA:
-		return hf_manager_ioctl_request_cust_data(filp, cmd, arg);
+		if (!test_bit(sensor_type, sensor_list_bitmap))
+			return -EINVAL;
+		if (sizeof(packet.byte) < sizeof(struct custom_cmd))
+			return -EOVERFLOW;
+		cust_cmd = (struct custom_cmd *)packet.byte;
+		if (cust_cmd->tx_len > sizeof(cust_cmd->byte) ||
+		    cust_cmd->rx_len > sizeof(cust_cmd->byte))
+			return -EINVAL;
+		if (hf_manager_custom_cmd(client, sensor_type, cust_cmd))
+			return -EINVAL;
+		break;
+	case HF_MANAGER_REQUEST_READY_STATUS:
+		mutex_lock(&client->core->device_lock);
+		packet.status = true;
+		list_for_each_entry(device, &client->core->device_list, list) {
+			if (!READ_ONCE(device->ready)) {
+				packet.status = false;
+				break;
+			}
+		}
+		mutex_unlock(&client->core->device_lock);
+		break;
 	default:
-		pr_err("Unknown command %u\n", cmd);
 		return -EINVAL;
 	}
 
+	if (copy_to_user(ubuf, &packet, sizeof(packet)))
+		return -EFAULT;
 	return 0;
 }
 

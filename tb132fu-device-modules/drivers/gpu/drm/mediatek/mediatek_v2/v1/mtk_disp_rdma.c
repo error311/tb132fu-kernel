@@ -12,6 +12,7 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/ratelimit.h>
+#include <linux/timekeeping.h>
 
 #ifndef DRM_CMDQ_DISABLE
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
@@ -263,6 +264,7 @@ static inline struct mtk_disp_rdma *comp_to_rdma(struct mtk_ddp_comp *comp)
 int disp_met_set(void *data, u64 val);
 static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 {
+	static atomic_t v79_rdma0_sof = ATOMIC_INIT(0);
 	struct mtk_disp_rdma *priv = dev_id;
 	struct mtk_ddp_comp *rdma = NULL;
 	struct mtk_drm_crtc *mtk_crtc = NULL;
@@ -376,6 +378,50 @@ static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 	}
 
 	if (val & (1 << 1)) {
+		if (rdma->id == DDP_COMPONENT_RDMA0) {
+			int v79_sof = atomic_inc_return(&v79_rdma0_sof);
+
+			if (v79_sof <= 8 || !(v79_sof & 127))
+				pr_info("tb132fu_v79_drm rdma0_sof count=%d irq=0x%x crtc=%d\n",
+					v79_sof, val, !!mtk_crtc);
+			/* V89: compare both OVL scan positions before the first
+			 * right-port IOMMU fault. No display register is written.
+			 */
+			if (v79_sof <= 8 && mtk_crtc && mtk_crtc->enabled &&
+			    mtk_crtc->is_dual_pipe && mtk_crtc->base.dev) {
+				struct mtk_drm_private *drm_priv =
+					mtk_crtc->base.dev->dev_private;
+				struct mtk_ddp_comp *left, *right;
+				u64 start_ns, end_ns;
+				u32 l_irq, l_pos, l_rdma, l_body;
+				u32 r_irq, r_pos, r_rdma, r_body;
+
+				if (drm_priv && drm_priv->data &&
+				    drm_priv->data->mmsys_id == MMSYS_MT6885) {
+					left = drm_priv->ddp_comp[DDP_COMPONENT_OVL0_2L];
+					right = drm_priv->ddp_comp[DDP_COMPONENT_OVL1_2L];
+					if (left && right && !IS_ERR_OR_NULL(left->regs) &&
+					    !IS_ERR_OR_NULL(right->regs)) {
+						start_ns = ktime_get_mono_fast_ns();
+						l_irq = readl_relaxed(left->regs + 0x008);
+						l_pos = readl_relaxed(left->regs + 0x244);
+						l_rdma = readl_relaxed(left->regs + 0x0c0);
+						l_body = readl_relaxed(left->regs + 0xf40);
+						r_irq = readl_relaxed(right->regs + 0x008);
+						r_pos = readl_relaxed(right->regs + 0x244);
+						r_rdma = readl_relaxed(right->regs + 0x0c0);
+						r_body = readl_relaxed(right->regs + 0xf40);
+						end_ns = ktime_get_mono_fast_ns();
+						pr_info("tb132fu_v89_ovl_sof count=%d start_ns=%llu end_ns=%llu l_irq=%08x l_pos=%08x l_rdma=%08x l_body=%08x r_irq=%08x r_pos=%08x r_rdma=%08x r_body=%08x\n",
+							v79_sof,
+							(unsigned long long)start_ns,
+							(unsigned long long)end_ns,
+							l_irq, l_pos, l_rdma, l_body,
+							r_irq, r_pos, r_rdma, r_body);
+					}
+				}
+			}
+		}
 		if (rdma->id == DDP_COMPONENT_RDMA0)
 			DRM_MMP_EVENT_START(rdma0, val, 0);
 		DDPIRQ("[IRQ] %s: frame start!\n", mtk_dump_comp_str(rdma));
@@ -395,6 +441,10 @@ static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 
 				pf_idx = readl(mtk_get_gce_backup_slot_va(mtk_crtc,
 					DISP_SLOT_PRESENT_FENCE(crtc_idx)));
+				if (atomic_read(&v79_rdma0_sof) <= 8 ||
+				    !(atomic_read(&v79_rdma0_sof) & 127))
+					pr_info("tb132fu_v79_drm pf_irq crtc=%u index=%u\n",
+						crtc_idx, pf_idx);
 				atomic_set(&drm_priv->crtc_rel_present[crtc_idx], pf_idx);
 				atomic_set(&mtk_crtc->pf_event, 1);
 				wake_up_interruptible(&mtk_crtc->present_fence_wq);
@@ -1695,7 +1745,6 @@ static int mtk_disp_rdma_bind(struct device *dev, struct device *master,
 			dev->of_node->full_name, ret);
 		return ret;
 	}
-
 	rdma->drm_dev = drm_dev;
 
 	comp->comp_mode = &priv->rdma_memory_mode;
@@ -1791,6 +1840,8 @@ static int mtk_disp_rdma_probe(struct platform_device *pdev)
 				irq, ret, comp_id);
 		return ret;
 	}
+	if (comp_id == DDP_COMPONENT_RDMA0)
+		dev_info(dev, "tb132fu_v79_drm rdma0_irq_registered irq=%d\n", irq);
 
 	priv->data = of_device_get_match_data(dev);
 

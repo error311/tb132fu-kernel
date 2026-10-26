@@ -73,6 +73,9 @@ struct mtk_eint_xt {
 };
 
 struct mtk_eint {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	bool k52, k52_ready, k52_chained, k52_status_attr, k52_pin_attr;
+#endif
 	struct device *dev;
 	struct irq_domain *domain;
 	int irq;
@@ -93,6 +96,10 @@ struct mtk_eint {
 
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_EINT_MTK)
 int mtk_eint_do_init(struct mtk_eint *eint);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+int mtk_eint_k52_prepare(struct mtk_eint *, void __iomem *, int);
+int mtk_eint_k52_commit(struct mtk_eint *);
+#endif
 int mtk_eint_do_suspend(struct mtk_eint *eint);
 int mtk_eint_do_resume(struct mtk_eint *eint);
 int mtk_eint_set_debounce(struct mtk_eint *eint, unsigned long eint_n,

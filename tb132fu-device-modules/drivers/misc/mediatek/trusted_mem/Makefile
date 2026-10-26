@@ -159,9 +159,9 @@ ifneq ($(filter y m,$(CONFIG_BLOWFISH_TEE_SUPPORT)),)
 ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/tzdev
 endif # !CONFIG_BLOWFISH_TEE_SUPPORT
 
-ifneq ($(filter y m,$(CONFIG_DEVICE_MODULES_ARM_SMMU_V3)),)
+ifneq ($(filter y m,$(CONFIG_DEVICE_MODULES_ARM_SMMU_V3) $(CONFIG_MTK_IOMMU_MISC_SECURE)),)
 ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/iommu
-endif # !CONFIG_DEVICE_MODULES_ARM_SMMU_V3
+endif # SMMU_V3 or the non-SMMU secure-IOMMU include consumer
 
 ifneq ($(filter y m,$(CONFIG_ALLOC_TMEM_WITH_HIGH_FREQ)),)
 ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/trusted_mem/tmemperf

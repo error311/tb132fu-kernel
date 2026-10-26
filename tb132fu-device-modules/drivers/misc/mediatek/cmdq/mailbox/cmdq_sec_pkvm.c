@@ -5,7 +5,7 @@
 
 #include <asm/kvm_pkvm_module.h>
 #include <linux/arm-smccc.h>
-#include <linux/soc/mediatek/mtk_sip_svc.h>
+#include "../../../../../include/linux/soc/mediatek/mtk_sip_svc.h"
 #include <pkvm_mgmt/pkvm_mgmt.h>
 
 #include "cmdq_sec_pkvm.h"

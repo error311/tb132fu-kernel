@@ -4,11 +4,14 @@
 // Author: Owen Chen <owen.chen@mediatek.com>
 
 #include <linux/clk-provider.h>
+#include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/regmap.h>
 
-#include "clk-mtk.h"
-#include "clk-gate.h"
+#include "../../../../drivers/clk/mediatek/tb132fu-mt6893/clk-mtk.h"
+#include "../../../../drivers/clk/mediatek/tb132fu-mt6893/clk-gate.h"
 
 #include <dt-bindings/clock/mt6893-clk.h>
 
@@ -30,7 +33,7 @@ static const struct mtk_gate_regs impn_cg_regs = {
 		.parent_name = _parent,			\
 		.regs = &impn_cg_regs,			\
 		.shift = _shift,			\
-		.ops = &mtk_clk_gate_ops_setclr,	\
+		.ops = &tb132fu6893_mtk_clk_gate_ops_setclr,	\
 	}
 
 static const struct mtk_gate impn_clks[] = {
@@ -40,20 +43,65 @@ static const struct mtk_gate impn_clks[] = {
 			"i2c_ck"/* parent */, 1),
 };
 
+static const struct regmap_config impn_regmap_config = {
+	.reg_bits = 32,
+	.val_bits = 32,
+	.reg_stride = 4,
+	.max_register = 0xffc,
+};
+
 static int clk_mt6893_impn_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
 	struct clk_onecell_data *clk_data;
+	struct resource *res;
+	struct regmap *regmap;
+	void __iomem *base;
 	int r;
 
 #if MT_CCF_BRINGUP
 	pr_notice("%s init begin\n", __func__);
 #endif
 
-	clk_data = mtk_alloc_clk_data(CLK_IMPN_NR_CLK);
+	/* The platform device already owns a translated resource.  Register its
+	 * regmap before the common gate helper attempts a fresh OF address walk.
+	 */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || res->start != 0x11f02000 || resource_size(res) != 0x1000)
+		return dev_err_probe(&pdev->dev, -EINVAL, "unexpected north I2C wrap resource\n");
 
-	mtk_clk_register_gates(node, impn_clks, ARRAY_SIZE(impn_clks),
+	/* The syscon registry has no unregister API, so its map must outlive
+	 * probe failures and driver unbind. Keep this mapping for boot lifetime.
+	 */
+	base = ioremap(res->start, resource_size(res));
+	if (!base)
+		return -ENOMEM;
+
+	regmap = regmap_init_mmio(&pdev->dev, base, &impn_regmap_config);
+	if (IS_ERR(regmap)) {
+		r = PTR_ERR(regmap);
+		iounmap(base);
+		return r;
+	}
+
+	r = of_syscon_register_regmap(node, regmap);
+	if (r) {
+		regmap_exit(regmap);
+		iounmap(base);
+		if (r == -EEXIST)
+			goto register_gates;
+		return dev_err_probe(&pdev->dev, r, "could not publish north I2C wrap regmap\n");
+	}
+
+register_gates:
+	clk_data = tb132fu6893_mtk_alloc_clk_data(CLK_IMPN_NR_CLK);
+	if (!clk_data)
+		return -ENOMEM;
+
+	r = tb132fu6893_mtk_clk_register_gates(node, impn_clks, ARRAY_SIZE(impn_clks),
 			clk_data);
+	if (r)
+		return dev_err_probe(&pdev->dev, r, "could not register north I2C wrap gates\n");
 
 	r = of_clk_add_provider(node, of_clk_src_onecell_get, clk_data);
 
@@ -80,6 +128,7 @@ static struct platform_driver clk_mt6893_impn_drv = {
 	.driver = {
 		.name = "clk-mt6893-impn",
 		.of_match_table = of_match_clk_mt6893_impn,
+		.suppress_bind_attrs = true,
 	},
 };
 
@@ -92,6 +141,7 @@ static struct platform_driver clk_mt6893_impn_drv = {
 	.driver = {
 		.name = "clk-mt6893-impn",
 		.of_match_table = of_match_clk_mt6893_impn,
+		.suppress_bind_attrs = true,
 	},
 };
 

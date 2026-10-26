@@ -26,10 +26,6 @@ extern struct mtk_mbox_info *scp_mbox_info;
 extern struct scp_ipi_wrapper scp_ipi_legacy_id[1];
 
 extern enum scp_ipi_status scp_legacy_ipi_init(void);
-
-struct mtk_pin_dump {
-	int last_seq;
-	int count;
-};
+extern void scp_legacy_ipi_uninit(void);
 
 #endif

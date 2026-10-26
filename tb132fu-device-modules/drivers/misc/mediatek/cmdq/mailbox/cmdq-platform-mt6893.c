@@ -242,11 +242,19 @@ struct cmdq_util_platform_fp platform_fp = {
 	.get_mdp_min_thread = cmdq_get_mdp_min_thread,
 };
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+void __init cmdq_platform_initial_init(void)
+{
+	cmdq_util_set_fp(&platform_fp);
+}
+
+#else
 static int __init cmdq_platform_init(void)
 {
 	cmdq_util_set_fp(&platform_fp);
 	return 0;
 }
 module_init(cmdq_platform_init);
+#endif
 
 MODULE_LICENSE("GPL v2");

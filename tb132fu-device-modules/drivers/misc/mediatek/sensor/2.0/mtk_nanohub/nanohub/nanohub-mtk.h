@@ -9,6 +9,7 @@
 #include "scp.h"
 
 int nanohub_ipi_init(void);
+void nanohub_ipi_exit(void);
 
 #endif
 

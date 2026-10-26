@@ -147,9 +147,9 @@ static void mtk_dli_async_addon_config_mt6993(struct mtk_ddp_comp *comp,
 	dli_in_relay_size = dli->data->regs[OVL_DL_IN_RELAY0_SIZE];
 
 	if (addon_config->config_type.module != DISP_MML_DL_EXDMA) {
-		DDPINFO("%s module:%d dli:%#x p:%u w:%u h:%u fail\n",
+		DDPINFO("%s module:%d dli:%#x unsupported module\n",
 			__func__, addon_config->config_type.module,
-			dli_in_relay_size, pipe, width, height);
+			dli_in_relay_size);
 		return;
 	}
 
@@ -281,8 +281,6 @@ static void mtk_dli_async_stop(struct mtk_ddp_comp *comp, struct cmdq_pkt *handl
 
 static void mtk_dli_async_prepare(struct mtk_ddp_comp *comp)
 {
-	struct mtk_disp_dli_async *dli = comp_to_dli_async(comp);
-
 	DDPINFO("%s\n", __func__);
 	mtk_ddp_comp_clk_prepare(comp);
 

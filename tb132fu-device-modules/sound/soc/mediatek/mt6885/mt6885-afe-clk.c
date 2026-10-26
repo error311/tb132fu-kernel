@@ -10,7 +10,13 @@
 #include <linux/regmap.h>
 #include <linux/mfd/syscon.h>
 #include <linux/arm-smccc.h> /* for Kernel Native SMC API */
+#include <linux/sysfs.h>
 #include <linux/soc/mediatek/mtk_sip_svc.h> /* for SMC ID table */
+
+/* The 6.12 core SIP header omits the vendor audio operation. */
+#ifndef MTK_SIP_AUDIO_CONTROL
+#define MTK_SIP_AUDIO_CONTROL MTK_SIP_SMC_CMD(0x517)
+#endif
 
 #include "mt6885-afe-common.h"
 #include "mt6885-afe-clk.h"
@@ -63,6 +69,280 @@ static const char *aud_clks[CLK_NUM] = {
 	[CLK_TOP_APLL12_DIV9] = "top_apll12_div9",
 	[CLK_CLK26M] = "top_clk26m_clk",
 };
+
+/* The fitted legacy DTB has no AFE genpd link. K52's PG_AUDIO owns these
+ * three prerequisites for the ENTIRE domain lifetime, not just power-up.
+ * Keep the existing native runtime-PM route and retire them only after the
+ * complete K52 bus/SRAM/power-off transaction has acknowledged completion.
+ */
+#define TB132FU_AUDIO_STATUS BIT(21)
+#define TB132FU_AUDIO_PWR_CON 0x354
+#define TB132FU_AUDIO_PWR_ON BIT(2)
+#define TB132FU_AUDIO_PWR_ON_2ND BIT(3)
+#define TB132FU_AUDIO_ISO BIT(1)
+#define TB132FU_AUDIO_CLK_DIS BIT(4)
+#define TB132FU_AUDIO_RST_B BIT(0)
+#define TB132FU_AUDIO_SRAM_PDN BIT(8)
+#define TB132FU_AUDIO_SRAM_ACK BIT(12)
+#define TB132FU_AUDIO_CONTROL_MASK (TB132FU_AUDIO_PWR_ON | \
+	TB132FU_AUDIO_PWR_ON_2ND | TB132FU_AUDIO_ISO | TB132FU_AUDIO_CLK_DIS | \
+	TB132FU_AUDIO_RST_B | TB132FU_AUDIO_SRAM_PDN | TB132FU_AUDIO_SRAM_ACK)
+#define TB132FU_AUDIO_CONTROL_ON (TB132FU_AUDIO_PWR_ON | \
+	TB132FU_AUDIO_PWR_ON_2ND | TB132FU_AUDIO_RST_B)
+#define TB132FU_AUDIO_CONTROL_OFF (TB132FU_AUDIO_ISO | \
+	TB132FU_AUDIO_CLK_DIS | TB132FU_AUDIO_SRAM_PDN | TB132FU_AUDIO_SRAM_ACK)
+
+static const int tb132fu_audio_preclocks[] = {
+	CLK_MUX_AUDIOINTBUS, CLK_INFRA_AUDIO_26M, CLK_INFRA_SYS_AUDIO,
+};
+
+static int tb132fu_audio_power_error(struct mtk_base_afe *afe, int error)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+
+	if (!priv->audio_power_error)
+		priv->audio_power_error = error ?: -EIO;
+	priv->audio_power_phase = 4;
+	dev_err(afe->dev, "audio power error %d; clock ownership retained\n",
+		priv->audio_power_error);
+	return priv->audio_power_error;
+}
+
+static int tb132fu_audio_power_read(struct mt6885_afe_private *priv,
+				  u32 *first, u32 *second, u32 *control)
+{
+	int ret;
+
+	ret = regmap_read(priv->audio_spm, 0x16c, first);
+	if (!ret)
+		ret = regmap_read(priv->audio_spm, 0x170, second);
+	if (!ret)
+		ret = regmap_read(priv->audio_spm, TB132FU_AUDIO_PWR_CON, control);
+	return ret;
+}
+
+static void tb132fu_audio_put_prerequisites(struct mt6885_afe_private *priv)
+{
+	int i;
+
+	if (!priv->audio_domain_clocks_held)
+		return;
+	for (i = ARRAY_SIZE(tb132fu_audio_preclocks) - 1; i >= 0; --i)
+		clk_disable_unprepare(priv->clk[tb132fu_audio_preclocks[i]]);
+	priv->audio_domain_clocks_held = false;
+}
+
+static int tb132fu_audio_domain_enable(struct mtk_base_afe *afe)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	u32 first = 0, second = 0, control = 0;
+	int i, ret;
+
+	mutex_lock(&priv->audio_power_lock);
+	if (priv->audio_power_error) {
+		ret = priv->audio_power_error;
+		goto out;
+	}
+	if (!priv->audio_domain_clocks_held) {
+		for (i = 0; i < ARRAY_SIZE(tb132fu_audio_preclocks); i++) {
+			ret = clk_prepare_enable(priv->clk[tb132fu_audio_preclocks[i]]);
+			if (ret) {
+				while (--i >= 0)
+					clk_disable_unprepare(priv->clk[tb132fu_audio_preclocks[i]]);
+				goto out;
+			}
+		}
+		priv->audio_domain_clocks_held = true;
+	}
+	ret = tb132fu_audio_power_read(priv, &first, &second, &control);
+	if (ret)
+		goto fail;
+	if ((first & second & TB132FU_AUDIO_STATUS) == TB132FU_AUDIO_STATUS &&
+	    (control & TB132FU_AUDIO_CONTROL_MASK) == TB132FU_AUDIO_CONTROL_ON)
+		goto powered;
+	if (((first | second) & TB132FU_AUDIO_STATUS) ||
+	    (control & TB132FU_AUDIO_CONTROL_MASK) != TB132FU_AUDIO_CONTROL_OFF) {
+		ret = -EUCLEAN;
+		goto fail;
+	}
+	priv->audio_power_phase = 3;
+	ret = regmap_write(priv->audio_spm, 0x000, 0x0b160001);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_PWR_ON, TB132FU_AUDIO_PWR_ON);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_PWR_ON_2ND, TB132FU_AUDIO_PWR_ON_2ND);
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->audio_spm, 0x16c, first,
+					first & TB132FU_AUDIO_STATUS, 5, 100000);
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->audio_spm, 0x170, second,
+					second & TB132FU_AUDIO_STATUS, 5, 100000);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_CLK_DIS, 0);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_ISO, 0);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_RST_B, TB132FU_AUDIO_RST_B);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_SRAM_PDN, 0);
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+					control, !(control & TB132FU_AUDIO_SRAM_ACK),
+					5, 100000);
+	if (ret)
+		goto fail;
+	ret = regmap_write(priv->infracfg, 0x718, BIT(4));
+	if (ret)
+		goto fail;
+	ret = tb132fu_audio_power_read(priv, &first, &second, &control);
+	if (ret)
+		goto fail;
+	if ((first & second & TB132FU_AUDIO_STATUS) != TB132FU_AUDIO_STATUS ||
+	    (control & TB132FU_AUDIO_CONTROL_MASK) != TB132FU_AUDIO_CONTROL_ON) {
+		ret = -EUCLEAN;
+		goto fail;
+	}
+powered:
+	priv->audio_power_phase = 1;
+	priv->audio_power_ons++;
+	ret = 0;
+	goto out;
+fail:
+	ret = tb132fu_audio_power_error(afe, ret);
+out:
+	mutex_unlock(&priv->audio_power_lock);
+	return ret;
+}
+
+/* Called only after AFE global-off acknowledgement, cache-only publication,
+ * and regular-clock retirement. Domain prerequisites still provide the
+ * f_f26M_aud clock required by the SRAM power-down delay hardware.
+ */
+int mt6885_afe_domain_power_off(struct mtk_base_afe *afe)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	u32 first = 0, second = 0, control = 0;
+	int ret;
+
+	mutex_lock(&priv->audio_power_lock);
+	if (priv->audio_power_error) {
+		ret = priv->audio_power_error;
+		goto out;
+	}
+	ret = tb132fu_audio_power_read(priv, &first, &second, &control);
+	if (ret)
+		goto fail;
+	if (!((first | second) & TB132FU_AUDIO_STATUS) &&
+	    (control & TB132FU_AUDIO_CONTROL_MASK) == TB132FU_AUDIO_CONTROL_OFF)
+		goto retired;
+	if ((first & second & TB132FU_AUDIO_STATUS) != TB132FU_AUDIO_STATUS ||
+	    (control & TB132FU_AUDIO_CONTROL_MASK) != TB132FU_AUDIO_CONTROL_ON ||
+	    !priv->audio_domain_clocks_held) {
+		ret = -EUCLEAN;
+		goto fail;
+	}
+	priv->audio_power_phase = 3;
+	ret = regmap_write(priv->audio_spm, 0x000, 0x0b160001);
+	if (ret)
+		goto fail;
+	ret = regmap_write(priv->infracfg, 0x714, BIT(4));
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->infracfg, 0x724, first,
+				      first & BIT(4), 5, 100000);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_SRAM_PDN, TB132FU_AUDIO_SRAM_PDN);
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				      control, control & TB132FU_AUDIO_SRAM_ACK,
+				      5, 100000);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_ISO, TB132FU_AUDIO_ISO);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_CLK_DIS, TB132FU_AUDIO_CLK_DIS);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_RST_B, 0);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_PWR_ON, 0);
+	if (ret)
+		goto fail;
+	ret = regmap_update_bits(priv->audio_spm, TB132FU_AUDIO_PWR_CON,
+				 TB132FU_AUDIO_PWR_ON_2ND, 0);
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->audio_spm, 0x16c, first,
+				      !(first & TB132FU_AUDIO_STATUS), 5, 100000);
+	if (ret)
+		goto fail;
+	ret = regmap_read_poll_timeout(priv->audio_spm, 0x170, second,
+				      !(second & TB132FU_AUDIO_STATUS), 5, 100000);
+	if (ret)
+		goto fail;
+	ret = tb132fu_audio_power_read(priv, &first, &second, &control);
+	if (ret)
+		goto fail;
+	if (((first | second) & TB132FU_AUDIO_STATUS) ||
+	    (control & TB132FU_AUDIO_CONTROL_MASK) != TB132FU_AUDIO_CONTROL_OFF) {
+		ret = -EUCLEAN;
+		goto fail;
+	}
+retired:
+	tb132fu_audio_put_prerequisites(priv);
+	priv->audio_power_phase = 2;
+	priv->audio_power_offs++;
+	ret = 0;
+	goto out;
+fail:
+	ret = tb132fu_audio_power_error(afe, ret);
+out:
+	mutex_unlock(&priv->audio_power_lock);
+	return ret;
+}
+
+ssize_t mt6885_afe_domain_status(struct mtk_base_afe *afe, char *buf)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	u32 first = 0, second = 0, control = 0;
+	int ret;
+	ssize_t size;
+
+	mutex_lock(&priv->audio_power_lock);
+	ret = tb132fu_audio_power_read(priv, &first, &second, &control);
+	size = sysfs_emit(buf,
+		"version=1 phase=%u error=%d clocks_held=%u ons=%llu offs=%llu read_error=%d status=0x%x status2=0x%x control=0x%x probe_quarantined=%u probe_error=%d\n",
+		priv->audio_power_phase, priv->audio_power_error,
+		priv->audio_domain_clocks_held, priv->audio_power_ons,
+		priv->audio_power_offs, ret, first, second, control,
+		priv->audio_probe_quarantined, priv->audio_probe_error);
+	mutex_unlock(&priv->audio_power_lock);
+	return size;
+}
 
 int mt6885_set_audio_int_bus_parent(struct mtk_base_afe *afe,
 				    int clk_id)
@@ -211,6 +491,9 @@ int mt6885_afe_enable_clock(struct mtk_base_afe *afe)
 	int ret = 0;
 
 	dev_info(afe->dev, "%s()\n", __func__);
+	ret = tb132fu_audio_domain_enable(afe);
+	if (ret)
+		return ret;
 
 	ret = clk_prepare_enable(afe_priv->clk[CLK_INFRA_SYS_AUDIO]);
 	if (ret) {
@@ -238,7 +521,7 @@ int mt6885_afe_enable_clock(struct mtk_base_afe *afe)
 		dev_err(afe->dev, "%s clk_set_parent %s-%s fail %d\n",
 			__func__, aud_clks[CLK_MUX_AUDIO],
 			aud_clks[CLK_CLK26M], ret);
-		goto CLK_MUX_AUDIO_ERR;
+		goto CLK_MUX_AUDIO_INTBUS_ERR;
 	}
 
 	ret = clk_prepare_enable(afe_priv->clk[CLK_MUX_AUDIOINTBUS]);
@@ -248,6 +531,8 @@ int mt6885_afe_enable_clock(struct mtk_base_afe *afe)
 		goto CLK_MUX_AUDIO_INTBUS_ERR;
 	}
 	ret = mt6885_set_audio_int_bus_parent(afe, CLK_CLK26M);
+	if (ret)
+		goto CLK_MUX_AUDIO_H_PARENT_ERR;
 
 	ret = clk_set_parent(afe_priv->clk[CLK_TOP_MUX_AUDIO_H],
 			     afe_priv->clk[CLK_TOP_APLL2_CK]);
@@ -268,33 +553,39 @@ int mt6885_afe_enable_clock(struct mtk_base_afe *afe)
 	return 0;
 
 CLK_AFE_ERR:
-	clk_disable_unprepare(afe_priv->clk[CLK_AFE]);
 CLK_MUX_AUDIO_H_PARENT_ERR:
-CLK_MUX_AUDIO_INTBUS_ERR:
 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIOINTBUS]);
-CLK_MUX_AUDIO_ERR:
+CLK_MUX_AUDIO_INTBUS_ERR:
 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIO]);
-CLK_INFRA_AUDIO_26M_ERR:
+CLK_MUX_AUDIO_ERR:
 	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_AUDIO_26M]);
-CLK_INFRA_SYS_AUDIO_ERR:
+CLK_INFRA_AUDIO_26M_ERR:
 	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_SYS_AUDIO]);
+CLK_INFRA_SYS_AUDIO_ERR:
 
 	return ret;
 }
 
-void mt6885_afe_disable_clock(struct mtk_base_afe *afe)
+int mt6885_afe_disable_clock(struct mtk_base_afe *afe)
 {
 	struct mt6885_afe_private *afe_priv = afe->platform_priv;
+	int ret;
 
 	dev_info(afe->dev, "%s()\n", __func__);
 
 	clk_disable_unprepare(afe_priv->clk[CLK_AFE]);
 
-	mt6885_set_audio_int_bus_parent(afe, CLK_CLK26M);
+	ret = mt6885_set_audio_int_bus_parent(afe, CLK_CLK26M);
 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIOINTBUS]);
 	clk_disable_unprepare(afe_priv->clk[CLK_MUX_AUDIO]);
 	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_AUDIO_26M]);
 	clk_disable_unprepare(afe_priv->clk[CLK_INFRA_SYS_AUDIO]);
+	if (ret) {
+		mutex_lock(&afe_priv->audio_power_lock);
+		ret = tb132fu_audio_power_error(afe, ret);
+		mutex_unlock(&afe_priv->audio_power_lock);
+	}
+	return ret;
 }
 
 int mt6885_afe_dram_request(struct device *dev)
@@ -773,15 +1064,14 @@ int mt6885_init_clock(struct mtk_base_afe *afe)
 			dev_warn(afe->dev, "%s devm_clk_get %s fail, ret %ld\n",
 				 __func__,
 				 aud_clks[i], PTR_ERR(afe_priv->clk[i]));
-			/*return PTR_ERR(clks[i]);*/
-			afe_priv->clk[i] = NULL;
+			return PTR_ERR(afe_priv->clk[i]);
 		}
 	}
 
 	afe_priv->apmixed = syscon_regmap_lookup_by_phandle(afe->dev->of_node,
-							    "apmixedsys");
+							    "apmixed");
 	if (IS_ERR(afe_priv->apmixed)) {
-		dev_err(afe->dev, "%s() Cannot find apmixedsys: %ld\n",
+		dev_err(afe->dev, "%s() Cannot find apmixed: %ld\n",
 			__func__, PTR_ERR(afe_priv->apmixed));
 		return PTR_ERR(afe_priv->apmixed);
 	}
@@ -796,11 +1086,18 @@ int mt6885_init_clock(struct mtk_base_afe *afe)
 
 	afe_priv->infracfg = syscon_regmap_lookup_by_phandle(
 				afe->dev->of_node,
-				"infracfg");
+				"infracfg_ao");
 	if (IS_ERR(afe_priv->infracfg)) {
 		dev_err(afe->dev, "%s() Cannot find infracfg: %ld\n",
 			__func__, PTR_ERR(afe_priv->infracfg));
 		return PTR_ERR(afe_priv->infracfg);
+	}
+	afe_priv->audio_spm =
+		syscon_regmap_lookup_by_compatible("mediatek,mt6893-scpsys");
+	if (IS_ERR(afe_priv->audio_spm)) {
+		dev_err(afe->dev, "Cannot find K52 audio power controller: %ld\n",
+			PTR_ERR(afe_priv->audio_spm));
+		return PTR_ERR(afe_priv->audio_spm);
 	}
 
 	return 0;

@@ -23,7 +23,7 @@
 #define SSPM_TS_MBOX_DEBUG_TS_H           (SSPM_TS_MBOX_OFFSET_BASE + 4)
 #define SSPM_TS_MBOX_DEBUG_TS_L           (SSPM_TS_MBOX_OFFSET_BASE + 5)
 
-void sspm_timesync_suspend(void);
-void sspm_timesync_resume(void);
-unsigned int __init sspm_timesync_init(void);
+int sspm_timesync_suspend(void);
+int sspm_timesync_resume(void);
+int sspm_timesync_init(void);
 #endif // _SSPM_TIMESYNC_H_

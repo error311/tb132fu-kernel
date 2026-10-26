@@ -4,6 +4,7 @@
  */
 
 #include <linux/pinctrl/consumer.h>
+#include <linux/errno.h>
 #include "gpio.h"
 #include "platform_common.h"
 
@@ -59,12 +60,14 @@ static enum IMGSENSOR_RETURN gpio_init(
 	char str_pinctrl_name[LENGTH_FOR_SNPRINTF];
 	char *lookup_names = NULL;
 
+	if (!pgpio || !pcommon || !pcommon->pplatform_device)
+		return -EINVAL;
 	pgpio->pgpio_mutex = &pcommon->pinctrl_mutex;
 
 	pgpio->ppinctrl = devm_pinctrl_get(&pcommon->pplatform_device->dev);
 	if (IS_ERR(pgpio->ppinctrl)) {
 		PK_DBG("ERROR: %s, Cannot find camera pinctrl!", __func__);
-		return IMGSENSOR_RETURN_ERROR;
+		return PTR_ERR(pgpio->ppinctrl);
 	}
 
 	for (j = IMGSENSOR_SENSOR_IDX_MIN_NUM;
@@ -117,7 +120,7 @@ static enum IMGSENSOR_RETURN gpio_init(
 		}
 	}
 
-	return ret;
+	return IMGSENSOR_RETURN_SUCCESS;
 }
 
 static enum IMGSENSOR_RETURN gpio_release(void *pinstance)
@@ -136,15 +139,20 @@ static enum IMGSENSOR_RETURN gpio_set(
 	enum   GPIO_STATE      gpio_state;
 	unsigned int pin_index = 0;
 	unsigned int sensor_idx_uint = 0;
+	int ret;
 	/* PK_DBG("%s :debug pinctrl ENABLE, PinIdx %d, Val %d\n",
 	 *	__func__, pin, pin_state);
 	 */
 
-	if (pin < IMGSENSOR_HW_PIN_PDN ||
+	if (!pgpio || !pgpio->pgpio_mutex ||
+		(unsigned int)sensor_idx >= IMGSENSOR_SENSOR_IDX_MAX_NUM ||
+		pin < IMGSENSOR_HW_PIN_PDN ||
 		pin > IMGSENSOR_HW_PIN_MIPI_SWITCH_SEL ||
 		pin_state < IMGSENSOR_HW_PIN_STATE_LEVEL_0 ||
 		pin_state > IMGSENSOR_HW_PIN_STATE_LEVEL_HIGH)
-		return IMGSENSOR_RETURN_ERROR;
+		return -EINVAL;
+	if (IS_ERR_OR_NULL(pgpio->ppinctrl))
+		return -ENODEV;
 
 	sensor_idx_uint = sensor_idx;
 
@@ -159,22 +167,24 @@ static enum IMGSENSOR_RETURN gpio_set(
 	else if (pin == IMGSENSOR_HW_PIN_MIPI_SWITCH_SEL)
 		ppinctrl_state = pgpio->ppinctrl_state_switch[
 			GPIO_CTRL_STATE_MIPI_SWITCH_SEL_H + gpio_state];
-	else
-		ppinctrl_state =
-			pgpio->ppinctrl_state_cam[sensor_idx_uint][
+	else {
+		if ((pin_index << 1) + gpio_state >= GPIO_CTRL_STATE_MAX_NUM_CAM)
+			return -EINVAL;
+		ppinctrl_state = pgpio->ppinctrl_state_cam[sensor_idx_uint][
 			(pin_index << 1) + gpio_state];
+	}
 
 	mutex_lock(pgpio->pgpio_mutex);
 
-	if (ppinctrl_state != NULL && !IS_ERR(ppinctrl_state))
-		pinctrl_select_state(pgpio->ppinctrl, ppinctrl_state);
+	if (IS_ERR_OR_NULL(ppinctrl_state))
+		ret = IS_ERR(ppinctrl_state) ? PTR_ERR(ppinctrl_state) : -ENODEV;
 	else
-		PK_DBG("%s : pinctrl err, PinIdx %d, Val %d\n",
-			__func__, pin, pin_state);
-
+		ret = pinctrl_select_state(pgpio->ppinctrl, ppinctrl_state);
 	mutex_unlock(pgpio->pgpio_mutex);
-
-	return IMGSENSOR_RETURN_SUCCESS;
+	if (ret)
+		PK_PR_ERR("gpio sensor %u pin %d state %d failed %d\n",
+			  sensor_idx, pin, pin_state, ret);
+	return ret;
 }
 
 static enum IMGSENSOR_RETURN gpio_dump(void *pintance)

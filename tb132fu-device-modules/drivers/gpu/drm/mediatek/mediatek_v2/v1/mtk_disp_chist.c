@@ -900,7 +900,6 @@ int disp_chist_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		break;
 	case GET_PQ_CAPS:
 	{
-		int *path_order = &data->path_order;
 		struct DISP_PQ_CAPS *pq_caps = (struct DISP_PQ_CAPS *)params;
 		struct DISP_PQ_HW_CAPS *comp_caps;
 

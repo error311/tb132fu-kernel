@@ -40,4 +40,7 @@ int mtk_nanohub_ipi_sync(unsigned char *buffer, unsigned int len);
 int mtk_nanohub_ipi_async(struct ipi_message *m);
 void mtk_nanohub_ipi_complete(unsigned char *buffer, unsigned int len);
 int mtk_nanohub_ipi_init(void);
+void mtk_nanohub_ipi_start(void);
+void mtk_nanohub_ipi_stop(void);
+void mtk_nanohub_ipi_exit(void);
 #endif

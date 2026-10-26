@@ -8,6 +8,8 @@
 
 #include <linux/delay.h>
 #include <linux/errno.h>
+#include <linux/limits.h>
+#include <linux/lockdep.h>
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/semaphore.h>
@@ -23,53 +25,49 @@
 #define REGMGR_LOCK() mutex_lock(&mgr_desc->lock)
 #define REGMGR_UNLOCK() mutex_unlock(&mgr_desc->lock)
 
-static int trusted_mem_region_poweron(struct trusted_mem_device *mem_device)
+static int trusted_mem_region_poweron(struct region_mgr_desc *mgr_desc,
+				      struct trusted_mem_device *mem_device)
 {
 	int ret;
-	u64 region_pa;
-	u32 region_size;
+	u64 region_pa = 0;
+	u32 region_size = 0;
 	struct ssmr_operations *ssmr_ops = mem_device->ssmr_ops;
 	struct peer_mgr_desc *peer_mgr = mem_device->peer_mgr;
 	u32 ssmr_feature_id = mem_device->ssmr_feature_id;
 	struct trusted_driver_operations *drv_ops = mem_device->peer_ops;
 	struct trusted_peer_session *peer_mgr_data = &peer_mgr->peer_mgr_data;
-	bool is_session_keep_alive =
-		mem_device->configs.session_keep_alive_enable;
 
+	lockdep_assert_held(&mgr_desc->lock);
+	/* These are attempted identities, not publication of an active region. */
+	mgr_desc->transition_mem_type = mem_device->mem_type;
+	mgr_desc->transition_ssmr_feature_id = ssmr_feature_id;
+	mgr_desc->transition_stage = REGMGR_TRANS_SSMR_OFFLINE;
 	ret = ssmr_ops->offline(&region_pa, &region_size, ssmr_feature_id,
 				mem_device->dev_desc);
-	if (ret) {
-		pr_err("SSMR offline failed!\n");
-		goto err_get_ssmr_failed;
-	}
+	mgr_desc->transition_status = ret;
+	if (ret)
+		return ret;
+	/* Never read an unsuccessful offline response as an owned extent. */
+	mgr_desc->transition_pa = region_pa;
+	mgr_desc->transition_size = region_size;
 
+	mgr_desc->transition_stage = REGMGR_TRANS_SESSION_OPEN;
 	ret = peer_mgr->mgr_sess_open(drv_ops, peer_mgr_data,
 				      mem_device->dev_desc);
-	if (ret && (ret != TMEM_MGR_SESSION_IS_ALREADY_OPEN)) {
-		pr_err("open trusted mem session failed!\n");
-		goto err_open_mtee_failed;
-	}
+	mgr_desc->transition_status = ret;
+	if (ret && ret != TMEM_MGR_SESSION_IS_ALREADY_OPEN)
+		return ret;
 
+	mgr_desc->transition_stage = REGMGR_TRANS_MEMORY_GRANT;
 	ret = peer_mgr->mgr_sess_mem_add(region_pa, region_size, drv_ops,
 					 peer_mgr_data, mem_device->dev_desc);
-	if (ret) {
-		pr_err("add memory to trusted mem failed!\n");
-		goto err_add_mem_failed;
-	}
-
-	return TMEM_OK;
-
-err_add_mem_failed:
-	peer_mgr->mgr_sess_close(is_session_keep_alive, drv_ops, peer_mgr_data,
-				 mem_device->dev_desc);
-err_open_mtee_failed:
-	ssmr_ops->online(ssmr_feature_id, mem_device->dev_desc);
-err_get_ssmr_failed:
-
+	mgr_desc->transition_status = ret;
+	/* No speculative close/SSMR online after an uncertain provider reply. */
 	return ret;
 }
 
-static int trusted_mem_region_poweroff(struct trusted_mem_device *mem_device)
+static int trusted_mem_region_poweroff(struct region_mgr_desc *mgr_desc,
+				       struct trusted_mem_device *mem_device)
 {
 	int ret;
 	struct ssmr_operations *ssmr_ops = mem_device->ssmr_ops;
@@ -80,26 +78,31 @@ static int trusted_mem_region_poweroff(struct trusted_mem_device *mem_device)
 	bool is_session_keep_alive =
 		mem_device->configs.session_keep_alive_enable;
 
+	lockdep_assert_held(&mgr_desc->lock);
+	mgr_desc->transition_stage = REGMGR_TRANS_MEMORY_RECLAIM;
 	ret = peer_mgr->mgr_sess_mem_remove(drv_ops, peer_mgr_data,
 					    mem_device->dev_desc);
-	if (ret) {
-		pr_err("reclaim memory from trusted mem failed!\n");
+	mgr_desc->transition_status = ret;
+	if (ret)
 		return ret;
-	}
 
+	mgr_desc->transition_stage = REGMGR_TRANS_SESSION_CLOSE;
 	ret = peer_mgr->mgr_sess_close(is_session_keep_alive, drv_ops,
 				       peer_mgr_data, mem_device->dev_desc);
-	if (ret && (ret != TMEM_MGR_SESSION_IS_ALREADY_CLOSE)) {
-		pr_err("close trusted mem session failed!\n");
+	mgr_desc->transition_status = ret;
+	if (ret && ret != TMEM_MGR_SESSION_IS_ALREADY_CLOSE)
 		return ret;
-	}
 
+	mgr_desc->transition_stage = REGMGR_TRANS_SSMR_ONLINE;
 	ret = ssmr_ops->online(ssmr_feature_id, mem_device->dev_desc);
-	if (ret) {
-		pr_err("SSMR online failed!\n");
+	mgr_desc->transition_status = ret;
+	if (ret)
 		return ret;
-	}
-
+	/* The peer may have cleared its extent at reclaim. Keep our copy until
+	 * the real SSMR owner has also accepted the return.
+	 */
+	mgr_desc->transition_pa = 0;
+	mgr_desc->transition_size = 0;
 	return TMEM_OK;
 }
 
@@ -139,12 +142,23 @@ static int regmgr_try_on(struct region_mgr_desc *mgr_desc,
 
 	pr_debug("%s:%d\n", __func__, __LINE__);
 
+	lockdep_assert_held(&mgr_desc->lock);
+	if (mgr_desc->alloc_accounting_fault)
+		return TMEM_REGION_POWER_ON_FAILED;
+	if (!mem_device || mem_device->reg_mgr != mgr_desc ||
+	    mem_device->mem_type != try_mem_type)
+		return TMEM_OPERATION_NOT_REGISTERED;
+	if (is_region_on(mgr_desc->state) &&
+	    mgr_desc->active_mem_type != try_mem_type)
+		return TMEM_SHARED_DEVICE_REGION_IS_BUSY;
 	if (is_region_on(mgr_desc->state)) {
 		pr_debug("trusted mem is already onlined\n");
 		return TMEM_OK;
 	}
 
-	if (trusted_mem_region_poweron(mem_device)) {
+	if (trusted_mem_region_poweron(mgr_desc, mem_device)) {
+		mgr_desc->alloc_accounting_fault = true;
+		mem_device->is_device_busy = true;
 		pr_err("trusted mem poweron failed!\n");
 		return TMEM_REGION_POWER_ON_FAILED;
 	}
@@ -165,12 +179,16 @@ static int regmgr_try_off(struct region_mgr_desc *mgr_desc)
 
 	pr_debug("%s:%d\n", __func__, __LINE__);
 
+	lockdep_assert_held(&mgr_desc->lock);
+	if (mgr_desc->alloc_accounting_fault)
+		return TMEM_REGION_POWER_OFF_FAILED;
 	if (!is_region_on(mgr_desc->state)) {
 		pr_debug("trusted mem is already offlined\n");
 		return TMEM_OK;
 	}
 
-	if (trusted_mem_region_poweroff(mem_device)) {
+	if (trusted_mem_region_poweroff(mgr_desc, mem_device)) {
+		mgr_desc->alloc_accounting_fault = true;
 		pr_err("trusted mem poweroff failed!\n");
 		return TMEM_REGION_POWER_OFF_FAILED;
 	}
@@ -200,7 +218,8 @@ static void regmgr_defer_off_handler(struct work_struct *work)
 		container_of(work, struct region_mgr_desc, defer_off_work.work);
 
 	REGMGR_LOCK();
-	if (IS_ZERO(mgr_desc->valid_ref_count))
+	if (!mgr_desc->alloc_accounting_fault &&
+	    IS_ZERO(mgr_desc->valid_ref_count) && IS_ZERO(mgr_desc->pending_alloc_count))
 		regmgr_try_off(mgr_desc);
 	REGMGR_UNLOCK();
 }
@@ -236,22 +255,95 @@ u32 get_regmgr_region_ref_cnt(struct region_mgr_desc *mgr_desc)
 	return mgr_desc->valid_ref_count;
 }
 
-void regmgr_region_ref_inc(struct region_mgr_desc *mgr_desc,
-			   enum TRUSTED_MEM_TYPE try_mem_type)
+/* Normal-path local accounting only. A peer error is NOT proof that firmware
+ * rejected a request. The inherited remote error/SSMR cleanup policy is held.
+ */
+int regmgr_alloc_begin(struct region_mgr_desc *mgr_desc,
+		       enum TRUSTED_MEM_TYPE mem_type)
+{
+	struct trusted_mem_device *mem_device = get_trusted_mem_device(mem_type);
+	int ret;
+
+	if (!mem_device || mem_device->reg_mgr != mgr_desc ||
+	    mem_device->mem_type != mem_type)
+		return TMEM_OPERATION_NOT_REGISTERED;
+
+	/* The worker takes lock: synchronous cancellation must precede it.
+	 * A concurrent queue after cancellation is safe: its worker must take
+	 * the same lock and observe either no allocation yet or our reservation.
+	 */
+	regmgr_cancel_defer_off_work(&mgr_desc->defer_off_work);
+	REGMGR_LOCK();
+	if (mgr_desc->alloc_accounting_fault) {
+		ret = TMEM_GENERAL_ERROR;
+		goto out;
+	}
+	/* Reserve representable live-reference capacity BEFORE remote dispatch.
+	 * Finishing success conserves this sum; no late overflow can lose a handle.
+	 */
+	if ((u64)mgr_desc->valid_ref_count + mgr_desc->pending_alloc_count >= U32_MAX) {
+		ret = TMEM_GENERAL_ERROR;
+		goto out;
+	}
+	if (is_region_on(mgr_desc->state) && mgr_desc->active_mem_type != mem_type) {
+		ret = TMEM_SHARED_DEVICE_REGION_IS_BUSY;
+		/* Restore eligibility of a canceled idle timeout; never switch a
+		 * live owner's type or invoke a different peer on its existing grant.
+		 */
+		regmgr_trigger_defer_off_work(mgr_desc);
+		goto out;
+	}
+	ret = regmgr_try_on(mgr_desc, mem_type);
+	if (!ret)
+		mgr_desc->pending_alloc_count++;
+out:
+	REGMGR_UNLOCK();
+	return ret;
+}
+
+void regmgr_alloc_finish(struct region_mgr_desc *mgr_desc,
+			 enum TRUSTED_MEM_TYPE mem_type, bool allocated)
 {
 	REGMGR_LOCK();
-
-	mgr_desc->valid_ref_count++;
-
-	/* make sure reg is on in case if ref cnt is increased
-	 * later than reg off
-	 * - alloc (reg on)
-	 * - free (success & ref cnt dec)
-	 * - free (reg off) ==> reg will be off here
-	 * - alloc (success & ref cnt inc) ==> we try to on here
+	/* Sole caller finishes each successful begin exactly once. If local
+	 * accounting is inconsistent, preserve all counters and hold this owner
+	 * unavailable to new allocations/deferred off. Do not discard an actual
+	 * peer success/handle by inventing a post-dispatch error or retry.
 	 */
-	regmgr_try_on(mgr_desc, try_mem_type);
+	if (mgr_desc->alloc_accounting_fault ||
+	    !mgr_desc->pending_alloc_count || !is_region_on(mgr_desc->state) ||
+	    mgr_desc->active_mem_type != mem_type ||
+	    (u64)mgr_desc->valid_ref_count + mgr_desc->pending_alloc_count > U32_MAX) {
+		mgr_desc->alloc_accounting_fault = true;
+		pr_err("regmgr allocation accounting fault; retaining local region owner\n");
+		goto out;
+	}
+	mgr_desc->pending_alloc_count--;
+	if (allocated)
+		mgr_desc->valid_ref_count++;
+	else
+		/* Preserve the old nonzero-peer-return deferred-off policy. This
+		 * is NOT uncertain firmware allocation containment.
+		 */
+		regmgr_trigger_defer_off_work(mgr_desc);
+out:
+	REGMGR_UNLOCK();
+}
 
+void regmgr_alloc_indeterminate(struct region_mgr_desc *mgr_desc,
+				  enum TRUSTED_MEM_TYPE mem_type)
+{
+	REGMGR_LOCK();
+	if (!mgr_desc->pending_alloc_count || !is_region_on(mgr_desc->state) ||
+	    mgr_desc->active_mem_type != mem_type)
+		pr_err("regmgr indeterminate allocation without matching reservation\n");
+	else
+		mgr_desc->pending_alloc_count--;
+	/* Post-dispatch peer failure cannot prove a remote non-allocation. Hold
+	 * the region/session for explicit recovery; do not invent a ref/handle or
+	 * queue deferred-off.
+	 */
+	mgr_desc->alloc_accounting_fault = true;
 	REGMGR_UNLOCK();
 }
 
@@ -306,11 +398,23 @@ create_reg_mgr_desc(enum TRUSTED_MEM_TYPE register_type,
 	t_mgr_desc->defer_off_delay_ms = REGMGR_REGION_DEFER_OFF_DELAY_MS;
 	t_mgr_desc->online_acc_count = 0;
 	t_mgr_desc->valid_ref_count = 0;
+	t_mgr_desc->pending_alloc_count = 0;
+	t_mgr_desc->alloc_accounting_fault = false;
+	t_mgr_desc->transition_stage = REGMGR_TRANS_IDLE;
+	t_mgr_desc->transition_status = 0;
+	t_mgr_desc->transition_mem_type = TRUSTED_MEM_INVALID;
+	t_mgr_desc->transition_ssmr_feature_id = SSMR_FEAT_INVALID_ID;
+	t_mgr_desc->transition_pa = 0;
+	t_mgr_desc->transition_size = 0;
 	t_mgr_desc->mem_device = NULL;
 	t_mgr_desc->active_mem_type = TRUSTED_MEM_INVALID;
 
 	(void)snprintf(wq_name, 32, "tmem_regmgr_defer_off_%d", register_type);
 	t_mgr_desc->defer_off_wq = create_singlethread_workqueue(wq_name);
+	if (!t_mgr_desc->defer_off_wq) {
+		mld_kfree(t_mgr_desc);
+		return NULL;
+	}
 
 	return t_mgr_desc;
 }

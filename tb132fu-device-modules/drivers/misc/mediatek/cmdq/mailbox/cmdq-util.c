@@ -11,12 +11,13 @@
 #include <linux/dma-mapping.h>
 #include <linux/sched/clock.h>
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
-#include <linux/soc/mediatek/mtk_sip_svc.h>
+#include "../../../../../include/linux/soc/mediatek/mtk_sip_svc.h"
 #include <linux/arm-smccc.h>
 #include <linux/proc_fs.h>
 #include "linux/seq_file.h"
 #include "linux/module.h"
 #include <linux/of_reserved_mem.h>
+#include <linux/of.h>
 #include <mt-plat/mrdump.h>
 #include <linux/vmalloc.h>
 #include <asm/kvm_pkvm_module.h>
@@ -26,6 +27,7 @@
 
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI)
 #include <soc/mediatek/smi.h>
+#include "../../smi/mtk-smi-dbg.h"
 #endif
 #ifndef CMDQ_SKIP_BY_CMDQ_BUILT
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_DEVAPC)
@@ -760,12 +762,23 @@ static const struct proc_ops cmdq_proc_util_mbrain_buf_rec_fops = {
 	.proc_release = single_release,
 };
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static int cmdq_util_log_feature_get(void *data, u64 *val)
+{
+	*val = util.fs.bit_feature;
+	cmdq_msg("data:%p val:%#llx bit_feature:%#x",
+		data, *val, util.fs.bit_feature);
+	return 0;
+}
+
+#else
 static int cmdq_util_log_feature_get(void *data, u64 *val)
 {
 	cmdq_msg("data:%p val:%#llx bit_feature:%#x",
 		data, *val, util.fs.bit_feature);
 	return util.fs.bit_feature;
 }
+#endif
 
 int cmdq_util_log_feature_set(void *data, u64 val)
 {
@@ -823,6 +836,14 @@ bool cmdq_util_is_secure_client(struct cmdq_client *client)
 		return false;
 
 	thread_id = cmdq_mbox_chan_id(client->chan);
+	/* TB132FU MDP maps normal thread 12 through gce_mbox_m (0x7d).
+	 * The secure MDP channel uses a separate provider (0xaa, thread 10).
+	 */
+	if (thread_id == 12 && client->chan->mbox &&
+	    client->chan->mbox->dev &&
+	    of_device_is_compatible(client->chan->mbox->dev->of_node,
+		"mediatek,mailbox-gce"))
+		return false;
 
 	if (thread_id >= 8 && thread_id <= 12)
 		return true;
@@ -1581,6 +1602,113 @@ void cmdq_util_reserved_memory_lookup(struct device *dev)
 }
 EXPORT_SYMBOL(cmdq_util_reserved_memory_lookup);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* Built-in board setup only. No probe, firmware or teardown qualification. */
+static DEFINE_MUTEX(cmdq_util_initial_lock);
+static bool cmdq_util_initial_live;
+
+bool cmdq_util_initial_published(void)
+{
+	return READ_ONCE(cmdq_util_initial_live);
+}
+
+int cmdq_util_init(void)
+{
+	struct dentry *dir = NULL, *file;
+	bool owns_dir = false;
+	u32 i;
+	int ret;
+
+	mutex_lock(&cmdq_util_initial_lock);
+	if (cmdq_util_initial_live) {
+		ret = -EALREADY;
+		goto out_unlock;
+	}
+	/* K52 and the proven R61 donor have no separate cmdq-config node. Match
+	 * R61 by initializing every compiled GCE error slot directly.
+	 */
+	pr_info("TB132FU_CMDQ_UTIL initializing %zu GCE slots without cmdq-config\n",
+		ARRAY_SIZE(util.err));
+	for (i = 0; i < ARRAY_SIZE(util.err); i++) {
+		spin_lock_init(&util.err[i].lock);
+		atomic_set(&util.err[i].enable, 0);
+		util.err[i].buffer = vzalloc(CMDQ_FIRST_ERR_SIZE);
+		if (!util.err[i].buffer) {
+			ret = -ENOMEM;
+			goto out_buffers;
+		}
+	}
+	util.buf_rec_buffer = vzalloc(CMDQ_BUF_REC_BUFFER_SIZE);
+	if (!util.buf_rec_buffer) {
+		ret = -ENOMEM;
+		goto out_buffers;
+	}
+	util.buf_rec_mbrain = vzalloc(CMDQ_MBRAIN_BUF_REC_BUFFER_SIZE);
+	if (!util.buf_rec_mbrain) {
+		ret = -ENOMEM;
+		goto out_buffers;
+	}
+	memset(util.cmdq_irq_thrd_history, CMDQ_THR_MAX_COUNT,
+		sizeof(util.cmdq_irq_thrd_history));
+
+	dir = debugfs_lookup("cmdq", NULL);
+	if (IS_ERR(dir)) {
+		ret = PTR_ERR(dir);
+		dir = NULL;
+		goto out_buffers;
+	}
+	if (!dir) {
+		dir = debugfs_create_dir("cmdq", NULL);
+		if (IS_ERR_OR_NULL(dir)) {
+			ret = dir ? PTR_ERR(dir) : -ENOMEM;
+			dir = NULL;
+			goto out_buffers;
+		}
+		owns_dir = true;
+	}
+	/* All callback-visible state is valid before the first file appears. */
+	file = debugfs_create_file("cmdq-log-feature", 0444, dir, &util,
+		&cmdq_util_log_feature_fops);
+	if (IS_ERR_OR_NULL(file)) {
+		ret = file ? PTR_ERR(file) : -ENOMEM;
+		if (owns_dir)
+			debugfs_remove(dir);
+		else
+			dput(dir);
+		goto out_buffers;
+	}
+	util.fs.log_feature = file;
+	if (!owns_dir)
+		dput(dir);
+
+	/* No fallible setup remains. Never free this exposed built-in state. */
+	WRITE_ONCE(cmdq_util_initial_live, true);
+	cmdq_controller_set_fp(&controller_fp);
+	cmdq_helper_set_fp(&helper_fp);
+#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+#if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_DEVAPC)
+	register_devapc_vio_callback(&devapc_vio_handle);
+#endif
+	mrdump_set_extra_dump(AEE_EXTRA_FILE_CMDQ, cmdq_util_buf_record_aee_dump);
+#endif
+	ret = 0;
+	goto out_unlock;
+
+out_buffers:
+	vfree(util.buf_rec_mbrain);
+	util.buf_rec_mbrain = NULL;
+	vfree(util.buf_rec_buffer);
+	util.buf_rec_buffer = NULL;
+	for (i = 0; i < ARRAY_SIZE(util.err); i++) {
+		vfree(util.err[i].buffer);
+		util.err[i].buffer = NULL;
+	}
+out_unlock:
+	mutex_unlock(&cmdq_util_initial_lock);
+	return ret;
+}
+
+#else
 int cmdq_util_init(void)
 {
 	struct dentry	*dir;
@@ -1673,6 +1801,7 @@ int cmdq_util_init(void)
 
 	return 0;
 }
+#endif
 EXPORT_SYMBOL(cmdq_util_init);
 
 MODULE_LICENSE("GPL v2");

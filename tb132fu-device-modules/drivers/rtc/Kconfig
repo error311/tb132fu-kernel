@@ -5,6 +5,15 @@
 
 if RTC_CLASS
 
+config RTC_DRV_TB132FU_MT6359P
+	bool "Private fitted TB132FU MT6359P ordinary RTC"
+	depends on DEVICE_MODULES_MFD_MT6397=y
+	depends on !RTC_DRV_MT6397 && !DEVICE_MODULES_RTC_DRV_MT6397
+	default n
+	help
+	  Fitted-board ordinary time and one-shot alarm route only. No OSC
+	  calibration, spare/NVRAM, KPOC or power-off alarm policy.
+
 config DEVICE_MODULES_RTC_DRV_MT6397
 	tristate "MediaTek PMIC based RTC"
 	depends on DEVICE_MODULES_MFD_MT6397 || (COMPILE_TEST && IRQ_DOMAIN)

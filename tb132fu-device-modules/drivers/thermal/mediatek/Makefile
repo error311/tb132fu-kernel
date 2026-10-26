@@ -10,6 +10,7 @@ CFLAGS_md_cooling.o := -I$(srctree)/drivers/thermal
 CFLAGS_soc_temp_lvts.o := -I$(srctree)/drivers/thermal
 CFLAGS_vtskin_temp.o := -I$(srctree)/drivers/thermal
 CFLAGS_thermal_trace.o := -I$(DEVICE_MODULES_PATH)/drivers/thermal/mediatek
+CFLAGS_mt6893_thermal_sspm.o += -I$(DEVICE_MODULES_PATH)/include
 
 ifneq ($(CONFIG_MTK_GPU_LEGACY),y)
 ifneq ($(CONFIG_MTK_TINYSYS_GPUEB_SUPPORT),)
@@ -20,7 +21,8 @@ endif
 endif
 
 obj-$(CONFIG_MTK_SOC_THERMAL)	+= soc_temp.o
-#obj-$(CONFIG_MTK_SOC_THERMAL_LVTS)	+= soc_temp_lvts.o
+obj-$(CONFIG_MTK_SOC_THERMAL_LVTS)	+= soc_temp_lvts.o
+obj-$(CONFIG_MTK_TB132FU_LVTS_PROTECTION) += mt6893_thermal_sspm.o
 #obj-$(CONFIG_MTK_MD_THERMAL)	+= md_cooling_all.o
 #md_cooling_all-y 		+= md_cooling.o
 #md_cooling_all-$(CONFIG_DEBUG_FS) += md_cooling_debugfs.o

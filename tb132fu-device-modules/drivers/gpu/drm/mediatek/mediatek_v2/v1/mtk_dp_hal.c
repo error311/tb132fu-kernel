@@ -12,17 +12,30 @@
 #include <linux/soc/mediatek/mtk_sip_svc.h>
 #include "mtk_dp_reg.h"
 #include "mtk_dp.h"
-/* TODO: porting*/
-/* #include "mtk_devinfo.h" */
+#include <linux/unaligned.h>
+static int tb_dp_k52_calibration(struct mtk_dp *dp, u32 *value);
 /* display port control related SMC call */
 #define MTK_SIP_DP_CONTROL \
 	(0x82000523 | 0x40000000)
 
+static bool tb_dp_mmio_allowed(struct mtk_dp *dp)
+{
+ if (!dp || !dp->regs) return false;
+ if (!dp->native) return true;
+ if (!READ_ONCE(dp->native_powered)) {
+  if (!READ_ONCE(dp->native_error)) WRITE_ONCE(dp->native_error, -EHOSTDOWN);
+  dev_err_ratelimited(dp->dev, "DP register access without runtime power\n");
+  return false;
+ }
+ return true;
+}
+
 u32 mtk_dp_read(struct mtk_dp *mtk_dp, u32 offset)
 {
+ if (!tb_dp_mmio_allowed(mtk_dp)) return 0;
 	u32 read_val = 0;
 
-	if (offset > 0x8000) {
+	if (offset > 0x7ffc) {
 		DPTXERR("dptx %s, error reg 0x%p, offset 0x%x\n",
 			__func__, mtk_dp->regs, offset);
 		return 0;
@@ -36,7 +49,8 @@ u32 mtk_dp_read(struct mtk_dp *mtk_dp, u32 offset)
 
 void mtk_dp_write(struct mtk_dp *mtk_dp, u32 offset, u32 val)
 {
-	if ((offset % 4 != 0) || (offset > 0x8000)) {
+ if (!tb_dp_mmio_allowed(mtk_dp)) return;
+	if ((offset % 4 != 0) || (offset > 0x7ffc)) {
 		DPTXERR("dptx %s, error reg 0x%p, offset 0x%x, value 0x%x\n",
 			__func__, mtk_dp->regs, offset, val);
 		return;
@@ -47,10 +61,11 @@ void mtk_dp_write(struct mtk_dp *mtk_dp, u32 offset, u32 val)
 
 void mtk_dp_mask(struct mtk_dp *mtk_dp, u32 offset, u32 val, u32 mask)
 {
+ if (!tb_dp_mmio_allowed(mtk_dp)) return;
 	void __iomem *reg = mtk_dp->regs + offset;
 	u32 tmp;
 
-	if ((offset % 4 != 0) || (offset > 0x8000)) {
+	if ((offset % 4 != 0) || (offset > 0x7ffc)) {
 		DPTXERR("dptx %s, error reg 0x%p, offset 0x%x, value 0x%x\n",
 			__func__, mtk_dp->regs, offset, val);
 		return;
@@ -77,9 +92,10 @@ void mtk_dp_write_byte(struct mtk_dp *mtk_dp,
 
 u32 mtk_dp_phy_read(struct mtk_dp *mtk_dp, u32 offset)
 {
+ if (!tb_dp_mmio_allowed(mtk_dp)) return 0;
 	u32 read_val = 0;
 
-	if (offset > 0x1500) {
+	if (offset > 0x14fc) {
 		DPTXERR("dptx %s, error offset 0x%x\n",
 			__func__, offset);
 		return 0;
@@ -93,7 +109,8 @@ u32 mtk_dp_phy_read(struct mtk_dp *mtk_dp, u32 offset)
 
 void mtk_dp_phy_write(struct mtk_dp *mtk_dp, u32 offset, u32 val)
 {
-	if ((offset % 4 != 0) || (offset > 0x1500)) {
+ if (!tb_dp_mmio_allowed(mtk_dp)) return;
+	if ((offset % 4 != 0) || (offset > 0x14fc)) {
 		DPTXERR("dptx %s, error offset 0x%x, value 0x%x\n",
 			__func__, offset, val);
 		return;
@@ -104,10 +121,11 @@ void mtk_dp_phy_write(struct mtk_dp *mtk_dp, u32 offset, u32 val)
 
 void mtk_dp_phy_mask(struct mtk_dp *mtk_dp, u32 offset, u32 val, u32 mask)
 {
+ if (!tb_dp_mmio_allowed(mtk_dp)) return;
 	void __iomem *reg = mtk_dp->phyd_regs + offset;
 	u32 tmp;
 
-	if ((offset % 4 != 0) || (offset > 0x1500)) {
+	if ((offset % 4 != 0) || (offset > 0x14fc)) {
 		DPTXERR("dptx %s, error reg 0x%p, offset 0x%x, value 0x%x\n",
 			__func__, mtk_dp->phyd_regs, offset, val);
 		return;
@@ -148,7 +166,7 @@ unsigned long mtk_dp_atf_call(unsigned int cmd, unsigned int para)
 	return 0;
 #endif
 }
-
+static void tb_dp_k52_rate(struct mtk_dp *dp, u8 rate);
 void mhal_dump_reg(struct mtk_dp *mtk_dp)
 {
 	u32 i, val[4], reg;
@@ -289,7 +307,7 @@ void mhal_DPTx_DataLanePNSwap(struct mtk_dp *mtk_dp, bool bENABLE)
 void mhal_DPTx_Set_Efuse_Value(struct mtk_dp *mtk_dp)
 {
 	u32 efuse = 0;
-	//get_devinfo_with_index(114);
+	if (mtk_dp->native && tb_dp_k52_calibration(mtk_dp, &efuse)) return;
 
 	DPTXMSG("DPTX Efuse(0x11C101B8) = 0x%x\n", efuse);
 
@@ -734,8 +752,6 @@ void mhal_DPTx_PG_HorizontalRamping(struct mtk_dp *mtk_dp, BYTE BGR,
 	DWORD ColorDepth, BYTE Location)
 {
 	DWORD Ramp = 0x3FFF;
-
-	ColorDepth = 0x0000;
 
 	msWriteByteMask(mtk_dp, REG_3038_DP_ENCODER0_P0 + 1, BIT(3), BIT(3));
 	msWriteByteMask(mtk_dp, REG_31B0_DP_ENCODER0_P0, BIT(5), MASKBIT(6:4));
@@ -1831,13 +1847,14 @@ UINT8 mhal_DPTx_AuxRead_Bytes(struct mtk_dp *mtk_dp, BYTE ubCmd,
 	unsigned int WaitReplyCount = AuxWaitReplyLpCntNum;
 	u32 aux_state = 0;
 
-	if (mtk_dp->fake_comeplete_irq && (ubCmd == AUX_CMD_NATIVE_R))
+	if (mtk_dp->fake_comeplete_irq && (ubCmd == AUX_CMD_NATIVE_R)) {
 		if (mtk_dp->cfg_ver == 2)
 			msWrite4ByteMask(mtk_dp, REG_36F4_AUX_TX_P0,
 				1<<IDLE_TO_PRECHARGE_DATA_ONE_EN_AUX_TX_P0_FLDMASK_POS,
 				IDLE_TO_PRECHARGE_DATA_ONE_EN_AUX_TX_P0_FLDMASK);
 		else
 			msWriteByteMask(mtk_dp, REG_3614_AUX_TX_P0, 0x18, MASKBIT(6 : 0));
+	}
 
 	msWriteByte(mtk_dp, REG_3640_AUX_TX_P0, 0x7F);
 	udelay(AUX_WRITE_READ_WAIT_TIME);
@@ -1925,7 +1942,7 @@ UINT8 mhal_DPTx_AuxRead_Bytes(struct mtk_dp *mtk_dp, BYTE ubCmd,
 			MCU_ACK_TRANSACTION_COMPLETE_AUX_TX_P0_FLDMASK);
 		msWriteByte(mtk_dp, REG_3640_AUX_TX_P0, 0x7F);
 
-		//udelay(AUX_WRITE_READ_WAIT_TIME);
+		if (mtk_dp->native) udelay(AUX_WRITE_READ_WAIT_TIME);
 		DPTXMSG("WaitReplyCount =%x TimeOut", WaitReplyCount);
 		return AUX_HW_FAILED;
 	}
@@ -1948,7 +1965,7 @@ UINT8 mhal_DPTx_AuxRead_Bytes(struct mtk_dp *mtk_dp, BYTE ubCmd,
 			msWrite2ByteMask(mtk_dp, REG_3620_AUX_TX_P0,
 			0x01 << AUX_RX_FIFO_R_PULSE_TX_P0_FLDMASK_POS,
 			AUX_RX_FIFO_READ_PULSE_TX_P0_FLDMASK);
-
+			if (mtk_dp->native) udelay((ubCmd == AUX_CMD_I2C_R || ubCmd == AUX_CMD_I2C_R_MOT0) ? 500 : AUX_WRITE_READ_WAIT_TIME * 5);
 			*(pRxBuf + ubRdCount)
 				= msReadByte(mtk_dp,
 					REG_3620_AUX_TX_P0);
@@ -1959,7 +1976,7 @@ UINT8 mhal_DPTx_AuxRead_Bytes(struct mtk_dp *mtk_dp, BYTE ubCmd,
 		0x01 << MCU_ACK_TRAN_COMPLETE_AUX_TX_P0_FLDMASK_POS,
 		MCU_ACK_TRANSACTION_COMPLETE_AUX_TX_P0_FLDMASK);
 	msWriteByte(mtk_dp, REG_3640_AUX_TX_P0, 0x7F);
-
+	if (mtk_dp->native) udelay(AUX_WRITE_READ_WAIT_TIME);
 	if (bVaildCmd) {
 		//DPTXDBG("[AUX] Read reply_cmd = %d\n", ubReplyCmd);
 		ret = ubReplyCmd;
@@ -2042,7 +2059,7 @@ UINT8 mhal_DPTx_AuxWrite_Bytes(struct mtk_dp *mtk_dp,
 		msWriteByte(mtk_dp, REG_3650_AUX_TX_P0 + 1, 0x01);
 		msWriteByte(mtk_dp, REG_3640_AUX_TX_P0, 0x7F);
 
-		//udelay(AUX_WRITE_READ_WAIT_TIME);
+		if (mtk_dp->native) udelay(AUX_WRITE_READ_WAIT_TIME);
 
 		DPTXMSG("ubReplyCmd = 0x%x WaitReplyCount = %d\n",
 			ubReplyCmd, WaitReplyCount);
@@ -2059,7 +2076,7 @@ UINT8 mhal_DPTx_AuxWrite_Bytes(struct mtk_dp *mtk_dp,
 		msWriteByte(mtk_dp, REG_362C_AUX_TX_P0, 0x00);
 
 	msWriteByte(mtk_dp, REG_3640_AUX_TX_P0, 0x7F);
-
+	if (mtk_dp->native) udelay(AUX_WRITE_READ_WAIT_TIME);
 	if (bVaildCmd) {
 		//DPTXMSG("[AUX] Write reply_cmd = %d\n", ubReplyCmd);
 		ret = ubReplyCmd;
@@ -2769,8 +2786,8 @@ void mhal_DPTx_PHYSetting(struct mtk_dp *mtk_dp, BYTE MAX_LANECOUNT)
 			| ((mtk_dp->phy_params[1].CP1 & mask) << 8)
 			| ((mtk_dp->phy_params[2].CP1 & mask) << 16)
 			| ((mtk_dp->phy_params[3].CP1 & mask) << 24);
-		msWrite4Byte(mtk_dp, 0x1144, value);//0x10080400
-		msWrite4Byte(mtk_dp, 0x1244, value);
+		msWrite4Byte(mtk_dp, 0x1144, mtk_dp->native ? 0x10080400 : value);//0x10080400
+		msWrite4Byte(mtk_dp, 0x1244, mtk_dp->native ? 0x10080400 : value);
 		DPTXDBG("0x44:%#010x, 0x44:%#010x", value, msRead4Byte(mtk_dp, 0x1144));
 
 		value = (mtk_dp->phy_params[4].CP1 & mask)
@@ -2787,13 +2804,13 @@ void mhal_DPTx_PHYSetting(struct mtk_dp *mtk_dp, BYTE MAX_LANECOUNT)
 		msWrite4Byte(mtk_dp, 0x124C, value);
 		DPTXDBG("0x4C:%#010x, 0x4C:%#010x", value, msRead4Byte(mtk_dp, 0x114C));
 
-		//PORTING FROM CTP
+		if (!mtk_dp->native) { /* later donor PHY tuning */
 		msWrite4ByteMask(mtk_dp, 0x003C, 0x004 << 24, BITMASK(28:24));
 		msWrite4ByteMask(mtk_dp, 0x0008, 0x7 << 3, BITMASK(6:3));
 		msWrite4ByteMask(mtk_dp, 0x003C, BIT(23), BIT(23));
 		msWrite4ByteMask(mtk_dp, 0x0054, BIT(23), BIT(23));
 		msWrite4ByteMask(mtk_dp, 0x0054, 0x004 << 24, BITMASK(28:24));
-		//PORTING FROM CTP END
+		}
 
 		msWrite4ByteMask(mtk_dp, 0x3690, BIT(8), BIT(8));
 	}
@@ -2922,7 +2939,7 @@ void mhal_DPTx_AuxSetting(struct mtk_dp *mtk_dp)
 		// modify timeout threshold = 1595 [12 : 8]
 		msWrite2ByteMask(mtk_dp,
 			REG_360C_AUX_TX_P0,
-			0x1FFE,  // 630us
+			mtk_dp->native ? 0x1595 : 0x1FFE, /* fitted K52 timeout */
 			AUX_TIMEOUT_THR_AUX_TX_P0_FLDMASK);
 		msWriteByteMask(mtk_dp,
 			REG_3658_AUX_TX_P0,
@@ -3141,7 +3158,7 @@ void mhal_DPTx_SetAuxSwap(struct mtk_dp *mtk_dp, bool enable)
 
 void mhal_DPTx_SetTxRate(struct mtk_dp *mtk_dp, u8 Value)
 {
-	DPTXFUNC();
+	DPTXFUNC(); if (mtk_dp->native) return tb_dp_k52_rate(mtk_dp, Value);
 	if (mtk_dp->cfg_ver == 2) {
 		switch (Value) {
 		case 0x06:
@@ -3227,7 +3244,7 @@ void mhal_DPTx_SetTxRate(struct mtk_dp *mtk_dp, u8 Value)
 void mhal_DPTx_SetTxTrainingPattern(struct mtk_dp *mtk_dp, int  Value)
 {
 	DPTXMSG("Set Train Pattern =0x%x\n ", Value);
-
+	if (mtk_dp->native && Value == BIT(4)) mhal_DPTx_PHY_SetIdlePattern(mtk_dp, false);
 	msWriteByteMask(mtk_dp,
 		REG_3400_DP_TRANS_P0 + 1,
 		Value,
@@ -3521,3 +3538,71 @@ void mhal_DPTx_PhyTrainingConfig(struct mtk_dp *mtk_dp, u8 ubTargetLinkRate, u8 
 }
 
 
+
+
+/* Exact fitted K52 PLL power/gear transaction; no foreign BIAS predicate. */
+static void tb_dp_k52_rate(struct mtk_dp *mtk_dp, u8 Value)
+{
+	DPTXFUNC();
+
+	msWrite4Byte(mtk_dp, 0x2000, 0x00000001); // power off TPLL and Lane;
+	/// Set gear : 0x0 : RBR, 0x1 : HBR, 0x2 : HBR2, 0x3 : HBR3
+	switch (Value) {
+	case 0x06:
+		msWrite4Byte(mtk_dp,
+			0x103C,
+			0x00000000);
+		break;
+	case 0x0A:
+		msWrite4Byte(mtk_dp,
+			0x103C,
+			0x00000001);
+		break;
+	case 0x14:
+		msWrite4Byte(mtk_dp,
+			0x103C,
+			0x00000002);
+		break;
+	case 0x1E:
+		msWrite4Byte(mtk_dp,
+			0x103C,
+			0x00000003);
+		break;
+	default:
+		break;
+	}
+
+	msWrite4Byte(mtk_dp,
+		0x2000,
+		0x00000003); // power on BandGap, TPLL and Lane;
+}
+
+
+/* Same immutable bootloader devinfo word114 consumed by qualified K52.
+ * The ATAG payload is little endian; OF scalar readers would swap its bytes. */
+static int tb_dp_k52_calibration(struct mtk_dp *dp, u32 *value)
+{
+	struct device_node *node;
+	const u8 *data;
+	u32 count;
+	int len = 0, ret = 0;
+	node = of_find_node_by_path("/chosen");
+	if (!node) node = of_find_node_by_path("/chosen@0");
+	if (!node) { ret = -ENOENT; goto out; }
+	data = of_get_property(node, "atag,devinfo", &len);
+	if (!data || len < sizeof(u32)) { ret = -EINVAL; goto put; }
+	count = get_unaligned_le32(data);
+	if (count <= 114 || count > (len - sizeof(u32)) / sizeof(u32)) {
+		ret = -EINVAL; goto put;
+	}
+	*value = get_unaligned_le32(data + sizeof(u32) * 115);
+put:
+	of_node_put(node);
+out:
+	if (ret) {
+		cmpxchg(&dp->native_link_error, 0, ret);
+		cmpxchg(&dp->native_first_link_error, 0, ret);
+		dev_err(dp->dev, "DP fitted PHY calibration unavailable: %d\n", ret);
+	}
+	return ret;
+}

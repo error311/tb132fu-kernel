@@ -3,6 +3,7 @@
  * Copyright (c) 2024 MediaTek Inc.
  */
 #include <linux/cpufreq.h>
+#include <linux/soc/mediatek/mtk-tb132fu-mcupm-owner.h>
 #include <linux/cpumask.h>
 #include <linux/random.h>
 #include <linux/pm_opp.h>
@@ -21,7 +22,33 @@
 #include "mtk_cpufreq_platform.h"
 #include "mtk_cpufreq_debug.h"
 #include "mtk_cpufreq_hybrid.h"
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/build_bug.h>
+#include "mtk_tb132fu_cpufreq_mcupm.h"
+void tb132fu_cpufreq_procfs_remove(void);
+#endif
 #include "mtk_cpufreq_opp_table.h"
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* The native method descriptor has only its pointer. Prove the real arrays'
+ * extent here, where their complete definitions are visible, rather than
+ * inventing a descriptor length field or assuming a runtime pointer's size.
+ */
+#define TB132FU_CHECK_METHOD_LENGTH(cluster, bin) \
+	static_assert(ARRAY_SIZE(opp_tbl_method_##cluster##_##bin) == NR_FREQ)
+TB132FU_CHECK_METHOD_LENGTH(LL, 26G26G);
+TB132FU_CHECK_METHOD_LENGTH(L, 26G26G);
+TB132FU_CHECK_METHOD_LENGTH(B, 26G26G);
+TB132FU_CHECK_METHOD_LENGTH(CCI, 26G26G);
+TB132FU_CHECK_METHOD_LENGTH(LL, 30G26G);
+TB132FU_CHECK_METHOD_LENGTH(L, 30G26G);
+TB132FU_CHECK_METHOD_LENGTH(B, 30G26G);
+TB132FU_CHECK_METHOD_LENGTH(CCI, 30G26G);
+TB132FU_CHECK_METHOD_LENGTH(LL, 30G28G);
+TB132FU_CHECK_METHOD_LENGTH(L, 30G28G);
+TB132FU_CHECK_METHOD_LENGTH(B, 30G28G);
+TB132FU_CHECK_METHOD_LENGTH(CCI, 30G28G);
+#undef TB132FU_CHECK_METHOD_LENGTH
+#endif
 /* #include "mtk_ppm_platform.h" */
 #define DCM_ENABLE 1
 /*
@@ -30,6 +57,29 @@
 bool is_in_cpufreq;
 DEFINE_MUTEX(cpufreq_mutex);
 DEFINE_MUTEX(cpufreq_para_mutex);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static DEFINE_MUTEX(tb132fu_cpu_probe_lock);
+enum tb132fu_cpu_probe_stage {
+	TB132FU_CPU_UNBOUND,
+	TB132FU_CPU_FW_COMMITTED,
+	TB132FU_CPU_POLICY_ACTIVE,
+	TB132FU_CPU_FAILED,
+};
+static enum tb132fu_cpu_probe_stage tb132fu_cpu_stage;
+static struct device *tb132fu_cpu_owner;
+static int tb132fu_cpu_failure;
+static int tb132fu_cpu_policy_failure;
+
+static int tb132fu_cpufreq_policy_error(int ret)
+{
+	/* cpufreq core can retry another CPU after an init error and still
+	 * return registration success. Preserve the first failure and refuse
+	 * further policy-init mutation until the permanent owner rolls back.
+	 */
+	cmpxchg(&tb132fu_cpu_policy_failure, 0, ret);
+	return ret;
+}
+#endif
 struct opp_idx_tbl opp_tbl_m[NR_OPP_IDX];
 int dvfs_disable_flag;
 unsigned int dvfs_init_flag;
@@ -1033,7 +1083,11 @@ static int _mt_cpufreq_setup_freqs_table(struct cpufreq_policy *policy,
 
 	FUNC_EXIT(FUNC_LV_LOCAL);
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return ret;
+#else
 	return 0;
+#endif
 }
 
 static unsigned int _calc_new_opp_idx_no_base(struct mt_cpu_dvfs *p,
@@ -1183,12 +1237,21 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 	unsigned long flags;
 	struct device *cpu_dev;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = READ_ONCE(tb132fu_cpu_policy_failure);
+	if (ret)
+		return ret;
+#endif
 	FUNC_ENTER(FUNC_LV_MODULE);
 
 	policy->shared_type = CPUFREQ_SHARED_TYPE_ANY;
 	cpumask_setall(policy->cpus);
 
 	cpu_dev = get_cpu_device(policy->cpu);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (!cpu_dev)
+		return tb132fu_cpufreq_policy_error(-ENODEV);
+#endif
 
 	policy->cpuinfo.transition_latency = 1000;
 
@@ -1198,8 +1261,16 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 
 	{
 		enum mt_cpu_dvfs_id id = _get_cpu_dvfs_id(policy->cpu);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		struct mt_cpu_dvfs *p;
+#else
 		struct mt_cpu_dvfs *p = id_to_cpu_dvfs(id);
+#endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		unsigned int lv;
+#else
 		unsigned int lv = _mt_cpufreq_get_cpu_level();
+#endif
 		struct opp_tbl_info *opp_tbl_info;
 		struct opp_tbl_m_info *opp_tbl_m_info;
 #ifndef ONE_CLUSTER
@@ -1207,6 +1278,16 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 		struct mt_cpu_dvfs *p_cci;
 #endif
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		ret = mt_cpufreq_get_admitted_level(&lv);
+		if (ret)
+			return tb132fu_cpufreq_policy_error(ret);
+		if ((unsigned int)id >= MT_CPU_DVFS_CCI || lv >= NUM_CPU_LEVEL)
+			return tb132fu_cpufreq_policy_error(-EINVAL);
+		p = id_to_cpu_dvfs(id);
+		if (!p)
+			return tb132fu_cpufreq_policy_error(-EINVAL);
+#endif
 		cpufreq_ver("DVFS: @%s: %s(cpu_id = %d)\n",
 			__func__, cpu_dvfs_get_name(p), p->cpu_id);
 
@@ -1218,6 +1299,10 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 
 		ret = _mt_cpufreq_setup_freqs_table(policy,
 				opp_tbl_info->opp_tbl, opp_tbl_info->size);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		if (ret)
+			return tb132fu_cpufreq_policy_error(ret);
+#endif
 
 		policy->cpuinfo.max_freq = cpu_dvfs_get_max_freq(p);
 		policy->cpuinfo.min_freq = cpu_dvfs_get_min_freq(p);
@@ -1269,6 +1354,20 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 #endif
 
 #ifdef HYBRID_CPU_DVFS
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#ifdef SINGLE_CLUSTER
+		ret = cpuhvfs_set_cluster_on_off(cpufreq_get_cluster_id(p->cpu_id), 1);
+#else
+		ret = cpuhvfs_set_cluster_on_off(arch_get_cluster_id(p->cpu_id), 1);
+#endif
+		if (ret) {
+			/* A failed init callback need not receive a core exit callback.
+			 * Revoke RX's reference before returning the signed command error.
+			 */
+			p->mt_policy = NULL;
+			p->armpll_is_available = 0;
+		}
+#else
 #ifdef SINGLE_CLUSTER
 		cpuhvfs_set_cluster_on_off(cpufreq_get_cluster_id(p->cpu_id),
 				1);
@@ -1276,7 +1375,12 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 		cpuhvfs_set_cluster_on_off(arch_get_cluster_id(p->cpu_id), 1);
 #endif
 #endif
+#endif
 		cpufreq_unlock(flags);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		if (ret)
+			return tb132fu_cpufreq_policy_error(ret);
+#endif
 	}
 #ifdef ENABLE_DOE
 	srate_doe();
@@ -1298,6 +1402,24 @@ static int _mt_cpufreq_init(struct cpufreq_policy *policy)
 
 static void _mt_cpufreq_exit(struct cpufreq_policy *policy)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct mt_cpu_dvfs *p;
+	unsigned long flags;
+	int j;
+
+	/* The permanent receiver uses this same lock. Revoke its policy
+	 * reference before cpufreq core destroys a policy, including unwind
+	 * inside a partially successful cpufreq_register_driver().
+	 */
+	cpufreq_lock(flags);
+	for_each_cpu_dvfs(j, p) {
+		if (p->mt_policy == policy) {
+			p->mt_policy = NULL;
+			p->armpll_is_available = 0;
+		}
+	}
+	cpufreq_unlock(flags);
+#endif
 }
 
 
@@ -1334,9 +1456,9 @@ static struct freq_attr *_mt_cpufreq_attr[] = {
 
 static struct cpufreq_driver _mt_cpufreq_driver = {
 #ifdef GOV_PER_POLICY
-	.flags = CPUFREQ_ASYNC_NOTIFICATION | CPUFREQ_NEED_UPDATE_LIMITS | CPUFREQ_HAVE_GOVERNOR_PER_POLICY,
+	.flags = CPUFREQ_ASYNC_NOTIFICATION | CPUFREQ_NEED_UPDATE_LIMITS | CPUFREQ_HAVE_GOVERNOR_PER_POLICY | CPUFREQ_IS_COOLING_DEV,
 #else
-	.flags = CPUFREQ_ASYNC_NOTIFICATION | CPUFREQ_NEED_UPDATE_LIMITS,
+	.flags = CPUFREQ_ASYNC_NOTIFICATION | CPUFREQ_NEED_UPDATE_LIMITS | CPUFREQ_IS_COOLING_DEV,
 #endif
 	.verify = _mt_cpufreq_verify,
 	.target = _mt_cpufreq_target,
@@ -1630,12 +1752,339 @@ static int cpuhp_cpufreq_offline(unsigned int cpu)
 }
 
 static enum cpuhp_state hp_online;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Permanent text: genuine deferred probes can run after free_initmem().
+ * This is Linux resource/publication state, not firmware reply validation.
+ */
+static int tb132fu_cpufreq_read_layout(unsigned int *cpu_ids)
+{
+	struct cpumask seen, mask;
+	unsigned int count, i;
+
+#ifdef ONE_CLUSTER
+	return -EOPNOTSUPP;
+#endif
+#ifdef SINGLE_CLUSTER
+	count = cpufreq_get_nr_clusters();
+#else
+	count = arch_get_nr_clusters();
+#endif
+	if (!count || count != NR_MT_CPU_DVFS - 1)
+		return -EINVAL;
+	cpumask_clear(&seen);
+	for (i = 0; i < count; i++) {
+#ifdef SINGLE_CLUSTER
+		cpufreq_get_cluster_cpus(&mask, i);
+#else
+		arch_get_cluster_cpus(&mask, i);
+#endif
+		if (cpumask_empty(&mask) || !cpumask_subset(&mask, cpu_possible_mask) ||
+		    cpumask_intersects(&mask, &seen))
+			return -EINVAL;
+		cpu_ids[i] = cpumask_first(&mask);
+		cpumask_or(&seen, &seen, &mask);
+	}
+	return cpumask_equal(&seen, cpu_possible_mask) ? 0 : -EINVAL;
+}
+
+static int tb132fu_cpufreq_prepare_tables(unsigned int level,
+		const unsigned int *cpu_ids)
+{
+	struct cpufreq_frequency_table *local[NR_MT_CPU_DVFS] = { NULL };
+	struct mt_cpu_dvfs *p;
+	const struct opp_tbl_info *info;
+	unsigned int j, i;
+	int ret = -EINVAL;
+
+	if (level >= NUM_CPU_LEVEL || !cpu_ids)
+		return -EINVAL;
+#ifdef ENABLE_DOE
+	/* Nominal tables are the admitted K52/native contract. DOE changes need
+	 * their own voltage/layout validation before enabling this profile.
+	 */
+	if (!dvfs_doe.state || dvfs_doe.doe_flag)
+		return -EOPNOTSUPP;
+#endif
+#ifdef CPU_DVFS_NOT_READY
+	return -EOPNOTSUPP;
+#endif
+	for_each_cpu_dvfs(j, p) {
+		if (p->freq_tbl_for_cpufreq)
+			return -EBUSY;
+		info = &opp_tbls[j][level];
+		if (!info->opp_tbl || info->size != NR_FREQ ||
+		    !opp_tbls_m[j][level].opp_tbl_m)
+			return -EINVAL;
+		for (i = 0; i < info->size; i++)
+			if (!info->opp_tbl[i].cpufreq_khz ||
+			    info->opp_tbl[i].cpufreq_khz == CPUFREQ_TABLE_END ||
+			    info->opp_tbl[i].cpufreq_khz == CPUFREQ_ENTRY_INVALID)
+				return -EINVAL;
+	}
+	for_each_cpu_dvfs(j, p) {
+		info = &opp_tbls[j][level];
+		local[j] = kcalloc(info->size + 1, sizeof(*local[j]), GFP_KERNEL);
+		if (!local[j]) {
+			ret = -ENOMEM;
+			goto free_local;
+		}
+		for (i = 0; i < info->size; i++) {
+			local[j][i].driver_data = i;
+			local[j][i].frequency = info->opp_tbl[i].cpufreq_khz;
+		}
+		local[j][i].driver_data = i;
+		local[j][i].frequency = CPUFREQ_TABLE_END;
+	}
+	/* No consumer is exposed until every allocation succeeds. After this
+	 * point the probe commits its permanent firmware owner before mutation.
+	 */
+	for_each_cpu_dvfs(j, p) {
+		p->cpu_level = level;
+		p->opp_tbl = opp_tbls[j][level].opp_tbl;
+		p->nr_opp_tbl = opp_tbls[j][level].size;
+		p->freq_tbl = opp_tbls_m[j][level].opp_tbl_m;
+		p->freq_tbl_for_cpufreq = local[j];
+		if (j != MT_CPU_DVFS_CCI)
+			p->cpu_id = cpu_ids[j];
+	}
+	return 0;
+free_local:
+	for (i = NR_MT_CPU_DVFS; i; i--)
+		kfree(local[i - 1]);
+	return ret;
+}
+
+int tb132fu_cpufreq_pm_snapshot(void)
+{
+	struct mt_cpu_dvfs *p;
+	int i, available = 0, ret = 0;
+
+	if (!mutex_trylock(&tb132fu_cpu_probe_lock))
+		return -EBUSY;
+	if (tb132fu_cpu_stage != TB132FU_CPU_POLICY_ACTIVE ||
+	    tb132fu_cpu_failure || tb132fu_cpu_policy_failure || !tb132fu_cpu_owner) {
+		ret = -ENODEV;
+		goto out_probe;
+	}
+	if (!mutex_trylock(&cpufreq_mutex)) {
+		ret = -EBUSY;
+		goto out_probe;
+	}
+	for_each_cpu_dvfs(i, p) {
+		if (!cpu_dvfs_is_available(p))
+			continue;
+		available++;
+		if (!p->dvfs_disable_by_suspend) {
+			ret = -EBUSY;
+			break;
+		}
+	}
+	if (!ret && !available)
+		ret = -ENODEV;
+	mutex_unlock(&cpufreq_mutex);
+out_probe:
+	mutex_unlock(&tb132fu_cpu_probe_lock);
+	return ret;
+}
+
+static struct notifier_block tb132fu_cpufreq_pm_nb = {
+	.notifier_call = _mt_cpufreq_pm_callback,
+};
+
+static int tb132fu_cpufreq_check_online_policies(void)
+{
+	struct cpufreq_policy *policy;
+	struct mt_cpu_dvfs *p;
+	struct cpumask mask;
+	unsigned long flags;
+	unsigned int cpu, j;
+	int ret = 0;
+
+	/* Core can unwind a governor after our successful init, invoke exit,
+	 * and report registration success with another cluster. Require each
+	 * currently online cluster's real policy; offline clusters may be absent.
+	 */
+	cpus_read_lock();
+	for (j = 0; j < MT_CPU_DVFS_CCI; j++) {
+#ifdef SINGLE_CLUSTER
+		cpufreq_get_cluster_cpus(&mask, j);
+#else
+		arch_get_cluster_cpus(&mask, j);
+#endif
+		cpu = cpumask_first_and(&mask, cpu_online_mask);
+		if (cpu >= nr_cpu_ids)
+			continue;
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy) {
+			ret = -ENODEV;
+			break;
+		}
+		p = id_to_cpu_dvfs(j);
+		cpufreq_lock(flags);
+		if (!p->armpll_is_available || p->mt_policy != policy)
+			ret = -ENODEV;
+		cpufreq_unlock(flags);
+		cpufreq_cpu_put(policy);
+		if (ret)
+			break;
+	}
+	cpus_read_unlock();
+	return ret;
+}
+
+static int tb132fu_cpufreq_probe(struct platform_device *pdev)
+{
+	unsigned int level, ids[NR_MT_CPU_DVFS] = { 0 };
+	struct mt_cpu_dvfs *p;
+	bool policy = false, hotplug = false, pm = false;
+	unsigned long flags;
+	int ret, j;
+
+	mutex_lock(&tb132fu_cpu_probe_lock);
+	if (tb132fu_cpu_stage != TB132FU_CPU_UNBOUND) {
+		ret = tb132fu_cpu_owner == &pdev->dev ? 0 : -EBUSY;
+		if (!ret && tb132fu_cpu_stage == TB132FU_CPU_FAILED)
+			dev_err(&pdev->dev, "CPU DVFS failure retained: %d; policy disabled\n",
+				tb132fu_cpu_failure);
+		goto unlock;
+	}
+	ret = tb132fu_cpufreq_supplier_admit();
+	if (ret)
+		goto unlock;
+	ret = mt_cpufreq_admit_suppliers(pdev, &level);
+	if (ret)
+		goto unlock;
+	ret = mt_cpufreq_admit_mappings(pdev);
+	if (ret)
+		goto unlock;
+	ret = tb132fu_cpuhvfs_admit_mappings();
+	if (ret)
+		goto unlock;
+	ret = tb132fu_cpufreq_read_layout(ids);
+	if (ret)
+		goto unlock;
+	ret = tb132fu_cpufreq_prepare_tables(level, ids);
+	if (ret)
+		goto unlock;
+	for_each_cpu_dvfs(j, p) {
+		prepare_pll_addr(p->Pll_id);
+		prepare_pmic_config(p);
+	}
+	/* Postcommit failures retain the bound builtin owner and all resources.
+	 * Returning an error here would free mappings/rails beneath static RX.
+	 * No automatic replay, policy publication or qualification is implied.
+	 */
+	tb132fu_cpu_owner = &pdev->dev;
+	tb132fu_cpu_stage = TB132FU_CPU_FW_COMMITTED;
+	ret = tb132fu_cpuhvfs_prepare();
+	if (ret)
+		goto failed;
+#ifdef INIT_MCUPM_VOLTAGE_SETTING
+	ret = cpuhvfs_set_init_volt();
+	if (ret)
+		goto failed;
+#endif
+	ret = cpuhvfs_set_init_sta();
+	if (ret)
+		goto failed;
+	ret = cpuhvfs_set_sched_dvfs_disable(1);
+	if (ret)
+		goto failed;
+	ret = tb132fu_cpuhvfs_start_receiver();
+	if (ret)
+		goto failed;
+	ret = cpufreq_register_driver(&_mt_cpufreq_driver);
+	if (ret) {
+		if (READ_ONCE(tb132fu_cpu_policy_failure))
+			ret = READ_ONCE(tb132fu_cpu_policy_failure);
+		goto failed;
+	}
+	policy = true;
+	ret = READ_ONCE(tb132fu_cpu_policy_failure);
+	if (ret)
+		goto failed;
+	ret = tb132fu_cpufreq_check_online_policies();
+	if (ret)
+		goto failed;
+	hp_online = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+			"cpu_dvfs:online", cpuhp_cpufreq_online, cpuhp_cpufreq_offline);
+	if (hp_online < 0) {
+		ret = hp_online;
+		goto failed;
+	}
+	hotplug = true;
+	ret = register_pm_notifier(&tb132fu_cpufreq_pm_nb);
+	if (ret)
+		goto failed;
+	pm = true;
+	ret = cpufreq_procfs_init();
+	if (ret)
+		goto failed;
+	ret = tb132fu_cpuhvfs_publish_proc();
+	if (ret)
+		goto failed;
+	_mt_cpufreq_aee_init();
+#if IS_ENABLED(CONFIG_MTK_PPM_V3)
+	for_each_cpu_dvfs(j, p) {
+		_sync_opp_tbl_idx(p);
+		if (j != MT_CPU_DVFS_CCI)
+			mt_ppm_set_dvfs_table(p->cpu_id, p->freq_tbl_for_cpufreq,
+				p->nr_opp_tbl, level);
+	}
+	mt_ppm_register_client(PPM_CLIENT_DVFS, &ppm_limit_callback);
+	mt_ppm_get_cluster_ptpod_fix_freq_idx_register(mt_cpufreq_find_Vboot_idx);
+#ifdef CPUFREQ_REGISTER_CALLBACK
+	ppm_register_cb();
+#endif
+#endif
+	tb132fu_cpu_stage = TB132FU_CPU_POLICY_ACTIVE;
+	dev_info(&pdev->dev, "CPU DVFS policies registered, admitted level %u\n", level);
+	ret = 0;
+	goto unlock;
+failed:
+	tb132fu_cpu_failure = ret;
+	tb132fu_cpu_stage = TB132FU_CPU_FAILED;
+	cpufreq_lock(flags);
+	dvfs_disable_flag = 1;
+	dvfs_init_flag = 0;
+	for_each_cpu_dvfs(j, p) {
+		p->mt_policy = NULL;
+		p->armpll_is_available = 0;
+	}
+	cpufreq_unlock(flags);
+	tb132fu_cpufreq_procfs_remove();
+	if (pm)
+		unregister_pm_notifier(&tb132fu_cpufreq_pm_nb);
+	if (hotplug)
+		cpuhp_remove_state_nocalls(hp_online);
+	if (policy)
+		cpufreq_unregister_driver(&_mt_cpufreq_driver);
+	dev_err(&pdev->dev, "CPU DVFS failed after commitment: %d; resources retained, policy disabled\n",
+		tb132fu_cpu_failure);
+	ret = 0;
+unlock:
+	mutex_unlock(&tb132fu_cpu_probe_lock);
+	return ret;
+}
+#endif
+
 static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return tb132fu_cpufreq_probe(pdev);
+#else
 #if IS_ENABLED(CONFIG_MTK_PPM_V3)
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	unsigned int lv;
+#else
 	unsigned int lv = _mt_cpufreq_get_cpu_level();
 #endif
+#endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	int ret;
+#else
 	unsigned int ret;
+#endif
 	struct mt_cpu_dvfs *p;
 	int j;
 #ifndef HYBRID_CPU_DVFS
@@ -1645,21 +2094,45 @@ static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 	unsigned int cur_vproc, cur_vsram;
 #endif
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = tb132fu_cpufreq_supplier_admit();
+	if (ret)
+		return ret;
+#if IS_ENABLED(CONFIG_MTK_PPM_V3)
+	lv = _mt_cpufreq_get_cpu_level();
+#endif
+#endif
 	FUNC_ENTER(FUNC_LV_MODULE);
 	/* init proc */
 	cpufreq_procfs_init();
 	_mt_cpufreq_aee_init();
 
 	ret = mt_cpufreq_regulator_map(pdev);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (ret)
+		return ret;
+#endif
 	if (ret)
 		tag_pr_notice("%s regulator map fail\n", __func__);
 
 #ifdef HYBRID_CPU_DVFS
 #ifdef INIT_MCUPM_VOLTAGE_SETTING
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = cpuhvfs_set_init_volt();
+	if (ret)
+		return ret;
+#else
 	cpuhvfs_set_init_volt();
 #endif
+#endif
 	/* For SSPM/MCUPM probe */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = cpuhvfs_set_init_sta();
+	if (ret)
+		return ret;
+#else
 	cpuhvfs_set_init_sta();
+#endif
 	/* Default disable schedule assist DVFS */
 	cpuhvfs_set_sched_dvfs_disable(1);
 #endif
@@ -1722,8 +2195,10 @@ static int _mt_cpufreq_pdrv_probe(struct platform_device *pdev)
 	FUNC_EXIT(FUNC_LV_MODULE);
 
 	return 0;
+#endif
 }
 
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static void _mt_cpufreq_pdrv_remove(struct platform_device *pdev)
 {
 	FUNC_ENTER(FUNC_LV_MODULE);
@@ -1733,6 +2208,7 @@ static void _mt_cpufreq_pdrv_remove(struct platform_device *pdev)
 
 	FUNC_EXIT(FUNC_LV_MODULE);
 }
+#endif
 
 static const struct dev_pm_ops _mt_cpufreq_pm_ops = {
 	.suspend = _mt_cpufreq_suspend,
@@ -1758,11 +2234,16 @@ static const struct of_device_id mt_cpufreq_match[] = {
 
 static struct platform_driver _mt_cpufreq_pdrv = {
 	.probe = _mt_cpufreq_pdrv_probe,
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	.remove = _mt_cpufreq_pdrv_remove,
+#endif
 	.driver = {
 		   .name = "mt-cpufreq",
 		   .pm = &_mt_cpufreq_pm_ops,
 		   .owner = THIS_MODULE,
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		   .suppress_bind_attrs = true,
+#endif
 #if IS_ENABLED(CONFIG_OF) && defined(CPU_DVFS_DT_REG)
 		   .of_match_table = of_match_ptr(mt_cpufreq_match),
 #endif
@@ -1770,6 +2251,7 @@ static struct platform_driver _mt_cpufreq_pdrv = {
 };
 
 /* Module driver */
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static int __init _mt_cpufreq_tbl_init(void)
 {
 	unsigned int lv = _mt_cpufreq_get_cpu_level();
@@ -1819,9 +2301,21 @@ static int __init _mt_cpufreq_tbl_init(void)
 	}
 	return 0;
 }
+#endif
 
 static int __init _mt_cpufreq_pdrv_init(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	int ret;
+
+	/* Register permanent drivers even while suppliers are still probing.
+	 * EPROBE_DEFER belongs to the real probe, not this discarded initcall.
+	 */
+	ret = tb132fu_cpuhvfs_register_driver();
+	if (ret)
+		return ret;
+	return platform_driver_register(&_mt_cpufreq_pdrv);
+#else
 	int ret = 0;
 	struct cpumask cpu_mask;
 	unsigned int cluster_num;
@@ -1829,7 +2323,17 @@ static int __init _mt_cpufreq_pdrv_init(void)
 
 	tag_pr_notice("[START]:%s\n", __func__);
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* A failed builtin init is not automatic deferred probing. */
+	ret = tb132fu_cpufreq_supplier_admit();
+	if (ret)
+		return ret;
+	ret = _mt_cpufreq_tbl_init();
+	if (ret)
+		return ret;
+#else
 	_mt_cpufreq_tbl_init();
+#endif
 #ifdef ENABLE_DOE
 	tag_pr_notice("@@~ %s DVFS state = %d\n", __func__, dvfs_doe.state);
 	if (!dvfs_doe.state)
@@ -1860,9 +2364,19 @@ static int __init _mt_cpufreq_pdrv_init(void)
 		i, cpu_dvfs[i].cpu_id);
 	}
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = cpuhvfs_pre_module_init();
+	if (ret)
+		return ret;
+#else
 	cpuhvfs_pre_module_init();
+#endif
 #ifdef HYBRID_CPU_DVFS	/* before platform_driver_register */
 	ret = cpuhvfs_module_init();
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (ret)
+		return ret;
+#endif
 #endif
 
 #ifndef CPU_DVFS_DT_REG
@@ -1888,8 +2402,10 @@ static int __init _mt_cpufreq_pdrv_init(void)
 	}
 
 	return ret;
+#endif
 }
 
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static void __exit _mt_cpufreq_pdrv_exit(void)
 {
 	platform_driver_unregister(&_mt_cpufreq_pdrv);
@@ -1897,13 +2413,16 @@ static void __exit _mt_cpufreq_pdrv_exit(void)
 	platform_device_unregister(&_mt_cpufreq_pdev);
 #endif
 }
+#endif
 
 #if IS_BUILTIN(CONFIG_MEDIATEK_CPU_DVFS)
 late_initcall(_mt_cpufreq_pdrv_init);
 #else
 module_init(_mt_cpufreq_pdrv_init);
 #endif
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 module_exit(_mt_cpufreq_pdrv_exit);
+#endif
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("MediaTek CPU DVFS Driver v0.3.1");

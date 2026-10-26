@@ -9,6 +9,7 @@ subdir-ccflags-y += -I$(srctree)/drivers/power/supply
 obj-$(CONFIG_LEDS_MT6362)		+= leds-mt6362.o
 
 #obj-$(CONFIG_LEDS_MTK_PWM)		+= leds-mtk-pwm.o
+obj-$(CONFIG_MTK_TB132FU_DISPLAY_BRIGHTNESS) += leds-tb132fu-display.o
 #obj-$(CONFIG_LEDS_MTK_DISP)		+= leds-mtk-disp.o
 #obj-$(CONFIG_LEDS_REGULATOR_VIBRATOR)	+= regulator-vibrator.o
 # Flash and Torch LED Drivers

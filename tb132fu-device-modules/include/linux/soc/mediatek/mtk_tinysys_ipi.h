@@ -104,6 +104,15 @@ struct mtk_ipi_device  {
 	spinlock_t lock_monitor;
 	int ipi_last_done;
 	int ipi_inited;
+	/* SCP-only teardown reference.  This is kept in the device object rather
+	 * than the channel table so unregister can close admission before waiting
+	 * for every operation that may still dereference that table.
+	 */
+	atomic_t scp_lifetime_users;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Host-only permanent MCUPM registrations, never part of IPI wire. */
+	unsigned long mcupm_resident_channels;
+#endif
 };
 
 
@@ -124,6 +133,8 @@ struct mtk_ipi_device  {
 int mtk_ipi_device_register(struct mtk_ipi_device *ipidev,
 		struct platform_device *pdev, struct mtk_mbox_device *mbox,
 		unsigned int ipi_chan_count);
+int mtk_ipi_scp_device_unregister(struct mtk_ipi_device *ipidev,
+		struct platform_device *pdev, struct mtk_mbox_device *mbox);
 int mtk_ipi_device_reset(struct mtk_ipi_device *ipidev);
 
 int mtk_ipi_register(struct mtk_ipi_device *ipidev, int ipi_id,
@@ -134,6 +145,11 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 		int opt, void *data, int len, int timeout);
 int mtk_ipi_send_compl(struct mtk_ipi_device *ipidev, int ipi_id,
 		int opt, void *data, int len, unsigned long timeout);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+int mtk_ipi_send_compl_tb132fu_sspm_qos(struct mtk_ipi_device *ipidev,
+		struct device *provider, u32 *expected_ack, const u32 words[6],
+		unsigned long timeout_ms);
+#endif
 int mtk_ipi_recv(struct mtk_ipi_device *ipidev, int ipi_id);
 int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 		void *reply_data, int len);

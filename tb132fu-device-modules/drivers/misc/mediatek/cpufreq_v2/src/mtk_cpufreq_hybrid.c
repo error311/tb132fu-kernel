@@ -5,6 +5,7 @@
 
 /* system includes */
 #include <linux/kernel.h>
+#include <linux/soc/mediatek/mtk-tb132fu-mcupm-owner.h>
 #include <linux/module.h>
 #include <linux/sched.h>
 #include <linux/init.h>
@@ -42,6 +43,11 @@
 #include "mtk_cpufreq_internal.h"
 #include "mtk_cpufreq_platform.h"
 #include "mtk_cpufreq_hybrid.h"
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/build_bug.h>
+#include <linux/mutex.h>
+#include "mtk_tb132fu_cpufreq_mcupm.h"
+#endif
 #include "mtk_cpufreq_opp_pv_table.h"
 #include "mtk_cpufreq_debug.h"
 
@@ -85,6 +91,19 @@ __weak unsigned int cpumssv_get_state(void) { return 0; }
 #include <linux/of_address.h>
 u32 *g_dbg_repo;
 static u32 dvfsp_probe_done;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static DEFINE_MUTEX(tb132fu_hybrid_lock);
+static bool tb132fu_driver_attempted, tb132fu_rx_registered;
+static bool tb132fu_committed, tb132fu_prepared, tb132fu_sta_done;
+static bool tb132fu_volt_done, tb132fu_receiver_started, tb132fu_proc_published;
+static int tb132fu_driver_result, tb132fu_mapping_error, tb132fu_hybrid_failure;
+static struct device *tb132fu_dvfsp_owner;
+static struct device_node *tb132fu_dvfsp_node;
+/* Native definitions occur below the mapping probe. */
+extern u32 *recordRef;
+extern u8 *record_CCI_Ref;
+#define TB132FU_CCI_WRITE_BYTES (NR_FREQ * NR_CCI_TBL * NR_FREQ * sizeof(u8))
+#endif
 void __iomem *log_repo;
 static void __iomem *csram_base;
 /* static void __iomem *cspm_base; */
@@ -234,7 +253,22 @@ int Ripi_cpu_dvfs_thread(void *data)
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2)
 		mtk_ipi_recv(&sspm_ipidev, IPIR_C_GPU_DVFS);
 #else
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		{
+			struct mtk_ipi_device *ipi = mtk_tb132fu_mcupm_registered_ipidev();
+			int status;
+
+			if (IS_ERR(ipi))
+				return PTR_ERR(ipi);
+			status = mtk_ipi_recv(ipi, CH_S_CPU_DVFS);
+			if (status == IPI_FAKE_SIGNAL)
+				continue;
+			if (status)
+				return tb132fu_cpufreq_ipi_errno(status);
+		}
+#else
 		mtk_ipi_recv(get_mcupm_ipidev(), CH_S_CPU_DVFS);
+#endif
 #endif
 #else
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2)
@@ -415,6 +449,52 @@ int Ripi_cpu_dvfs_thread(void *data)
 }
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_MCUPM_SUPPORT) || \
 	(IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+int dvfs_to_mcupm_command(u32 cmd, struct cdvfs_data *cdvfs_d)
+{
+	struct mtk_ipi_device *ipi;
+	unsigned long timeout;
+	int status;
+
+	/* Native MT6893 four-word command. No invented ACK value. */
+	BUILD_BUG_ON(sizeof(*cdvfs_d) != 4 * MBOX_SLOT_SIZE);
+	BUILD_BUG_ON(CH_S_CPU_DVFS != 1);
+	BUILD_BUG_ON(IPI_INIT_VOLT_SETTING != 10);
+	if (!cdvfs_d)
+		return -EINVAL;
+	/* First TB132FU trial: CH1 shares its RX buffer and completion with
+	 * asynchronous firmware logs after the receiver starts. The only
+	 * admitted sends are the ordered boot setup commands before that point.
+	 */
+	if (READ_ONCE(tb132fu_receiver_started))
+		return -EOPNOTSUPP;
+	switch (cmd) {
+	case IPI_DVFS_INIT_PTBL:
+	case IPI_DVFS_INIT:
+	case IPI_INIT_VOLT_SETTING:
+		timeout = 2000;
+		break;
+	default:
+		return -EINVAL;
+	}
+	ipi = mtk_tb132fu_mcupm_registered_ipidev();
+	if (IS_ERR(ipi))
+		return PTR_ERR(ipi);
+	cdvfs_d->cmd = cmd;
+	if (cmd == IPI_SET_CLUSTER_ON_OFF)
+		aee_record_cpu_dvfs_cb(6);
+	status = mtk_ipi_send_compl(ipi, CH_S_CPU_DVFS, IPI_SEND_POLLING,
+			cdvfs_d, sizeof(*cdvfs_d) / MBOX_SLOT_SIZE, timeout);
+	if (cmd == IPI_SET_CLUSTER_ON_OFF)
+		aee_record_cpu_dvfs_cb(7);
+	if (status)
+		pr_notice_ratelimited("TB132FU CPU IPI command %u transport status %d\n",
+				     cmd, status);
+	if (cmd == IPI_SET_CLUSTER_ON_OFF)
+		aee_record_cpu_dvfs_cb(8);
+	return tb132fu_cpufreq_ipi_errno(status);
+}
+#else
 int dvfs_to_mcupm_command(u32 cmd, struct cdvfs_data *cdvfs_d)
 {
 #define OPT				(0) /* reserve for extensibility */
@@ -674,6 +754,7 @@ int dvfs_to_mcupm_command(u32 cmd, struct cdvfs_data *cdvfs_d)
 
 	return ret;
 }
+#endif
 #elif IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V1)
 int dvfs_to_spm2_command(u32 cmd, struct cdvfs_data *cdvfs_d)
 {
@@ -933,8 +1014,95 @@ void srate_doe(void)
 }
 #endif
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Inserted before the existing native DVFSP probe, TB132FU branch only. */
+static int tb132fu_dvfsp_map_probe(struct platform_device *pdev)
+{
+	struct resource csr;
+	void __iomem *base = NULL, *pvt = NULL, *cci = NULL;
+	unsigned int state, change;
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	if (tb132fu_dvfsp_owner) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!pdev->dev.of_node) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	ret = of_address_to_resource(pdev->dev.of_node, 1, &csr);
+	if (ret)
+		goto fail;
+	/* Native 6893 constants must name exactly this DT-backed CSR window. */
+	if (csr.start != CSRAM_BASE || resource_size(&csr) != CSRAM_SIZE ||
+	    OFFS_TBL_S > CSRAM_SIZE || PVT_TBL_SIZE > CSRAM_SIZE - OFFS_TBL_S ||
+	    OFFS_CCI_TBL_S > CSRAM_SIZE ||
+	    TB132FU_CCI_WRITE_BYTES > CSRAM_SIZE - OFFS_CCI_TBL_S) {
+		ret = -ERANGE;
+		goto fail;
+	}
+	ret = of_property_read_u32(pdev->dev.of_node, "state", &state);
+	if (ret)
+		goto fail;
+	ret = of_property_read_u32(pdev->dev.of_node, "change_flag", &change);
+	if (ret)
+		goto fail;
+	/* The pinned board supplies state=1/change_flag=0; DOE is unqualified. */
+	if (state != 1 || change) {
+		ret = -EOPNOTSUPP;
+		goto fail;
+	}
+	BUILD_BUG_ON((2 * NR_FREQ + 108 + 1) * sizeof(u32) > PVT_TBL_SIZE);
+	base = of_iomap(pdev->dev.of_node, 1);
+	if (!base) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	pvt = ioremap(DBG_REPO_TBL_S, PVT_TBL_SIZE);
+	if (!pvt) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	/* The unchanged CCI loop writes 0x200 bytes, including its last byte. */
+	cci = ioremap(DBG_REPO_CCI_TBL_S, TB132FU_CCI_WRITE_BYTES);
+	if (!cci) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	/* Preserve the native DT policy metadata used by table admission. */
+	dvfs_doe.state = state;
+	dvfs_doe.change_flag = change;
+	/* Permanent builtin owner: no supported unbind or driver unregister. */
+	tb132fu_dvfsp_node = of_node_get(pdev->dev.of_node);
+	tb132fu_dvfsp_owner = get_device(&pdev->dev);
+	csram_base = base;
+	recordRef = (u32 __force *)pvt;
+	record_CCI_Ref = (u8 __force *)cci;
+	tb132fu_mapping_error = 0;
+	dvfsp_probe_done = 1;
+	ret = 0;
+	goto out;
+fail:
+	if (cci)
+		iounmap(cci);
+	if (pvt)
+		iounmap(pvt);
+	if (base)
+		iounmap(base);
+	tb132fu_mapping_error = ret;
+out:
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+#endif
+
 static int _mt_dvfsp_pdrv_probe(struct platform_device *pdev)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return tb132fu_dvfsp_map_probe(pdev);
+#else
 	/* cspm_base = of_iomap(pdev->dev.of_node, 0); */
 #ifdef ENABLE_DOE
 	int i, j;
@@ -980,6 +1148,7 @@ static int _mt_dvfsp_pdrv_probe(struct platform_device *pdev)
 	dvfsp_probe_done = 1;
 
 	return 0;
+#endif
 }
 
 static void _mt_dvfsp_pdrv_remove(struct platform_device *pdev)
@@ -998,6 +1167,9 @@ static struct platform_driver _mt_dvfsp_pdrv = {
 	.remove = _mt_dvfsp_pdrv_remove,
 	.driver = {
 		   .name = "dvfsp",
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		   .suppress_bind_attrs = true,
+#endif
 		   .owner = THIS_MODULE,
 		   .of_match_table	= of_match_ptr(dvfsp_of_match),
 	},
@@ -1005,13 +1177,24 @@ static struct platform_driver _mt_dvfsp_pdrv = {
 
 int cpuhvfs_set_init_ptbl(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct cdvfs_data cdvfs_d = {};
+	int status;
+#else
 	struct cdvfs_data cdvfs_d;
+#endif
 
 	/* seg code */
 	cdvfs_d.u.set_fv.arg[0] = 0;
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_MCUPM_SUPPORT) || \
 	IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2)
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	status = dvfs_to_mcupm_command(IPI_DVFS_INIT_PTBL, &cdvfs_d);
+	if (status)
+		return status;
+#else
 	dvfs_to_mcupm_command(IPI_DVFS_INIT_PTBL, &cdvfs_d);
+#endif
 #elif IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V1)
 	dvfs_to_spm2_command(IPI_DVFS_INIT_PTBL, &cdvfs_d);
 #else
@@ -1037,17 +1220,45 @@ void cpuhvfs_write(void)
 	csram_write(OFFS_VPROC_CHANGE_STOP, 0x50415553);
 }
 #endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static int tb132fu_cpuhvfs_native_init_sta(void)
+#else
 int cpuhvfs_set_init_sta(void)
+#endif
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct cdvfs_data cdvfs_d = {};
+	int status;
+#else
 	struct cdvfs_data cdvfs_d;
+#endif
 
 
 	/* seg code */
 	cdvfs_d.u.set_fv.arg[0] = 0;
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_MCUPM_SUPPORT) || \
 	(IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	{
+		unsigned int level = NUM_CPU_LEVEL;
+
+		status = mt_cpufreq_get_admitted_level(&level);
+		if (status)
+			return status;
+		if (level >= NUM_CPU_LEVEL)
+			return -EINVAL;
+		cdvfs_d.u.set_fv.arg[0] = level;
+	}
+#else
 	cdvfs_d.u.set_fv.arg[0] = _mt_cpufreq_get_cpu_level();
+#endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	status = dvfs_to_mcupm_command(IPI_DVFS_INIT, &cdvfs_d);
+	if (status)
+		return status;
+#else
 	dvfs_to_mcupm_command(IPI_DVFS_INIT, &cdvfs_d);
+#endif
 	complete_all(&cpuhvfs_setup_done);
 #elif IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V1)
 	dvfs_to_spm2_command(IPI_DVFS_INIT, &cdvfs_d);
@@ -1058,9 +1269,55 @@ int cpuhvfs_set_init_sta(void)
 }
 
 #ifdef INIT_MCUPM_VOLTAGE_SETTING
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static int tb132fu_cpuhvfs_native_init_volt(void)
+#else
 int cpuhvfs_set_init_volt(void)
+#endif
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	static const enum mt_cpu_dvfs_buck_id proc_ids[] = {
+		CPU_DVFS_VPROC2, CPU_DVFS_VPROC1, CPU_DVFS_VPROC1, CPU_DVFS_VPROC2,
+	};
+	static const enum mt_cpu_dvfs_buck_id sram_ids[] = {
+		CPU_DVFS_VSRAM2, CPU_DVFS_VSRAM1, CPU_DVFS_VSRAM1, CPU_DVFS_VSRAM2,
+	};
+	struct cdvfs_data cdvfs_d = {};
+	struct mt_cpu_dvfs *p;
+	unsigned int rails[NR_MT_BUCK] = { 0 };
+	int j, status;
+
+	/* All real AP rail reads and cluster identities precede the first send.
+	 * Never consume unsigned callbacks or the suspend voltage cache here.
+	 */
+	status = mt_cpufreq_read_admitted_voltages(rails);
+	if (status)
+		return status;
+	for_each_cpu_dvfs(j, p) {
+		if ((unsigned int)p->id != (unsigned int)j ||
+		    (unsigned int)j >= ARRAY_SIZE(proc_ids) ||
+		    p->Vproc_buck_id != proc_ids[j] ||
+		    p->Vsram_buck_id != sram_ids[j])
+			return -EINVAL;
+		if (p->dvfs_disable_by_suspend)
+			return -EBUSY;
+	}
+	for_each_cpu_dvfs(j, p) {
+		cdvfs_d.u.set_fv.arg[0] = j;
+		cdvfs_d.u.set_fv.arg[1] = rails[p->Vproc_buck_id];
+		cdvfs_d.u.set_fv.arg[2] = rails[p->Vsram_buck_id];
+		status = dvfs_to_mcupm_command(IPI_INIT_VOLT_SETTING, &cdvfs_d);
+		if (status)
+			return status;
+	}
+	return 0;
+#else
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct cdvfs_data cdvfs_d = {};
+	int status;
+#else
 	struct cdvfs_data cdvfs_d;
+#endif
 	struct mt_cpu_dvfs *p;
 	struct buck_ctrl_t *vproc_p;
 	struct buck_ctrl_t *vsram_p;
@@ -1069,8 +1326,17 @@ int cpuhvfs_set_init_volt(void)
 	for_each_cpu_dvfs(j, p) {
 		vproc_p = id_to_buck_ctrl(p->Vproc_buck_id);
 		vsram_p = id_to_buck_ctrl(p->Vsram_buck_id);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		if (vproc_p == NULL || vsram_p == NULL)
+			return -ENODEV;
+		if (!p->dvfs_disable_by_suspend &&
+		    (!vproc_p->buck_ops || !vproc_p->buck_ops->get_cur_volt ||
+		     !vsram_p->buck_ops || !vsram_p->buck_ops->get_cur_volt))
+			return -ENODEV;
+#else
 		if (vproc_p == NULL || vsram_p == NULL)
 			return 0;
+#endif
 		cdvfs_d.u.set_fv.arg[0] = j;
 		cdvfs_d.u.set_fv.arg[1] = (p->dvfs_disable_by_suspend) ?
 				vproc_p->cur_volt :
@@ -1078,9 +1344,16 @@ int cpuhvfs_set_init_volt(void)
 		cdvfs_d.u.set_fv.arg[2] = (p->dvfs_disable_by_suspend) ?
 				vsram_p->cur_volt :
 				vsram_p->buck_ops->get_cur_volt(vsram_p);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		status = dvfs_to_mcupm_command(IPI_INIT_VOLT_SETTING, &cdvfs_d);
+		if (status)
+			return status;
+#else
 		dvfs_to_mcupm_command(IPI_INIT_VOLT_SETTING, &cdvfs_d);
+#endif
 	}
 	return 0;
+#endif
 }
 #endif
 
@@ -1090,7 +1363,11 @@ int cpuhvfs_set_cluster_on_off(int cluster_id, int state)
 	csram_write((OFFS_CLUSTER_ONOFF_S + (cluster_id * 4)),
 			state ? CPUDVFS_CLUSTER_ON : CPUDVFS_CLUSTER_OFF);
 #else
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct cdvfs_data cdvfs_d = {};
+#else
 	struct cdvfs_data cdvfs_d;
+#endif
 
 	/* Cluster, ON:1/OFF:0 */
 	cdvfs_d.u.set_fv.arg[0] = cluster_id;
@@ -1099,7 +1376,11 @@ int cpuhvfs_set_cluster_on_off(int cluster_id, int state)
 	aee_record_cpu_dvfs_cb(5);
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_MCUPM_SUPPORT) || \
 	(IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return dvfs_to_mcupm_command(IPI_SET_CLUSTER_ON_OFF, &cdvfs_d);
+#else
 	dvfs_to_mcupm_command(IPI_SET_CLUSTER_ON_OFF, &cdvfs_d);
+#endif
 #elif IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V1)
 	dvfs_to_spm2_command(IPI_SET_CLUSTER_ON_OFF, &cdvfs_d);
 #else
@@ -1284,7 +1565,11 @@ int cpuhvfs_set_freq(int cluster_id, unsigned int freq)
 
 int cpuhvfs_set_turbo_mode(int turbo_mode, int freq_step, int volt_step)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct cdvfs_data cdvfs_d = {};
+#else
 	struct cdvfs_data cdvfs_d;
+#endif
 
 	/* Turbo, ON:1/OFF:0 */
 	cdvfs_d.u.set_fv.arg[0] = turbo_mode;
@@ -1293,7 +1578,11 @@ int cpuhvfs_set_turbo_mode(int turbo_mode, int freq_step, int volt_step)
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_MCUPM_SUPPORT) || \
 	(IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return dvfs_to_mcupm_command(IPI_TURBO_MODE, &cdvfs_d);
+#else
 	dvfs_to_mcupm_command(IPI_TURBO_MODE, &cdvfs_d);
+#endif
 #elif IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V1)
 	dvfs_to_spm2_command(IPI_TURBO_MODE, &cdvfs_d);
 #else
@@ -1305,7 +1594,11 @@ int cpuhvfs_set_turbo_mode(int turbo_mode, int freq_step, int volt_step)
 int cpuhvfs_get_time_profile(void)
 {
 #ifdef CPUDVFS_TIME_PROFILE
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct cdvfs_data cdvfs_d = {};
+#else
 	struct cdvfs_data cdvfs_d;
+#endif
 
 	cdvfs_d.u.set_fv.arg[0] = 0;
 	cdvfs_d.u.set_fv.arg[1] = 0;
@@ -1313,7 +1606,11 @@ int cpuhvfs_get_time_profile(void)
 
 #if IS_ENABLED(CONFIG_MTK_TINYSYS_MCUPM_SUPPORT) || \
 	(IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V2))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return dvfs_to_mcupm_command(IPI_TIME_PROFILE, &cdvfs_d);
+#else
 	dvfs_to_mcupm_command(IPI_TIME_PROFILE, &cdvfs_d);
+#endif
 #elif IS_ENABLED(CONFIG_MTK_TINYSYS_SSPM_SUPPORT) && defined(USE_SSPM_VER_V1)
 	dvfs_to_spm2_command(IPI_TIME_PROFILE, &cdvfs_d);
 #else
@@ -1575,10 +1872,25 @@ void update_pvt_tbl_by_doe(void)
 }
 #endif
 /* Module driver */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static int tb132fu_cpuhvfs_pvt_tbl_create(void)
+#else
 void cpuhvfs_pvt_tbl_create(void)
+#endif
 {
 	int i;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	unsigned int lv = NUM_CPU_LEVEL;
+	int admission = mt_cpufreq_get_admitted_level(&lv);
+
+	if (admission)
+		return admission;
+	if (lv >= NUM_CPU_LEVEL || !recordRef || !record_CCI_Ref ||
+	    !xrecordTbl[lv] || !xrecord_CCI_Tbl[lv])
+		return -EINVAL;
+#else
 	unsigned int lv = _mt_cpufreq_get_cpu_level();
+#endif
 #ifdef IMAX_ENABLE
 	unsigned int imax_state = IMAX_INIT_STATE;
 #ifdef ENABLE_DOE
@@ -1590,7 +1902,9 @@ void cpuhvfs_pvt_tbl_create(void)
 	int j;
 #endif
 
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	recordRef = ioremap(DBG_REPO_TBL_S, PVT_TBL_SIZE);
+#endif
 	tag_pr_info("DVFS - @(Record)%s----->(%p)\n", __func__, recordRef);
 	memset_io((u8 *)recordRef, 0x00, PVT_TBL_SIZE);
 
@@ -1686,7 +2000,9 @@ void cpuhvfs_pvt_tbl_create(void)
 	mb(); /* SRAM writing */
 
 #ifdef CCI_MAP_TBL_SUPPORT
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	record_CCI_Ref = ioremap(DBG_REPO_CCI_TBL_S, PVT_CCI_TBL_SIZE);
+#endif
 	tag_pr_info("DVFS - @(Record)%s----->(%p)\n", __func__, record_CCI_Ref);
 	memset_io((u8 *)record_CCI_Ref, 0x00, PVT_CCI_TBL_SIZE);
 
@@ -1722,6 +2038,9 @@ void cpuhvfs_pvt_tbl_create(void)
 	csram_write(OFFS_IMAX_EN, imax_state);
 	csram_write(OFFS_IMAX_THERMAL_EN, 1);
 	mb(); /* SRAM writing */
+#endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return 0;
 #endif
 }
 
@@ -1795,8 +2114,17 @@ static int create_cpuhvfs_debug_fs(void)
 	for (i = 0; i < ARRAY_SIZE(entries); i++) {
 		if (!proc_create_data(entries[i].name, 0664,
 		    dir, entries[i].fops, entries[i].data))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		{
 			tag_pr_notice("%s(), create /proc/cpuhvfs/%s failed\n",
 						__func__, entries[i].name);
+			remove_proc_subtree("cpuhvfs", NULL);
+			return -ENOMEM;
+		}
+#else
+			tag_pr_notice("%s(), create /proc/cpuhvfs/%s failed\n",
+						__func__, entries[i].name);
+#endif
 	}
 
 	return 0;
@@ -1804,6 +2132,10 @@ static int create_cpuhvfs_debug_fs(void)
 
 int cpuhvfs_module_init(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Legacy combined publication cannot bypass the staged probe. */
+	return -EOPNOTSUPP;
+#else
 	int r;
 
 	if (!log_repo) {
@@ -1821,10 +2153,16 @@ int cpuhvfs_module_init(void)
 	spin_lock_init(&cpudvfs_lock);
 	Ripi_cpu_dvfs_task = kthread_run(Ripi_cpu_dvfs_thread, NULL,
 						"ipi_cpu_dvfs_rtask");
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (IS_ERR(Ripi_cpu_dvfs_task))
+		return PTR_ERR(Ripi_cpu_dvfs_task);
+#endif
 
 	return 0;
+#endif
 }
 
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static int dvfsp_module_init(void)
 {
 	int r;
@@ -1844,6 +2182,8 @@ static int dvfsp_module_init(void)
 	tag_pr_notice("@@!end %s\n", __func__);
 	return 0;
 }
+
+#endif
 
 static void init_cpuhvfs_debug_repo(void)
 {
@@ -1878,8 +2218,236 @@ static void init_cpuhvfs_debug_repo(void)
 	g_dbg_repo = dbg_repo;
 }
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Inserted after init_cpuhvfs_debug_repo; inactive TB132FU branch only. */
+int tb132fu_cpuhvfs_register_driver(void)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	if (tb132fu_driver_attempted) {
+		ret = tb132fu_driver_result;
+		mutex_unlock(&tb132fu_hybrid_lock);
+		return ret;
+	}
+	tb132fu_driver_attempted = true;
+	tb132fu_driver_result = -EBUSY;
+	mutex_unlock(&tb132fu_hybrid_lock);
+	/* Registration may synchronously enter the mapping probe. */
+	ret = platform_driver_register(&_mt_dvfsp_pdrv);
+	mutex_lock(&tb132fu_hybrid_lock);
+	tb132fu_driver_result = ret;
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+
+int tb132fu_cpuhvfs_admit_mappings(void)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	ret = tb132fu_mapping_error;
+	if (!ret && (!dvfsp_probe_done || !csram_base || !recordRef ||
+		     !record_CCI_Ref || !tb132fu_dvfsp_owner))
+		ret = -EPROBE_DEFER;
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+
+int tb132fu_cpuhvfs_prepare(void)
+{
+	struct mtk_ipi_device *ipi;
+	unsigned int level = NUM_CPU_LEVEL;
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	ret = tb132fu_hybrid_failure;
+	if (ret || tb132fu_prepared)
+		goto out;
+	if (!dvfsp_probe_done || !csram_base || !recordRef ||
+	    !record_CCI_Ref || !tb132fu_dvfsp_owner) {
+		ret = tb132fu_mapping_error ?: -EPROBE_DEFER;
+		goto out;
+	}
+	ret = mt_cpufreq_get_admitted_level(&level);
+	if (ret)
+		goto out;
+	if (level >= NUM_CPU_LEVEL || !xrecordTbl[level] ||
+	    !xrecord_CCI_Tbl[level]) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ipi = mtk_tb132fu_mcupm_registered_ipidev();
+	if (IS_ERR(ipi)) {
+		ret = PTR_ERR(ipi);
+		goto out;
+	}
+	if (!tb132fu_rx_registered) {
+		BUILD_BUG_ON(sizeof(cpufreq_buf) != 4 * MBOX_SLOT_SIZE);
+		ret = mtk_ipi_register(ipi, CH_S_CPU_DVFS, NULL, NULL,
+				       cpufreq_buf);
+		if (ret) {
+			ret = tb132fu_cpufreq_ipi_errno(ret);
+			/* Failed registration is not proven side-effect-free. */
+			tb132fu_hybrid_failure = ret;
+			goto out;
+		}
+		tb132fu_rx_registered = true;
+	}
+	/* First SRAM write commits this permanent owner: never clear/replay. */
+	tb132fu_committed = true;
+	log_repo = csram_base;
+	init_cpuhvfs_debug_repo();
+	ret = tb132fu_cpuhvfs_pvt_tbl_create();
+	if (!ret)
+		ret = cpuhvfs_set_init_ptbl();
+	if (ret)
+		tb132fu_hybrid_failure = ret;
+	else
+		tb132fu_prepared = true;
+out:
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+
+int cpuhvfs_set_init_sta(void)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	ret = tb132fu_hybrid_failure;
+	if (ret || tb132fu_sta_done)
+		goto out;
+	if (!tb132fu_prepared) {
+		ret = -EINVAL;
+		goto out;
+	}
+#ifdef INIT_MCUPM_VOLTAGE_SETTING
+	if (!tb132fu_volt_done) {
+		ret = -EINVAL;
+		goto out;
+	}
+#endif
+	ret = tb132fu_cpuhvfs_native_init_sta();
+	if (ret)
+		tb132fu_hybrid_failure = ret;
+	else
+		tb132fu_sta_done = true;
+out:
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+
+#ifdef INIT_MCUPM_VOLTAGE_SETTING
+int cpuhvfs_set_init_volt(void)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	ret = tb132fu_hybrid_failure;
+	if (ret || tb132fu_volt_done)
+		goto out;
+	if (!tb132fu_prepared) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = tb132fu_cpuhvfs_native_init_volt();
+	if (ret)
+		tb132fu_hybrid_failure = ret;
+	else
+		tb132fu_volt_done = true;
+out:
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+#endif
+
+int tb132fu_cpuhvfs_pm_snapshot(void **buffer, size_t *bytes)
+{
+	int ret = 0;
+
+	if (!buffer || !bytes)
+		return -EINVAL;
+	if (!mutex_trylock(&tb132fu_hybrid_lock))
+		return -EBUSY;
+	if (tb132fu_hybrid_failure || !tb132fu_prepared || !tb132fu_sta_done ||
+	    !tb132fu_rx_registered || !tb132fu_receiver_started ||
+	    IS_ERR_OR_NULL(Ripi_cpu_dvfs_task) || READ_ONCE(Ripi_cpu_dvfs_task->exit_state))
+		ret = -ENODEV;
+	else {
+		*buffer = cpufreq_buf;
+		*bytes = sizeof(cpufreq_buf);
+	}
+	mutex_unlock(&tb132fu_hybrid_lock);
+	/* Thread existence is not RX processing quiescence. */
+	return ret;
+}
+
+int tb132fu_cpuhvfs_start_receiver(void)
+{
+	struct task_struct *task;
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	ret = tb132fu_hybrid_failure;
+	if (ret || tb132fu_receiver_started)
+		goto out;
+	if (!tb132fu_sta_done) {
+		ret = -EINVAL;
+		goto out;
+	}
+	spin_lock_init(&cpudvfs_lock);
+	task = kthread_run(Ripi_cpu_dvfs_thread, NULL, "ipi_cpu_dvfs_rtask");
+	if (IS_ERR(task)) {
+		ret = PTR_ERR(task);
+		tb132fu_hybrid_failure = ret;
+		goto out;
+	}
+	Ripi_cpu_dvfs_task = task;
+	tb132fu_receiver_started = true;
+	/* INIT_PTBL/VOLT/STA polling is complete. The static RX storage and
+	 * permanent thread now exist before bank 1 can deliver an interrupt.
+	 * An enable refusal retains this committed owner/thread and blocks
+	 * policy publication; never restart the thread or replay initialization.
+	 */
+	ret = mtk_tb132fu_mcupm_enable_registered_channel(CH_S_CPU_DVFS,
+			cpufreq_buf, sizeof(cpufreq_buf), NULL, NULL);
+	if (ret)
+		tb132fu_hybrid_failure = ret;
+out:
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+
+int tb132fu_cpuhvfs_publish_proc(void)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_hybrid_lock);
+	ret = tb132fu_hybrid_failure;
+	if (ret || tb132fu_proc_published)
+		goto out;
+	if (!tb132fu_receiver_started) {
+		ret = -EINVAL;
+		goto out;
+	}
+	ret = create_cpuhvfs_debug_fs();
+	if (ret)
+		tb132fu_hybrid_failure = ret;
+	else
+		tb132fu_proc_published = true;
+out:
+	mutex_unlock(&tb132fu_hybrid_lock);
+	return ret;
+}
+#endif
+
 int cpuhvfs_pre_module_init(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* No initcall fallback mapping, SRAM clear, receiver, or firmware send. */
+	return -EOPNOTSUPP;
+#else
 	int r;
 #ifdef ENABLE_DOE
 	struct cpudvfs_doe *d = &dvfs_doe;
@@ -1887,6 +2455,11 @@ int cpuhvfs_pre_module_init(void)
 	int ret;
 #endif
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	r = tb132fu_cpufreq_supplier_admit();
+	if (r)
+		return r;
+#endif
 #ifdef CPU_DVFS_NOT_READY
 	return 0;
 #endif
@@ -1922,16 +2495,40 @@ int cpuhvfs_pre_module_init(void)
 	if (ret)
 		return -1;
 #else
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	{
+		struct mtk_ipi_device *ipi = mtk_tb132fu_mcupm_registered_ipidev();
+		int status;
+
+		if (IS_ERR(ipi))
+			return PTR_ERR(ipi);
+		BUILD_BUG_ON(sizeof(cpufreq_buf) != 4 * MBOX_SLOT_SIZE);
+		/* Genuine static RX storage. Bank 1 remains disabled in this layer. */
+		status = mtk_ipi_register(ipi, CH_S_CPU_DVFS, NULL, NULL, cpufreq_buf);
+		if (status) {
+			pr_notice_ratelimited("TB132FU CPU IPI registration status %d\n", status);
+			return tb132fu_cpufreq_ipi_errno(status);
+		}
+	}
+#else
 	mtk_ipi_register(get_mcupm_ipidev(), CH_S_CPU_DVFS, NULL, NULL,
 		(void *) &cpufreq_buf);
+#endif
 #endif
 #else
 #endif
 	init_cpuhvfs_debug_repo();
 	cpuhvfs_pvt_tbl_create();
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	r = cpuhvfs_set_init_ptbl();
+	if (r)
+		return r;
+#else
 	cpuhvfs_set_init_ptbl();
+#endif
 
 	return 0;
+#endif
 }
 
 #endif	/* HYBRID_CPU_DVFS */

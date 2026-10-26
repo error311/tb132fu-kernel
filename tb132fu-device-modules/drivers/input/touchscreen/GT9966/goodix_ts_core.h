@@ -512,6 +512,8 @@ struct goodix_ts_core {
 	atomic_t suspended;
 	/* when this flag is true, driver should not clean the sync flag */
 	bool tools_ctrl_sync;
+	bool display_notifier_registered;
+	bool power_fault;
 
 	struct notifier_block ts_notifier;
 	struct goodix_ts_esd ts_esd;

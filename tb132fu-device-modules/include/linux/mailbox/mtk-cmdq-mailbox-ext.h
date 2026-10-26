@@ -405,6 +405,28 @@ void cmdq_print_trace(char *fmt, ...);
 struct cmdq_thread *cmdq_get_thread(u8 thread_idx, u8 hwid);
 char *cmdq_dump_pkt_usage(u32 hwid, char *buf_start, char *buf_end);
 void cmdq_thread_reset_timer(void *chan);
+struct cmdq_client;
+/* Fitted DEC clock owner; caller holds its real native guardian/resource lease.
+ * These CPU APIs grant neither register-list permission nor DMA retirement.
+ * enable sets *owned on success OR retained ambiguous inverse. Do not destroy
+ * client/release outer guard while *owned remains true after an error.
+ * All are sleepable; never call from the packet completion callback.
+ */
+int cmdq_mbox_venc_client_check(struct cmdq_client *client, unsigned int core, bool active);
+int cmdq_mbox_venc_enable(struct cmdq_client *client, bool *owned);
+int cmdq_mbox_venc_disable(struct cmdq_client *client);
+int cmdq_mbox_venc_unused_check(struct cmdq_client *client);
+int cmdq_mbox_venc_pkt_fence(struct cmdq_client *client, struct cmdq_pkt *pkt);
+int cmdq_mbox_venc_synchronize(struct cmdq_client *client);
+int cmdq_mbox_venc_destroy_unused(struct cmdq_client *client);
+int cmdq_mbox_vdec_client_check(struct cmdq_client *client, bool active);
+int cmdq_mbox_vdec_enable(struct cmdq_client *client, bool *owned);
+int cmdq_mbox_vdec_disable(struct cmdq_client *client);
+int cmdq_mbox_vdec_unused_check(struct cmdq_client *client);
+int cmdq_mbox_vdec_pkt_fence(struct cmdq_client *client, struct cmdq_pkt *pkt);
+int cmdq_mbox_camera_enable(void *chan);
+int cmdq_mbox_camera_disable(struct mbox_chan *chan);
+int cmdq_mbox_camera_pkt_fence(struct mbox_chan *chan, struct cmdq_pkt *pkt);
 bool cmdq_thread_check_list_empty(void *chan);
 void cmdq_mbox_mtcmos_by_fast(void *cmdq_mbox, bool on);
 void cmdq_mbox_dump_fast_mtcmos(void *cmdq_mbox);
@@ -425,6 +447,7 @@ void cmdq_thread_dump_all_seq(void *mbox_cmdq, struct seq_file *seq);
 void cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
 	struct cmdq_pkt *pkt);
 void cmdq_mbox_enable(void *chan);
+int tb132fu_cmdq_mbox_enable_checked(void *chan);
 void cmdq_mbox_disable(void *chan);
 s32 cmdq_mbox_get_usage(void *chan);
 void *cmdq_mbox_get_base(void *chan);
@@ -465,7 +488,7 @@ s32 cmdq_pkt_hw_trace(struct cmdq_pkt *pkt, const u16 event_id);
 s32 cmdq_pkt_set_capability(struct cmdq_pkt *pkt);
 s32 cmdq_thread_set_vm(struct cmdq_thread *thread);
 
-#if IS_ENABLED(CONFIG_MMPROFILE)
+#if !defined(CMDQ_SKIP_BY_CMDQ_BUILT) && IS_ENABLED(CONFIG_CMDQ_MMPROFILE_SUPPORT)
 void cmdq_mmp_wait(struct mbox_chan *chan, void *pkt);
 #endif
 

@@ -27,6 +27,232 @@
 #include <linux/atomic.h>
 #include <linux/input/mt.h>
 #include "goodix_ts_core.h"
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+#include <linux/fs.h>
+#include <linux/mutex.h>
+#include <linux/proc_fs.h>
+#include <linux/uaccess.h>
+
+extern int goodix_ts_power_off(struct goodix_ts_core *cd);
+
+/* Only the K52 DT2W ABI is restored; no updater, config, tool or FOD ABI. */
+#define TB132FU_DOUBLE_TAP_EVENT 0xCC
+
+static DEFINE_MUTEX(tb132fu_dt2w_lock);
+static struct goodix_ts_core *tb132fu_dt2w_core;
+static struct proc_dir_entry *tb132fu_dt2w_proc;
+static bool tb132fu_dt2w_enabled;
+static bool tb132fu_irq_wake_armed;
+
+static ssize_t tb132fu_dt2w_read(struct file *file, char __user *buf,
+				 size_t count, loff_t *ppos)
+{
+	const char *state;
+	ssize_t ret;
+
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (!tb132fu_dt2w_core) {
+		ret = -ENODEV;
+		goto out;
+	}
+	state = tb132fu_dt2w_enabled ? "enable\n" : "disable\n";
+	ret = simple_read_from_buffer(buf, count, ppos, state, strlen(state));
+out:
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return ret;
+}
+
+static ssize_t tb132fu_dt2w_write(struct file *file,
+				  const char __user *buf, size_t count,
+				  loff_t *ppos)
+{
+	char value;
+
+	if (!count)
+		return -EINVAL;
+	if (copy_from_user(&value, buf, sizeof(value)))
+		return -EFAULT;
+	if (value != '0' && value != '1')
+		return -EINVAL;
+
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (!tb132fu_dt2w_core) {
+		mutex_unlock(&tb132fu_dt2w_lock);
+		return -ENODEV;
+	}
+	/* An already suspended controller changes policy on its next transition. */
+	tb132fu_dt2w_enabled = value == '1';
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return count;
+}
+
+static const struct proc_ops tb132fu_dt2w_proc_ops = {
+	.proc_read = tb132fu_dt2w_read,
+	.proc_write = tb132fu_dt2w_write,
+};
+
+static int tb132fu_dt2w_irq(struct goodix_ts_core *cd,
+			    struct goodix_ext_module *module)
+{
+	struct goodix_ts_event event = { 0 };
+	int ret;
+
+	if (!atomic_read(&cd->suspended))
+		return EVT_CONTINUE;
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (cd != tb132fu_dt2w_core || !tb132fu_irq_wake_armed) {
+		mutex_unlock(&tb132fu_dt2w_lock);
+		return EVT_CONTINUE;
+	}
+
+	ret = cd->hw_ops->event_handler(cd, &event);
+	if (!ret && (event.event_type & EVENT_GESTURE) &&
+	    event.gesture_type == TB132FU_DOUBLE_TAP_EVENT &&
+	    tb132fu_dt2w_enabled) {
+		input_report_key(cd->input_dev, KEY_WAKEUP, 1);
+		input_sync(cd->input_dev);
+		input_report_key(cd->input_dev, KEY_WAKEUP, 0);
+		input_sync(cd->input_dev);
+	}
+	if (cd->hw_ops->gesture(cd, 0))
+		ts_err("TB132FU DT2W: failed to rearm gesture command");
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return EVT_CANCEL_IRQEVT;
+}
+
+static int tb132fu_dt2w_before_suspend(struct goodix_ts_core *cd,
+				      struct goodix_ext_module *module)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (cd != tb132fu_dt2w_core || !tb132fu_dt2w_enabled) {
+		mutex_unlock(&tb132fu_dt2w_lock);
+		return EVT_CONTINUE;
+	}
+	ret = cd->hw_ops->gesture(cd, 0);
+	if (ret) {
+		ts_err("TB132FU DT2W: gesture command failed: %d", ret);
+		goto power_off;
+	}
+	ret = cd->hw_ops->irq_enable(cd, true);
+	if (ret || !atomic_read(&cd->irq_enabled)) {
+		ts_err("TB132FU DT2W: IRQ enable failed: %d", ret);
+		cd->hw_ops->irq_enable(cd, false);
+		goto power_off;
+	}
+	ret = enable_irq_wake(cd->irq);
+	if (ret) {
+		ts_err("TB132FU DT2W: IRQ wake enable failed: %d", ret);
+		cd->hw_ops->irq_enable(cd, false);
+		goto power_off;
+	}
+	tb132fu_irq_wake_armed = true;
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return EVT_CANCEL_SUSPEND;
+power_off:
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return EVT_CONTINUE;
+}
+
+static int tb132fu_dt2w_before_resume(struct goodix_ts_core *cd,
+				     struct goodix_ext_module *module)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (cd != tb132fu_dt2w_core || !tb132fu_irq_wake_armed) {
+		mutex_unlock(&tb132fu_dt2w_lock);
+		return EVT_CONTINUE;
+	}
+	ret = disable_irq_wake(cd->irq);
+	if (!ret) {
+		tb132fu_irq_wake_armed = false;
+		/* Read-existing-fw resume must power-cycle back to ordinary touch. */
+		if (!cd->power_on || cd->power_fault) {
+			ts_err("TB132FU DT2W: invalid power state on resume");
+			ret = -EIO;
+		} else {
+			ret = goodix_ts_power_off(cd);
+		}
+	}
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return ret;
+}
+
+static int tb132fu_dt2w_init(struct goodix_ts_core *cd,
+			    struct goodix_ext_module *module)
+{
+	int ret = 0;
+
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (tb132fu_irq_wake_armed)
+		ret = -EUCLEAN;
+	else if (tb132fu_dt2w_core)
+		ret = -EBUSY;
+	else {
+		tb132fu_dt2w_core = cd;
+		tb132fu_dt2w_enabled = false;
+	}
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return ret;
+}
+
+static const struct goodix_ext_module_funcs tb132fu_dt2w_funcs = {
+	.init = tb132fu_dt2w_init,
+	.irq_event = tb132fu_dt2w_irq,
+	.before_suspend = tb132fu_dt2w_before_suspend,
+	.before_resume = tb132fu_dt2w_before_resume,
+};
+
+static struct goodix_ext_module tb132fu_dt2w_module = {
+	.name = "TB132FU_dt2w",
+	.priority = EXTMOD_PRIO_GESTURE,
+	.funcs = &tb132fu_dt2w_funcs,
+};
+
+int gesture_module_init(void)
+{
+	int ret;
+
+	ret = goodix_register_ext_module_no_wait(&tb132fu_dt2w_module);
+	if (ret)
+		return ret;
+	tb132fu_dt2w_proc = proc_create("gesture_control", 0664, NULL,
+					&tb132fu_dt2w_proc_ops);
+	if (tb132fu_dt2w_proc)
+		return 0;
+	goodix_unregister_ext_module(&tb132fu_dt2w_module);
+	ret = -ENOMEM;
+	mutex_lock(&tb132fu_dt2w_lock);
+	tb132fu_dt2w_core = NULL;
+	mutex_unlock(&tb132fu_dt2w_lock);
+	return ret;
+}
+
+void gesture_module_exit(void)
+{
+	int ret;
+
+	if (!tb132fu_dt2w_proc)
+		return;
+	proc_remove(tb132fu_dt2w_proc);
+	tb132fu_dt2w_proc = NULL;
+	goodix_unregister_ext_module(&tb132fu_dt2w_module);
+	mutex_lock(&tb132fu_dt2w_lock);
+	if (tb132fu_irq_wake_armed) {
+		ret = disable_irq_wake(tb132fu_dt2w_core->irq);
+		if (ret)
+			ts_err("TB132FU DT2W: IRQ wake teardown failed: %d", ret);
+		else
+			tb132fu_irq_wake_armed = false;
+	}
+	tb132fu_dt2w_enabled = false;
+	tb132fu_dt2w_core = NULL;
+	mutex_unlock(&tb132fu_dt2w_lock);
+}
+
+#else
 
 
 #define GOODIX_GESTURE_DOUBLE_TAP		0xCC
@@ -444,3 +670,4 @@ void gesture_module_exit(void)
 	kfree(gsx_gesture);
 	module_initialized = false;
 }
+#endif /* !CONFIG_TB132FU_GOODIX_READ_EXISTING_FW */

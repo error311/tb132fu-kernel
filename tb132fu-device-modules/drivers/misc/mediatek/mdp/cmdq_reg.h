@@ -120,7 +120,11 @@
 #define CMDQ_GET_GPR_PX2RX_LOW(id)	((id & 0xf) * 2)
 #define CMDQ_GET_GPR_PX2RX_HIGH(id)	((id & 0xf) * 2 + 1)
 
-#define CMDQ_REG_SET32(addr, val)	writel(val, ((void *)addr))
+/* Preserve K52 mt_reg_sync_writel completion after each MDP MMIO write. */
+#define CMDQ_REG_SET32(addr, val) do { \
+	writel((val), (void *)(addr)); \
+	mb(); \
+} while (0)
 
 
 #endif				/* __CMDQ_REG_H__ */

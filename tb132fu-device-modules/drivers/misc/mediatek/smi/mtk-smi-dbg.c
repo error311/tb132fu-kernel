@@ -3,11 +3,15 @@
  * Copyright (c) 2019 MediaTek Inc.
  * Author: Ming-Fan Chen <ming-fan.chen@mediatek.com>
  */
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../../iommu/mtk_iommu.h"
+#endif
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/limits.h>
 #include <linux/module.h>
+#include <linux/tb132fu_native_screen.h>
 #include <linux/timer.h>
 #include <linux/delay.h>
 #include <linux/spinlock.h>
@@ -2361,7 +2365,16 @@ module_param_cb(smi_force_dump, &smi_force_skip_dump_ops, NULL, 0644);
 MODULE_PARM_DESC(smi_force_dump, "smi force skip dump ops");
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int __init tb132fu_native_register_smi_debug(void)
+{
+	if (!tb132fu_native_screen_registration_allowed(TB132FU_NATIVE_SMI_DEBUG))
+		return -EPERM;
+	return mtk_smi_dbg_init();
+}
+#else
 module_init(mtk_smi_dbg_init);
+#endif
 MODULE_LICENSE("GPL v2");
 
 /*

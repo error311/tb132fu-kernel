@@ -795,6 +795,9 @@ static const struct mtk_eh_pin_pinmux mt6885_eh_pin_pinmux_list[] = {
 };
 
 static const struct mtk_pin_soc mt6885_data = {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	.k52_resources = true,
+#endif
 	.reg_cal = mt6885_reg_cals,
 	.pins = mtk_pins_mt6885,
 	.npins = ARRAY_SIZE(mtk_pins_mt6885),
@@ -821,6 +824,9 @@ static const struct of_device_id mt6885_pinctrl_of_match[] = {
 static struct platform_driver mt6885_pinctrl_driver = {
 	.driver = {
 		.name = "mt6885-pinctrl",
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+		.suppress_bind_attrs = true,
+#endif
 		.of_match_table = mt6885_pinctrl_of_match,
 		.pm = &mtk_paris_pinctrl_pm_ops,
 	},

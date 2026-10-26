@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0
+include $(src)/Makefile
+ifeq ($(CONFIG_MTK_TB132FU_DRM_V1_COHORT),y)
+ifneq ($(CONFIG_MTK_SMI),y)
+$(error TB132FU SMI requires CONFIG_MTK_SMI=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_MTK_SMI),y)
+$(error TB132FU SMI requires CONFIG_DEVICE_MODULES_MTK_SMI=y)
+endif
+ifneq ($(CONFIG_TB132FU_MICROTRUST400),y)
+$(error TB132FU SMI requires CONFIG_TB132FU_MICROTRUST400=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+$(error TB132FU SMI requires CONFIG_DEVICE_MODULES_ALLOW_BUILTIN=y)
+endif
+ifneq ($(CONFIG_ARCH_MEDIATEK),y)
+$(error TB132FU SMI requires CONFIG_ARCH_MEDIATEK=y)
+endif
+ifneq ($(CONFIG_ARM64),y)
+$(error TB132FU SMI requires CONFIG_ARM64=y)
+endif
+ifneq ($(CONFIG_OF),y)
+$(error TB132FU SMI requires CONFIG_OF=y)
+endif
+ifneq ($(KCONFIG_EXT_PREFIX),tb132fu-device-modules/)
+$(error TB132FU SMI requires the genuine module prefix)
+endif
+CFLAGS_mtk-smi.o += -I$(DEVICE_MODULES_PATH)/drivers/memory
+CFLAGS_mtk-smi.o += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include/mt-plat/
+CFLAGS_mtk-smi.o += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mme
+CFLAGS_mtk-smi.o += -I$(DEVICE_MODULES_PATH)/drivers/clk/mediatek
+CFLAGS_mtk-smi.o += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mminfra
+CFLAGS_mtk-smi.o += -I$(DEVICE_MODULES_PATH)/include
+obj-y += mtk-smi.o
+endif

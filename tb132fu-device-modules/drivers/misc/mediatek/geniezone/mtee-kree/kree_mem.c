@@ -301,6 +301,8 @@ static TZ_RESULT kree_register_cont_shm(union MTEEC_PARAM *p,
 		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
 	}
 	ret = send_shm_first_cmd(p, session, cmd);
+	if (ret != TZ_RESULT_SUCCESS)
+		goto out;
 	tmpAry[0].high = (uint32_t) ((uint64_t) start >> 32);
 	tmpAry[0].low = (uint32_t) ((uint64_t) start & (0x00000000ffffffff));
 	tmpAry[0].size = numOfPA;
@@ -317,8 +319,11 @@ static TZ_RESULT kree_register_cont_shm(union MTEEC_PARAM *p,
 	print_runlength_arr(p, &prt_id);
 #endif
 	ret = send_shm_cmd(0, p, session, numOfPA, cmd);
+	if (ret != TZ_RESULT_SUCCESS)
+		goto out;
 	ret = send_shm_ending_cmd(p, session, numOfPA, cmd, region_id);
 	/* ------------------------------------------------------------------ */
+out:
 	kfree(tmpAry);
 
 	return ret;
@@ -376,6 +381,8 @@ static TZ_RESULT kree_register_desc_shm(union MTEEC_PARAM *p,
 #endif
 
 	ret = send_shm_first_cmd(p, session, cmd);
+	if (ret != TZ_RESULT_SUCCESS)
+		goto out;
 
 	/* start sending page tables... */
 	idx = 1;
@@ -406,6 +413,8 @@ static TZ_RESULT kree_register_desc_shm(union MTEEC_PARAM *p,
 				/* send a command */
 				ret = send_shm_cmd(round, p, session, numOfPA,
 						   cmd);
+				if (ret != TZ_RESULT_SUCCESS)
+					goto out;
 				KREE_DEBUG("[%s]====> round %d done, restart\n",
 					   __func__, round);
 				round++;
@@ -450,9 +459,12 @@ static TZ_RESULT kree_register_desc_shm(union MTEEC_PARAM *p,
 		/* send commnad. */
 		KREE_DEBUG("===>  round = %d\n", round);
 		ret = send_shm_cmd(round, p, session, numOfPA, cmd);
+		if (ret != TZ_RESULT_SUCCESS)
+			goto out;
 	}
 
 	ret = send_shm_ending_cmd(p, session, numOfPA, cmd, region_id);
+out:
 	kfree(runLengAry);
 
 	return ret;
@@ -462,7 +474,7 @@ static TZ_RESULT kree_register_sharedmem(KREE_SESSION_HANDLE session,
 	KREE_SHAREDMEM_HANDLE *mem_handle, void *start, uint32_t size,
 	void *mapAry, uint32_t cmd, uint32_t region_id)
 {
-	union MTEEC_PARAM p[4];
+	union MTEEC_PARAM p[4] = {};
 	TZ_RESULT ret = 0;
 	int locktry;
 	enum tee_id_t tee_id = 0;
@@ -470,10 +482,15 @@ static TZ_RESULT kree_register_sharedmem(KREE_SESSION_HANDLE session,
 
 	KREE_DEBUG("[%s]is calling.\n", __func__);
 
+	if (IS_ERR_OR_NULL(mem_handle))
+		return TZ_RESULT_ERROR_BAD_PARAMETERS;
+
 	ret = KREE_SessionToTID(session, &tee_id);
-	if (ret != TZ_RESULT_SUCCESS)
-		pr_info("[%s] err %d, get default tee_id %d\n",
-			__func__, ret, tee_id);
+	if (ret != TZ_RESULT_SUCCESS) {
+		KREE_ERR("[%s] session lookup failed (0x%x)\n",
+			 __func__, ret);
+		return ret;
+	}
 
 	/*FIXME: mutex should be removed after re-implement sending procedure */
 	if (tee_id == TEE_ID_TRUSTY)

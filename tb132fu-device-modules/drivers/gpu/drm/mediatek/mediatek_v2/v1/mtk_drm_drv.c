@@ -3,6 +3,12 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+/* Match the vendor SMI/IOMMU providers before any transitive core SMI include. */
+#include "../../../../../../include/dt-bindings/memory/mtk-memory-port.h"
+#include "../../../../../../include/soc/mediatek/smi.h"
+#endif
+
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_crtc.h>
@@ -15,8 +21,13 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_vblank.h>
 #include <linux/delay.h>
+#include <linux/pstore_ram.h>
+#include <linux/tb132fu_native_screen.h>
 #include <linux/component.h>
 #include <linux/iommu.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include "../../../../../iommu/mtk_iommu_ext.h"
+#endif
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
@@ -25,6 +36,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <linux/kmemleak.h>
+#include <linux/ratelimit.h>
 #include <uapi/linux/sched/types.h>
 #include <drm/drm_auth.h>
 #define NONE DEL_NONE
@@ -51,6 +63,13 @@
 #include "mtk_drm_graphics_base.h"
 #include "mtk_panel_ext.h"
 #include <linux/clk.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include <linux/clk-provider.h>
+#include <linux/mutex.h>
+#include <linux/panic.h>
+#include <linux/sizes.h>
+#include <dt-bindings/clock/mt6893-clk.h>
+#endif
 #include "mtk_disp_pmqos.h"
 #include "mtk_disp_recovery.h"
 #include "mtk_drm_arr.h"
@@ -133,7 +152,11 @@ u32 *disp_perfs;
 
 static atomic_t top_isr_ref; /* irq power status protection */
 static atomic_t top_clk_ref; /* top clk status protection*/
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static DEFINE_SPINLOCK(top_clk_lock); /* power status protection*/
+#else
 static spinlock_t top_clk_lock; /* power status protection*/
+#endif
 
 struct device *g_dpc_dev; /* mminfra power control */
 
@@ -1206,11 +1229,32 @@ static void mtk_atomic_doze_finish(struct drm_device *dev,
 	}
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static bool tb132fu_native_white_test(struct mtk_drm_private *private);
+#endif
+
 static bool mtk_drm_is_enable_from_lk(struct drm_crtc *crtc)
 {
 	struct mtk_drm_crtc *mtk_crtc = crtc ? to_mtk_crtc(crtc) : NULL;
 	struct mtk_ddp_comp *comp = mtk_crtc ? mtk_ddp_comp_request_output(mtk_crtc) : NULL;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct mtk_drm_private *private = crtc && crtc->dev ?
+		crtc->dev->dev_private : NULL;
+#endif
 	unsigned int alias = 0;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* K52 always inherits the opted-in primary CRTC0 from LK.  The generic
+	 * display bitmap uses Lyriq's later alias policy and can otherwise divert
+	 * this CRTC to init_para before the native white transaction is entered.
+	 */
+	if (mtk_crtc && drm_crtc_index(crtc) == 0 &&
+	    tb132fu_native_white_test(private)) {
+		dev_info_once(crtc->dev->dev,
+			      "TB132FU inheriting primary CRTC0 from LK as K52 does\n");
+		return true;
+	}
+#endif
 
 	if (comp && mtk_ddp_comp_get_type(comp->id) == MTK_DSI) {
 		alias = mtk_ddp_comp_get_alias(comp->id);
@@ -1341,6 +1385,7 @@ static void mtk_drm_enable_trig(struct drm_device *drm,
 	}
 }
 
+#if IS_ENABLED(CONFIG_MTK_MML) || IS_ENABLED(CONFIG_MTK_MML_LEGACY)
 static struct mml_submit *mtk_alloc_mml_submit(void)
 {
 	struct mml_submit *temp = NULL;
@@ -1353,6 +1398,7 @@ static struct mml_submit *mtk_alloc_mml_submit(void)
 
 	return temp;
 }
+#endif
 
 void mtk_free_mml_submit(struct mml_submit *temp)
 {
@@ -1402,6 +1448,7 @@ int copy_mml_submit(struct mml_submit *src, struct mml_submit *dst)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MTK_MML) || IS_ENABLED(CONFIG_MTK_MML_LEGACY)
 static int copy_mml_submit_from_user(struct mml_submit *src,
 	struct mml_submit *dst)
 {
@@ -1435,7 +1482,9 @@ static int copy_mml_submit_from_user(struct mml_submit *src,
 
 	return 0;
 }
+#endif
 
+#if IS_ENABLED(CONFIG_MTK_MML) || IS_ENABLED(CONFIG_MTK_MML_LEGACY)
 static void *fd_to_dma_buf(int32_t fd)
 {
 	struct dma_buf *dmabuf = NULL;
@@ -1451,10 +1500,14 @@ static void *fd_to_dma_buf(int32_t fd)
 	}
 	return (void *)dmabuf;
 }
+#endif
 
 static enum mml_mode _mtk_atomic_mml_plane(struct drm_device *dev,
 	struct mtk_plane_state *mtk_plane_state)
 {
+#if !IS_ENABLED(CONFIG_MTK_MML) && !IS_ENABLED(CONFIG_MTK_MML_LEGACY)
+	return MML_MODE_UNKNOWN;
+#else
 	struct mml_submit *submit_kernel = NULL;
 	struct mml_submit *submit_pq = NULL;
 	struct mml_drm_ctx *mml_ctx = NULL;
@@ -1646,6 +1699,7 @@ err_alloc_submit_pq:
 
 	mtk_crtc->is_mml_submit = false;
 	return MML_MODE_UNKNOWN;
+#endif
 }
 
 static void mtk_atomic_mml(struct drm_device *dev,
@@ -1804,7 +1858,15 @@ static void mtk_set_first_config(struct drm_device *dev,
 static void mtk_atomic_complete(struct mtk_drm_private *private,
 				struct drm_atomic_state *state)
 {
+	static atomic_t tb132fu_atomic_sequence = ATOMIC_INIT(0);
 	struct drm_device *drm = private->drm;
+	int tb132fu_sequence = atomic_inc_return(&tb132fu_atomic_sequence);
+	bool tb132fu_record = tb132fu_sequence <= 4;
+	bool skip_plane;
+
+	if (tb132fu_record)
+		tb132fu_diag_event(TB132FU_DIAG_ATOMIC_ENTER,
+				   tb132fu_sequence, 0);
 
 	mtk_atomic_wait_for_fences(state);
 
@@ -1830,6 +1892,10 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 
 	drm_atomic_helper_commit_modeset_disables(drm, state);
 	drm_atomic_helper_commit_modeset_enables(drm, state);
+	if (tb132fu_record)
+		tb132fu_diag_event(TB132FU_DIAG_ATOMIC_MODESET_DONE,
+				   tb132fu_sequence,
+				   private->already_first_config);
 
 	mtk_set_first_config(drm, state);
 
@@ -1843,17 +1909,24 @@ static void mtk_atomic_complete(struct mtk_drm_private *private,
 
 	mtk_atomic_mml(drm, state);
 
-	if (!mtk_atomic_skip_plane_update(private, state)) {
+	skip_plane = mtk_atomic_skip_plane_update(private, state);
+	if (!skip_plane) {
 		drm_atomic_helper_commit_planes(drm, state,
 						DRM_PLANE_COMMIT_ACTIVE_ONLY);
 		drm_atomic_esd_chk_first_enable(drm, state);
 	}
+	if (tb132fu_record)
+		tb132fu_diag_event(TB132FU_DIAG_ATOMIC_PLANES_DONE,
+				   tb132fu_sequence, skip_plane);
 
 	mtk_atomic_doze_finish(drm, state);
 
 	if (!mtk_drm_helper_get_opt(private->helper_opt,
 				    MTK_DRM_OPT_COMMIT_NO_WAIT_VBLANK))
 		drm_atomic_helper_wait_for_vblanks(drm, state);
+	if (tb132fu_record)
+		tb132fu_diag_event(TB132FU_DIAG_ATOMIC_VBLANK_DONE,
+				   tb132fu_sequence, 0);
 
 	drm_atomic_helper_cleanup_planes(drm, state);
 	drm_atomic_state_put(state);
@@ -1877,8 +1950,10 @@ static int mtk_atomic_check(struct drm_device *dev,
 	int i, ret = 0;
 
 	ret = drm_atomic_helper_check(dev, state);
-	if (ret)
+	if (ret) {
+		pr_info_ratelimited("tb132fu_v79_drm helper_check ret=%d\n", ret);
 		return ret;
+	}
 
 	for_each_new_crtc_in_state(state, crtc, crtc_state, i) {
 		old_state = to_mtk_crtc_state(crtc->state);
@@ -1959,6 +2034,8 @@ static int mtk_atomic_check(struct drm_device *dev,
 		new_state->doze_changed = true;
 		ret = drm_atomic_add_affected_connectors(state, crtc);
 		if (ret) {
+			pr_info_ratelimited("tb132fu_v79_drm affected_connectors ret=%d crtc=%u\n",
+				ret, crtc->base.id);
 			DDPINFO("DRM add conn failed! state:%p, ret:%d\n",
 					state, ret);
 			return ret;
@@ -2770,7 +2847,9 @@ static const enum mtk_ddp_comp_id mt6885_mtk_ddp_main[] = {
 #ifndef DRM_BYPASS_PQ
 	DDP_COMPONENT_COLOR0,
 	DDP_COMPONENT_CCORR0,
+#ifdef CONFIG_MTK_DRE30_SUPPORT
 	DDP_COMPONENT_DMDP_AAL0,
+#endif
 	DDP_COMPONENT_AAL0,		DDP_COMPONENT_GAMMA0,
 	DDP_COMPONENT_POSTMASK0,	DDP_COMPONENT_DITHER0,
 #endif
@@ -2782,7 +2861,9 @@ static const enum mtk_ddp_comp_id mt6885_mtk_ddp_dual_main[] = {
 	DDP_COMPONENT_OVL1_VIRTUAL0,	DDP_COMPONENT_RDMA1,
 	DDP_COMPONENT_RDMA1_VIRTUAL0, DDP_COMPONENT_COLOR1,
 	DDP_COMPONENT_CCORR1,
+#ifdef CONFIG_MTK_DRE30_SUPPORT
 	DDP_COMPONENT_DMDP_AAL1,
+#endif
 	DDP_COMPONENT_AAL1,		DDP_COMPONENT_GAMMA1,
 	DDP_COMPONENT_POSTMASK1,	DDP_COMPONENT_DITHER1,
 };
@@ -2802,7 +2883,9 @@ static const enum mtk_ddp_comp_id mt6885_mtk_ddp_main_minor[] = {
 static const enum mtk_ddp_comp_id mt6885_mtk_ddp_main_minor_sub[] = {
 	DDP_COMPONENT_RDMA0,		DDP_COMPONENT_RDMA0_VIRTUAL0,
 	DDP_COMPONENT_COLOR0,		DDP_COMPONENT_CCORR0,
+#ifdef CONFIG_MTK_DRE30_SUPPORT
 	DDP_COMPONENT_DMDP_AAL0,
+#endif
 	DDP_COMPONENT_AAL0,		DDP_COMPONENT_GAMMA0,
 	DDP_COMPONENT_POSTMASK0,	DDP_COMPONENT_DITHER0,
 	DDP_COMPONENT_DSI0,		DDP_COMPONENT_PWM0,
@@ -6990,6 +7073,238 @@ static const struct mtk_mmsys_driver_data mt6885_mmsys_driver_data = {
 	.use_infra_mem_res = false,
 };
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/*
+ * Private first-test view of the selected MT6885 data.  The generic static
+ * profile and all donor path tables remain immutable and byte-for-byte usable
+ * by non-opted-in devices.
+ */
+static int tb132fu_native_fixed_path_prepare(struct device *dev,
+		struct mtk_drm_private *private)
+{
+	const struct mtk_mmsys_driver_data *matched = private->data;
+	struct mtk_mmsys_driver_data *profile;
+	struct mtk_crtc_path_data *main, *external;
+
+	if (!of_property_read_bool(dev->of_node,
+				"lenovo,native-display-first-test"))
+		return 0;
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    matched != &mt6885_mmsys_driver_data ||
+	    matched->mmsys_id != MMSYS_MT6885 ||
+	    matched->main_path_data != &mt6885_mtk_main_path_data ||
+	    matched->ext_path_data != &mt6885_mtk_ext_path_data ||
+	    matched->third_path_data != &mt6885_mtk_third_path_data ||
+	    matched->ext_alter_path_data ||
+	    matched->third_path_data_wo_tdshp ||
+	    matched->fourth_path_data_secondary ||
+	    matched->fourth_path_data_discrete ||
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK_AUTO_YCT)
+	    matched->fifth_path_data || matched->sixth_path_data ||
+	    matched->seventh_path_data ||
+#endif
+	    mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_STAGE) !=
+			DISP_HELPER_STAGE_NORMAL)
+		return -ENODEV;
+
+	main = devm_kmemdup(dev, &mt6885_mtk_main_path_data,
+			      sizeof(*main), GFP_KERNEL);
+	profile = devm_kmemdup(dev, &mt6885_mmsys_driver_data,
+				 sizeof(*profile), GFP_KERNEL);
+	if (!main || !profile)
+		return -ENOMEM;
+
+	/* R61 proved the complete inherited MT6885 primary, dual, minor and
+	 * writeback closure.  Preserve those tables while excluding unrelated
+	 * external CRTCs from this private display-first profile.
+	 */
+	profile->main_path_data = main;
+ profile->ext_path_data = NULL;
+ if (IS_ENABLED(CONFIG_TYPEC_TB132FU_DP) &&
+     of_property_read_bool(dev->of_node, "lenovo,native-usbc-display")) {
+  external = devm_kmemdup(dev, &mt6885_mtk_ext_path_data,
+                          sizeof(*external), GFP_KERNEL);
+  if (!external) return -ENOMEM;
+  /* First1080p60 uses the exact OVL2_2L→RDMA4→DP_INTF0 path. Do not
+   * expose the donor's dual-pipe DSC/4K route before its clock/DMA proof. */
+  memset(external->dual_path, 0, sizeof(external->dual_path));
+  memset(external->dual_path_len, 0, sizeof(external->dual_path_len));
+  profile->ext_path_data = external;
+ }
+	profile->third_path_data = NULL;
+	private->data = profile;
+	return 0;
+}
+
+static bool tb132fu_native_white_test(struct mtk_drm_private *private)
+{
+	struct device *dev = private ? private->mmsys_dev : NULL;
+
+	return private && private->data && dev && dev->of_node &&
+		private->data->mmsys_id == MMSYS_MT6885 &&
+		of_machine_is_compatible("lenovo,tb132fu") &&
+		of_machine_is_compatible("mediatek,MT6893") &&
+		of_device_is_compatible(dev->of_node, "mediatek,mt6885-mmsys") &&
+		of_property_read_bool(dev->of_node,
+				      "lenovo,native-display-first-test");
+}
+
+
+bool mtk_tb132fu_legacy_layering_active(struct drm_device *dev);
+bool mtk_tb132fu_legacy_layering_active(struct drm_device *dev)
+{
+	return dev && tb132fu_native_white_test(dev->dev_private);
+}
+
+static int tb132fu_native_boot_stage(
+		enum tb132fu_native_boot_stage stage)
+{
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893"))
+		return 0;
+	return tb132fu_native_boot_phase(stage);
+}
+
+static bool tb132fu_native_white_component(struct mtk_drm_private *private, enum mtk_ddp_comp_id comp_id)
+{
+ if (IS_ENABLED(CONFIG_TYPEC_TB132FU_DP) &&
+     of_property_read_bool(private->mmsys_dev->of_node, "lenovo,native-usbc-display") &&
+     (comp_id == DDP_COMPONENT_OVL2_2L || comp_id == DDP_COMPONENT_RDMA4 ||
+      comp_id == DDP_COMPONENT_DP_INTF0 || comp_id == DDP_COMPONENT_DPTX))
+  return true;
+	switch (comp_id) {
+	case DDP_COMPONENT_OVL0_2L:
+	case DDP_COMPONENT_OVL0:
+	case DDP_COMPONENT_OVL0_VIRTUAL0:
+	case DDP_COMPONENT_RDMA0:
+	case DDP_COMPONENT_RDMA0_VIRTUAL0:
+	case DDP_COMPONENT_COLOR0:
+	case DDP_COMPONENT_CCORR0:
+#ifdef CONFIG_MTK_DRE30_SUPPORT
+	case DDP_COMPONENT_DMDP_AAL0:
+#endif
+	case DDP_COMPONENT_AAL0:
+	case DDP_COMPONENT_GAMMA0:
+	case DDP_COMPONENT_POSTMASK0:
+	case DDP_COMPONENT_DITHER0:
+	case DDP_COMPONENT_DSI0:
+	case DDP_COMPONENT_PWM0:
+	case DDP_COMPONENT_OVL1_2L:
+	case DDP_COMPONENT_OVL1:
+	case DDP_COMPONENT_OVL1_VIRTUAL0:
+	case DDP_COMPONENT_RDMA1:
+	case DDP_COMPONENT_RDMA1_VIRTUAL0:
+	case DDP_COMPONENT_COLOR1:
+	case DDP_COMPONENT_CCORR1:
+#ifdef CONFIG_MTK_DRE30_SUPPORT
+	case DDP_COMPONENT_DMDP_AAL1:
+#endif
+	case DDP_COMPONENT_AAL1:
+	case DDP_COMPONENT_GAMMA1:
+	case DDP_COMPONENT_POSTMASK1:
+	case DDP_COMPONENT_DITHER1:
+	case DDP_COMPONENT_WDMA0:
+	case DDP_COMPONENT_DSI1:
+	case DDP_COMPONENT_DSC0:
+		return true;
+	default:
+		return false;
+	}
+}
+
+struct tb132fu_native_provider {
+	const char *path;
+	const char *driver;
+	bool require_drvdata;
+};
+
+static bool tb132fu_native_provider_bound(
+				 const struct tb132fu_native_provider *provider)
+{
+	struct device_node *node;
+	struct platform_device *pdev;
+	bool bound = false;
+
+	node = of_find_node_by_path(provider->path);
+	if (!node)
+		return false;
+	if (!of_device_is_available(node) || of_node_check_flag(node, OF_DYNAMIC))
+		goto out_node;
+	pdev = of_find_device_by_node(node);
+	if (!pdev)
+		goto out_node;
+	device_lock(&pdev->dev);
+	bound = pdev->dev.of_node == node && pdev->dev.driver &&
+		READ_ONCE(pdev->dev.links.status) == DL_DEV_DRIVER_BOUND &&
+		!strcmp(pdev->dev.driver->name, provider->driver) &&
+		(!provider->require_drvdata || dev_get_drvdata(&pdev->dev));
+	device_unlock(&pdev->dev);
+	put_device(&pdev->dev);
+out_node:
+	of_node_put(node);
+	return bound;
+}
+
+static int tb132fu_native_provider_gate(struct device *dev)
+{
+	static const struct tb132fu_native_provider providers[] = {
+		{ "/disp_smi_subcom@14120000", "mtk-smi-common", true },
+		{ "/disp_smi_subcom1@14121000", "mtk-smi-common", true },
+		{ "/smi_common@1411f000", "mtk-smi-common", true },
+		{ "/smi_larb0@14118000", "mtk-smi-larb", true },
+		{ "/smi_larb1@14119000", "mtk-smi-larb", true },
+		{ "/m4u@1411a000", "mtk-iommu", true },
+		{ "/gce_mbox@10228000", "mtk_cmdq_mbox", true },
+		{ "/gce_mbox_m@10318000", "mtk_cmdq_mbox", true },
+		{ "/disp_mutex@14117000", "mediatek-ddp", true },
+		{ "/disp_ovl@14000000", "mediatek-disp-ovl", true },
+		{ "/disp_ovl@14001000", "mediatek-disp-ovl", true },
+		{ "/disp_rdma@14003000", "mediatek-disp-rdma", true },
+		{ "/disp_wdma@14006000", "mediatek-disp-wdma", true },
+		{ "/disp_color@14007000", "mediatek-disp-color", true },
+		{ "/disp_ccorr@14008000", "mediatek-disp-ccorr", true },
+		{ "/disp_aal@14009000", "mediatek-disp-aal", true },
+		{ "/disp_gamma@1400a000", "mediatek-disp-gamma", true },
+		{ "/disp_dither@1400b000", "mediatek-disp-dither", true },
+		{ "/disp_postmask@1400d000", "mediatek-disp-postmask", true },
+		{ "/dsi@1400e000", "mtk-dsi", true },
+		{ "/disp_ovl@14100000", "mediatek-disp-ovl", true },
+		{ "/disp_ovl@14101000", "mediatek-disp-ovl", true },
+		{ "/disp_rdma@14103000", "mediatek-disp-rdma", true },
+		{ "/disp_color@14107000", "mediatek-disp-color", true },
+		{ "/disp_ccorr@14108000", "mediatek-disp-ccorr", true },
+		{ "/disp_aal@14109000", "mediatek-disp-aal", true },
+		{ "/disp_gamma@1410a000", "mediatek-disp-gamma", true },
+		{ "/disp_dither@1410b000", "mediatek-disp-dither", true },
+		{ "/disp_postmask@1410d000", "mediatek-disp-postmask", true },
+		{ "/dsi@1410e000", "mtk-dsi", true },
+		{ "/disp_dsc_wrap@14124000", "mediatek-disp-dsc", true },
+		{ "/mipi_tx_config@11e50000", "mediatek-mipi-tx", false },
+		{ "/mipi_tx_config@11e60000", "mediatek-mipi-tx", false },
+	};
+	unsigned int i;
+
+	if (!dev || !dev->of_node ||
+	    !of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893") ||
+	    !of_device_is_compatible(dev->of_node, "mediatek,mt6885-mmsys") ||
+	    !of_property_read_bool(dev->of_node,
+				   "lenovo,native-display-first-test"))
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(providers); i++) {
+		if (!tb132fu_native_provider_bound(&providers[i])) {
+			dev_info(dev, "TB132FU waiting for bound provider %s (%s)\n",
+				 providers[i].path, providers[i].driver);
+			return -EPROBE_DEFER;
+		}
+	}
+	dev_info(dev, "TB132FU R61 provider closure ready (%zu providers)\n",
+		 ARRAY_SIZE(providers));
+	return 0;
+}
+#endif
+
 static const struct mtk_mmsys_driver_data mt6983_mmsys_driver_data = {
 	.main_path_data = &mt6983_mtk_main_path_data,
 	.ext_path_data = &mt6983_mtk_ext_path_data,
@@ -7350,7 +7665,12 @@ int mtk_drm_suspend_release_fence(struct device *dev)
 #endif
 
 /*---------------- function for repaint start ------------------*/
-void drm_trigger_repaint(enum DRM_REPAINT_TYPE type, struct drm_device *drm_dev)
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static struct repaint_job_t *tb132fu_repaint_job;
+#endif
+
+static void __drm_trigger_repaint(enum DRM_REPAINT_TYPE type,
+		struct drm_device *drm_dev, bool tb132fu_job)
 {
 	if (type > DRM_WAIT_FOR_REPAINT && type < DRM_REPAINT_TYPE_NUM) {
 		struct mtk_drm_private *pvd = drm_dev->dev_private;
@@ -7378,6 +7698,15 @@ void drm_trigger_repaint(enum DRM_REPAINT_TYPE type, struct drm_device *drm_dev)
 		/* init & insert repaint_job_t into queue */
 		repaint_job->type = (unsigned int)type;
 		list_add_tail(&repaint_job->link, &pvd->repaint_data.job_queue);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (tb132fu_job) {
+			WRITE_ONCE(tb132fu_repaint_job, repaint_job);
+			/* Publish QUEUED before HWC can remove this exact job. */
+			mtk_tb132fu_repaint_queued(drm_dev, type);
+		}
+#else
+		(void)tb132fu_job;
+#endif
 
 		DDPINFO("[REPAINT] insert repaint_job in queue, type:%u\n",
 			type);
@@ -7386,6 +7715,18 @@ void drm_trigger_repaint(enum DRM_REPAINT_TYPE type, struct drm_device *drm_dev)
 	}
 }
 
+void drm_trigger_repaint(enum DRM_REPAINT_TYPE type, struct drm_device *drm_dev)
+{
+	__drm_trigger_repaint(type, drm_dev, false);
+}
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+void mtk_tb132fu_trigger_repaint(struct drm_device *dev)
+{
+	__drm_trigger_repaint(DRM_REPAINT_FOR_IDLE, dev, true);
+}
+#endif
+
 int mtk_drm_wait_repaint_ioctl(struct drm_device *dev, void *data,
 			       struct drm_file *file_priv)
 {
@@ -7393,6 +7734,9 @@ int mtk_drm_wait_repaint_ioctl(struct drm_device *dev, void *data,
 	unsigned int *type = data;
 	struct repaint_job_t *repaint_job;
 	struct mtk_drm_private *pvd = dev->dev_private;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	bool tb132fu_job = false;
+#endif
 
 	/* reset status & wake-up threads which wait for repainting */
 	DDPINFO("[REPAINT] HWC waits for repaint\n");
@@ -7409,11 +7753,20 @@ int mtk_drm_wait_repaint_ioctl(struct drm_device *dev, void *data,
 					       struct repaint_job_t, link);
 
 		*type = repaint_job->type;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		tb132fu_job = repaint_job == READ_ONCE(tb132fu_repaint_job);
+		if (tb132fu_job)
+			WRITE_ONCE(tb132fu_repaint_job, NULL);
+#endif
 
 		/* remove from queue & add repaint_job_t in pool */
 		list_del_init(&repaint_job->link);
 		list_add_tail(&repaint_job->link, &pvd->repaint_data.job_pool);
 		spin_unlock(&pvd->repaint_data.wq.lock);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (tb132fu_job)
+			mtk_tb132fu_repaint_dequeued(dev, *type);
+#endif
 		DDPINFO("[REPAINT] trigger repaint, type: %u\n", *type);
 	} else {
 		*type = DRM_WAIT_FOR_REPAINT;
@@ -7717,15 +8070,164 @@ static void mtk_drm_get_pwr_clk(struct mtk_drm_private *priv)
 	}
 }
 
-static void mtk_drm_get_top_clk(struct mtk_drm_private *priv)
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Private first-panel top-clock acquisition; included by mtk_drm_drv.c. */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static bool tb132fu_native_clock_opted_in(struct device_node *node)
 {
+	int length;
+
+	return node && !of_node_check_flag(node, OF_DYNAMIC) &&
+		of_device_is_available(node) &&
+		of_find_property(node, "lenovo,static-display-first-test", &length) &&
+		length == 0;
+}
+
+static int tb132fu_native_mm_provider_admit(struct device_node *provider)
+{
+	struct device_node *board = NULL, *related = NULL;
+	struct resource resource, extra;
+	u32 cells;
+	int ret = -EINVAL;
+
+	if (!tb132fu_native_clock_opted_in(provider) ||
+	    !of_device_is_compatible(provider, "mediatek,mt6893-mmsys") ||
+	    !of_device_is_compatible(provider, "syscon") ||
+	    of_property_read_u32(provider, "#clock-cells", &cells) || cells != 1 ||
+	    of_property_count_u32_elems(provider, "pwr-regmap") != 1 ||
+	    of_address_to_resource(provider, 0, &resource) ||
+	    resource.start != 0x14116000 || resource_size(&resource) != SZ_4K ||
+	    !of_address_to_resource(provider, 1, &extra))
+		return -ENODEV;
+
+	board = of_parse_phandle(provider, "pwr-regmap", 0);
+	if (!tb132fu_native_clock_opted_in(board) ||
+	    !of_device_is_compatible(board,
+				"lenovo,tb132fu-display-power-first-test") ||
+	    !of_device_is_compatible(board, "mediatek,mt6893-scpsys") ||
+	    of_property_count_u32_elems(board,
+				"lenovo,display-clock-controller") != 1)
+		goto out;
+	related = of_parse_phandle(board, "lenovo,display-clock-controller", 0);
+	ret = related == provider ? 0 : -EXDEV;
+out:
+	of_node_put(related);
+	of_node_put(board);
+	return ret;
+}
+
+static int tb132fu_native_top_clock_get(struct device_node *consumer,
+		unsigned int index, u32 expected, struct device_node **common,
+		struct clk **clock)
+{
+	struct of_phandle_args args;
+	int ret;
+
+	ret = of_parse_phandle_with_args(consumer, "clocks", "#clock-cells",
+					index, &args);
+	if (ret)
+		return ret;
+	if (args.args_count != 1 || args.args[0] != expected) {
+		ret = -EXDEV;
+		goto out;
+	}
+	ret = tb132fu_native_mm_provider_admit(args.np);
+	if (ret)
+		goto out;
+	if (*common && *common != args.np) {
+		ret = -EXDEV;
+		goto out;
+	}
+	if (!*common)
+		*common = of_node_get(args.np);
+	*clock = of_clk_get_from_provider(&args);
+	ret = IS_ERR(*clock) ? PTR_ERR(*clock) : 0;
+	if (ret)
+		*clock = NULL;
+out:
+	of_node_put(args.np);
+	return ret;
+}
+
+static int tb132fu_native_top_clocks_prepare(struct mtk_drm_private *priv)
+{
+	static const u32 expected[] = {
+		CLK_MM_CK_26_MHZ, CLK_MM_DISP_MUTEX,
+	};
+	struct device_node *provider = NULL;
+	struct device_node *node;
+	struct clk **clocks;
+	u32 count;
+	unsigned int acquired = 0, prepared = 0;
+	int ret;
+
+	if (!priv || IS_ERR_OR_NULL(priv->mmsys_dev))
+		return -EINVAL;
+	node = priv->mmsys_dev->of_node;
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_property_read_bool(node, "lenovo,native-display-first-test") ||
+	    of_property_present(node, "pwr-handle") || priv->pwr_node ||
+	    of_find_property(node, "clock-names", NULL) ||
+	    of_property_read_u32(node, "clock-num", &count) ||
+	    count != ARRAY_SIZE(expected) ||
+	    of_count_phandle_with_args(node, "clocks", "#clock-cells") != count)
+		return -ENODEV;
+	clocks = devm_kcalloc(priv->mmsys_dev, count, sizeof(*clocks), GFP_KERNEL);
+	if (!clocks)
+		return -ENOMEM;
+	for (; acquired < count; acquired++) {
+		ret = tb132fu_native_top_clock_get(node, acquired, expected[acquired],
+						   &provider, &clocks[acquired]);
+		if (ret)
+			goto release;
+	}
+	of_node_put(provider);
+
+	/* Publish the complete handle set before the unchanged PM transaction. */
+	priv->top_clk = clocks;
+	priv->top_clk_num = count;
+	ret = mtk_drm_pm_ctrl(priv, DISP_PM_GET);
+	if (ret)
+		panic("TB132FU native top-clock PM hold failed (%d); handles retained", ret);
+	for (; prepared < count; prepared++) {
+		ret = clk_prepare_enable(clocks[prepared]);
+		if (ret)
+			panic("TB132FU native top clock %u failed (%d); holds retained",
+				prepared, ret);
+	}
+	atomic_set(&top_isr_ref, 0);
+	atomic_set(&top_clk_ref, 1);
+	priv->power_state = true;
+	return 0;
+
+release:
+	of_node_put(provider);
+	while (acquired)
+		clk_put(clocks[--acquired]);
+	return ret;
+}
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static int
+#else
+static void
+#endif
+mtk_drm_get_top_clk(struct mtk_drm_private *priv)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	return tb132fu_native_top_clocks_prepare(priv);
+#else
+
 	struct device *dev = priv->mmsys_dev;
 	struct device_node *node = dev->of_node;
 	struct clk *clk;
 	int ret, i, clk_num;
 
 	if (disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL) {
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 		spin_lock_init(&top_clk_lock);
+#endif
 		/* TODO: check display enable from lk */
 		atomic_set(&top_isr_ref, 0);
 		atomic_set(&top_clk_ref, 1);
@@ -7774,7 +8276,9 @@ static void mtk_drm_get_top_clk(struct mtk_drm_private *priv)
 	}
 
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 		spin_lock_init(&top_clk_lock);
+#endif
 		/* TODO: check display enable from lk */
 		atomic_set(&top_isr_ref, 0);
 		if (!priv->pwr_node)
@@ -7783,6 +8287,8 @@ static void mtk_drm_get_top_clk(struct mtk_drm_private *priv)
 			atomic_set(&top_clk_ref, 0);
 		priv->power_state = true;
 	}
+
+#endif
 }
 
 void mtk_drm_top_clk_prepare_enable(struct drm_crtc *crtc)
@@ -7988,17 +8494,36 @@ void mtk_vidle_multi_crtc_stop(unsigned int crtc_id)
 	}
 }
 
-static void mtk_drm_first_enable(struct drm_device *drm)
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static int
+#else
+static void
+#endif
+mtk_drm_first_enable(struct drm_device *drm)
 {
 	struct drm_crtc *crtc;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	int ret;
+#endif
 
 	drm_for_each_crtc(crtc, drm) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (mtk_drm_is_enable_from_lk(crtc)) {
+			ret = mtk_drm_crtc_first_enable(crtc);
+			if (ret)
+				return ret;
+		}
+#else
 		if (mtk_drm_is_enable_from_lk(crtc))
 			mtk_drm_crtc_first_enable(crtc);
+#endif
 		else
 			mtk_drm_crtc_init_para(crtc);
 		lcm_fps_ctx_init(crtc);
 	}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	return 0;
+#endif
 }
 
 bool mtk_drm_session_mode_is_decouple_mode(struct drm_device *dev)
@@ -8067,7 +8592,11 @@ int mtk_drm_get_display_caps_ioctl(struct drm_device *dev, void *data,
 	caps_info->hw_ver = private->data->mmsys_id;
 	caps_info->disp_feature_flag |= DRM_DISP_FEATURE_DISP_SELF_REFRESH;
 
-	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_HRT))
+	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_HRT)
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	    || mtk_tb132fu_legacy_layering_active(dev)
+#endif
+	   )
 		caps_info->disp_feature_flag |= DRM_DISP_FEATURE_HRT;
 
 	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_RPO)) {
@@ -8434,11 +8963,18 @@ void mtk_drm_disp_test_init(struct drm_device *dev)
 	size = ALIGN_TO(width, 32) * height * 4;
 
 	mtk_gem = mtk_drm_gem_create(dev, size, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (IS_ERR(mtk_gem)) {
+		DDPINFO("alloc buffer fail: %ld\n", PTR_ERR(mtk_gem));
+		return;
+	}
+#else
 	if (IS_ERR(mtk_gem)) {
 		DDPINFO("alloc buffer fail\n");
 		drm_gem_object_release(&mtk_gem->base);
 		return;
 	}
+#endif
 
 	//Avoid kmemleak to scan
 	kmemleak_ignore(mtk_gem);
@@ -9343,6 +9879,9 @@ void mtk_drm_mmlsys_submit_done_cb(void *cb_param)
 
 void mtk_drm_wait_mml_submit_done(struct mtk_mml_cb_para *cb_para)
 {
+#if !IS_ENABLED(CONFIG_MTK_MML) && !IS_ENABLED(CONFIG_MTK_MML_LEGACY)
+	return;
+#else
 	int ret = 0;
 
 	DDPINFO("%s+ 0x%lx 0x%lx, 0x%lx\n", __func__,
@@ -9359,11 +9898,15 @@ void mtk_drm_wait_mml_submit_done(struct mtk_mml_cb_para *cb_para)
 
 	atomic_set(&(cb_para->mml_job_submit_done), 0);
 	DDPINFO("%s- ret:%d\n", __func__, ret);
+#endif
 }
 
 struct mml_drm_ctx *mtk_drm_get_mml_drm_ctx(struct drm_device *dev,
 	struct drm_crtc *crtc)
 {
+#if !IS_ENABLED(CONFIG_MTK_MML) && !IS_ENABLED(CONFIG_MTK_MML_LEGACY)
+	return NULL;
+#else
 	struct mtk_drm_private *priv = dev->dev_private;
 	struct platform_device *plat_dev = NULL;
 	struct platform_device *mml_pdev = NULL;
@@ -9422,6 +9965,7 @@ struct mml_drm_ctx *mtk_drm_get_mml_drm_ctx(struct drm_device *dev,
 err_handle_mtk_drm_get_mml_drm_ctx:
 	priv->mml_ctx = NULL;
 	return priv->mml_ctx;
+#endif
 }
 
 static void mtk_drm_init_dummy_table(struct mtk_drm_private *priv)
@@ -9484,6 +10028,7 @@ static void mtk_drm_init_dummy_table(struct mtk_drm_private *priv)
 	}
 }
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 static int mtk_drm_init_emi_eff_table(struct drm_device *drm_dev)
 {
 	struct device *dev = drm_dev->dev;
@@ -9516,6 +10061,8 @@ static int mtk_drm_init_emi_eff_table(struct drm_device *drm_dev)
 		return 0;
 	}
 }
+#endif
+
 
 #if !IS_ENABLED(CONFIG_DRM_MEDIATEK_AUTO_YCT)
 static int mtk_drm_pm_notifier(struct notifier_block *notifier, unsigned long pm_event, void *unused)
@@ -9585,6 +10132,9 @@ static void mtk_drm_kms_lateinit(struct kthread_work *work)
 	struct lateinit_task *task = container_of(work, struct lateinit_task, work);
 	struct mtk_drm_private *private = container_of(task, struct mtk_drm_private, lateinit);
 	struct drm_device *drm = private->drm;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	int ret;
+#endif
 
 #ifdef CONFIG_DRM_MEDIATEK_DEBUG_FS
 	mtk_drm_debugfs_init(drm, private);
@@ -9600,11 +10150,22 @@ static void mtk_drm_kms_lateinit(struct kthread_work *work)
 		mtk_drm_mmdvfs_init(drm->dev);
 	mtk_drm_init_dummy_table(private);
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	/* Load emi efficiency table for ovl bandwidht monitor */
 	if (private->data->need_emi_eff)
 		mtk_drm_init_emi_eff_table(drm);
 
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = mtk_drm_first_enable(drm);
+	if (ret) {
+		panic("TB132FU first-panel pre-start admission failed (%d); startup holds retained",
+			ret);
+	}
+#else
 	mtk_drm_first_enable(drm);
+#endif
 
 	/* power off mtcmos */
 	/* Because of align lk hw power status,
@@ -9634,6 +10195,21 @@ static void mtk_drm_kms_lateinit(struct kthread_work *work)
 		bdg_first_init();
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* Drop the OVL reference only after GEM/component cleanup has finished. */
+static void tb132fu_drm_release_dma_dev(struct mtk_drm_private *private)
+{
+	if (!private->dma_dev)
+		return;
+	if (private->dma_parms_allocated) {
+		private->dma_dev->dma_parms = NULL;
+		private->dma_parms_allocated = false;
+	}
+	put_device(private->dma_dev);
+	private->dma_dev = NULL;
+}
+#endif
+
 static int mtk_drm_kms_init(struct drm_device *drm)
 {
 	struct mtk_drm_private *private = drm->dev_private;
@@ -9642,6 +10218,15 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	struct device *dma_dev;
 	int ret, i;
 	u32 condition_num;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		ret = tb132fu_native_boot_stage(
+			TB132FU_NATIVE_BOOT_DRM_KMS_ENTRY);
+		if (ret)
+			return ret;
+	}
+#endif
 
 	if (mtk_drm_helper_get_opt(private->helper_opt,
 			MTK_DRM_OPT_USE_M4U)) {
@@ -9807,7 +10392,18 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	 * Configure the DMA segment size to make sure we get contiguous IOVA
 	 * when importing PRIME buffers.
 	 */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	dma_dev = private->dma_dev;
+#else
 	dma_dev = drm->dev;
+#endif
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = mtk_iommu_k52_first_panel_dma_ready(private->dma_dev);
+	if (ret) {
+		dev_err(drm->dev, "TB132FU first-panel DMA admission failed: %d\n", ret);
+		goto put_dma_dev;
+	}
+#endif
 	if (!dma_dev->dma_parms) {
 		private->dma_parms_allocated = true;
 		dma_dev->dma_parms =
@@ -9844,23 +10440,66 @@ static int mtk_drm_kms_init(struct drm_device *drm)
 	atomic_set(&private->rollback_all, 0);
 	mtk_drm_svp_init(drm);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		/*
+		 * The normal Lyriq late-init path establishes the CMDQ callback
+		 * lists before mtk_drm_first_enable().  The synchronous TB132FU
+		 * path deliberately bypasses that worker, so preserve the same
+		 * prerequisite here before any callback can retire a packet.
+		 */
+		disp_dbg_init(drm);
+		dev_info(drm->dev,
+			 "TB132FU V23 CMDQ callback lists initialized before synchronous first enable\n");
+		dev_info(drm->dev,
+			 "TB132FU running R61-ordered synchronous first enable\n");
+		ret = mtk_drm_first_enable(drm);
+		if (ret) {
+			/* The transaction can have touched live display state. Keep all
+			 * initialization holds instead of unwinding uncertain hardware.
+			 */
+			dev_err(drm->dev,
+				"TB132FU synchronous first enable failed: %d\n", ret);
+			return 0;
+		}
+		/* Match the normal late-init handoff: the CRTC now owns its
+		 * running clocks. Keeping the temporary probe reference prevents
+		 * their last disable and leaves stale CCF state after DISP off.
+		 */
+		if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL &&
+		    !private->pwr_node)
+			mtk_drm_top_clk_disable_unprepare(private->crtc[0]);
+		dev_info(drm->dev,
+			 "TB132FU synchronous native first enable completed\n");
+		return 0;
+	}
+#endif
+
 	DDPINFO("%s-\n", __func__);
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	private->lateinit.worker = kthread_create_worker(0, "mtk_drm_bind");
 	kthread_init_work(&private->lateinit.work, mtk_drm_kms_lateinit);
 	kthread_queue_work(private->lateinit.worker, &private->lateinit.work);
+#endif
 
 	return 0;
 
-err_unset_dma_parms:
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	if (private->dma_parms_allocated)
 		dma_dev->dma_parms = NULL;
+#endif
 put_dma_dev:
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	put_device(drm->dev);
+#endif
 err_component_unbind:
 	component_unbind_all(drm->dev, drm);
 err_config_cleanup:
 	drm_mode_config_cleanup(drm);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	tb132fu_drm_release_dma_dev(private);
+#endif
 
 	return ret;
 }
@@ -9871,8 +10510,10 @@ static void mtk_drm_kms_deinit(struct drm_device *drm)
 
 	drm_kms_helper_poll_fini(drm);
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	if (private->dma_parms_allocated)
 		drm->dev->dma_parms = NULL;
+#endif
 
 	//drm_vblank_cleanup(drm);
 	component_unbind_all(drm->dev, drm);
@@ -9882,10 +10523,15 @@ static void mtk_drm_kms_deinit(struct drm_device *drm)
 	PanelMaster_Deinit();
 
 	if (private->mml_ctx) {
+#if IS_ENABLED(CONFIG_MTK_MML) || IS_ENABLED(CONFIG_MTK_MML_LEGACY)
 		mml_drm_kick_done(private->mml_ctx);
 		mml_drm_put_context(private->mml_ctx);
+#endif
 		private->mml_ctx = NULL;
 	}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	tb132fu_drm_release_dma_dev(private);
+#endif
 }
 
 static struct mutex se_lock;
@@ -10010,7 +10656,7 @@ static int mtk_drm_se_plane_config(struct mtk_drm_crtc *mtk_crtc)
 		    mtk_crtc->se_plane[i].state.comp_state.comp_id != 0) {
 			comp = mtk_crtc_get_plane_comp(&mtk_crtc->base,
 				&mtk_crtc->se_plane[i].state);
-			DDPINFO("se crtc%d i%d comp%d,layer%d,size(%d %d %d %d)addr0x%lx\n",
+			DDPINFO("se crtc%d i%d comp%d,layer%d,size(%d %d %d %d)addr0x%llx\n",
 				index, i, mtk_crtc->se_plane[i].state.comp_state.comp_id,
 				mtk_crtc->se_plane[i].state.comp_state.lye_id,
 				mtk_crtc->se_plane[i].state.pending.dst_x,
@@ -10087,7 +10733,9 @@ static int mtk_drm_set_ovl_layer(struct drm_device *dev, void *data,
 	int index = 0, crtc_id = 0;
 	struct mtk_crtc_se_plane *se_plane;
 	u64 sys_time;
+#if IS_ENABLED(CONFIG_DRM_MEDIATEK_AUTO_YCT) || defined(CONFIG_MTK_ULTRARVC_SUPPORT)
 	struct mtk_ddp_comp *comp = NULL;
+#endif
 #ifdef CONFIG_MTK_ULTRARVC_SUPPORT
 		static bool ultrarvc_start = true;
 #endif
@@ -10295,7 +10943,7 @@ static int mtk_drm_map_dma_buf(struct drm_device *dev, void *data,
 
 	dma_map->mva = mva;
 
-	DDPINFO("dma fd is %d mva 0x%lx\n", dma_map->fd, dma_map->mva);
+	DDPINFO("dma fd is %d mva 0x%llx\n", dma_map->fd, dma_map->mva);
 
 	list_add_tail(&map_list->list, &dma_map_list.list);
 
@@ -10405,6 +11053,7 @@ void mtk_drm_set_mml_caps(int hw_caps, int mode_caps)
 	DDPMSG("%s,hw:0x%x,mode:0x%x", __func__, mml_hw_caps, mml_mode_caps);
 }
 
+#if IS_ENABLED(CONFIG_MTK_MML) || IS_ENABLED(CONFIG_MTK_MML_LEGACY)
 static int mtk_drm_mml_ctrl_caps(struct mtk_drm_mml_caps_info *mml_caps, struct drm_device *dev)
 {
 	struct mtk_drm_private *priv = dev->dev_private;
@@ -10473,9 +11122,13 @@ static int mtk_drm_mml_ctrl_query_hw_support(struct mtk_drm_mml_query_hw_support
 
 	return 0;
 }
+#endif
 
 int mtk_drm_ioctl_mml_ctrl(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
+#if !IS_ENABLED(CONFIG_MTK_MML) && !IS_ENABLED(CONFIG_MTK_MML_LEGACY)
+	return -EOPNOTSUPP;
+#else
 	struct mtk_drm_mml_ctrl *mml_ctrl = data;
 	int ret;
 
@@ -10493,6 +11146,7 @@ int mtk_drm_ioctl_mml_ctrl(struct drm_device *dev, void *data, struct drm_file *
 	};
 
 	return ret;
+#endif
 }
 
 static bool mtk_drm_check_pane_feature_valid(struct drm_crtc *crtc, struct panel_param_info param_info)
@@ -10538,7 +11192,318 @@ static int mtk_drm_ioctl_set_panel_feature(struct drm_device *dev, void *data,
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* The fitted R7 PQ service retains these K52 fixed-payload DRM requests. */
+#define DRM_MTK_TB132FU_SET_CCORR       0x20
+#define DRM_MTK_TB132FU_SET_GAMMALUT    0x23
+#define DRM_MTK_TB132FU_SET_COLOR_REG   0x26
+#define DRM_IOCTL_MTK_TB132FU_SET_CCORR \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_MTK_TB132FU_SET_CCORR, \
+		 struct DRM_DISP_CCORR_COEF_T)
+#define DRM_IOCTL_MTK_TB132FU_SET_GAMMALUT \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_MTK_TB132FU_SET_GAMMALUT, \
+		 struct DISP_GAMMA_LUT_T)
+#define DRM_IOCTL_MTK_TB132FU_SET_COLOR_REG \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_MTK_TB132FU_SET_COLOR_REG, \
+		 struct DISPLAY_COLOR_REG)
+
+static struct mtk_disp_color *tb132fu_pq_color(struct mtk_ddp_comp *comp)
+{
+	return container_of(comp, struct mtk_disp_color, ddp_comp);
+}
+
+static struct mtk_ddp_comp *tb132fu_pq_comp(struct mtk_drm_crtc *mtk_crtc,
+					 enum mtk_ddp_comp_type type)
+{
+	struct mtk_ddp_comp *comp, *right;
+	void *primary, *right_primary;
+
+	comp = mtk_ddp_comp_sel_in_cur_crtc_path(mtk_crtc, type, 0);
+	if (IS_ERR_OR_NULL(comp))
+		return IS_ERR(comp) ? comp : ERR_PTR(-ENODEV);
+	if (comp->mtk_crtc != mtk_crtc || comp->blank_mode ||
+	    !comp->funcs || !comp->funcs->pq_frame_config)
+		return ERR_PTR(-ENODEV);
+
+	switch (type) {
+	case MTK_DISP_GAMMA:
+		primary = comp_to_gamma(comp)->primary_data;
+		right = comp_to_gamma(comp)->companion;
+		break;
+	case MTK_DISP_COLOR:
+		primary = tb132fu_pq_color(comp)->primary_data;
+		right = tb132fu_pq_color(comp)->companion;
+		break;
+	case MTK_DISP_CCORR:
+		primary = comp_to_ccorr(comp)->primary_data;
+		right = comp_to_ccorr(comp)->companion;
+		break;
+	default:
+		return ERR_PTR(-EINVAL);
+	}
+	if (!primary)
+		return ERR_PTR(-EAGAIN);
+	/* The modern callback writes both halves; reject before it mutates state. */
+	if (mtk_crtc->is_dual_pipe) {
+		if (IS_ERR_OR_NULL(right) || right->mtk_crtc != mtk_crtc ||
+		    right->blank_mode || !right->funcs ||
+		    mtk_ddp_comp_get_type(right->id) != type)
+			return ERR_PTR(-ENODEV);
+		switch (type) {
+		case MTK_DISP_GAMMA:
+			right_primary = comp_to_gamma(right)->primary_data;
+			break;
+		case MTK_DISP_COLOR:
+			right_primary = tb132fu_pq_color(right)->primary_data;
+			break;
+		case MTK_DISP_CCORR:
+			right_primary = comp_to_ccorr(right)->primary_data;
+			break;
+		default:
+			return ERR_PTR(-EINVAL);
+		}
+		if (right_primary != primary)
+			return ERR_PTR(-EAGAIN);
+	}
+	return comp;
+}
+
+/* Only payload/validity fields are copied; lock and waitqueue ownership stays live. */
+struct tb132fu_pq_saved_state {
+	union {
+		struct {
+			struct DISP_GAMMA_LUT_T lut;
+			int initialized;
+			unsigned int relay;
+		} gamma;
+		struct {
+			struct DISPLAY_COLOR_REG registers;
+			int valid;
+			unsigned int relay;
+		} color;
+		struct {
+			struct DRM_DISP_CCORR_COEF_T *owner;
+			struct DRM_DISP_CCORR_COEF_T coef;
+			struct DRM_DISP_CCORR_COEF_T multiplied;
+			int without_gamma;
+			unsigned int valid;
+			unsigned int relay;
+		} ccorr;
+	};
+};
+
+static void tb132fu_pq_cache(struct mtk_ddp_comp *comp,
+			    enum mtk_ddp_comp_type type,
+			    struct tb132fu_pq_saved_state *state, bool restore)
+{
+	switch (type) {
+	case MTK_DISP_GAMMA: {
+		struct mtk_disp_gamma_primary *p = comp_to_gamma(comp)->primary_data;
+
+		mutex_lock(&p->data_lock);
+		if (restore) {
+			p->gamma_lut_cur = state->gamma.lut;
+			atomic_set(&p->gamma_sram_hw_init, state->gamma.initialized);
+			p->relay_state = state->gamma.relay;
+		} else {
+			state->gamma.lut = p->gamma_lut_cur;
+			state->gamma.initialized = atomic_read(&p->gamma_sram_hw_init);
+			state->gamma.relay = p->relay_state;
+		}
+		mutex_unlock(&p->data_lock);
+		break;
+	}
+	case MTK_DISP_COLOR: {
+		struct mtk_disp_color_primary *p = tb132fu_pq_color(comp)->primary_data;
+
+		mutex_lock(&p->data_lock);
+		if (restore) {
+			p->color_reg = state->color.registers;
+			p->color_reg_valid = state->color.valid;
+			p->relay_state = state->color.relay;
+		} else {
+			state->color.registers = p->color_reg;
+			state->color.valid = p->color_reg_valid;
+			state->color.relay = p->relay_state;
+		}
+		mutex_unlock(&p->data_lock);
+		break;
+	}
+	case MTK_DISP_CCORR: {
+		struct mtk_disp_ccorr_primary *p = comp_to_ccorr(comp)->primary_data;
+		struct DRM_DISP_CCORR_COEF_T *retired = NULL;
+
+		mutex_lock(&p->data_lock);
+		if (restore) {
+			if (p->disp_ccorr_coef != state->ccorr.owner)
+				retired = p->disp_ccorr_coef;
+			p->disp_ccorr_coef = state->ccorr.owner;
+			if (p->disp_ccorr_coef)
+				*p->disp_ccorr_coef = state->ccorr.coef;
+			p->multiply_matrix_coef = state->ccorr.multiplied;
+			p->disp_ccorr_without_gamma = state->ccorr.without_gamma;
+			p->ccorr_hw_valid = state->ccorr.valid;
+			p->relay_state = state->ccorr.relay;
+		} else {
+			state->ccorr.owner = p->disp_ccorr_coef;
+			if (p->disp_ccorr_coef)
+				state->ccorr.coef = *p->disp_ccorr_coef;
+			state->ccorr.multiplied = p->multiply_matrix_coef;
+			state->ccorr.without_gamma = p->disp_ccorr_without_gamma;
+			state->ccorr.valid = p->ccorr_hw_valid;
+			state->ccorr.relay = p->relay_state;
+		}
+		mutex_unlock(&p->data_lock);
+		/* The serialized callback can allocate only when the saved owner was NULL. */
+		kfree(retired);
+		break;
+	}
+	default:
+		break;
+	}
+}
+
+static int tb132fu_pq_submit(struct drm_device *dev,
+			     enum mtk_ddp_comp_type type, unsigned int cmd,
+			     void *data, unsigned int size)
+{
+	struct mtk_drm_private *priv = dev->dev_private;
+	struct drm_crtc *crtc;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *comp;
+	struct cmdq_pkt *handle;
+	struct DRM_DISP_CCORR_COEF_T ccorr;
+	struct tb132fu_pq_saved_state *saved;
+	bool flush_attempted = false;
+	int ret;
+
+	if (!data || !priv || !priv->data ||
+	    priv->data->mmsys_id != MMSYS_MT6885 || !priv->crtc[0])
+		return -ENODEV;
+	crtc = priv->crtc[0];
+	mtk_crtc = to_mtk_crtc(crtc);
+	DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
+	if (!mtk_crtc->enabled || !mtk_crtc->pq_data ||
+	    atomic_read(&mtk_crtc->pq_data->pipe_info_filled) != 1 ||
+	    IS_ERR_OR_NULL(mtk_crtc->gce_obj.client[CLIENT_CFG])) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	comp = tb132fu_pq_comp(mtk_crtc, type);
+	if (IS_ERR(comp)) {
+		ret = PTR_ERR(comp);
+		goto unlock;
+	}
+	if (type == MTK_DISP_CCORR) {
+		struct mtk_disp_ccorr *provider = comp_to_ccorr(comp);
+
+		/* hw_id names the serial K52 instance, not the physical right pipe.
+		 * The fitted path has one non-linear instance; modern callbacks use
+		 * a linear/non-linear selector in the same first word instead.
+		 */
+		if (provider->primary_data->disp_ccorr_caps.ccorr_number != 1 ||
+		    provider->is_linear != 0) {
+			ret = -ENODEV;
+			goto unlock;
+		}
+		ccorr = *(struct DRM_DISP_CCORR_COEF_T *)data;
+		ccorr.linear = provider->is_linear;
+		data = &ccorr;
+	}
+
+	saved = kmalloc(sizeof(*saved), GFP_KERNEL);
+	if (!saved) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	mtk_drm_idlemgr_kick(__func__, crtc, false);
+	mtk_vidle_user_power_keep(DISP_VIDLE_USER_CRTC);
+	mtk_crtc_pkt_create(&handle, crtc, mtk_crtc->gce_obj.client[CLIENT_CFG]);
+	if (IS_ERR_OR_NULL(handle)) {
+		ret = IS_ERR(handle) ? PTR_ERR(handle) : -ENOMEM;
+		goto release_power;
+	}
+	mtk_vidle_user_power_keep_by_gce(DISP_VIDLE_USER_DISP_CMDQ, handle,
+				       mtk_get_gpr(mtk_crtc, handle));
+	mtk_crtc_wait_frame_done(mtk_crtc, handle,
+		mtk_crtc_with_sub_path(crtc, mtk_crtc->ddp_mode) ?
+		DDP_SECOND_PATH : DDP_FIRST_PATH, 0);
+	tb132fu_pq_cache(comp, type, saved, false);
+	ret = mtk_ddp_comp_pq_frame_config(comp, handle, cmd, data, size);
+	if (ret > 0)
+		ret = -EIO;
+	if (!ret) {
+		mtk_vidle_user_power_release_by_gce(DISP_VIDLE_USER_DISP_CMDQ, handle);
+		/* No threaded callback owns this packet or its kernel payload. */
+		flush_attempted = true;
+		ret = cmdq_pkt_flush(handle);
+	}
+	if (ret) {
+		tb132fu_pq_cache(comp, type, saved, true);
+		if (flush_attempted)
+			pr_warn_ratelimited("TB132FU legacy PQ flush failed=%d; cache restored, hardware state unconfirmed\n",
+					    ret);
+	}
+	cmdq_pkt_destroy(handle);
+	if (!ret)
+		mtk_crtc_check_trigger(mtk_crtc, false, false);
+release_power:
+	mtk_vidle_user_power_release(DISP_VIDLE_USER_CRTC);
+	kfree(saved);
+unlock:
+	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+	pr_info_ratelimited("TB132FU legacy PQ type=%u cmd=%u ret=%d\n",
+			    type, cmd, ret);
+	return ret;
+}
+
+static int tb132fu_pq_set_gamma(struct drm_device *dev, void *data,
+			       struct drm_file *file_priv)
+{
+	struct DISP_GAMMA_LUT_T *lut = data;
+
+	static_assert(sizeof(*lut) == 2052);
+	static_assert(DRM_IOCTL_MTK_TB132FU_SET_GAMMALUT == 0xc8046463U);
+	if (!lut || lut->hw_id != DISP_GAMMA0)
+		return -EINVAL;
+	return tb132fu_pq_submit(dev, MTK_DISP_GAMMA, PQ_GAMMA_SET_GAMMALUT,
+				 lut, sizeof(*lut));
+}
+
+static int tb132fu_pq_set_color(struct drm_device *dev, void *data,
+			       struct drm_file *file_priv)
+{
+	static_assert(sizeof(struct DISPLAY_COLOR_REG) == 1504);
+	static_assert(DRM_IOCTL_MTK_TB132FU_SET_COLOR_REG == 0xc5e06466U);
+	return tb132fu_pq_submit(dev, MTK_DISP_COLOR, PQ_COLOR_SET_COLOR_REG,
+				 data, sizeof(struct DISPLAY_COLOR_REG));
+}
+
+static int tb132fu_pq_set_ccorr(struct drm_device *dev, void *data,
+			       struct drm_file *file_priv)
+{
+	struct DRM_DISP_CCORR_COEF_T *coef = data;
+
+	static_assert(sizeof(*coef) == 60);
+	static_assert(offsetof(struct DRM_DISP_CCORR_COEF_T, coef) == 4);
+	static_assert(offsetof(struct DRM_DISP_CCORR_COEF_T, offset) == 40);
+	static_assert(DRM_IOCTL_MTK_TB132FU_SET_CCORR == 0xc03c6460U);
+	if (!coef || coef->hw_id != DRM_DISP_CCORR0)
+		return -EINVAL;
+	/* Brightness transitions are a separate operation from static presets. */
+	if (coef->FinalBacklight || coef->silky_bright_flag)
+		return -EOPNOTSUPP;
+	return tb132fu_pq_submit(dev, MTK_DISP_CCORR, PQ_CCORR_SET_CCORR,
+				 coef, sizeof(*coef));
+}
+#endif
+
 static const struct drm_ioctl_desc mtk_ioctls[] = {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	DRM_IOCTL_DEF_DRV(MTK_TB132FU_SET_GAMMALUT, tb132fu_pq_set_gamma, 0),
+	DRM_IOCTL_DEF_DRV(MTK_TB132FU_SET_COLOR_REG, tb132fu_pq_set_color, 0),
+	DRM_IOCTL_DEF_DRV(MTK_TB132FU_SET_CCORR, tb132fu_pq_set_ccorr, 0),
+#endif
 	DRM_IOCTL_DEF_DRV(MTK_GEM_CREATE, mtk_gem_create_ioctl,
 			  0 | DRM_AUTH | DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MTK_GEM_MAP_OFFSET, mtk_gem_map_offset_ioctl,
@@ -10710,6 +11675,12 @@ long mtk_drm_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
 	    nr >= DRM_COMMAND_BASE + ARRAY_SIZE(mtk_compat_ioctls))
 		return drm_compat_ioctl(filp, cmd, arg);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (file_priv && file_priv->minor &&
+	    mtk_tb132fu_legacy_layering_active(file_priv->minor->dev) &&
+	    nr == DRM_COMMAND_BASE + DRM_MTK_LAYERING_RULE)
+		return -EOPNOTSUPP;
+#endif
 	fn = mtk_compat_ioctls[nr - DRM_COMMAND_BASE].fn;
 	if (!fn)
 		return drm_compat_ioctl(filp, cmd, arg);
@@ -10732,11 +11703,31 @@ EXPORT_SYMBOL(mtk_drm_compat_ioctl);
 #define mtk_drm_compat_ioctl NULL
 #endif
 
+/* Preserve DRM core permission, unplug and copy gates. Only the qualified
+ * K52 64-bit layering request is accepted by this private board profile.
+ */
+static long mtk_drm_unlocked_ioctl(struct file *filp, unsigned int cmd,
+				 unsigned long arg)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct drm_file *file = filp->private_data;
+
+	if (file && file->minor &&
+	    mtk_tb132fu_legacy_layering_active(file->minor->dev) &&
+	    _IOC_TYPE(cmd) == DRM_IOCTL_BASE &&
+	    _IOC_NR(cmd) == DRM_COMMAND_BASE + DRM_MTK_LAYERING_RULE &&
+	    cmd != _IOC(_IOC_READ | _IOC_WRITE, DRM_IOCTL_BASE,
+		       DRM_COMMAND_BASE + DRM_MTK_LAYERING_RULE, 168))
+		return -EINVAL;
+#endif
+	return drm_ioctl(filp, cmd, arg);
+}
+
 static const struct file_operations mtk_drm_fops = {
 	.owner = THIS_MODULE,
 	.open = drm_open,
 	.release = drm_release,
-	.unlocked_ioctl = drm_ioctl,
+	.unlocked_ioctl = mtk_drm_unlocked_ioctl,
 	.mmap = mtk_drm_gem_mmap,
 	.poll = drm_poll,
 	.read = drm_read,
@@ -10778,6 +11769,15 @@ static int mtk_drm_bind(struct device *dev)
 	struct drm_device *drm;
 	int ret;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		ret = tb132fu_native_boot_stage(
+			TB132FU_NATIVE_BOOT_DRM_BIND_ENTRY);
+		if (ret)
+			return ret;
+	}
+#endif
+
 	DDPINFO("%s+\n", __func__);
 	drm = drm_dev_alloc(&mtk_drm_driver, dev);
 	if (IS_ERR(drm))
@@ -10798,6 +11798,28 @@ static int mtk_drm_bind(struct device *dev)
 #ifdef DRM_OVL_SELF_PATTERN
 	mtk_drm_disp_test_init(drm);
 	mtk_drm_disp_test_show(test_crtc, 1);
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (!tb132fu_native_white_test(private)) {
+		private->lateinit.worker = kthread_create_worker(0, "mtk_drm_bind");
+		if (IS_ERR_OR_NULL(private->lateinit.worker)) {
+			ret = private->lateinit.worker ?
+				PTR_ERR(private->lateinit.worker) : -ENOMEM;
+			private->lateinit.worker = NULL;
+			drm_dev_unregister(drm);
+			goto err_deinit;
+		}
+		kthread_init_work(&private->lateinit.work, mtk_drm_kms_lateinit);
+		if (!kthread_queue_work(private->lateinit.worker,
+					&private->lateinit.work)) {
+			kthread_destroy_worker(private->lateinit.worker);
+			private->lateinit.worker = NULL;
+			ret = -EIO;
+			drm_dev_unregister(drm);
+			goto err_deinit;
+		}
+	}
 #endif
 	DDPINFO("%s-\n", __func__);
 
@@ -11956,7 +12978,9 @@ static int mtk_drm_get_segment_id(struct platform_device *pdev,
 	kfree(efuse_buf);
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_DEVINFO)
 done:
+#endif
 	DDPINFO("%s, segment_id: %d", __func__, segment_id);
 
 	private->seg_id = segment_id;
@@ -12084,6 +13108,18 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	const __be32 *ranges = NULL;
 	bool mml_found = false;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Immutable provider personality, not firmware or panel readiness. */
+	if (of_device_get_match_data(dev) != &mt6885_mmsys_driver_data ||
+	    mt6885_mmsys_driver_data.need_emi_eff) {
+		dev_err(dev, "TB132FU V1 requires the MT6885/MT6893 DRM owner\n");
+		return -ENODEV;
+	}
+	ret = tb132fu_native_provider_gate(dev);
+	if (ret)
+		return ret;
+#endif
+
 	disp_dbg_probe();
 	PanelMaster_probe();
 	DDPINFO("%s+\n", __func__);
@@ -12106,6 +13142,12 @@ static int mtk_drm_probe(struct platform_device *pdev)
 	INIT_WORK(&private->commit.work, mtk_atomic_work);
 
 	mtk_drm_helper_init(dev, &private->helper_opt);
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = tb132fu_native_fixed_path_prepare(dev, private);
+	if (ret)
+		return ret;
+#endif
 
 	mtk_drm_get_chipid(private);
 
@@ -12339,7 +13381,14 @@ SKIP_OVLSYS_CONFIG:
 	mtk_drm_get_pwr_clk(private);
 
 	/* Get and enable top clk align to HW */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = mtk_drm_get_top_clk(private);
+	if (ret)
+		/* The PM notifier already owns private; probe cannot unwind here. */
+		panic("TB132FU native top-clock admission failed (%d); probe state retained", ret);
+#else
 	mtk_drm_get_top_clk(private);
+#endif
 
 	/* Get AOD-SCP config */
 	aod_scp_node = of_find_node_by_name(NULL, "AOD-SCP-ON");
@@ -12481,6 +13530,15 @@ SKIP_OVLSYS_CONFIG:
 		    || comp_type == MTK_DISP_DVO || comp_type == MTK_DISP_BWM
 		    || comp_type == MTK_DISP_RELAY
 		) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+			if (tb132fu_native_white_test(private) &&
+			    !tb132fu_native_white_component(private, comp_id)) {
+				dev_info(dev,
+					 "TB132FU excluding component %s, comp_id:%d\n",
+					 node->full_name, comp_id);
+				continue;
+			}
+#endif
 			dev_info(dev, "Adding component match for %s, comp_id:%d\n",
 				 node->full_name, comp_id);
 			component_match_add(dev, &match, compare_of, node);
@@ -12488,6 +13546,14 @@ SKIP_OVLSYS_CONFIG:
 			   comp_type == MTK_MML_RSZ || comp_type == MTK_MML_HDR ||
 			   comp_type == MTK_MML_AAL || comp_type == MTK_MML_TDSHP ||
 			   comp_type == MTK_MML_COLOR || comp_type == MTK_MML_WROT) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+			if (tb132fu_native_white_test(private)) {
+				dev_info(dev,
+					 "TB132FU excluding MML component %s\n",
+					 node->full_name);
+				continue;
+			}
+#endif
 			dev_info(dev, "Adding component match for %s, comp_id:%d\n",
 				 node->full_name, comp_id);
 			component_match_add(dev, &match, compare_of, node);
@@ -12510,7 +13576,11 @@ SKIP_OVLSYS_CONFIG:
 		}
 	}
 
-	if (!mml_found) { /* if mmlsys is not a sibling of dispsys */
+	if (!mml_found
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	    && !tb132fu_native_white_test(private)
+#endif
+	) { /* if mmlsys is not a sibling of dispsys */
 		const char *path;
 		struct device_node *alias_node = of_find_node_by_path("/aliases");
 
@@ -12576,6 +13646,17 @@ SKIP_OVLSYS_CONFIG:
 	disp_dts_gpio_init(dev, private);
 
 	memcpy(&mydev, pdev, sizeof(mydev));
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (tb132fu_native_white_test(private)) {
+		ret = tb132fu_native_boot_stage(
+			TB132FU_NATIVE_BOOT_DRM_PROBE_DONE);
+		if (ret) {
+			component_master_del(dev, &mtk_drm_ops);
+			goto err_pm;
+		}
+	}
+#endif
 
 	return 0;
 
@@ -12782,6 +13863,30 @@ static struct platform_driver mtk_drm_platform_driver = {
 MODULE_DEVICE_TABLE(of, mtk_drm_of_ids);
 
 static struct platform_driver *const mtk_drm_drivers[] = {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Exact R61 first-frame component-driver closure and registration order. */
+	&mtk_drm_platform_driver,
+	&mtk_ddp_driver,
+	&mtk_disp_color_driver,
+	&mtk_disp_ccorr_driver,
+	&mtk_disp_gamma_driver,
+	&mtk_disp_aal_driver,
+#ifdef CONFIG_MTK_DRE30_SUPPORT
+	&mtk_dmdp_aal_driver,
+#endif
+	&mtk_disp_postmask_driver,
+	&mtk_disp_dither_driver,
+	&mtk_disp_ovl_driver,
+	&mtk_disp_rdma_driver,
+	&mtk_disp_wdma_driver,
+	&mtk_mipi_tx_driver,
+	&mtk_dsi_driver,
+	&mtk_disp_dsc_driver,
+#if IS_ENABLED(CONFIG_TYPEC_TB132FU_DP)
+	&mtk_dp_intf_driver,
+	&mtk_dp_tx_driver,
+#endif
+#else
 	&mtk_drm_platform_driver,
 	&mtk_vdisp_ao_driver,
 	&mtk_ddp_driver,
@@ -12834,12 +13939,20 @@ static struct platform_driver *const mtk_drm_drivers[] = {
 	&mtk_disp_merge_driver,
 	&mtk_disp_bwm_driver,
 	&mtk_disp_relay_driver,
+#endif
 };
 
 static int __init mtk_drm_init(void)
 {
 	int ret;
 	int i;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = tb132fu_native_boot_stage(
+		TB132FU_NATIVE_BOOT_DRM_REGISTRATION);
+	if (ret)
+		return ret;
+#endif
 
 	DDPINFO("%s+\n", __func__);
 	for (i = 0; i < ARRAY_SIZE(mtk_drm_drivers); i++) {
@@ -12852,6 +13965,12 @@ static int __init mtk_drm_init(void)
 			goto err;
 		}
 	}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = tb132fu_native_boot_stage(
+		TB132FU_NATIVE_BOOT_DRM_DRIVERS_DONE);
+	if (ret)
+		goto err;
+#endif
 	DDPINFO("%s-\n", __func__);
 
 	return 0;
@@ -12870,7 +13989,16 @@ static void __exit mtk_drm_exit(void)
 	for (i = ARRAY_SIZE(mtk_drm_drivers) - 1; i >= 0; i--)
 		platform_driver_unregister(mtk_drm_drivers[i]);
 }
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int __init tb132fu_native_register_drm(void)
+{
+	if (!tb132fu_native_screen_registration_allowed(TB132FU_NATIVE_DRM))
+		return -EPERM;
+	return mtk_drm_init();
+}
+#else
 module_init(mtk_drm_init);
+#endif
 module_exit(mtk_drm_exit);
 #if IS_ENABLED(CONFIG_DRM_MEDIATEK_AUTO_YCT)
 MODULE_SOFTDEP("pre: panel-serdes-max96789");

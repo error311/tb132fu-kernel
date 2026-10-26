@@ -91,9 +91,20 @@ extern int mt_cpufreq_turbo_config(enum mt_cpu_dvfs_id id,
 	unsigned int turbo_f, unsigned int turbo_v);
 
 
+/* Inactive checked API; existing probe/table callers require integration. */
+extern int mt_cpufreq_admit_suppliers(struct platform_device *pdev,
+		unsigned int *cpu_level);
+extern int mt_cpufreq_get_admitted_level(unsigned int *out);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Outputs are native 10-uV units and remain unchanged on refusal. */
+extern int mt_cpufreq_read_admitted_voltages(unsigned int out[NR_MT_BUCK]);
+#endif
+extern int mt_cpufreq_admit_mappings(struct platform_device *pdev);
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 extern int mt_cpufreq_regulator_map(struct platform_device *pdev);
 extern int mt_cpufreq_dts_map(void);
 extern unsigned int _mt_cpufreq_get_cpu_level(void);
+#endif
 #ifdef DFD_WORKAROUND
 extern void _dfd_workaround(void);
 #endif

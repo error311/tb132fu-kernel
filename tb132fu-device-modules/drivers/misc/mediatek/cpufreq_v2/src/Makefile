@@ -30,10 +30,17 @@ ccflags-y += \
 	-I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mcupm/mt6768/
 endif
 
+ifeq ($(CONFIG_MTK_TB132FU_MCUPM_OWNER),y)
+ccflags-y += \
+	-I$(CPUFREQ_ROOT_DIR)/src/plat_k6893/ \
+	-I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mcupm/include/v1 \
+	-I$(DEVICE_MODULES_PATH)/include
+else
 ifneq ($(strip $(CONFIG_MTK_PLAT_POWER_6893)),)
 ccflags-y += \
 	-I$(CPUFREQ_ROOT_DIR)/src/plat_k6893/	\
 	-I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/mcupm/include
+endif
 endif
 
 ifneq ($(strip $(CONFIG_MTK_PLAT_POWER_MT6765)),)

@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: GPL-2.0
+# Explicit first-panel normal-only route; the frozen full-stack route is unchanged.
+include $(src)/Makefile
+
+ifneq ($(filter y m,$(CONFIG_MTK_TB132FU_DRM_V1_COHORT)),)
+ifneq ($(CONFIG_MTK_TB132FU_DRM_V1_COHORT),y)
+$(error TB132FU CMDQ cohort must be built in)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+$(error TB132FU CMDQ requires the genuine built-in module-tree route)
+endif
+ifneq ($(CONFIG_MTK_CMDQ_MBOX_EXT),y)
+$(error TB132FU CMDQ requires CONFIG_MTK_CMDQ_MBOX_EXT=y)
+endif
+ifneq ($(CONFIG_MAILBOX),y)
+$(error TB132FU CMDQ requires CONFIG_MAILBOX=y)
+endif
+ifneq ($(CONFIG_TB132FU_MICROTRUST400),y)
+$(error TB132FU CMDQ requires the retained Microtrust 400 source cohort)
+endif
+ifneq ($(CONFIG_MICROTRUST_TEE_SUPPORT),y)
+$(error TB132FU CMDQ requires the real built-in Microtrust provider)
+endif
+ifneq ($(CONFIG_MICROTRUST_TEE_VERSION),400)
+$(error TB132FU CMDQ requires native auto.conf Microtrust version 400)
+endif
+ifneq ($(filter y m,$(CONFIG_MTK_ENABLE_GENIEZONE) $(CONFIG_HAVE_MTK_ENABLE_GENIEZONE) $(CONFIG_MTK_GZ_TZ_SYSTEM) $(CONFIG_MTK_GZ_IRQ) $(CONFIG_MTK_GZ_KREE) $(CONFIG_MTK_GZ_VIRTIO) $(CONFIG_MTK_GZ_VIRTIO_IPC) $(CONFIG_MTK_PKVM_CMDQ) $(CONFIG_MTK_SEC_VIDEO_PATH_SUPPORT) $(CONFIG_MTK_SVP_ON_MTEE_SUPPORT) $(CONFIG_MTK_WFD_SMEM_SUPPORT)),)
+$(error TB132FU first-panel CMDQ cannot provide secure commands)
+endif
+ccflags-y += -DTB132FU_CMDQ_NORMAL_ONLY
+ifneq ($(KCONFIG_EXT_PREFIX),tb132fu-device-modules/)
+$(error TB132FU CMDQ requires the genuine module source prefix)
+endif
+ifneq ($(filter y m,$(CONFIG_VIRTIO_CMDQ) $(CONFIG_VHOST_CMDQ) $(CONFIG_MTK_MT6382_BDG)),)
+$(error TB132FU CMDQ source cohort does not qualify virtual or bridge controllers)
+endif
+ifneq ($(filter y m,$(CONFIG_MTK_CMDQ) $(CONFIG_MTK_CMDQ_MBOX) $(CONFIG_DEVICE_MODULES_MTK_CMDQ_MBOX) $(CONFIG_TRUSTONIC_TEE_SUPPORT)),)
+$(error TB132FU CMDQ source cohort rejects competing generic CMDQ or Trustonic owners)
+endif
+
+# The platform's real init publishes callbacks before controller registration.
+# No arbitrary newer-platform source, platform macro or dummy is substituted.
+ccflags-y += -I$(DEVICE_MODULES_PATH)/include
+obj-y += cmdq-platform-mt6893.o
+obj-y += mtk-cmdq-mailbox-ext.o mtk-cmdq-helper-ext.o cmdq-util.o
+
+# No secure controller/session is registered by this diagnostic personality.
+# Do not select this route for protected display or a production kernel.
+endif

@@ -15,6 +15,14 @@
   *
   */
 #include "goodix_ts_core.h"
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* No auxiliary interfaces or firmware/config file requests in this mode. */
+int goodix_get_config_proc(struct goodix_ts_core *cd)
+{
+	return -EOPNOTSUPP;
+}
+
+#else
 
 #define TS_BIN_VERSION_START_INDEX		5
 #define TS_BIN_VERSION_LEN				4
@@ -339,5 +347,4 @@ int goodix_get_config_proc(struct goodix_ts_core *cd)
 {
 	return goodix_get_config_data(cd, cd->fw_version.sensor_id);
 }
-
-
+#endif /* !CONFIG_TB132FU_GOODIX_READ_EXISTING_FW */

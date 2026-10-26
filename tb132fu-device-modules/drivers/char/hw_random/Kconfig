@@ -16,3 +16,14 @@ config HW_RANDOM_SECURE
 	  module will be called sec-rng.
 
 	  If unsure, say Y.
+
+config HW_RANDOM_MT67XX
+	tristate "MediaTek MT67XX secure Random Number Generator support"
+	depends on ARM64 && HAVE_ARM_SMCCC && HW_RANDOM
+	help
+	  Use the Lenovo MT67XX secure firmware random service through its
+	  ARM64 SMC interface.  The firmware supplies four 32-bit words per call.
+	  This driver requires the mediatek,mt67xx-rng device-tree compatible.
+
+	  To compile this driver as a module, choose M here; the module will
+	  be called mt67xx-rng.  If unsure, say N.

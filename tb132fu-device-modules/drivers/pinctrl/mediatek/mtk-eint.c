@@ -25,6 +25,13 @@
 #include <linux/platform_device.h>
 
 #include "mtk-eint.h"
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+#include <linux/interrupt.h>
+#include <linux/mutex.h>
+#include <linux/rcupdate.h>
+static bool mtk_k52_selected;
+static int mtk_k52_dump_owner(unsigned int, char *, unsigned int);
+#endif
 
 #define MTK_EINT_EDGE_SENSITIVE           0
 #define MTK_EINT_LEVEL_SENSITIVE          1
@@ -376,6 +383,14 @@ static int mtk_eint_irq_request_resources(struct irq_data *d)
 	unsigned int gpio_n;
 	int err;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	if (eint->k52) {
+		if (d->hwirq >= 223)
+			return -EINVAL;
+		if (!smp_load_acquire(&eint->k52_ready))
+			return -EPROBE_DEFER;
+	}
+#endif
 	err = eint->gpio_xlate->get_gpio_n(eint->pctl, d->hwirq,
 					   &gpio_n, &gpio_c);
 	if (err < 0) {
@@ -393,6 +408,10 @@ static int mtk_eint_irq_request_resources(struct irq_data *d)
 	err = eint->gpio_xlate->set_gpio_as_eint(eint->pctl, d->hwirq);
 	if (err < 0) {
 		dev_err(eint->dev, "Can not eint mode\n");
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+		if (eint->k52)
+			gpiochip_unlock_as_irq(gpio_c, gpio_n);
+#endif
 		goto err_out;
 	}
 
@@ -496,6 +515,17 @@ static void mtk_eint_irq_handler(struct irq_desc *desc)
 				shift = __ffs(status);
 				status &= ~BIT(shift);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+				if (eint->k52 && shift + j >= eint->total_pin_number) {
+					/* Reapply the real K52 mask-set policy; never ACK an unknown line. */
+					writel(BIT(shift), eint_instance.base + port * 4 +
+					       eint->comp->regs->mask_set);
+					readl(eint_instance.base + port * 4 + eint->comp->regs->mask);
+					dev_err_ratelimited(eint->dev,
+						"TB132FU_PINCTRL_K52_V1 FAIL invalid-eint=%u masked\n", shift + j);
+					continue;
+				}
+#endif
 				eint_num = eint->instances[i].pin_list[shift + j];
 				virq = irq_find_mapping(eint->domain, eint_num);
 
@@ -585,6 +615,8 @@ int mtk_eint_do_resume(struct mtk_eint *eint)
 }
 EXPORT_SYMBOL_GPL(mtk_eint_do_resume);
 
+#include "eint-k52-debounce.inc"
+
 int mtk_eint_set_debounce(struct mtk_eint *eint, unsigned long eint_num,
 			  unsigned int debounce)
 {
@@ -601,6 +633,10 @@ int mtk_eint_set_debounce(struct mtk_eint *eint, unsigned long eint_num,
 	 * Due to different number of bit field, we only decode
 	 * the coordinate here, instead of get the VA.
 	 */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	if (eint->k52)
+		return mtk_k52_debounce(eint, eint_num, debounce);
+#endif
 	reg = mtk_eint_get_offset(eint, eint_num, MTK_EINT_NO_OFFSET,
 				  &instance, &index);
 
@@ -708,6 +744,14 @@ int mtk_eint_find_irq(struct mtk_eint *eint, unsigned long eint_n)
 {
 	int irq;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	if (eint->k52) {
+		if (eint_n >= 223)
+			return -EINVAL;
+		if (!smp_load_acquire(&eint->k52_ready))
+			return -EPROBE_DEFER;
+	}
+#endif
 	irq = irq_find_mapping(eint->domain, eint_n);
 	if (!irq)
 		return -EINVAL;
@@ -730,6 +774,10 @@ int dump_eint_pin_status(unsigned int eint_num, char *buf, unsigned int buf_size
 	unsigned int len = 0, enabled, stat, raw_stat, soft, mask, sens, pol,
 		     deb_en, deb_val;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	if (READ_ONCE(mtk_k52_selected))
+		return mtk_k52_dump_owner(eint_num, buf, buf_size);
+#endif
 	if (eint_num < 0 || eint_num >= global_eintc->total_pin_number)
 		return -ENODEV;
 
@@ -835,7 +883,13 @@ static const struct mtk_eint_compatible default_compat = {
 	.regs = &mtk_generic_eint_regs,
 };
 
+#include "eint-k52-resources.inc"
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+static int mtk_eint_do_init_legacy(struct mtk_eint *eint)
+#else
 int mtk_eint_do_init(struct mtk_eint *eint)
+#endif
 {
 	int i, matrix_number = 0;
 	struct device_node *node;
@@ -1003,6 +1057,16 @@ int mtk_eint_do_init(struct mtk_eint *eint)
 
 	return 0;
 }
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+int mtk_eint_do_init(struct mtk_eint *eint)
+{
+	int ret;
+	mutex_lock(&mtk_k52_owner_lock);
+	ret = READ_ONCE(mtk_k52_selected) ? -EBUSY : mtk_eint_do_init_legacy(eint);
+	mutex_unlock(&mtk_k52_owner_lock);
+	return ret;
+}
+#endif
 EXPORT_SYMBOL_GPL(mtk_eint_do_init);
 
 MODULE_LICENSE("GPL v2");

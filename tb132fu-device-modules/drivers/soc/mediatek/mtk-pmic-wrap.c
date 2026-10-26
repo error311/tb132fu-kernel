@@ -5302,7 +5302,9 @@ static int pwrap_probe(struct platform_device *pdev)
 	}
 
 	/* Initialize watchdog, may not be done by the bootloader */
-	if (!(HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB_V3)) || !(HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))) {
+	/* K52/Lyriq MT6885 has PMIF, not the legacy WDT_UNIT register. */
+	if (!HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB_V3) &&
+	    !HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB)) {
 		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB_V2))
 			pwrap_writel(wrp, 0x3f, PWRAP_WDT_CTRL);
 		else
@@ -5357,27 +5359,40 @@ static int pwrap_probe(struct platform_device *pdev)
 		goto err_out_clk;
 	}
 
+	/* Verify the same dedicated DEW scratch register before publishing children.
+	 * The ancestor's boolean expression lost the error and returned success
+	 * with wrapper clocks disabled. Preserve transport errors explicitly.
+	 */
+	ret = pwrap_write(wrp, wrp->slave->dew_regs[PWRAP_DEW_WRITE_TEST],
+			  PWRAP_DEW_WRITE_TEST_VAL);
+	if (ret)
+		goto err_write_test;
+	ret = pwrap_read(wrp, wrp->slave->dew_regs[PWRAP_DEW_WRITE_TEST],
+			 &rdata);
+	if (ret)
+		goto err_write_test;
+	if (rdata != PWRAP_DEW_WRITE_TEST_VAL) {
+		ret = -EIO;
+		goto err_write_test;
+	}
+	dev_notice(wrp->dev, "[PWRAP] Write Test pass\n");
+
 	ret = of_platform_populate(np, NULL, NULL, wrp->dev);
 	if (ret) {
 		dev_notice(wrp->dev,"failed to create child devices at %pOF\n",
 				np);
+		of_platform_depopulate(wrp->dev);
 		goto err_out_clk;
 	}
-
-	/* Write Test */
-	if (pwrap_write(wrp, wrp->slave->dew_regs[PWRAP_DEW_WRITE_TEST],
-			PWRAP_DEW_WRITE_TEST_VAL) ||
-	    pwrap_read(wrp, wrp->slave->dew_regs[PWRAP_DEW_WRITE_TEST],
-		       &rdata) ||
-	    (rdata != PWRAP_DEW_WRITE_TEST_VAL)) {
-		dev_notice(wrp->dev,"pwrap rdata=0x%04X\n", rdata);
-		goto err_out_clk;
-	} else
-		dev_notice(wrp->dev,"[PWRAP] Write Test pass\n");
 
 	pr_info("pwrap probe success............\n");
 	return 0;
 
+err_write_test:
+	/* A protection-denied transaction may return a positive donor status. */
+	if (ret > 0)
+		ret = -EIO;
+	dev_err(wrp->dev, "PWRAP write test failed: %d\n", ret);
 err_out_clk:
 	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_SYS_CLK))
 		clk_disable_unprepare(wrp->clk_wrap_tmr);

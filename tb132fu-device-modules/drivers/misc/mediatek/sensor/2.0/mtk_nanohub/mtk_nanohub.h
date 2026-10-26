@@ -7,6 +7,15 @@
 #define SCP_SENSOR_HUB_H
 
 #include <linux/ioctl.h>
+#include <linux/types.h>
+
+/* The fitted SCP boot coordinator arms this before releasing core 0.  The
+ * generation token prevents a late READY/manager result from satisfying a
+ * different startup transaction.  These are built-in-only interfaces. */
+int mtk_nanohub_boot_wait_arm(u32 *generation);
+int mtk_nanohub_boot_wait_ready(u32 generation,
+		unsigned long timeout_jiffies);
+void mtk_nanohub_boot_wait_abort(u32 generation, int error);
 
 #define EVT_NO_SENSOR_CONFIG_EVENT 0x00000300
 #define SENSOR_RATE_ONCHANGE       0xFFFFFF01UL

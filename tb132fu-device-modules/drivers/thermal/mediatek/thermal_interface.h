@@ -52,13 +52,7 @@
 #define INFOB_OFFSET                (0x2C4)
 #define REBOOT_TEMPERATURE_ADDR_OFFSET (0x39c)
 #define GPU_COOLER_BASE             (0x3A0)
-
-#define TCM_REBOOT
-#define CPU_COOLER_REBOOT_BASE (0x304)
-//#define CPU_COOLER_BASE             (0x3D0)
-// SRAM--0x3D0 ==> TCM--0x1B0
-#define CPU_COOLER_BASE             (0x1B0)
-
+#define CPU_COOLER_BASE             (0x3D0)
 #define COLD_INTERRUPT_ENABLE_OFFSET (0x398)
 
 #define APU_MBOX_TTJ_OFFSET        (0x700)
@@ -123,7 +117,6 @@
 
 /*CORE0~CORE7,0x188~0x1A4, 0x1A8,0x1AC reserved*/
 #define CPU_CORE_TEMP_MA_TCM_ADDR                 (0x188)
-#define APU_TEMP_ADDR                 (0x300)
 
 struct headroom_info {
 	int temp;
@@ -181,16 +174,6 @@ struct frs_info {
 	int ptime;
 };
 
-struct boot_info {
-	const char *sensor;
-	int trip_temp;
-	int release_temp;
-	int thermal_core_num;
-	int temp_at_boot;
-	int throttle_at_boot;
-	int core_status;
-};
-
 #define MAX_MD_NAME_LENGTH  (20)
 
 struct md_thermal_sensor_t {
@@ -233,12 +216,6 @@ struct user_vsensor_info {
 	char user_vsensor_name[USER_VSENSOR_NAME];
 };
 
-struct TzInfo{
-	const char *name;
-	struct thermal_zone_device *tz;
-	int temp;
-};
-
 extern void update_ap_ntc_headroom(int temp, int polling_interval);
 extern int get_thermal_headroom(enum headroom_id id);
 extern int set_cpu_min_opp(int gear, int opp);
@@ -251,7 +228,6 @@ extern int get_catm_ttj(void);
 extern int get_catm_min_ttj(void);
 extern int get_dsu_temp(void);
 extern int set_reboot_temperature(int temp);
-extern int get_apu_temp(unsigned int i);
 extern int set_cold_interrupt_enable_addr(int val);
 extern int get_dsu_ceiling_freq(void);
 extern int get_cpu_ceiling_freq (int cluster_id);
@@ -262,8 +238,6 @@ extern int set_gpu_pre_throttle(int temp, int index);
 extern int get_gpu_pre_throttle_temp(int index);
 extern int set_gpu_pre_throttle_opp(int opp, int index);
 extern int get_gpu_pre_throttle_opp(int index);
-extern int mtk_thermal_hint_notify_register(const char *source, struct notifier_block *nb);
-extern int mtk_thermal_hint_notify_unregister(const char *source, struct notifier_block *nb);
 
 
 #if IS_ENABLED(CONFIG_MTK_THERMAL_INTERFACE)
@@ -272,9 +246,9 @@ extern void __iomem *thermal_cputcm_base;
 extern void __iomem *thermal_apu_mbox_base;
 extern struct frs_info frs_data;
 #else
-void __iomem *thermal_csram_base;
-void __iomem *thermal_cputcm_base;
-void __iomem *thermal_apu_mbox_base;
-struct frs_info frs_data;
+static void __iomem *thermal_csram_base;
+static void __iomem *thermal_cputcm_base;
+static void __iomem *thermal_apu_mbox_base;
+static struct frs_info frs_data;
 #endif
 #endif

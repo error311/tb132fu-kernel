@@ -1,0 +1,175 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* One finite, no-data DCP detection. The callback never waits with PMU lock.
+ * A 1A cap is below the admitted >=1.5A Type-C advertisement and DCP ceiling;
+ * no PD negotiation or AICC/no-measurement capacity assumption is made. */
+static bool charge_source_equal(const struct tb132fu_sink_snapshot *a,
+                                const struct tb132fu_sink_snapshot *b)
+{
+ return a->owner_epoch && a->owner_epoch == b->owner_epoch &&
+        a->generation == b->generation && a->current_mA == b->current_mA;
+}
+/* Read the hardware latch as well as the dispatched IRQ evidence.  IRQ may
+ * be delayed across the final source snapshot/enable edge; never ACK here. */
+static int charge_detach_latch(struct tb132fu_flash_supply *p)
+{
+ unsigned int v;
+ int ret;
+ if (p->charge.configured_pc || p->charge.pd_source) return 0;
+ ret = regmap_read(p->map, 0xd6, &v);
+ if (ret) return ret;
+ if (v & 3) {
+  atomic_or(v & 3, &p->charge.bc12_events);
+  if (p->charge.classified) atomic_or(BIT(1), &p->charge.bc12_events);
+ }
+ return (atomic_read(&p->charge.bc12_events) & BIT(1)) ? -ENOLINK : 0;
+}
+static int charge_same_source(struct tb132fu_flash_supply *p)
+{
+ struct tb132fu_sink_snapshot now;
+ int ret;
+ if (!p->charge.classified ||
+     (p->charge.bc12_type != 4 &&
+      !(p->charge.owner == TB132FU_CHARGE_AUTO && (p->charge.bc12_type == 2 || p->charge.bc12_type == 3))) ||
+     (atomic_read(&p->charge.bc12_events) & BIT(1))) return -ENOLINK;
+ if (p->charge.pd_source) {
+  struct tb132fu_pps_snapshot pd;
+  const struct tb132fu_pps_snapshot *accepted = &p->charge.pps;
+  /* The no-PD sink API deliberately accepts fixed5V only. A negotiated
+   * PPS source must use the same physical CC/VBUS and operating-contract
+   * snapshot as entry and renewal, including the accepted generation. */
+  if (p->charge.owner != TB132FU_CHARGE_AUTO || p->charge.configured_pc)
+   return -ENOLINK;
+  ret = tb132fu_fitted_pps_snapshot(&pd);
+  if (ret) return ret;
+  if (!pd.pd || !pd.boundary || !pd.caps_generation ||
+      !charge_source_equal(&p->charge.source, &pd.source) ||
+      !charge_source_equal(&accepted->source, &pd.source) ||
+      pd.boundary != accepted->boundary || pd.caps_generation != accepted->caps_generation ||
+      pd.pps_active != accepted->pps_active || pd.pps_supported != accepted->pps_supported ||
+      pd.voltage_mV != accepted->voltage_mV || pd.current_mA != accepted->current_mA ||
+      pd.min_mV != accepted->min_mV || pd.max_mV != accepted->max_mV ||
+      pd.max_mA != accepted->max_mA) return -ESTALE;
+  return 0;
+ }
+ if (p->charge.cp_owned || p->charge.pps.pps_active) return -ENOLINK;
+ ret = tb132fu_fitted_sink_snapshot(&now);
+ if (ret) return ret;
+ if (!charge_source_equal(&p->charge.source, &now)) return -ESTALE;
+ return p->charge.configured_pc ? tb132fu_usb_configured_sink(&now) : 0;
+}
+
+static int charge_detect_callback(void *context, u64 deadline, bool *detector_off)
+{
+ struct tb132fu_flash_supply *p = context;
+ struct tb132fu_sink_snapshot now;
+ unsigned int v = 0, type = 0;
+ int ret = 0, inverse;
+ *detector_off = false;
+ mutex_lock(&p->lock);
+ if (!p->charge.owned || !p->charge.requested || p->dead ||
+     p->charge.stopping || atomic_read(&p->charge.expired)) ret = -ECANCELED;
+ if (!ret) ret = charge_off(p);
+ if (!ret) ret = regmap_read(p->map, 0xf6, &v);
+ if (!ret && (v & 3) != 3) ret = -EBUSY;
+ if (!ret) {
+  p->charge.bc12_irq_owned = true; /* uncertain mask lease must be retired */
+  ret = p->ops.bc12_irqs(p->context, true);
+ }
+ if (!ret) ret = charge_update(p, 4, BIT(7));
+ mutex_unlock(&p->lock);
+ while (!ret && ktime_get_boottime_ns() < deadline) {
+  if (!READ_ONCE(p->charge.requested) || READ_ONCE(p->charge.stopping) ||
+      atomic_read(&p->charge.expired)) { ret = -ECANCELED; break; }
+  if (atomic_read(&p->charge.bc12_events) & BIT(1)) { ret = -ENOLINK; break; }
+  ret = tb132fu_fitted_sink_snapshot(&now);
+  if (!ret && !charge_source_equal(&p->charge.source, &now)) ret = -ESTALE;
+  if (ret) break;
+  mutex_lock(&p->lock);
+  ret = regmap_read(p->map, 0x27, &v);
+  mutex_unlock(&p->lock);
+  if (ret) break;
+  type = (v >> 4) & 7;
+  if ((atomic_read(&p->charge.bc12_events) & BIT(0)) && type > 1) {
+   ret = type == 4 || (READ_ONCE(p->charge.owner) == TB132FU_CHARGE_AUTO && (type == 2 || type == 3)) ? 0 : -EOPNOTSUPP;
+   break;
+  }
+  type = 0;
+  msleep(20);
+ }
+ if (!ret && (type <= 1 || ktime_get_boottime_ns() >= deadline)) ret = -ETIMEDOUT;
+ /* Detector is always disabled and read back before USB may return to data.
+  * Retain the first operational failure independently of inverse failure. */
+ mutex_lock(&p->lock);
+ inverse = charge_update(p, 4, 0);
+ if (!inverse) inverse = regmap_read(p->map, 0x22, &v);
+ if (!inverse && (v & BIT(7))) inverse = -EIO;
+ if (!inverse) *detector_off = true;
+ if (!ret && !inverse) p->charge.bc12_type = type;
+ if (inverse) {
+  charge_error(p, ret ?: inverse);
+  p->charge.off_error = inverse;
+ }
+ mutex_unlock(&p->lock);
+ return ret ?: inverse;
+}
+
+static int charge_classify(struct tb132fu_flash_supply *p)
+{
+ struct tb132fu_sink_snapshot before, after;
+ u64 deadline;
+ bool configured = false, pd_source = false;
+ struct tb132fu_pps_snapshot pd;
+ int ret = tb132fu_fitted_sink_snapshot(&before);
+ if (ret) return ret;
+ if (READ_ONCE(p->charge.owner) == TB132FU_CHARGE_AUTO) {
+  ret = tb132fu_fitted_pps_snapshot(&pd);
+  if (ret) return ret;
+  if (pd.pd && !pd.pps_active && pd.voltage_mV == 5000 && charge_source_equal(&before, &pd.source)) pd_source = true;
+  ret = pd_source ? 0 : tb132fu_usb_configured_sink(&before);
+  if (!ret && !pd_source) configured = true;
+  else if (ret && ret != -ENOLINK && ret != -EBUSY && ret != -ESTALE && ret != -EPROBE_DEFER) return ret;
+ }
+ mutex_lock(&p->lock);
+ if (!p->charge.owned || !p->charge.requested || p->charge.classified ||
+     p->charge.bc12_running || p->charge.error || p->dead || p->charge.stopping) {
+  mutex_unlock(&p->lock); return -ECANCELED;
+ }
+ deadline = min(p->charge.deadline_ns, ktime_get_boottime_ns() + 2500 * NSEC_PER_MSEC);
+ p->charge.bc12_running = true;
+ p->charge.source = before;
+ ret = charge_off(p);
+ if (!ret) ret = supply_route(p, false);
+ if (!ret) ret = charge_adc(p);
+ mutex_unlock(&p->lock);
+ if (!ret && !configured && !pd_source) ret = tb132fu_usb_bc12_run(charge_detect_callback, p, deadline);
+ if (!ret && configured) ret = tb132fu_usb_configured_sink(&before);
+ if (!ret) ret = tb132fu_fitted_sink_snapshot(&after);
+ if (!ret && !charge_source_equal(&before, &after)) ret = -ESTALE;
+ mutex_lock(&p->lock);
+ p->charge.bc12_running = false;
+ if (!ret && p->charge.requested && !atomic_read(&p->charge.expired) &&
+     !(atomic_read(&p->charge.bc12_events) & BIT(1))) {
+  p->charge.classified = true;
+  p->charge.configured_pc = configured; p->charge.pd_source = pd_source;
+  if (pd_source) { p->charge.pps = pd; p->charge.bc12_type = 4; }
+  if (configured) p->charge.bc12_type = 2;
+  dev_info(&p->client->dev, "primary source classified epoch=%llu generation=%llu Rp=%u type=%u cap=%umA\n",
+           before.owner_epoch, before.generation, before.current_mA, p->charge.bc12_type,
+           charge_fixed_input_budget(&p->charge) / 1000);
+ } else if (!ret) ret = -ECANCELED;
+ mutex_unlock(&p->lock);
+ return ret;
+}
+
+ssize_t tb132fu_primary_source_show(struct tb132fu_flash_supply *p, char *buf)
+{
+ ssize_t n;
+ if (!p) return -ENODEV;
+ mutex_lock(&p->lock);
+ n = sysfs_emit(buf, "version=1 dcp_requested=%u classified=%u detecting=%u type=%u events=%u epoch=%llu generation=%llu advertised_mA=%u cap_mA=%u\n",
+ p->charge.classified_mode, p->charge.classified, p->charge.bc12_running,
+ p->charge.bc12_type, atomic_read(&p->charge.bc12_events), p->charge.source.owner_epoch,
+ p->charge.source.generation, p->charge.source.current_mA,
+ charge_fixed_input_budget(&p->charge) / 1000);
+ mutex_unlock(&p->lock); return n;
+}

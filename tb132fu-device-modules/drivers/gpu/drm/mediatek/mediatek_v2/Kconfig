@@ -106,3 +106,42 @@ config PANEL_TP_ESD_RECOVERY
 	  If lcm is error,need to recovery it
 
 source "$(KCONFIG_EXT_PREFIX)drivers/gpu/drm/mediatek/mediatek_v2/mtk_drm_edp/Kconfig"
+
+# Inactive native/ABI cohort; this is not a firmware-ready indication.
+config MTK_TB132FU_DISPLAY_BRIGHTNESS
+	bool
+	depends on LEDS_CLASS = y
+
+config MTK_TB132FU_DRM_V1_COHORT
+	bool "TB132FU MT6885/MT6893 native DRM V1 source cohort"
+	depends on LEDS_CLASS = y
+	select MTK_TB132FU_DISPLAY_BRIGHTNESS
+	default n
+	depends on TB132FU_MICROTRUST400 = y
+	depends on DEVICE_MODULES_ALLOW_BUILTIN = y
+	depends on ARM64 = y
+	depends on ARCH_MEDIATEK = y
+	depends on OF = y
+	depends on DRM = y
+	depends on DEVICE_MODULES_DRM_MEDIATEK = y
+	depends on DRM_MEDIATEK_V2 = y
+	depends on MTK_CMDQ_MBOX_EXT = y
+	depends on DEVICE_MODULES_MTK_SMI = y
+	depends on DEVICE_MODULES_MTK_MMSYS = y
+	depends on DRM_MEDIATEK = n
+	depends on DRM_MEDIATEK_DUMMY = n
+	depends on DRM_MEDIATEK_DPTX_AUTO = n
+	depends on DRM_MEDIATEK_AUTO_YCT = n
+	depends on DRM_MEDIATEK_HDMI = n
+	depends on DRM_MEDIATEK_HDMI_HDCP = n
+	depends on DRM_MEDIATEK_EDPTX_AUTO_SUPPORT = n
+	depends on DRM_MEDIATEK_CEC = n
+	depends on MTK_MT6382_BDG = n
+	depends on TRUSTONIC_TEE_SUPPORT = n
+	help
+	  Select one built-in vendor V1 display implementation and its shared
+	  four-command/eight-word ESD layout for an isolated TB132FU build.
+	  The genuine master, DSI and D-PHY probes admit only their retained
+	  MT6885/MT6893 match-data owners. All shared consumers must be rebuilt.
+	  This source cohort does not establish suppliers, panel lifetime,
+	  firmware handoff, runtime readiness or permission to enable DT nodes.

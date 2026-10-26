@@ -31,6 +31,27 @@ config MTK_SOC_THERMAL_LVTS
           configures LVTS thermal controllers to collect temperatures
           via ASIF interface.
 
+config MTK_TB132FU_LVTS_PROTECTION
+	bool "TB132FU fixed initial LVTS critical protection (experimental)"
+	depends on MTK_SOC_THERMAL_LVTS=y
+	depends on MEDIATEK_WATCHDOG=y
+	depends on !DEVICE_MODULES_MEDIATEK_WATCHDOG
+	depends on RESET_TB132FU_MT6893=y
+	depends on TB132FU_MT6893_CLOCK_BUILTIN=y
+	depends on COMMON_CLK_MT6893=n
+	depends on MTK_TB132FU_SSPM_OWNER=y
+	depends on MTK_TINYSYS_SSPM_SUPPORT=y
+	depends on MTK_TINYSYS_SSPM_V2=y
+	depends on MTK_IPI=y
+	depends on MTK_MBOX=y
+	help
+	  Source-only proposed board mode. Requires a separately reviewed full
+	  LVTS startup, SSPM, DT supplier binding and lifecycle integration.
+	  Uses the actual core watchdog thermal-reset owner, not newer thermal
+	  SRAM firmware. Dynamic critical-trip changes are rejected. Provider
+	  and consumer bind/unbind attributes are suppressed; module operation
+	  is forbidden. No default/select activates this option.
+
 config MTK_BOARD_THERMAL
 	tristate "On-board NTC thermistor driver for Mediatek SoCs"
 	help

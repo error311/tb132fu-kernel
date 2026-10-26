@@ -701,7 +701,7 @@ static void init_esd_timer(struct mtk_drm_esd_ctx *esd_ctx)
 		return;
 	}
 
-	timer_setup(&esd_ctx->esd_timer, mtk_esd_timer_do, 0);
+	/* Initialized once by the constructor, never reinitialized while live. */
 	mod_timer(&esd_ctx->esd_timer, jiffies + (1*HZ));
 }
 
@@ -721,8 +721,10 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 	if (esd_ctx->crtc)
 		index = drm_crtc_index(esd_ctx->crtc);
 
-	while (1) {
+	while (!kthread_should_stop()) {
 		msleep(ESD_CHECK_PERIOD);
+		if (kthread_should_stop())
+			break;
 		if (esd_ctx->chk_en == 0)
 			continue;
 
@@ -733,17 +735,21 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 
 			ret = wait_event_interruptible(
 				esd_ctx->check_task_wq,
-				atomic_read(&esd_ctx->check_wakeup) &&
-				(atomic_read(&esd_ctx->target_time) ||
-					esd_ctx->chk_mode == READ_EINT));
+				kthread_should_stop() ||
+				(atomic_read(&esd_ctx->check_wakeup) &&
+				 (atomic_read(&esd_ctx->target_time) ||
+				  esd_ctx->chk_mode == READ_EINT)));
+			if (kthread_should_stop())
+				goto out;
 			if (ret < 0) {
 				DDPINFO("[ESD]check thread waked up accidently\n");
+				timer_delete_sync(&esd_ctx->esd_timer);
 				continue;
 			}
 			CRTC_MMP_MARK(index, esd_check, 0x57A7, esd_ctx->chk_retry);
 			del_timer_sync(&esd_ctx->esd_timer);
 			mtk_drm_esd_testing_process(esd_ctx, true);
-		} while (esd_ctx->chk_retry > 0);
+		} while (esd_ctx->chk_retry > 0 && !kthread_should_stop());
 
 		if (atomic_read(&esd_ctx->target_time)) {
 			CRTC_MMP_MARK(index, target_time, 0x10000, 0);
@@ -754,6 +760,9 @@ static int mtk_drm_esd_check_worker_kthread(void *data)
 		if (kthread_should_stop())
 			break;
 	}
+out:
+	/* The sole timer producer has stopped; drain before returning. */
+	timer_shutdown_sync(&esd_ctx->esd_timer);
 	return 0;
 }
 
@@ -860,6 +869,7 @@ static void mtk_disp_esd_chk_init(struct drm_crtc *crtc)
 	esd_ctx->eint_irq = -1;
 	esd_ctx->chk_en = 1;
 	esd_ctx->crtc = crtc;
+	timer_setup(&esd_ctx->esd_timer, mtk_esd_timer_do, 0);
 	esd_ctx->disp_esd_chk_task = kthread_create(
 		mtk_drm_esd_check_worker_kthread, esd_ctx, "disp_echk");
 

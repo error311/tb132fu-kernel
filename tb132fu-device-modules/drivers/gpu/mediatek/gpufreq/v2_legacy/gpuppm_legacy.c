@@ -14,6 +14,7 @@
  * ===============================================
  */
 #include <linux/mutex.h>
+#include <linux/soc/mediatek/mtk_tb132fu_flash_budget.h>
 #include <linux/random.h>
 
 #include <gpufreq_v2_legacy.h>
@@ -26,6 +27,7 @@
  * Local Function Declaration
  * ===============================================
  */
+static void tb132fu_flash_gpu_clamp(enum gpufreq_target target);
 static void __gpuppm_sort_limit(enum gpufreq_target target);
 static int __gpuppm_limit_effective(enum gpufreq_target target);
 static int __gpuppm_convert_limit_to_idx(enum gpufreq_target target, enum gpuppm_limiter limiter,
@@ -290,6 +292,7 @@ static void __gpuppm_sort_limit(enum gpufreq_target target)
 		cur_status->f_limiter = cur_f_limiter;
 		cur_status->f_priority = cur_f_priority;
 	}
+	tb132fu_flash_gpu_clamp(target);
 }
 
 static int __gpuppm_limit_effective(enum gpufreq_target target)
@@ -529,6 +532,8 @@ unsigned int gpuppm_get_f_limiter(void)
 		return g_gpu.f_limiter;
 }
 
+ #include "tb132fu_flash_gpu_budget.inc"
+
 int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 	int ceiling_info, int floor_info, unsigned int instant_dvfs)
 {
@@ -554,6 +559,10 @@ int gpuppm_set_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 	}
 
 	mutex_lock(&gpuppm_lock);
+	if (tb132fu_flash_gpu.active && limiter == LIMIT_PBM) {
+		mutex_unlock(&gpuppm_lock);
+		return -EBUSY;
+	}
 
 	/* convert input limit info to OPP index */
 	ret = __gpuppm_convert_limit_to_idx(target, limiter,
@@ -604,6 +613,11 @@ int gpuppm_switch_limit(enum gpufreq_target target, enum gpuppm_limiter limiter,
 		limit_table = g_gpu_limit_table;
 
 	mutex_lock(&gpuppm_lock);
+	if (tb132fu_flash_gpu.active && limiter == LIMIT_PBM) {
+		mutex_unlock(&gpuppm_lock);
+		return -EBUSY;
+	}
+
 
 	if (c_enable == LIMIT_ENABLE)
 		limit_table[limiter].c_enable = LIMIT_ENABLE;

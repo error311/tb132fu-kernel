@@ -167,6 +167,13 @@ int mtk_drm_helper_set_opt(struct mtk_drm_helper *helper_opt,
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+	!(IS_REACHABLE(CONFIG_MTK_SLBC) && \
+	  IS_REACHABLE(CONFIG_DEVICE_MODULES_DMABUF_HEAPS_SYSTEM))
+	if (option == MTK_DRM_OPT_SLC_ALL_CACHE && value)
+		return -EOPNOTSUPP;
+#endif
+
 	if (helper_opt[option].val != value) {
 		DDPMSG("Set Option %d(%s) from (%d) to (%d)\n",
 			option, helper_opt[option].desc, helper_opt[option].val, value);
@@ -243,6 +250,14 @@ void mtk_drm_helper_init(struct device *dev, struct mtk_drm_helper **helper_opt)
 			if (ret < 0)
 				value = 0;
 		}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+	!(IS_REACHABLE(CONFIG_MTK_SLBC) && \
+	  IS_REACHABLE(CONFIG_DEVICE_MODULES_DMABUF_HEAPS_SYSTEM))
+		if (tmp_opt[i].opt == MTK_DRM_OPT_SLC_ALL_CACHE && value) {
+			DDPPR_ERR("SLC_ALL_CACHE disabled: SLC providers are unreachable\n");
+			value = 0;
+		}
+#endif
 		tmp_opt[i].val = value;
 		DDPINFO("%s %d\n", tmp_opt[i].desc, tmp_opt[i].val);
 	}

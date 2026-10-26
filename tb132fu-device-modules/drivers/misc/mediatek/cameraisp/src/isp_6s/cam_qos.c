@@ -856,6 +856,9 @@ int ISP_SetPMQOS(
 {
 	int Ret = 0;
 
+	if (!mmdvfsDev)
+		return -ENODEV;
+
 	if (module > ISP_IRQ_TYPE_INT_CAM_C_ST) {
 		LOG_NOTICE("supported only to CAM_C\n");
 		return 1;
@@ -1052,6 +1055,9 @@ int SV_SetPMQOS(
 	unsigned int *pvalue)
 {
 	int Ret = 0;
+
+	if (!mmdvfsDev)
+		return -ENODEV;
 
 	if ((module < ISP_IRQ_TYPE_INT_CAMSV_START_ST) ||
 	    (module > ISP_IRQ_TYPE_INT_CAMSV_END_ST)) {
@@ -1381,7 +1387,16 @@ static struct platform_driver cam_qos_drv = {
 
 static int __init cam_qos_init(void)
 {
-	g_cam_qos_platform_id = GET_PLATFORM_ID("mediatek,camisp_legacy");
+	/* R24c has no native QoS owner; publish no OPP/interconnect client. */
+	if (of_machine_is_compatible("lenovo,tb132fu") &&
+	    of_machine_is_compatible("mediatek,MT6893"))
+		return 0;
+
+	if (of_machine_is_compatible("lenovo,tb132fu") &&
+	    of_machine_is_compatible("mediatek,MT6893"))
+		g_cam_qos_platform_id = 0x6893;
+	else
+		g_cam_qos_platform_id = GET_PLATFORM_ID("mediatek,camisp_legacy");
 	if (g_cam_qos_platform_id == 0) {
 		LOG_NOTICE("get platform id failed\n");
 		return -ENODEV;
@@ -1402,6 +1417,9 @@ static int __init cam_qos_init(void)
 
 static void __exit cam_qos_exit(void)
 {
+	if (of_machine_is_compatible("lenovo,tb132fu") &&
+	    of_machine_is_compatible("mediatek,MT6893"))
+		return;
 	platform_driver_unregister(&cam_qos_drv);
 }
 

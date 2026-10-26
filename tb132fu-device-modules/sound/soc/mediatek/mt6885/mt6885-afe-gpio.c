@@ -56,6 +56,36 @@ static struct audio_gpio_attr aud_gpios[MT6885_AFE_GPIO_GPIO_NUM] = {
 					      false, NULL},
 };
 
+/* Legacy TB132FU DT groups both ADDA data inputs in one pin state. */
+static struct pinctrl_state *miso_pair_on, *miso_pair_off;
+static bool miso_pair_prepared;
+
+static int mt6885_afe_gpio_miso_pair(struct mtk_base_afe *afe)
+{
+ int i, present = 0;
+ for (i = MT6885_AFE_GPIO_DAT_MISO0_OFF;
+      i <= MT6885_AFE_GPIO_DAT_MISO1_ON; i++) {
+  if (aud_gpios[i].gpio_prepare) present++;
+  else if (PTR_ERR(aud_gpios[i].gpioctrl) != -ENODEV)
+   return PTR_ERR(aud_gpios[i].gpioctrl);
+ }
+ /* Prefer a complete split binding; never mask a partial split binding. */
+ if (present == 4) return 0;
+ if (present) return -EINVAL;
+ miso_pair_on = pinctrl_lookup_state(aud_pinctrl, "aud_dat_miso_on");
+ miso_pair_off = pinctrl_lookup_state(aud_pinctrl, "aud_dat_miso_off");
+ if (IS_ERR(miso_pair_on) || IS_ERR(miso_pair_off)) {
+  if (IS_ERR(miso_pair_on) && PTR_ERR(miso_pair_on) != -ENODEV)
+   return PTR_ERR(miso_pair_on);
+  if (IS_ERR(miso_pair_off) && PTR_ERR(miso_pair_off) != -ENODEV)
+   return PTR_ERR(miso_pair_off);
+  return IS_ERR(miso_pair_on) && IS_ERR(miso_pair_off) ? 0 : -EINVAL;
+ }
+ miso_pair_prepared = true;
+ dev_info(afe->dev, "ADDA UL uses complete legacy MISO pair\n");
+ return 0;
+}
+
 static DEFINE_MUTEX(gpio_request_mutex);
 
 int mt6885_afe_gpio_init(struct mtk_base_afe *afe)
@@ -63,12 +93,18 @@ int mt6885_afe_gpio_init(struct mtk_base_afe *afe)
 	int ret;
 	int i = 0;
 
+	miso_pair_prepared = false;
+	miso_pair_on = miso_pair_off = NULL;
+	for (i = 0; i < ARRAY_SIZE(aud_gpios); i++) {
+		aud_gpios[i].gpio_prepare = false;
+		aud_gpios[i].gpioctrl = NULL;
+	}
 	aud_pinctrl = devm_pinctrl_get(afe->dev);
 	if (IS_ERR(aud_pinctrl)) {
 		ret = PTR_ERR(aud_pinctrl);
 		dev_err(afe->dev, "%s(), ret %d, cannot get aud_pinctrl!\n",
 			__func__, ret);
-		return -ENODEV;
+		return ret;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(aud_gpios); i++) {
@@ -83,9 +119,13 @@ int mt6885_afe_gpio_init(struct mtk_base_afe *afe)
 		}
 	}
 
-	/* gpio status init */
-	mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA, 0);
-	mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA, 1);
+	ret = mt6885_afe_gpio_miso_pair(afe);
+	if (ret) return ret;
+	/* Establish both directions OFF before exposing the AFE. */
+	ret = mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA, 0);
+	if (ret) return ret;
+	ret = mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA, 1);
+	if (ret) return ret;
 
 	return 0;
 }
@@ -130,6 +170,14 @@ static int mt6885_afe_gpio_adda_ul(struct mtk_base_afe *afe, bool enable)
 {
 	int ret = 0;
 
+	if (miso_pair_prepared) {
+		ret = pinctrl_select_state(aud_pinctrl,
+				 enable ? miso_pair_on : miso_pair_off);
+		if (ret && enable)
+			pinctrl_select_state(aud_pinctrl, miso_pair_off);
+		return ret;
+	}
+
 	if (mt6885_afe_gpio_is_prepared(MT6885_AFE_GPIO_DAT_MISO0_ON)) {
 		ret = mt6885_afe_gpio_select(afe, enable ?
 					     MT6885_AFE_GPIO_DAT_MISO0_ON :
@@ -170,19 +218,20 @@ static int mt6885_afe_gpio_adda_ch34_ul(struct mtk_base_afe *afe, bool enable)
 int mt6885_afe_gpio_request(struct mtk_base_afe *afe, bool enable,
 			    int dai, int uplink)
 {
+	int ret = 0;
 	mutex_lock(&gpio_request_mutex);
 	switch (dai) {
 	case MT6885_DAI_ADDA:
 		if (uplink)
-			mt6885_afe_gpio_adda_ul(afe, enable);
+			ret = mt6885_afe_gpio_adda_ul(afe, enable);
 		else
-			mt6885_afe_gpio_adda_dl(afe, enable);
+			ret = mt6885_afe_gpio_adda_dl(afe, enable);
 		break;
 	case MT6885_DAI_ADDA_CH34:
 		if (uplink)
-			mt6885_afe_gpio_adda_ch34_ul(afe, enable);
+			ret = mt6885_afe_gpio_adda_ch34_ul(afe, enable);
 		else
-			mt6885_afe_gpio_adda_ch34_dl(afe, enable);
+			ret = mt6885_afe_gpio_adda_ch34_dl(afe, enable);
 		break;
 	case MT6885_DAI_I2S_0:
 		if (enable)
@@ -257,12 +306,15 @@ int mt6885_afe_gpio_request(struct mtk_base_afe *afe, bool enable,
 		return -EINVAL;
 	}
 	mutex_unlock(&gpio_request_mutex);
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mt6885_afe_gpio_request);
 
 bool mt6885_afe_gpio_is_prepared(enum mt6885_afe_gpio type)
 {
+	if (type < 0 || type >= MT6885_AFE_GPIO_GPIO_NUM) return false;
+	if (miso_pair_prepared && type >= MT6885_AFE_GPIO_DAT_MISO0_OFF &&
+	    type <= MT6885_AFE_GPIO_DAT_MISO1_ON) return true;
 	return aud_gpios[type].gpio_prepare;
 }
 EXPORT_SYMBOL(mt6885_afe_gpio_is_prepared);

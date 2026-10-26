@@ -776,6 +776,11 @@ static int mt6397_probe(struct platform_device *pdev)
 	unsigned int id = 0;
 	struct mt6397_chip *pmic;
 	const struct chip_data *pmic_core;
+	const struct mfd_cell *cells;
+#if IS_ENABLED(CONFIG_RTC_DRV_TB132FU_MT6359P)
+	struct mfd_cell *fitted_cells;
+	int i;
+#endif
 
 	pr_info("Starting main pmic probe ...\n");
 	pmic = devm_kzalloc(&pdev->dev, sizeof(*pmic), GFP_KERNEL);
@@ -820,8 +825,30 @@ static int mt6397_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	cells = pmic_core->cells;
+#if IS_ENABLED(CONFIG_RTC_DRV_TB132FU_MT6359P)
+	/* Legacy fitted child name, modern 0x588 resource and PMIC IRQ domain. */
+	if (of_machine_is_compatible("lenovo,tb132fu") &&
+	    of_machine_is_compatible("mediatek,MT6893") &&
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6359p") &&
+	    cells == mt6359p_devs) {
+		fitted_cells = devm_kmemdup(&pdev->dev, cells,
+					 pmic_core->cell_size * sizeof(*cells), GFP_KERNEL);
+		if (!fitted_cells) {
+			irq_domain_remove(pmic->irq_domain);
+			return -ENOMEM;
+		}
+		for (i = 0; i < pmic_core->cell_size; i++) {
+			if (!strcmp(fitted_cells[i].name, "mt6359p-rtc")) {
+				fitted_cells[i].name = "tb132fu-mt6359p-rtc";
+				fitted_cells[i].of_compatible = "mediatek,mt6359-rtc";
+			}
+		}
+		cells = fitted_cells;
+	}
+#endif
 	ret = devm_mfd_add_devices(&pdev->dev, PLATFORM_DEVID_NONE,
-				   pmic_core->cells, pmic_core->cell_size,
+				   cells, pmic_core->cell_size,
 				   NULL, 0, pmic->irq_domain);
 	if (ret) {
 		irq_domain_remove(pmic->irq_domain);

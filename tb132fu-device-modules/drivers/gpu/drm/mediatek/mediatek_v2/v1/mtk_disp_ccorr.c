@@ -81,7 +81,7 @@ static void disp_ccorr_multiply_3x3(struct mtk_ddp_comp *comp,
 	struct mtk_disp_ccorr_primary *primary_data = ccorr_data->primary_data;
 	int temp_Result;
 	int signedCcorrCoef[3][3];
-	int i, j, k;
+	int i, j;
 
 	for (i = 0; i < 3; i += 1) {
 		DDPINFO("inputCcorrCoef[%d][0-2] = {%d, %d, %d}\n", i,
@@ -501,6 +501,8 @@ static int disp_ccorr_copy_backlight_to_user(struct mtk_ddp_comp *comp, struct m
 	return ret;
 }
 
+#endif
+
 void disp_ccorr_notify_backlight_changed(struct mtk_ddp_comp *comp, int bl_1024, int panel_nits, bool need_lock)
 {
 	struct mtk_drm_crtc *mtk_crtc = comp->mtk_crtc;
@@ -536,6 +538,8 @@ void disp_ccorr_notify_backlight_changed(struct mtk_ddp_comp *comp, int bl_1024,
 	}
 }
 EXPORT_SYMBOL(disp_ccorr_notify_backlight_changed);
+
+#ifdef CONFIG_LEDS_BRIGHTNESS_CHANGED
 
 int led_brightness_changed_event_to_pq(struct notifier_block *nb, unsigned long event,
 	void *v)
@@ -762,6 +766,14 @@ int disp_ccorr_act_get_ccorr_caps(struct mtk_ddp_comp *comp, struct drm_mtk_ccor
 	struct mtk_disp_ccorr_primary *primary_data = ccorr_data->primary_data;
 
 	memcpy(ccorr_caps, &primary_data->disp_ccorr_caps, sizeof(primary_data->disp_ccorr_caps));
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* A zero is absence in the R7 packed PQ ABI, not NONLINEAR's enum value.
+	 * MT6885 has one non-linear CCORR per pipe: advertise that actual instance,
+	 * retaining the probed precision/count and no unsupported linear engine.
+	 */
+	if (ccorr_caps->ccorr_number == 1 && ccorr_data->is_linear == 0)
+		ccorr_caps->ccorr_linear = 0x1;
+#endif
 	return 0;
 }
 

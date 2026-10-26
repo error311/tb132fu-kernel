@@ -8,6 +8,23 @@
 
 #include <linux/kernel.h>
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include <linux/kthread.h>
+#include <linux/wait.h>
+#include <linux/workqueue.h>
+#endif
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#if defined(MODULE) || !IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT) || \
+	!IS_BUILTIN(CONFIG_MTK_CMDQ_MBOX_EXT)
+#error "TB132FU CMDQ initial ownership requires built-in cohort/controller code"
+#endif
+/* Internal built-in setup seams, not a runtime ready/firmware/unload API. */
+bool cmdq_util_initial_published(void);
+void cmdq_platform_initial_init(void);
+int cmdq_sec_initial_init(void);
+int cmdq_helper_initial_abort(void);
+int cmdq_helper_initial_start(void);
+#endif
 #if IS_ENABLED(CONFIG_MTK_AEE_FEATURE)
 #include <mt-plat/aee.h>
 #endif

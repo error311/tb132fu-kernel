@@ -63,6 +63,7 @@
 
 #ifdef CONFIG_MTK_IOMMU_V2
 #include <mach/mt_iommu.h>
+#include <mach/pseudo_m4u.h>
 #else /* CONFIG_MTK_IOMMU_V2 */
 #if CHECK_SERVICE_IF_0
 #include <m4u.h>
@@ -1503,7 +1504,28 @@ static signed int RSC_DumpReg(void)
 	LOG_INF("[0x%08X %08X]\n", (unsigned int)(RSC_DCM_STAUS_HW),
 		(unsigned int)RSC_RD32(RSC_DCM_STAUS_REG));
 
-	mt_irq_dump_status(RSCInfo.IrqNum);
+	/* Read the registered IRQ owner's state; do not map another GIC owner. */
+	{
+		static const enum irqchip_irq_state states[] = {
+			IRQCHIP_STATE_PENDING, IRQCHIP_STATE_ACTIVE,
+			IRQCHIP_STATE_MASKED,
+		};
+		static const char * const names[] = { "pending", "active", "masked" };
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(states); i++) {
+			bool state = false;
+			int err = irq_get_irqchip_state(RSCInfo.IrqNum,
+						       states[i], &state);
+
+			if (err)
+				LOG_INF("IRQ %u %s unavailable: %d\n",
+					RSCInfo.IrqNum, names[i], err);
+			else
+				LOG_INF("IRQ %u %s: %u\n",
+					RSCInfo.IrqNum, names[i], state);
+		}
+	}
 
 	LOG_INF("- X.");
 	return Ret;
@@ -1570,12 +1592,12 @@ static inline int m4u_control_iommu_port(void)
 		#if defined(CONFIG_MTK_M4U) || defined(CONFIG_MTK_PSEUDO_M4U)
 		//ret = m4u_config_port(&sPort);
 		if (ret == 0) {
-			LOG_INF("config M4U Port %s to %s SUCCESS\n",
-			//iommu_get_port_name(M4U_PORT_L20_IPE_RSC_RDMA0_DISP+i),
+			LOG_INF("config M4U Port %d to %s SUCCESS\n",
+				sPort.ePortID,
 						RSC_MEM_USE_VIRTUL ? "virtual" : "physical");
 		} else {
-			LOG_INF("config M4U Port %s to %s FAIL(ret=%d)\n",
-			//iommu_get_port_name(M4U_PORT_L20_IPE_RSC_RDMA0_DISP+i),
+			LOG_INF("config M4U Port %d to %s FAIL(ret=%d)\n",
+				sPort.ePortID,
 						RSC_MEM_USE_VIRTUL ? "virtual" : "physical", ret);
 			ret = -1;
 		}
@@ -3050,6 +3072,8 @@ static void RSC_add_device_link(struct platform_device *pDev)
 /*******************************************************************************
  *
  ******************************************************************************/
+#include "camera_rsc_tb132fu.h"
+
 static signed int RSC_probe(struct platform_device *pDev)
 {
 	signed int Ret = 0;
@@ -3065,6 +3089,9 @@ static signed int RSC_probe(struct platform_device *pDev)
 #ifdef CONFIG_OF
 	struct RSC_device *RSC_dev;
 #endif
+
+	if (tb132fu_rsc_board())
+		return tb132fu_rsc_probe(pDev);
 
 	LOG_INF("- E. RSC driver probe.\n");
 
@@ -3293,6 +3320,11 @@ static void RSC_remove(struct platform_device *pDev)
 	signed int IrqNum;
 	int i;
 
+	if (tb132fu_rsc_board()) {
+		tb132fu_rsc_remove(pDev);
+		return;
+	}
+
 	LOG_DBG("- E.");
 
 	/* wait for unfinished works in the workqueue. */
@@ -3378,6 +3410,9 @@ static int rsc_suspend_pm_event(struct notifier_block *notifier,
 {
 	struct timespec64 ts;
 	struct rtc_time tm;
+
+	if (tb132fu_rsc_board())
+		return NOTIFY_DONE; /* owned supplier controls runtime power */
 
 	ktime_get_ts64(&ts);
 	rtc_time64_to_tm(ts.tv_sec, &tm);
@@ -3512,6 +3547,9 @@ static int rsc_dump_read(struct seq_file *m, void *v)
 {
 	int i, j;
 
+	if (tb132fu_rsc_board())
+		return -EOPNOTSUPP;
+
 	spin_lock(&(RSCInfo.SpinLockRSCRef));
 	if (RSCInfo.UserCount <= 0) {
 		spin_unlock(&(RSCInfo.SpinLockRSCRef));
@@ -3615,6 +3653,9 @@ static int rsc_reg_read(struct seq_file *m, void *v)
 {
 	unsigned int i;
 
+	if (tb132fu_rsc_board())
+		return -EOPNOTSUPP;
+
 	spin_lock(&(RSCInfo.SpinLockRSCRef));
 	if (RSCInfo.UserCount <= 0) {
 		spin_unlock(&(RSCInfo.SpinLockRSCRef));
@@ -3660,6 +3701,9 @@ static ssize_t rsc_reg_write(struct file *file, const char __user *buffer,
 	char valSzBuf[24];
 	char *pszTmp;
 	int addr = 0, val = 0;
+
+	if (tb132fu_rsc_board())
+		return -EOPNOTSUPP;
 
 	if (RSCInfo.UserCount <= 0)
 		return 0;
@@ -3830,11 +3874,6 @@ static signed int __init RSC_Init(void)
 
 	LOG_DBG("- E.");
 
-	Ret = platform_driver_register(&RSCDriver);
-	if (Ret < 0) {
-		LOG_ERR("platform_driver_register fail");
-		return Ret;
-	}
 
 #if CHECK_SERVICE_IF_0
 	struct device_node *node = NULL;
@@ -3917,10 +3956,21 @@ static signed int __init RSC_Init(void)
 #if IS_ENABLED(CONFIG_PM)
 	Ret = register_pm_notifier(&rsc_suspend_pm_notifier_func);
 	if (Ret) {
-		pr_debug("[Camera RSC] Failed to register PM notifier.\n");
+		kfree(pLog_kmalloc);
+		pLog_kmalloc = NULL;
 		return Ret;
 	}
 #endif
+	if (tb132fu_rsc_board())
+		RSCDriver.driver.suppress_bind_attrs = true;
+	Ret = platform_driver_register(&RSCDriver);
+	if (Ret) {
+#if IS_ENABLED(CONFIG_PM)
+		unregister_pm_notifier(&rsc_suspend_pm_notifier_func);
+#endif
+		kfree(pLog_kmalloc);
+		pLog_kmalloc = NULL;
+	}
 	LOG_DBG("- X. Ret: %d.", Ret);
 	return Ret;
 }
@@ -3935,6 +3985,9 @@ static void __exit RSC_Exit(void)
 	LOG_DBG("- E.");
 
 	platform_driver_unregister(&RSCDriver);
+#if IS_ENABLED(CONFIG_PM)
+	unregister_pm_notifier(&rsc_suspend_pm_notifier_func);
+#endif
 
 #if CHECK_SERVICE_IF_0
 	/* Cmdq */

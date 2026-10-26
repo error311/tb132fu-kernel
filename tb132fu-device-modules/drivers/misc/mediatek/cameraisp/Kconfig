@@ -30,3 +30,5 @@ source "$(KCONFIG_EXT_PREFIX)drivers/misc/mediatek/cameraisp/mfb/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)drivers/misc/mediatek/cameraisp/fdvt/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)drivers/misc/mediatek/cameraisp/dip/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)drivers/misc/mediatek/cameraisp/pda/Kconfig"
+
+source "$(KCONFIG_EXT_PREFIX)drivers/misc/mediatek/cameraisp/mss/Kconfig"

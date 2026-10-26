@@ -5,6 +5,10 @@
  * Copyright (C) 2011 Google, Inc.
  */
 
+#ifdef TB132FU_LEGACY_ION_CLIENT
+#error "Legacy ION requires its private K52 handle UAPI, not this fd-only UAPI"
+#endif
+
 #ifndef _UAPI_LINUX_ION_H
 #define _UAPI_LINUX_ION_H
 

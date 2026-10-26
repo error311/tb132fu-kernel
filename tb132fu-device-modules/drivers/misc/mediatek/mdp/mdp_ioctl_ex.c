@@ -3,15 +3,21 @@
  * Copyright (c) 2020 MediaTek Inc.
  */
 
+#include <linux/atomic.h>
 #include <linux/cdev.h>
 #include <linux/dma-buf.h>
 #include <linux/errno.h>
 #include <linux/fs.h>
+#include <linux/iommu.h>
+#include <linux/moduleparam.h>
+#include <linux/mutex.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/sched/clock.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
-#include <mtk_heap.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dip_mdp.h>
 #include <mtk-smmu-v3.h>
 
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
@@ -33,6 +39,10 @@
 
 #include "mdp_rdma_ex.h"
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include "../../../iommu/mtk_iommu_ext.h"
+#endif
+
 #ifdef CMDQ_SECURE_PATH_SUPPORT
 #include "mtk_heap.h"
 #endif
@@ -48,10 +58,167 @@ struct mdpsys_con_context {
 	struct device *dev;
 	struct device *mmu_dev;
 	struct device *mmu_dev_sec;
+	bool k52_bank2;
 };
 struct mdpsys_con_context mdpsys_con_ctx;
 
+#define TB132FU_MDP_BANK2_START	0x200000000ULL
+#define TB132FU_MDP_BANK2_END	0x300000000ULL
+
 #define MAX_HANDLE_NUM 10
+
+/* Default-off private capture of finalized commands after queue admission. */
+static unsigned int tb132fu_packet_capture_quota;
+module_param_named(tb132fu_packet_capture_quota,
+		   tb132fu_packet_capture_quota, uint, 0644);
+MODULE_PARM_DESC(tb132fu_packet_capture_quota,
+		 "Nonsecure K52 bank2 admitted packet captures (max 4 per boot)");
+static atomic_t tb132fu_packet_capture_count = ATOMIC_INIT(0);
+static DEFINE_MUTEX(tb132fu_packet_capture_mutex);
+
+struct tb132fu_dip_packet_addresses {
+ u32 cq, tdri[3];
+ unsigned int cq_count, tdri_count;
+ bool invalid;
+};
+
+/* Remember exact full-word writes from the same copied metadata that builds
+ * this packet. Masked/duplicate CQ or excess TDRI writes are incomplete. */
+static void tb132fu_dip_remember(struct tb132fu_dip_packet_addresses *a,
+ u32 reg, u32 value, u32 mask)
+{
+ if (!a || (reg != 0x15022208 && reg != 0x15021004)) return;
+ if (mask != U32_MAX || !value) { a->invalid = true; return; }
+ if (reg == 0x15022208) {
+  if (a->cq_count++) a->invalid = true;
+  a->cq = value;
+ } else {
+  if (a->tdri_count == ARRAY_SIZE(a->tdri)) a->invalid = true;
+  else a->tdri[a->tdri_count++] = value;
+ }
+}
+
+static void tb132fu_dip_capture_block(unsigned int seq, const char *kind,
+ u32 address, size_t length, void *first, void *second)
+{
+ struct tb132fu_dip_snapshot_info info;
+ size_t offset;
+ int ret = tb132fu_camera_dip_snapshot(address, first, second, length, &info);
+
+ pr_notice("TB132FU_R156_RAM seq=%u kind=%s address=%#x length=%zu ret=%d stable=%u iova=%#llx allocation=%llu port=%u cpu_visible_only=1\n",
+  seq, kind, address, length, ret, ret ? 0 : info.stable,
+  ret ? 0ULL : info.iova, ret ? 0ULL : info.allocation_length,
+  ret ? 0 : info.port);
+ if (ret) return;
+ /* Retain both readings when unstable; callers must not certify consistency. */
+ for (offset = 0; offset < length; offset += 64) {
+  unsigned int count = min_t(size_t, 64, length - offset);
+  pr_notice("TB132FU_R156_RAM_BYTES seq=%u kind=%s read=1 offset=%#zx data=%*phN\n",
+   seq, kind, offset, count, (u8 *)first + offset);
+  if (!info.stable)
+   pr_notice("TB132FU_R156_RAM_BYTES seq=%u kind=%s read=2 offset=%#zx data=%*phN\n",
+    seq, kind, offset, count, (u8 *)second + offset);
+ }
+}
+
+static void tb132fu_dip_capture_descriptors(unsigned int seq,
+ const struct tb132fu_dip_packet_addresses *a)
+{
+ static const struct { u32 offset, length; const char *name; } shadow[] = {
+  {0x204, 20, "imgi"}, {0x3b80, 8, "crop1"},
+  {0x76c0, 8, "crop2"}, {0x7700, 56, "crz"},
+ };
+ void *first, *second;
+ unsigned int i;
+
+ if (a->invalid || a->cq_count != 1 || a->tdri_count != 3 ||
+     a->cq > U32_MAX - 0x1000 - 0x7738) {
+  pr_notice("TB132FU_R156_RAM_INCOMPLETE seq=%u reason=address-shape cq=%u tdri=%u invalid=%u\n",
+   seq, a->cq_count, a->tdri_count, a->invalid);
+  return;
+ }
+ first = kmalloc(TB132FU_DIP_SNAPSHOT_MAX * 2, GFP_NOWAIT);
+ if (!first) {
+  pr_notice("TB132FU_R156_RAM_INCOMPLETE seq=%u reason=allocation\n", seq);
+  return;
+ }
+ second = (u8 *)first + TB132FU_DIP_SNAPSHOT_MAX;
+ tb132fu_dip_capture_block(seq, "cq", a->cq, TB132FU_DIP_SNAPSHOT_MAX, first, second);
+ for (i = 0; i < ARRAY_SIZE(shadow); i++)
+  tb132fu_dip_capture_block(seq, shadow[i].name,
+   a->cq + 0x1000 + shadow[i].offset, shadow[i].length, first, second);
+ for (i = 0; i < 3; i++) {
+  static const char * const names[] = {"tdri0", "tdri1", "tdri2"};
+  tb132fu_dip_capture_block(seq, names[i], a->tdri[i], 0x270, first, second);
+ }
+ kfree(first);
+}
+
+static void tb132fu_mdp_capture_packet(struct cmdqRecStruct *handle,
+ const struct tb132fu_dip_packet_addresses *addresses)
+{
+	unsigned int quota = min_t(unsigned int,
+			READ_ONCE(tb132fu_packet_capture_quota), 4);
+	int seq, previous;
+
+	if (!quota || !mdpsys_con_ctx.k52_bank2 || handle->secData.is_secure ||
+	    smp_load_acquire(&handle->submission_state) !=
+			CMDQ_SUBMISSION_ADMITTED)
+		return;
+
+	seq = atomic_read(&tb132fu_packet_capture_count);
+	for (;;) {
+		if (seq >= quota)
+			return;
+		previous = atomic_cmpxchg(&tb132fu_packet_capture_count,
+					 seq, seq + 1);
+		if (previous == seq)
+			break;
+		seq = previous;
+	}
+
+	/* The existing decoder has static text storage; serialize our captures. */
+	mutex_lock(&tb132fu_packet_capture_mutex);
+	pr_notice("TB132FU_V134_PACKET begin seq=%u pid=%d engines=%#llx priority=%u scenario=%d size=%zu phase=admitted\n",
+		  seq + 1, current->pid, handle->engineFlag,
+		  handle->pkt->priority, handle->scenario,
+		  handle->pkt->cmd_buf_size);
+	tb132fu_dip_capture_descriptors(seq + 1, addresses);
+	cmdq_pkt_dump_command(handle);
+	pr_notice("TB132FU_V134_PACKET end seq=%u\n", seq + 1);
+	mutex_unlock(&tb132fu_packet_capture_mutex);
+}
+
+/* Bounded private boot diagnostic: retain the first MDP buffer translations. */
+static atomic_t tb132fu_mdp_map_log_count = ATOMIC_INIT(0);
+/* MT6893's direct RDMA0 source-base register, used by the V97 failed packet. */
+#define TB132FU_RDMA0_SRC_BASE_0 0x1f006f00U
+/* V98r2: one question—does a direct RDMA source resolve at submission? */
+static atomic_t tb132fu_v98_rdma_pt_count = ATOMIC_INIT(0);
+
+static void tb132fu_v98_rdma_pt(struct cmdqRecStruct *handle, u32 reg_addr,
+			      u32 value, u32 mask, const struct op_meta *meta)
+{
+	struct iommu_domain *domain = NULL;
+	phys_addr_t pa = 0;
+	u64 iova;
+	int seq;
+
+	if (!mdpsys_con_ctx.k52_bank2 || handle->secData.is_secure ||
+	    reg_addr != TB132FU_RDMA0_SRC_BASE_0 || !value || mask != U32_MAX)
+		return;
+	seq = atomic_inc_return(&tb132fu_v98_rdma_pt_count);
+	if (seq > 64)
+		return;
+	iova = TB132FU_MDP_BANK2_START | value;
+	if (mdpsys_con_ctx.mmu_dev)
+		domain = iommu_get_domain_for_dev(mdpsys_con_ctx.mmu_dev);
+	if (domain)
+		pa = iommu_iova_to_phys(domain, iova);
+	pr_notice("tb132fu_v98r2_rdma_pt seq=%d pid=%d op=%u eng=%u off=%#x mask=%#x low=%#x iova=%#llx domain=%d mapped=%d pkt=%p pa=%#llx\n",
+		  seq, current->pid, meta->op, meta->engine, meta->offset,
+		  mask, value, iova, !!domain, !!pa, handle->pkt, (u64)pa);
+}
 
 static u64 job_mapping_idx = 1;
 static struct list_head job_mapping_list;
@@ -240,7 +407,7 @@ static bool mdp_ion_get_dma_buf(struct device *dev, int fd,
 		goto err;
 	}
 
-	mtk_dma_buf_set_name(buf, "mdp");
+	dma_buf_set_name(buf, "mdp");
 
 	attach = dma_buf_attach(buf, dev);
 	if (IS_ERR(attach)) {
@@ -272,10 +439,30 @@ err:
 static void mdp_ion_free_dma_buf(struct dma_buf *buf,
 	struct dma_buf_attachment *attach, struct sg_table *sgt)
 {
-	mtk_dma_buf_set_name(buf, NULL);
 	dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
 	dma_buf_detach(buf, attach);
 	dma_buf_put(buf);
+}
+
+static bool tb132fu_mdp_dma_contiguous(struct sg_table *sgt, size_t size)
+{
+	struct scatterlist *sg;
+	dma_addr_t start = 0;
+	size_t total = 0;
+	unsigned int i;
+
+	if (!sgt || !sgt->nents)
+		return false;
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
+		if (!sg_dma_len(sg) || sg_dma_len(sg) > SIZE_MAX - total)
+			return false;
+		if (!i)
+			start = sg_dma_address(sg);
+		else if (sg_dma_address(sg) != start + total)
+			return false;
+		total += sg_dma_len(sg);
+	}
+	return total >= size;
 }
 
 static unsigned long translate_fd(struct op_meta *meta,
@@ -314,8 +501,29 @@ static unsigned long translate_fd(struct op_meta *meta,
 		/* need to map ion fd to iova */
 		if (!mdp_ion_get_dma_buf(dev, meta->fd, &buf, &attach, &sgt))
 			return 0;
+		if (mdpsys_con_ctx.k52_bank2 &&
+		    !tb132fu_mdp_dma_contiguous(sgt, buf->size)) {
+			CMDQ_ERR("%s fd:%d noncontiguous MM1 mapping nents:%u size:%zu\n",
+				 __func__, meta->fd, sgt->nents, buf->size);
+			mdp_ion_free_dma_buf(buf, attach, sgt);
+			return 0;
+		}
+		if (mdpsys_con_ctx.k52_bank2 && meta->fd_offset >= buf->size) {
+			CMDQ_ERR("%s fd:%d offset:%#x exceeds MM1 buffer size:%zu\n",
+				 __func__, meta->fd, meta->fd_offset, buf->size);
+			mdp_ion_free_dma_buf(buf, attach, sgt);
+			return 0;
+		}
 
 		ion_addr = sg_dma_address(sgt->sgl);
+		if (mdpsys_con_ctx.k52_bank2 &&
+		    ((u64)ion_addr < TB132FU_MDP_BANK2_START ||
+		     (u64)ion_addr >= TB132FU_MDP_BANK2_END)) {
+			CMDQ_ERR("%s fd:%d outside K52 MM1 bank2: %#llx\n",
+				 __func__, meta->fd, (u64)ion_addr);
+			mdp_ion_free_dma_buf(buf, attach, sgt);
+			return 0;
+		}
 		if (ion_addr) {
 			mapping_job->fds[i] = meta->fd;
 			mapping_job->attaches[i] = attach;
@@ -336,8 +544,32 @@ static unsigned long translate_fd(struct op_meta *meta,
 		}
 	} else {
 		ion_addr = mapping_job->mvas[i];
+		buf = mapping_job->dma_bufs[i];
+		if (mdpsys_con_ctx.k52_bank2 && meta->fd_offset >= buf->size) {
+			CMDQ_ERR("%s fd:%d offset:%#x exceeds MM1 buffer size:%zu\n",
+				 __func__, meta->fd, meta->fd_offset, buf->size);
+			return 0;
+		}
 	}
 	ion_addr += meta->fd_offset;
+	if (mdpsys_con_ctx.k52_bank2 &&
+	    ((u64)ion_addr < TB132FU_MDP_BANK2_START ||
+	     (u64)ion_addr >= TB132FU_MDP_BANK2_END)) {
+		CMDQ_ERR("%s fd:%d offset:%#x outside K52 MM1 bank2: %#llx\n",
+			 __func__, meta->fd, meta->fd_offset, (u64)ion_addr);
+		return 0;
+	}
+	if (mdpsys_con_ctx.k52_bank2 &&
+	    atomic_inc_return(&tb132fu_mdp_map_log_count) <= 128) {
+		struct sg_table *mapped_sgt = mapping_job->sgts[i];
+
+		pr_notice("tb132fu_v95_mdp_map pid:%d eng:%u op:%u fd:%d off:%#x iova:%#llx base:%#llx size:%zu dma0_len:%u nents:%u dev:%s slot:%u\n",
+			  current->pid, meta->engine, meta->op, meta->fd,
+			  meta->fd_offset, (u64)ion_addr,
+			  (u64)mapping_job->mvas[i], buf->size,
+			  sg_dma_len(mapped_sgt->sgl), mapped_sgt->nents,
+			  dev_name(dev), i);
+	}
 
 	return ion_addr;
 }
@@ -345,7 +577,8 @@ static unsigned long translate_fd(struct op_meta *meta,
 static s32 translate_meta(struct op_meta *meta,
 			  struct mdp_job_mapping *mapping_job,
 			  struct cmdqRecStruct *handle,
-			  struct cmdq_command_buffer *cmd_buf)
+			  struct cmdq_command_buffer *cmd_buf,
+			  struct tb132fu_dip_packet_addresses *addresses)
 {
 	u32 reg_addr;
 	s32 status = 0;
@@ -367,6 +600,8 @@ static s32 translate_meta(struct op_meta *meta,
 
 			reg_addr = cmdq_mdp_get_hw_reg(meta->engine, meta->offset);
 			if (reg_addr) {
+				tb132fu_v98_rdma_pt(handle, reg_addr, mva & U32_MAX,
+						   U32_MAX, meta);
 				status = cmdq_op_write_reg_ex(
 					handle, cmd_buf, reg_addr, mva & U32_MAX, ~0);
 			} else {
@@ -387,8 +622,10 @@ static s32 translate_meta(struct op_meta *meta,
 		} else {
 			reg_addr = cmdq_mdp_get_hw_reg(meta->engine, meta->offset);
 			if (reg_addr) {
+				tb132fu_v98_rdma_pt(handle, reg_addr, (u32)mva,
+						   U32_MAX, meta);
 				status = cmdq_op_write_reg_ex(
-					handle, cmd_buf, reg_addr, mva, ~0);
+					handle, cmd_buf, reg_addr, (u32)mva, ~0);
 			} else {
 				CMDQ_ERR("%s: op:%u, get reg_addr fail, eng:%d, offset 0x%x\n",
 					__func__, meta->op, meta->engine, meta->offset);
@@ -405,7 +642,11 @@ static s32 translate_meta(struct op_meta *meta,
 		if (!reg_addr)
 			return -EINVAL;
 
+		tb132fu_v98_rdma_pt(handle, reg_addr, meta->value, meta->mask,
+				   meta);
 		status = cmdq_op_write_reg_ex(handle, cmd_buf, reg_addr, meta->value, meta->mask);
+		if (!status)
+			tb132fu_dip_remember(addresses, reg_addr, meta->value, meta->mask);
 		break;
 	}
 	case CMDQ_MOP_WRITE_FD_RDMA:
@@ -433,6 +674,10 @@ static s32 translate_meta(struct op_meta *meta,
 			if (gMdpRegMSBSupport) {
 				src_base_msb = DO_SHIFT_RIGHT(mva, 32);
 				src_base_lsb = mva & U32_MAX;
+			} else if (mdpsys_con_ctx.k52_bank2) {
+				/* MM1 larb2 bank 2 supplies bits 33:32 in hardware. */
+				src_base_msb = 0;
+				src_base_lsb = (u32)mva;
 			} else {
 				src_base_msb = 0;
 				if (mva <= U32_MAX)
@@ -485,7 +730,6 @@ static s32 translate_meta(struct op_meta *meta,
 
 			src_base_msb = 0x0;
 			src_base_lsb = meta->value;
-
 			status = cmdq_op_assign_reg_idx_ex(handle, cmd_buf,
 					RDMA_CPR_PREBUILT(CMDQ_PREBUILT_MDP,
 							  meta->pipe_idx, meta->cpr_idx),
@@ -694,7 +938,8 @@ static s32 translate_meta(struct op_meta *meta,
 static s32 translate_user_job(struct mdp_submit *user_job,
 			struct mdp_job_mapping *mapping_job,
 			struct cmdqRecStruct *handle,
-			struct cmdq_command_buffer *cmd_buf)
+			struct cmdq_command_buffer *cmd_buf,
+			struct tb132fu_dip_packet_addresses *addresses)
 {
 	struct op_meta *metas;
 	s32 status = 0;
@@ -725,7 +970,7 @@ static s32 translate_user_job(struct mdp_submit *user_job,
 				metas[i].value, metas[i].mask);
 #endif
 			status = translate_meta(&metas[i], mapping_job,
-						handle, cmd_buf);
+						handle, cmd_buf, addresses);
 			if (unlikely(status < 0)) {
 				CMDQ_ERR(
 					"translate[%u] fail: %d meta: (%u,%u,%#x,%#x,%#x)\n",
@@ -841,6 +1086,7 @@ static int mdp_implement_read_v1(struct mdp_submit *user_job,
 s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 {
 	struct mdp_submit user_job = {0};
+	struct tb132fu_dip_packet_addresses addresses = {0};
 	struct task_private desc_private = {0};
 	struct cmdqRecStruct *handle = NULL;
 	s32 status;
@@ -920,7 +1166,7 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 	/* Make command from user job */
 	CMDQ_TRACE_FORCE_BEGIN("mdp_translate_user_job\n");
 	trans_cost = sched_clock();
-	status = translate_user_job(&user_job, mapping_job, handle, &cmd_buf);
+	status = translate_user_job(&user_job, mapping_job, handle, &cmd_buf, &addresses);
 	trans_cost = div_s64(sched_clock() - trans_cost, 1000);
 	CMDQ_TRACE_FORCE_END();
 
@@ -960,6 +1206,10 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 		kfree(mapping_job);
 		goto done;
 	}
+
+	/* Admission finalized this owned packet; WAIT/job ID is not published yet.
+	 * Deferred submissions are skipped until a different admitted capture. */
+	tb132fu_mdp_capture_packet(handle, &addresses);
 
 	INIT_LIST_HEAD(&mapping_job->list_entry);
 	mutex_lock(&mdp_job_mapping_list_mutex);
@@ -1446,7 +1696,7 @@ s32 mdp_ioctl_simulate(unsigned long param)
 
 	/* Make command from user job */
 	exec_cost = sched_clock();
-	status = translate_user_job(&submit, mapping_job, handle, &cmd_buf);
+	status = translate_user_job(&submit, mapping_job, handle, &cmd_buf, NULL);
 	if (cmdq_handle_flush_cmd_buf(handle, &cmd_buf)) {
 		CMDQ_ERR("%s do flush final cmd fail\n", __func__);
 		status = -EFAULT;
@@ -1624,6 +1874,51 @@ static int mdpsys_con_probe(struct platform_device *pdev)
 
 	CMDQ_LOG("%s\n", __func__);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (of_find_property(dev->of_node, "lenovo,k52-mdp-dma-device", NULL)) {
+		struct device_node *node;
+		struct platform_device *client;
+		u32 larb;
+
+		node = of_parse_phandle(dev->of_node,
+					"lenovo,k52-mdp-dma-device", 0);
+		if (!node)
+			return -EINVAL;
+		ret = of_device_is_available(node) &&
+		      of_device_is_compatible(node, "mediatek,mt-pseudo_m4u-port") &&
+		      !of_property_read_u32(node, "mediatek,larbid", &larb) &&
+		      larb == 2 ? 0 : -EXDEV;
+		if (ret) {
+			of_node_put(node);
+			return ret;
+		}
+		client = of_find_device_by_node(node);
+		of_node_put(node);
+		if (!client)
+			return -EPROBE_DEFER;
+		if (!device_is_bound(&client->dev)) {
+			ret = -EPROBE_DEFER;
+			goto put_client;
+		}
+		ret = mtk_iommu_k52_first_panel_dma_ready(&client->dev);
+		if (ret)
+			goto put_client;
+		if (dma_get_mask(&client->dev) < DMA_BIT_MASK(35)) {
+			ret = -ERANGE;
+			goto put_client;
+		}
+		mdpsys_con_ctx.mmu_dev = &client->dev;
+		mdpsys_con_ctx.k52_bank2 = true;
+		mdpsys_con_ctx.dev = dev;
+		dev_info(dev, "K52 MM1 bank2 DMA via %s\n",
+			 dev_name(&client->dev));
+		return 0;
+put_client:
+		put_device(&client->dev);
+		return ret;
+	}
+#endif
+
 	mdpsys_con_ctx.dev = dev;
 
 	if (smmu_v3_enabled()) {
@@ -1651,9 +1946,12 @@ static void mdpsys_con_remove(struct platform_device *pdev)
 {
 	CMDQ_LOG("%s\n", __func__);
 
+	if (mdpsys_con_ctx.k52_bank2)
+		put_device(mdpsys_con_ctx.mmu_dev);
 	mdpsys_con_ctx.dev = NULL;
 	mdpsys_con_ctx.mmu_dev = NULL;
 	mdpsys_con_ctx.mmu_dev_sec = NULL;
+	mdpsys_con_ctx.k52_bank2 = false;
 
 	CMDQ_LOG("%s done\n", __func__);
 }

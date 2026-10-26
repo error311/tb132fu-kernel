@@ -13,7 +13,10 @@
 
 #include "rpmsg_internal.h"
 #include <linux/soc/mediatek/mtk-mbox.h>
-#include <linux/rpmsg/mtk_rpmsg.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk-tb132fu-mcupm-owner.h>
+#endif
+#include "../../include/linux/rpmsg/mtk_rpmsg.h"
 
 #define to_mtk_rpmsg_device(r) container_of(r, struct mtk_rpmsg_device, rpdev)
 #define to_mtk_rpmsg_endpoint(r) container_of(r, struct mtk_rpmsg_endpoint, ept)
@@ -32,6 +35,11 @@ int mtk_mbox_send(struct mtk_rpmsg_endpoint *mept,
 		return -EINVAL;
 
 	mbdev = mept->mdev->mbdev;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = tb132fu_mcupm_transport_access(mbdev, mchan->mbox);
+	if (ret)
+		return ret;
+#endif
 
 	spin_lock_irqsave(&mchan->channel_lock, flags);
 	status = mtk_mbox_check_send_irq(mbdev, mchan->mbox,
@@ -122,6 +130,10 @@ mtk_rpmsg_create_channel(struct mtk_rpmsg_device *mdev, u32 chan_id, char *name)
 	struct mtk_mbox_pin_recv *mrecv;
 	unsigned int i, count;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (tb132fu_mcupm_rpmsg_register(mdev->mbdev))
+		return NULL;
+#endif
 	//malloc mtk_rpmsg_channel_info mchan
 	mchan = kzalloc(sizeof(*mchan), GFP_KERNEL);
 	if (!mchan)
@@ -219,6 +231,11 @@ mtk_rpmsg_create_device(struct platform_device *pdev,
 	struct mtk_rpmsg_device *mdev;
 	int ret;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = tb132fu_mcupm_rpmsg_register(mbdev);
+	if (ret)
+		return NULL;
+#endif
 	mdev = kzalloc(sizeof(*mdev), GFP_KERNEL);
 	if (!mdev)
 		return NULL;
@@ -237,10 +254,11 @@ mtk_rpmsg_create_device(struct platform_device *pdev,
 	rpdev->dev.release = mtk_rpmsg_release_device;
 
 	ret = rpmsg_register_device(rpdev);
-	if (ret) {
-		kfree(mdev);
+	/* The real core initializes and drops the device reference on failure;
+	 * its release callback already owns mdev. A second kfree is invalid.
+	 */
+	if (ret)
 		return NULL;
-	}
 
 	return mdev;
 }

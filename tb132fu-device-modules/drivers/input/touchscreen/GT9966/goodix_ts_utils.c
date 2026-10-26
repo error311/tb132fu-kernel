@@ -200,4 +200,3 @@ int goodix_get_ic_type(struct device_node *node,
 	ts_err("unsupported ic type %s", ic_name);
 	return 0;
 }
-

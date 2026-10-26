@@ -3,6 +3,12 @@
  * Copyright (C) 2021 MediaTek Inc.
  */
 
+#include <linux/device.h>
+#include <linux/mutex.h>
+#include <linux/io.h>
+#include <linux/ioport.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/regulator/consumer.h>
@@ -30,8 +36,13 @@ static struct regulator *regulator_proc2;
 static struct regulator *regulator_sram1;
 static struct regulator *regulator_sram2;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static unsigned long apmixed_base;
+static unsigned long mcucfg_base;
+#else
 static unsigned long apmixed_base	= 0x1000c000;
 static unsigned long mcucfg_base	= 0x0c530000;
+#endif
 
 #define APMIXED_NODE	"mediatek,apmixed"
 #define MCUCFG_NODE		"mediatek,mcucfg"
@@ -53,6 +64,10 @@ static unsigned long mcucfg_base	= 0x0c530000;
 #define mcucfg                  0x0c530000
 
 static unsigned int pmic_ready_flag;
+static DEFINE_MUTEX(mt_cpufreq_admission_lock);
+static struct device *mt_cpufreq_supplier_owner;
+static unsigned int mt_cpufreq_admitted_level = NUM_CPU_LEVEL;
+static struct device *mt_cpufreq_mapping_owner;
 #ifdef IMAX_ENABLE
 static unsigned int imax_reg_addr[REG_LEN] = {
 	0xcd10,
@@ -643,6 +658,416 @@ int mt_cpufreq_turbo_config(enum mt_cpu_dvfs_id id,
 	return 1;
 }
 
+/* Inactive checked supplier API: no voltage, clock or firmware operation.
+ * Each buffer is a detached allocation; release the cell after its read and
+ * require one complete little-endian word before touching the buffer.
+ */
+static int mt_cpufreq_admission_read_le32(struct device_node *node,
+		const char *name, u32 *value)
+{
+	struct nvmem_cell *cell;
+	void *buffer;
+	size_t length = 0;
+	int ret = 0;
+
+	cell = of_nvmem_cell_get(node, name);
+	if (IS_ERR(cell))
+		return PTR_ERR(cell);
+	if (!cell)
+		return -ENODEV;
+	buffer = nvmem_cell_read(cell, &length);
+	nvmem_cell_put(cell);
+	if (IS_ERR(buffer))
+		return PTR_ERR(buffer);
+	if (!buffer)
+		return -ENODATA;
+	if (length != sizeof(*value))
+		ret = -EINVAL;
+	else
+		*value = get_unaligned_le32(buffer);
+	kfree(buffer);
+	return ret;
+}
+
+static int mt_cpufreq_admission_cpu_level(struct device *dev,
+		unsigned int *level)
+{
+	struct device_node *node;
+	u32 segment_word, fabinfo_word;
+	unsigned int segment, fab;
+	int ret;
+
+	*level = NUM_CPU_LEVEL;
+	node = of_node_get(dev->of_node);
+	if (!node)
+		return -ENODEV;
+	ret = mt_cpufreq_admission_read_le32(node, "efuse_segment_cell", &segment_word);
+	if (ret)
+		goto put_node;
+	ret = mt_cpufreq_admission_read_le32(node, "efuse_fabinfo2_cell", &fabinfo_word);
+	if (ret)
+		goto put_node;
+	segment = segment_word & 0xff;
+	fab = (fabinfo_word >> 13) & 1;
+	/* Preserve the accepted K52/native field selection, after BOTH reads. */
+	if (segment == 0x10)
+		*level = CPU_LEVEL_0;
+	else if (segment == 0x40)
+		*level = CPU_LEVEL_1;
+	else
+		*level = fab ? CPU_LEVEL_1 : CPU_LEVEL_0;
+put_node:
+	of_node_put(node);
+	return ret;
+}
+
+/* Registered after regulator devres allocations, so publication is revoked
+ * before devres releases those handles. Future active users must quiesce before
+ * driver teardown; this inactive API does not integrate their lifetime/order.
+ */
+static void mt_cpufreq_supplier_release(void *data)
+{
+	struct device *owner = data;
+
+	mutex_lock(&mt_cpufreq_admission_lock);
+	if (mt_cpufreq_supplier_owner == owner) {
+		pmic_ready_flag = 0;
+		mt_cpufreq_admitted_level = NUM_CPU_LEVEL;
+		regulator_proc1 = NULL;
+		regulator_proc2 = NULL;
+		regulator_sram1 = NULL;
+		regulator_sram2 = NULL;
+		mt_cpufreq_supplier_owner = NULL;
+	}
+	mutex_unlock(&mt_cpufreq_admission_lock);
+}
+
+int mt_cpufreq_admit_suppliers(struct platform_device *pdev,
+		unsigned int *cpu_level)
+{
+	static const char * const names[] = {
+		"6_vbuck1", "7_vbuck3", "vsram_proc1", "vsram_proc2",
+	};
+	struct regulator *rails[ARRAY_SIZE(names)] = { NULL };
+	unsigned int level, acquired = 0;
+	int ret;
+
+	if (!cpu_level)
+		return -EINVAL;
+	*cpu_level = NUM_CPU_LEVEL;
+	if (!pdev)
+		return -EINVAL;
+	mutex_lock(&mt_cpufreq_admission_lock);
+	if (mt_cpufreq_supplier_owner || pmic_ready_flag ||
+	    (mt_cpufreq_mapping_owner && mt_cpufreq_mapping_owner != &pdev->dev)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = mt_cpufreq_admission_cpu_level(&pdev->dev, &level);
+	if (ret)
+		goto unlock;
+	for (acquired = 0; acquired < ARRAY_SIZE(names); acquired++) {
+		rails[acquired] = devm_regulator_get_optional(&pdev->dev, names[acquired]);
+		if (IS_ERR(rails[acquired])) {
+			ret = PTR_ERR(rails[acquired]);
+			goto put_rails;
+		}
+		if (!rails[acquired]) {
+			ret = -ENODEV;
+			goto put_rails;
+		}
+	}
+	/* Plain add_action avoids a synchronous reset callback under our lock.
+	 * Registration failure releases every local handle in reverse order.
+	 */
+	ret = devm_add_action(&pdev->dev, mt_cpufreq_supplier_release, &pdev->dev);
+	if (ret)
+		goto put_rails;
+	regulator_proc1 = rails[0];
+	regulator_proc2 = rails[1];
+	regulator_sram1 = rails[2];
+	regulator_sram2 = rails[3];
+	mt_cpufreq_admitted_level = level;
+	mt_cpufreq_supplier_owner = &pdev->dev;
+	turbo_flag = 0;
+	pmic_ready_flag = 1;
+	*cpu_level = level;
+	tag_pr_info("CPU suppliers admitted level=%u\n", level);
+	ret = 0;
+	goto unlock;
+put_rails:
+	while (acquired)
+		devm_regulator_put(rails[--acquired]);
+unlock:
+	mutex_unlock(&mt_cpufreq_admission_lock);
+	return ret;
+}
+
+/* Signed cached level, valid only while all checked suppliers remain owned. */
+int mt_cpufreq_get_admitted_level(unsigned int *out)
+{
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	*out = NUM_CPU_LEVEL;
+	mutex_lock(&mt_cpufreq_admission_lock);
+	if (mt_cpufreq_supplier_owner && pmic_ready_flag && regulator_proc1 &&
+	    regulator_proc2 && regulator_sram1 && regulator_sram2 &&
+	    mt_cpufreq_admitted_level < NUM_CPU_LEVEL) {
+		*out = mt_cpufreq_admitted_level;
+		ret = 0;
+	}
+	mutex_unlock(&mt_cpufreq_admission_lock);
+	return ret;
+}
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Read-only checkpoint: four sequential physical rails, never an atomic
+ * hardware snapshot. Keep regulator errno signed until range/unit admission.
+ */
+static int mt_cpufreq_read_admitted_rail(struct device_node *owner,
+		struct regulator *rail, const char *supply, const char *path,
+		int min_uv, int max_uv, unsigned int *out)
+{
+	struct device_node *wanted, *actual;
+	int uv, count, selector, listed, ret = -ENODEV;
+
+	wanted = of_find_node_by_path(path);
+	actual = of_parse_phandle(owner, supply, 0);
+	if (!wanted || actual != wanted || !of_device_is_available(wanted))
+		goto put_nodes;
+	uv = regulator_get_voltage(rail);
+	if (uv < 0) {
+		ret = uv;
+		goto put_nodes;
+	}
+	if (uv < min_uv || uv > max_uv || uv % 10) {
+		ret = -ERANGE;
+		goto put_nodes;
+	}
+	/* Selected MT6315/MT6359P list callbacks are pure selector arithmetic.
+	 * Core list_voltage also filters current registered min/max constraints.
+	 * Do not use is_supported_voltage: its immutable-rail fallback rereads HW.
+	 */
+	count = regulator_count_voltages(rail);
+	if (count < 0) {
+		ret = count;
+		goto put_nodes;
+	}
+	if (!count || count > 256) {
+		ret = -ERANGE;
+		goto put_nodes;
+	}
+	ret = -ERANGE;
+	for (selector = 0; selector < count; selector++) {
+		listed = regulator_list_voltage(rail, selector);
+		if (listed < 0) {
+			ret = listed;
+			break;
+		}
+		if (listed == uv) {
+			*out = uv / 10; /* Native INIT_VOLT unit: 10 microvolts. */
+			ret = 0;
+			break;
+		}
+	}
+put_nodes:
+	of_node_put(actual);
+	of_node_put(wanted);
+	return ret;
+}
+
+int mt_cpufreq_read_admitted_voltages(unsigned int out[NR_MT_BUCK])
+{
+	static const struct {
+		enum mt_cpu_dvfs_buck_id id;
+		const char *supply;
+		const char *path;
+		int min_uv, max_uv;
+	} expected[] = {
+		{ CPU_DVFS_VPROC1, "6_vbuck1-supply",
+		  "/spmi@10027000/mt6315@6/mt6315_6_regulator/6_vbuck1", 300000, 1187500 },
+		{ CPU_DVFS_VPROC2, "7_vbuck3-supply",
+		  "/spmi@10027000/mt6315@7/mt6315_7_regulator/7_vbuck3", 300000, 1187500 },
+		{ CPU_DVFS_VSRAM1, "vsram_proc1-supply",
+		  "/pwrap@10026000/mt6359-pmic/mt6359regulator/ldo_vsram_proc1", 500000, 1193750 },
+		{ CPU_DVFS_VSRAM2, "vsram_proc2-supply",
+		  "/pwrap@10026000/mt6359-pmic/mt6359regulator/ldo_vsram_proc2", 500000, 1193750 },
+	};
+	struct regulator *rails[ARRAY_SIZE(expected)];
+	struct device_node *owner;
+	unsigned int sampled[NR_MT_BUCK] = { 0 }, i;
+	int ret = -ENODEV;
+
+	if (!out)
+		return -EINVAL;
+	mutex_lock(&mt_cpufreq_admission_lock);
+	owner = of_find_node_by_path("/mt_cpufreq");
+	if (!mt_cpufreq_supplier_owner || !pmic_ready_flag || !owner ||
+	    mt_cpufreq_supplier_owner->of_node != owner ||
+	    mt_cpufreq_mapping_owner != mt_cpufreq_supplier_owner ||
+	    mt_cpufreq_admitted_level >= NUM_CPU_LEVEL ||
+	    !of_device_is_available(owner) ||
+	    !of_device_is_compatible(owner, "mediatek,mt-cpufreq"))
+		goto unlock;
+	rails[0] = regulator_proc1;
+	rails[1] = regulator_proc2;
+	rails[2] = regulator_sram1;
+	rails[3] = regulator_sram2;
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		if (IS_ERR_OR_NULL(rails[i]))
+			goto unlock;
+	}
+	for (i = 0; i < ARRAY_SIZE(rails); i++) {
+		ret = mt_cpufreq_read_admitted_rail(owner, rails[i],
+			expected[i].supply, expected[i].path,
+			expected[i].min_uv, expected[i].max_uv,
+			&sampled[expected[i].id]);
+		if (ret)
+			goto unlock;
+	}
+	/* No output publication on a missing supplier or any signed read failure. */
+	for (i = 0; i < NR_MT_BUCK; i++)
+		out[i] = sampled[i];
+unlock:
+	of_node_put(owner);
+	mutex_unlock(&mt_cpufreq_admission_lock);
+	return ret;
+}
+
+#endif
+
+/* Exact accepted K52/native register banks. Validate every possible platform
+ * access, including currently conditional MPMM/IMAX words, without reading it.
+ */
+static int mt_cpufreq_mapping_resource(const char *path, const char *compatible,
+		resource_size_t start, resource_size_t bytes,
+		const u32 *offsets, unsigned int count, struct resource *resource)
+{
+	struct device_node *node;
+	unsigned int i;
+	int ret;
+
+	node = of_find_node_by_path(path);
+	if (!node)
+		return -ENODEV;
+	if (!of_device_is_available(node)) {
+		ret = -ENODEV;
+		goto put_node;
+	}
+	if (!of_device_is_compatible(node, compatible)) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	ret = of_address_to_resource(node, 0, resource);
+	if (ret)
+		goto put_node;
+	if (resource_type(resource) != IORESOURCE_MEM || resource->start != start ||
+	    resource->end < resource->start) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	if (resource_size(resource) != bytes || bytes < sizeof(u32)) {
+		ret = -ERANGE;
+		goto put_node;
+	}
+	for (i = 0; i < count; i++)
+		if (!IS_ALIGNED(offsets[i], sizeof(u32)) ||
+		    offsets[i] > bytes - sizeof(u32)) {
+			ret = -ERANGE;
+			goto put_node;
+		}
+	ret = 0;
+put_node:
+	of_node_put(node);
+	return ret;
+}
+
+/* Registered after both managed mappings, so revoke every exported address
+ * before devres unmaps either bank. The owner must first quiesce all users.
+ */
+static void mt_cpufreq_mapping_release(void *data)
+{
+	unsigned int i;
+
+	mutex_lock(&mt_cpufreq_admission_lock);
+	if (mt_cpufreq_mapping_owner == data) {
+		apmixed_base = 0;
+		mcucfg_base = 0;
+		for (i = 0; i < NR_MT_PLL; i++) {
+			pll_ctrl[i].armpll_addr = NULL;
+			pll_ctrl[i].armpll_div_addr = NULL;
+		}
+		mt_cpufreq_mapping_owner = NULL;
+	}
+	mutex_unlock(&mt_cpufreq_admission_lock);
+}
+
+int mt_cpufreq_admit_mappings(struct platform_device *pdev)
+{
+	static const u32 apmixed_offsets[] = {
+		0x20c, 0x21c, 0x22c, 0x23c, 0x24c, 0x25c,
+	};
+	static const u32 mcucfg_offsets[] = {
+		0xa2a0, 0xa2a4, 0xa2a8, 0xa2ac, 0xa2b0, 0xa2e0,
+		0xcd10, 0xce0c, 0xce10, 0xce14,
+	};
+	struct resource apmixed_resource, mcucfg_resource;
+	void __iomem *apmixed = NULL, *mcucfg_mapping = NULL;
+	int ret;
+
+	if (!pdev)
+		return -EINVAL;
+	mutex_lock(&mt_cpufreq_admission_lock);
+	if (mt_cpufreq_mapping_owner || apmixed_base || mcucfg_base ||
+	    (mt_cpufreq_supplier_owner && mt_cpufreq_supplier_owner != &pdev->dev)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = mt_cpufreq_mapping_resource("/apmixed@1000c000", APMIXED_NODE,
+			0x1000c000, 0xe00, apmixed_offsets,
+			ARRAY_SIZE(apmixed_offsets), &apmixed_resource);
+	if (ret)
+		goto unlock;
+	ret = mt_cpufreq_mapping_resource("/mcucfg@0c530000", MCUCFG_NODE,
+			0x0c530000, 0x10000, mcucfg_offsets,
+			ARRAY_SIZE(mcucfg_offsets), &mcucfg_resource);
+	if (ret)
+		goto unlock;
+	/* These banks are shared with clock/syscon providers: never request an
+	 * exclusive memory region, and perform no MMIO during admission.
+	 */
+	apmixed = devm_ioremap(&pdev->dev, apmixed_resource.start,
+			resource_size(&apmixed_resource));
+	if (IS_ERR_OR_NULL(apmixed)) {
+		ret = apmixed ? PTR_ERR(apmixed) : -ENOMEM;
+		goto unlock;
+	}
+	mcucfg_mapping = devm_ioremap(&pdev->dev, mcucfg_resource.start,
+			resource_size(&mcucfg_resource));
+	if (IS_ERR_OR_NULL(mcucfg_mapping)) {
+		ret = mcucfg_mapping ? PTR_ERR(mcucfg_mapping) : -ENOMEM;
+		goto unmap_apmixed;
+	}
+	ret = devm_add_action(&pdev->dev, mt_cpufreq_mapping_release, &pdev->dev);
+	if (ret)
+		goto unmap_mcucfg;
+	apmixed_base = (unsigned long)apmixed;
+	mcucfg_base = (unsigned long)mcucfg_mapping;
+	mt_cpufreq_mapping_owner = &pdev->dev;
+	ret = 0;
+	goto unlock;
+unmap_mcucfg:
+	devm_iounmap(&pdev->dev, mcucfg_mapping);
+unmap_apmixed:
+	devm_iounmap(&pdev->dev, apmixed);
+unlock:
+	mutex_unlock(&mt_cpufreq_admission_lock);
+	return ret;
+}
+
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 int mt_cpufreq_regulator_map(struct platform_device *pdev)
 {
 	regulator_proc1 = devm_regulator_get_optional(&pdev->dev, "6_vbuck1");
@@ -761,6 +1186,8 @@ exit:
 
 	return lv;
 }
+#endif /* Generic donor behavior is outside the built-in TB132FU owner. */
+
 #ifdef DFD_WORKAROUND
 void _dfd_workaround(void)
 {

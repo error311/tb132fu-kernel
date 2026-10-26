@@ -1,463 +1,382 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * Copyright (c) 2019 MediaTek Inc.
- */
+/* Copyright (c) 2019 MediaTek Inc. */
 
-#define PFX "CAM_CAL"
-#define pr_fmt(fmt) PFX "[%s] " fmt, __func__
+#define pr_fmt(fmt) "CAM_CAL: " fmt
 
-#include <linux/cdev.h>
+#include <linux/build_bug.h>
+#include <linux/compat.h>
 #include <linux/fs.h>
 #include <linux/i2c.h>
-#include <linux/init.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
-#include <linux/uaccess.h>
-#include <linux/string.h>
-
 #include <linux/of.h>
 #include <linux/of_address.h>
-#include <linux/of_irq.h>
-
-#include "eeprom_driver.h"
-#include "eeprom_i2c_common_driver.h"
-#include "cam_cal_list.h"
+#include <linux/sched.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_frontend.h>
 
 #include "cam_cal.h"
-
-#define DEV_NODE_NAME_PREFIX "camera_eeprom"
-#define DEV_NAME_FMT "camera_eeprom%u"
-#define DEV_CLASS_NAME_FMT "camera_eepromdrv%u"
-#define EEPROM_DEVICE_NNUMBER 255
-
-//#include "cam_cal_config.h"
+#include "cam_cal_list.h"
+#include "eeprom_driver.h"
+#include "eeprom_i2c_common_driver.h"
 #include "kd_imgsensor.h"
-#include "cam_cal_format.h"
-#include "eeprom_utils.h"
 
-static struct EEPROM_DRV ginst_drv[MAX_EEPROM_NUMBER];
+static_assert(sizeof(struct CAM_CAL_SENSOR_INFO) == 4);
+static_assert(CAM_CALIOC_S_SENSOR_INFO == 0x4004690a);
 
-static struct stCAM_CAL_LIST_STRUCT *get_list(struct CAM_CAL_SENSOR_INFO *sinfo)
+static const unsigned int fitted_sensor_ids[MAX_EEPROM_NUMBER] = {
+	OV13B10LZ_SENSOR_ID, GC08A3_SENSOR_ID,
+};
+
+static const char *const eeprom_class_names[MAX_EEPROM_NUMBER] = {
+	"camera_eepromdrv0", "camera_eepromdrv1",
+};
+
+static bool eeprom_owned(struct EEPROM_DRV_FD_DATA *pdata)
 {
-	struct stCAM_CAL_LIST_STRUCT *plist;
-
-	cam_cal_get_sensor_list(&plist);
-
-	while (plist &&
-	       (plist->sensorID != 0) &&
-	       (plist->sensorID != sinfo->sensor_id))
-		plist++;
-
-	return plist;
+	return pdata && pdata->owner && pdata->owner == task_tgid(current);
 }
 
-static unsigned int read_region(struct EEPROM_DRV_FD_DATA *pdata,
-				unsigned char *buf,
-				unsigned int offset, unsigned int size)
+static struct stCAM_CAL_LIST_STRUCT *get_list(unsigned int sensor_id)
 {
-	unsigned int ret;
-	unsigned short dts_addr;
-	struct stCAM_CAL_LIST_STRUCT *plist = get_list(&pdata->sensor_info);
-	unsigned int size_limit = (plist && plist->maxEepromSize > 0)
-		? plist->maxEepromSize : DEFAULT_MAX_EEPROM_SIZE_8K;
+	struct stCAM_CAL_LIST_STRUCT *entry = NULL;
 
-	if (offset + size > size_limit) {
-		error_log("Not support address >= 0x%x!!\n", size_limit);
-		return 0;
+	if (cam_cal_get_sensor_list(&entry))
+		return NULL;
+	for (; entry && entry->sensorID; entry++)
+		if (entry->sensorID == sensor_id && entry->readCamCalData)
+			return entry;
+	return NULL;
+}
+
+static int read_region(struct EEPROM_DRV_FD_DATA *pdata,
+		       struct stCAM_CAL_LIST_STRUCT *entry, u8 *buf,
+		       unsigned int offset, unsigned int size)
+{
+	struct EEPROM_DRV *pdrv = pdata->pdrv;
+	bool physical = entry->readCamCalData == Common_read_region;
+	unsigned int count;
+	int ret;
+
+	/* The HAL helper already owns the sensorPowerOn/Off calls. Physical
+	 * EEPROM traffic shares the existing frontend/native admission and sensor
+	 * mutex with ID, power, stream and MAINAF traffic. The cache callback has
+	 * no bus or rail access, and can answer metadata after ID power-off.
+	 * Do not add sensor_power_ready(): it does not describe EEPROM power.
+	 */
+	ret = tb132fu_camera_sensor_lock(pdata->owner, physical);
+	if (ret)
+		return ret;
+	mutex_lock(&pdrv->eeprom_mutex);
+	if (!pdrv->live || !pdrv->pi2c_client) {
+		ret = -ENODEV;
+		goto out;
 	}
-
-	if (plist && plist->readCamCalData) {
-		must_log("i2c addr 0x%x\n", plist->slaveID);
-		mutex_lock(&pdata->pdrv->eeprom_mutex);
-		dts_addr = pdata->pdrv->pi2c_client->addr;
-		pdata->pdrv->pi2c_client->addr = (plist->slaveID >> 1);
-		ret = plist->readCamCalData(pdata->pdrv->pi2c_client,
-					    offset, buf, size);
-		pdata->pdrv->pi2c_client->addr = dts_addr;
-		mutex_unlock(&pdata->pdrv->eeprom_mutex);
-	} else {
-		must_log("no customized\n");
-		mutex_lock(&pdata->pdrv->eeprom_mutex);
-		ret = Common_read_region(pdata->pdrv->pi2c_client,
+	if (physical) {
+		/* Legacy table address is 8-bit; keep the registered DT client at
+		 * 0x50 and send explicitly to the fitted EEPROM at 0x58.
+		 */
+		ret = cam_cal_read_region(pdrv->pi2c_client, entry->slaveID >> 1,
 					 offset, buf, size);
-		mutex_unlock(&pdata->pdrv->eeprom_mutex);
+	} else {
+		/* gc08a3_read_region copies existing checksum-checked OTP blocks
+		 * by size (1/40/1868), preserving its donor offset convention.
+		 * ID population uses the same sensor lock, so the cache is stable.
+		 */
+		count = entry->readCamCalData(pdrv->pi2c_client, offset, buf, size);
+		ret = count == size ? size : -ENODATA;
 	}
-
+out:
+	mutex_unlock(&pdrv->eeprom_mutex);
+	tb132fu_camera_sensor_unlock();
 	return ret;
 }
 
-static unsigned int write_region(struct EEPROM_DRV_FD_DATA *pdata,
-				unsigned char *buf,
-				unsigned int offset, unsigned int size)
+static int eeprom_open(struct inode *inode, struct file *file)
 {
-	unsigned int ret;
-	unsigned short dts_addr;
-	struct stCAM_CAL_LIST_STRUCT *plist = get_list(&pdata->sensor_info);
-	unsigned int size_limit = (plist && plist->maxEepromSize > 0)
-		? plist->maxEepromSize : DEFAULT_MAX_EEPROM_SIZE_8K;
-
-	if (offset + size > size_limit) {
-		error_log("Not support address >= 0x%x!!\n", size_limit);
-		return 0;
-	}
-
-	if (plist && plist->writeCamCalData) {
-		must_log("i2c addr 0x%x\n", plist->slaveID);
-		mutex_lock(&pdata->pdrv->eeprom_mutex);
-		dts_addr = pdata->pdrv->pi2c_client->addr;
-		pdata->pdrv->pi2c_client->addr = (plist->slaveID >> 1);
-		ret = plist->writeCamCalData(pdata->pdrv->pi2c_client,
-					    offset, buf, size);
-		pdata->pdrv->pi2c_client->addr = dts_addr;
-		mutex_unlock(&pdata->pdrv->eeprom_mutex);
-	} else {
-		must_log("no customized\n");
-		mutex_lock(&pdata->pdrv->eeprom_mutex);
-		ret = Common_write_region(pdata->pdrv->pi2c_client,
-					 offset, buf, size);
-		mutex_unlock(&pdata->pdrv->eeprom_mutex);
-	}
-
-	return ret;
-}
-
-static int eeprom_open(struct inode *a_inode, struct file *a_file)
-{
+	struct EEPROM_DRV *pdrv = container_of(inode->i_cdev, struct EEPROM_DRV, cdev);
 	struct EEPROM_DRV_FD_DATA *pdata;
-	struct EEPROM_DRV *pdrv;
+	int ret = 0;
 
-	// must_log("open\n");
-
-	pdata = kmalloc(sizeof(struct EEPROM_DRV_FD_DATA), GFP_KERNEL);
-	if (pdata == NULL)
+	pdata = kzalloc(sizeof(*pdata), GFP_KERNEL);
+	if (!pdata)
 		return -ENOMEM;
-
-	pdrv = container_of(a_inode->i_cdev, struct EEPROM_DRV, cdev);
-
-	pdata->pdrv = pdrv;
-	pdata->sensor_info.sensor_id = 0;
-
-	a_file->private_data = pdata;
-
-	return 0;
+	mutex_lock(&pdrv->eeprom_mutex);
+	if (!pdrv->live) {
+		ret = -ENODEV;
+	} else {
+		/* cdev_device_add pins this embedded device through cdev lookup;
+		 * each open fd also pins it through remove/unbind.
+		 */
+		get_device(&pdrv->dev);
+		pdata->pdrv = pdrv;
+		pdata->owner = get_pid(task_tgid(current));
+		mutex_init(&pdata->mutex);
+		file->private_data = pdata;
+		file->f_mode |= FMODE_ATOMIC_POS;
+	}
+	mutex_unlock(&pdrv->eeprom_mutex);
+	if (ret)
+		kfree(pdata);
+	return ret;
 }
 
-static int eeprom_release(struct inode *a_inode, struct file *a_file)
+static int eeprom_release(struct inode *inode, struct file *file)
 {
-	struct EEPROM_DRV_FD_DATA *pdata =
-		(struct EEPROM_DRV_FD_DATA *) a_file->private_data;
+	struct EEPROM_DRV_FD_DATA *pdata = file->private_data;
 
-	// must_log("release\n");
-
-	kfree(pdata);
-
+	if (pdata) {
+		put_pid(pdata->owner);
+		put_device(&pdata->pdrv->dev);
+		kfree(pdata);
+		file->private_data = NULL;
+	}
 	return 0;
 }
 
-static ssize_t eeprom_read(struct file *a_file, char __user *user_buffer,
+static ssize_t eeprom_read(struct file *file, char __user *buffer,
 			   size_t size, loff_t *offset)
 {
-	struct EEPROM_DRV_FD_DATA *pdata =
-		(struct EEPROM_DRV_FD_DATA *) a_file->private_data;
-	u8 *kbuf = kmalloc(size, GFP_KERNEL);
+	struct EEPROM_DRV_FD_DATA *pdata = file->private_data;
+	struct stCAM_CAL_LIST_STRUCT *entry;
+	unsigned int limit;
+	u8 *buf;
+	ssize_t ret;
 
-	must_log("read %lu %llu\n", size, *offset);
-
-	if (kbuf == NULL)
-		return -ENOMEM;
-
-	if (read_region(pdata, kbuf, *offset, size) != size ||
-	    copy_to_user(user_buffer, kbuf, size)) {
-		kfree(kbuf);
-		return -EFAULT;
+	if (!eeprom_owned(pdata))
+		return -EACCES;
+	mutex_lock(&pdata->mutex);
+	entry = get_list(pdata->sensor_info.sensor_id);
+	if (!entry) {
+		ret = -EINVAL;
+		goto out;
 	}
-
-	*offset += size;
-	kfree(kbuf);
-	return size;
+	limit = entry->maxEepromSize;
+	/* Bound before allocation and before narrowing loff_t/size_t. */
+	if (*offset < 0 || *offset > limit || size > limit - *offset) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!size) {
+		ret = 0;
+		goto out;
+	}
+	buf = kmalloc(size, GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = read_region(pdata, entry, buf, *offset, size);
+	if (ret >= 0 && ret != size)
+		ret = -EIO;
+	if (ret >= 0) {
+		if (copy_to_user(buffer, buf, size))
+			ret = -EFAULT;
+		else
+			*offset += size;
+	}
+	kfree(buf);
+out:
+	mutex_unlock(&pdata->mutex);
+	return ret;
 }
 
-static ssize_t eeprom_write(struct file *a_file, const char __user *user_buffer,
+static ssize_t eeprom_write(struct file *file, const char __user *buffer,
 			    size_t size, loff_t *offset)
 {
-	struct EEPROM_DRV_FD_DATA *pdata =
-		(struct EEPROM_DRV_FD_DATA *) a_file->private_data;
-	u8 *kbuf = kmalloc(size, GFP_KERNEL);
-
-	must_log("write %lu %llu\n", size, *offset);
-
-	if (kbuf == NULL)
-		return -ENOMEM;
-
-	if (copy_from_user(kbuf, user_buffer, size) ||
-	    write_region(pdata, kbuf, *offset, size) != size) {
-		kfree(kbuf);
-		return -EFAULT;
-	}
-
-	*offset += size;
-	kfree(kbuf);
-	return size;
+	if (!eeprom_owned(file->private_data))
+		return -EACCES;
+	return -EOPNOTSUPP;
 }
 
-static loff_t eeprom_seek(struct file *a_file, loff_t offset, int whence)
+static loff_t eeprom_seek(struct file *file, loff_t offset, int whence)
 {
-#define MAX_LENGTH 16192 /*MAX 16k bytes*/
-	loff_t new_pos = 0;
+	struct EEPROM_DRV_FD_DATA *pdata = file->private_data;
+	loff_t ret;
 
-	switch (whence) {
-	case 0: /* SEEK_SET: */
-		new_pos = offset;
-		break;
-	case 1: /* SEEK_CUR: */
-		new_pos = a_file->f_pos + offset;
-		break;
-	case 2: /* SEEK_END: */
-		new_pos = MAX_LENGTH + offset;
-		break;
-	default:
-		return -EINVAL;
-	}
-
-	if (new_pos < 0)
-		return -EINVAL;
-
-	a_file->f_pos = new_pos;
-
-	return new_pos;
+	if (!eeprom_owned(pdata))
+		return -EACCES;
+	mutex_lock(&pdata->mutex);
+	mutex_lock(&pdata->pdrv->eeprom_mutex);
+	ret = pdata->pdrv->live ?
+		fixed_size_llseek(file, offset, whence, DEFAULT_MAX_EEPROM_SIZE_8K) :
+		-ENODEV;
+	mutex_unlock(&pdata->pdrv->eeprom_mutex);
+	mutex_unlock(&pdata->mutex);
+	return ret;
 }
 
-static long eeprom_ioctl(struct file *a_file, unsigned int a_cmd,
-			 unsigned long a_param)
+static long eeprom_ioctl(struct file *file, unsigned int command, unsigned long arg)
 {
-	// unsigned int ret;
-	void *pBuff = NULL;
-	struct EEPROM_DRV_FD_DATA *pdata =
-		(struct EEPROM_DRV_FD_DATA *) a_file->private_data;
+	struct EEPROM_DRV_FD_DATA *pdata = file->private_data;
+	struct CAM_CAL_SENSOR_INFO info;
+	long ret = 0;
 
-	if (_IOC_DIR(a_cmd) == _IOC_NONE)
+	if (!eeprom_owned(pdata))
+		return -EACCES;
+	/* Installed arm64 HAL sends 0x4004690a and exactly one u32. */
+	if (command != CAM_CALIOC_S_SENSOR_INFO)
+		return -ENOTTY;
+	if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
 		return -EFAULT;
-
-	pBuff = kzalloc(_IOC_SIZE(a_cmd), GFP_KERNEL);
-	if (pBuff == NULL)
-		return -ENOMEM;
-	memset(pBuff, 0, _IOC_SIZE(a_cmd));
-
-	if ((_IOC_WRITE & _IOC_DIR(a_cmd)) &&
-	    copy_from_user(pBuff,
-			   (void *)a_param,
-			   _IOC_SIZE(a_cmd))) {
-
-		kfree(pBuff);
-		must_log("ioctl copy from user failed\n");
-		return -EFAULT;
-	}
-
-	switch (a_cmd) {
-	case CAM_CALIOC_S_SENSOR_INFO:
-		pdata->sensor_info.sensor_id =
-			((struct CAM_CAL_SENSOR_INFO *)pBuff)->sensor_id;
-		must_log("sensor id = 0x%x\n",
-		       pdata->sensor_info.sensor_id);
-		break;
-	case CAM_CALIOC_G_GKI_QUERY:
-		/* debug_log("QUERY\n"); */
-		break;
-	// case CAM_CALIOC_G_GKI_READ:
-	// 	ret = get_cal_data(pdata, (unsigned int *)pBuff);
-	// 	if (ret == CAM_CAL_ERR_NO_ERR) {
-	// 		if (copy_to_user((u8 __user *) a_param, (u8 *) pBuff, _IOC_SIZE(a_cmd))) {
-	// 			kfree(pBuff);
-	// 			return CAM_CAL_ERR_NO_DEVICE;
-	// 		}
-	// 	}
-	// 	kfree(pBuff);
-	// 	return ret;
-	// case CAM_CALIOC_G_GKI_NEED_POWER_ON:
-	// 	ret = get_is_need_power_on(pdata, (unsigned int *)pBuff);
-	// 	if (ret == CAM_CAL_ERR_NO_ERR) {
-	// 		if (copy_to_user((u8 __user *) a_param, (u8 *) pBuff, _IOC_SIZE(a_cmd))) {
-	// 			kfree(pBuff);
-	// 			return CAM_CAL_ERR_NO_DEVICE;
-	// 		}
-	// 	}
-	// 	kfree(pBuff);
-	// 	return ret;
-	default:
-		kfree(pBuff);
-		must_log("No such command %d\n", a_cmd);
-		return -EPERM;
-	}
-
-	kfree(pBuff);
-	return 0;
+	if (info.sensor_id != fitted_sensor_ids[pdata->pdrv->index] ||
+	    !get_list(info.sensor_id))
+		return -EINVAL;
+	mutex_lock(&pdata->mutex);
+	mutex_lock(&pdata->pdrv->eeprom_mutex);
+	if (!pdata->pdrv->live)
+		ret = -ENODEV;
+	else
+		pdata->sensor_info = info;
+	mutex_unlock(&pdata->pdrv->eeprom_mutex);
+	mutex_unlock(&pdata->mutex);
+	return ret;
 }
 
 #ifdef CONFIG_COMPAT
-static long eeprom_compat_ioctl(struct file *a_file, unsigned int a_cmd,
-				unsigned long a_param)
+static long eeprom_compat_ioctl(struct file *file, unsigned int command,
+				unsigned long arg)
 {
-	must_log("compat ioctl\n");
-
-	return 0;
+	/* The supported structure has no pointers and the same size on both ABIs. */
+	return eeprom_ioctl(file, command, (unsigned long)compat_ptr(arg));
 }
 #endif
 
-static const struct file_operations geeprom_file_operations = {
+static const struct file_operations eeprom_fops = {
 	.owner = THIS_MODULE,
 	.open = eeprom_open,
+	.release = eeprom_release,
 	.read = eeprom_read,
 	.write = eeprom_write,
 	.llseek = eeprom_seek,
-	.release = eeprom_release,
 	.unlocked_ioctl = eeprom_ioctl,
 #ifdef CONFIG_COMPAT
-	.compat_ioctl = eeprom_compat_ioctl
+	.compat_ioctl = eeprom_compat_ioctl,
 #endif
 };
 
-static inline int retrieve_index(struct i2c_client *client,
-				 unsigned int *index)
+static void eeprom_device_release(struct device *dev)
 {
-	const char *node_name = client->dev.of_node->name;
-	const size_t prefix_len = strlen(DEV_NODE_NAME_PREFIX);
-
-	if (strncmp(node_name, DEV_NODE_NAME_PREFIX, prefix_len) == 0 &&
-	    kstrtouint(node_name + prefix_len, 10, index) == 0) {
-		must_log("index = %u\n", *index);
-		return 0;
-	}
-
-	pr_err("invalid node name format\n");
-	*index = 0;
-	return -EINVAL;
+	kfree(container_of(dev, struct EEPROM_DRV, dev));
 }
 
-static inline int eeprom_driver_register(struct i2c_client *client,
-					 unsigned int index)
+static int retrieve_index(struct i2c_client *client, unsigned int *index)
 {
-	int ret = 0;
-	struct EEPROM_DRV *pinst;
-	char device_drv_name[DEV_NAME_STR_LEN_MAX] = { 0 };
-	char class_drv_name[DEV_NAME_STR_LEN_MAX] = { 0 };
+	struct device_node *bus = client->adapter->dev.of_node;
+	struct resource resource;
+	u32 id;
 
-	if (index >= MAX_EEPROM_NUMBER) {
-		pr_err("node index out of bound\n");
-		return -EINVAL;
-	}
-
-	ret = snprintf(device_drv_name, DEV_NAME_STR_LEN_MAX - 1,
-		DEV_NAME_FMT, index);
-	if (ret < 0) {
-		pr_info(
-		"[eeprom]%s error, ret = %d", __func__, ret);
-		return -EFAULT;
-	}
-	ret = snprintf(class_drv_name, DEV_NAME_STR_LEN_MAX - 1,
-		DEV_CLASS_NAME_FMT, index);
-	if (ret < 0) {
-		pr_info(
-		"[eeprom]%s error, ret = %d", __func__, ret);
-		return -EFAULT;
-	}
-
-	ret = 0;
-	pinst = &ginst_drv[index];
-	pinst->dev_no = MKDEV(EEPROM_DEVICE_NNUMBER, index);
-
-	if (alloc_chrdev_region(&pinst->dev_no, 0, 1, device_drv_name)) {
-		pr_err("Allocate device no failed\n");
-		return -EAGAIN;
-	}
-
-	/* Attatch file operation. */
-	cdev_init(&pinst->cdev, &geeprom_file_operations);
-
-	/* Add to system */
-	if (cdev_add(&pinst->cdev, pinst->dev_no, 1)) {
-		pr_err("Attatch file operation failed\n");
-		unregister_chrdev_region(pinst->dev_no, 1);
-		return -EAGAIN;
-	}
-
-	memcpy(pinst->class_name, class_drv_name, DEV_NAME_STR_LEN_MAX);
-	pinst->pclass = class_create(pinst->class_name);
-	if (IS_ERR(pinst->pclass)) {
-		ret = PTR_ERR(pinst->pclass);
-
-		pr_err("Unable to create class, err = %d\n", ret);
-		return ret;
-	}
-
-	device_create(pinst->pclass, NULL, pinst->dev_no, NULL,
-		      "%s", device_drv_name);
-
-	pinst->pi2c_client = client;
-	mutex_init(&pinst->eeprom_mutex);
-
-	return ret;
-}
-
-static inline int eeprom_driver_unregister(unsigned int index)
-{
-	struct EEPROM_DRV *pinst = NULL;
-
-	if (index >= MAX_EEPROM_NUMBER) {
-		pr_err("node index out of bound\n");
-		return -EINVAL;
-	}
-
-	pinst = &ginst_drv[index];
-
-	/* Release char driver */
-	unregister_chrdev_region(pinst->dev_no, 1);
-
-	device_destroy(pinst->pclass, pinst->dev_no);
-	class_destroy(pinst->pclass);
-
+	if (of_node_name_eq(client->dev.of_node, "camera_eeprom0"))
+		*index = 0;
+	else if (of_node_name_eq(client->dev.of_node, "camera_eeprom1"))
+		*index = 1;
+	else
+		return -ENODEV;
+	/* Linux adapter numbers are dynamic (currently 9/11). Route by the
+	 * actual live OF controller and child, not by those numbers.
+	 */
+	if (!of_device_is_compatible(bus, "mediatek,i2c") ||
+	    of_property_read_u32(bus, "id", &id) ||
+	    of_address_to_resource(bus, 0, &resource) ||
+	    id != (*index ? 4 : 2) ||
+	    resource.start != (*index ? 0x11d02000 : 0x11d01000) ||
+	    client->addr != (*index ? 0x51 : 0x50) ||
+	    (client->flags & I2C_CLIENT_TEN))
+		return -ENODEV;
 	return 0;
 }
 
 static int eeprom_probe(struct i2c_client *client)
 {
-	unsigned int index = 0;
+	struct EEPROM_DRV *pdrv;
+	unsigned int index;
+	int ret;
 
-	must_log("probe start name: %s\n", client->dev.of_node->name);
-
-	if (retrieve_index(client, &index) < 0)
-		return -EINVAL;
-	else
-		return eeprom_driver_register(client, index);
+	ret = retrieve_index(client, &index);
+	if (ret)
+		return ret;
+	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+		return -EOPNOTSUPP;
+	pdrv = kzalloc(sizeof(*pdrv), GFP_KERNEL);
+	if (!pdrv)
+		return -ENOMEM;
+	device_initialize(&pdrv->dev);
+	pdrv->dev.release = eeprom_device_release;
+	pdrv->dev.parent = &client->dev;
+	pdrv->index = index;
+	pdrv->pi2c_client = client;
+	mutex_init(&pdrv->eeprom_mutex);
+	ret = dev_set_name(&pdrv->dev, "camera_eeprom%u", index);
+	if (ret)
+		goto put;
+	ret = alloc_chrdev_region(&pdrv->dev.devt, 0, 1, dev_name(&pdrv->dev));
+	if (ret)
+		goto put;
+	pdrv->pclass = class_create(eeprom_class_names[index]);
+	if (IS_ERR(pdrv->pclass)) {
+		ret = PTR_ERR(pdrv->pclass);
+		goto unregister;
+	}
+	pdrv->dev.class = pdrv->pclass;
+	cdev_init(&pdrv->cdev, &eeprom_fops);
+	pdrv->cdev.owner = THIS_MODULE;
+	/* All state is valid before the cdev becomes visible. */
+	pdrv->live = true;
+	ret = cdev_device_add(&pdrv->cdev, &pdrv->dev);
+	if (ret) {
+		/* Even a failed add can race a successful open. */
+		mutex_lock(&pdrv->eeprom_mutex);
+		pdrv->live = false;
+		pdrv->pi2c_client = NULL;
+		mutex_unlock(&pdrv->eeprom_mutex);
+		class_destroy(pdrv->pclass);
+		goto unregister;
+	}
+	i2c_set_clientdata(client, pdrv);
+	dev_info(&client->dev, "%s ready sensor=%#x\n",
+		 dev_name(&pdrv->dev), fitted_sensor_ids[index]);
+	return 0;
+unregister:
+	unregister_chrdev_region(pdrv->dev.devt, 1);
+put:
+	put_device(&pdrv->dev);
+	return ret;
 }
 
 static void eeprom_remove(struct i2c_client *client)
 {
-	unsigned int index = 0;
+	struct EEPROM_DRV *pdrv = i2c_get_clientdata(client);
 
-	must_log("remove name: %s\n", client->dev.of_node->name);
-
-	if (!(retrieve_index(client, &index) < 0))
-		eeprom_driver_unregister(index);
+	/* Drain any admitted read before detaching its I2C client. Retained fds
+	 * keep only the instance alive and fail after this point.
+	 */
+	mutex_lock(&pdrv->eeprom_mutex);
+	pdrv->live = false;
+	pdrv->pi2c_client = NULL;
+	mutex_unlock(&pdrv->eeprom_mutex);
+	cdev_device_del(&pdrv->cdev, &pdrv->dev);
+	class_destroy(pdrv->pclass);
+	unregister_chrdev_region(pdrv->dev.devt, 1);
+	i2c_set_clientdata(client, NULL);
+	put_device(&pdrv->dev);
 }
 
 static const struct of_device_id eeprom_of_match[] = {
-	{ .compatible = "mediatek,camera_eeprom", },
-	{ /* sentinel */ }
+	{ .compatible = "mediatek,camera_eeprom" },
+	{ }
 };
 MODULE_DEVICE_TABLE(of, eeprom_of_match);
 
-static struct i2c_driver eeprom_i2c_init = {
+static struct i2c_driver eeprom_driver = {
 	.driver = {
-		.name   = "mediatek,camera_eeprom",
-		.of_match_table = of_match_ptr(eeprom_of_match),
+		.name = "mediatek,camera_eeprom",
+		.of_match_table = eeprom_of_match,
 	},
-	.probe      = eeprom_probe,
-	.remove     = eeprom_remove,
+	.probe = eeprom_probe,
+	.remove = eeprom_remove,
 };
+module_i2c_driver(eeprom_driver);
 
-module_i2c_driver(eeprom_i2c_init);
-
-MODULE_DESCRIPTION("camera eeprom driver");
+MODULE_DESCRIPTION("TB132FU fitted camera calibration, legacy v2 ABI");
 MODULE_AUTHOR("Mediatek");
 MODULE_LICENSE("GPL v2");
-

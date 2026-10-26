@@ -19,14 +19,16 @@
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 #include <linux/module.h>
+#include <linux/tb132fu_native_screen.h>
 #include <linux/of_device.h>
+#include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/atomic.h>
 #include <linux/sched/clock.h>
 #include <linux/suspend.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_domain.h>
-#include <linux/soc/mediatek/mtk_sip_svc.h>
+#include "../../../../../include/linux/soc/mediatek/mtk_sip_svc.h"
 #include <linux/arm-smccc.h>
 #if IS_ENABLED(CONFIG_VHOST_CMDQ)
 #include <linux/libnvdimm.h>
@@ -39,6 +41,15 @@
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 #include "cmdq-util.h"
 struct cmdq_util_controller_fp *cmdq_util_controller;
+#endif
+
+#ifdef TB132FU_CMDQ_NORMAL_ONLY
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) || IS_ENABLED(CONFIG_MTK_GZ_TZ_SYSTEM)
+#error "normal-only CMDQ requires the explicit first-panel cohort"
+#endif
+#if defined(CMDQ_SECURE_SUPPORT) || defined(CMDQ_SECURE_MTEE_SUPPORT) || defined(CMDQ_SECURE_CPR_SUPPORT)
+#error "secure CMDQ compiler flags cannot enter the normal-only route"
+#endif
 #endif
 
 #ifndef cmdq_util_msg
@@ -248,6 +259,8 @@ struct cmdq_mmp_event {
 struct cmdq_mmp_event	cmdq_mmp;
 
 struct cmdq {
+ unsigned int camera_usage[CMDQ_THR_MAX_COUNT]; /* mbox_mutex, paired refs */
+ bool camera_poisoned;
 	struct mbox_controller	mbox;
 	void __iomem		*base;
 	phys_addr_t		base_pa;
@@ -269,6 +282,7 @@ struct cmdq {
 	u32			prefetch;
 	struct clk		*clock;
 	struct clk		*clock_timer;
+	bool			tb132fu_checked_active;
 	bool			suspended;
 	atomic_t		usage;
 	struct workqueue_struct *timeout_wq;
@@ -326,6 +340,10 @@ struct cmdq {
 	bool	hw_trace_vm;
 	bool	pwr_control_by_mminfra;
 	u32 	mminfra_all_on_pwr_idx;
+ /* Appended DEC ownership; existing cmdq prefix and camera counts unchanged. */
+ unsigned int vdec_usage[CMDQ_THR_MAX_COUNT];
+ bool vdec_quarantined[CMDQ_THR_MAX_COUNT];
+ int vdec_first_error, vdec_inverse_error;
 };
 
 struct gce_plat {
@@ -2328,6 +2346,35 @@ void cmdq_thread_reset_timer(void *chan)
 }
 EXPORT_SYMBOL(cmdq_thread_reset_timer);
 
+int cmdq_mbox_camera_pkt_fence(struct mbox_chan *chan, struct cmdq_pkt *pkt)
+{
+ struct cmdq_thread *thread;
+ struct cmdq_task *task;
+ unsigned long flags;
+ int ret = 0;
+
+ if (!chan || !chan->con_priv || !pkt)
+  return -EINVAL;
+ thread = chan->con_priv;
+ spin_lock_irqsave(&chan->lock, flags);
+ /* IRQ completion/callback/list deletion/successor all use this lock.
+  * Timeout releases it only with dirty=true and the live task still listed.
+  * Deferred irq_removes owns only struct cmdq_task, then kfree: it cannot
+  * access packet or buffers after this locked absence proof.
+  */
+ if (thread->dirty || thread->thread_timeout)
+  ret = -EBUSY;
+ list_for_each_entry(task, &thread->task_busy_list, list_entry) {
+  if (task->pkt == pkt) {
+   ret = -EBUSY;
+   break;
+  }
+ }
+ spin_unlock_irqrestore(&chan->lock, flags);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(cmdq_mbox_camera_pkt_fence);
+
 bool cmdq_thread_check_list_empty(void *chan)
 {
 	struct cmdq_thread *thread = ((struct mbox_chan *)chan)->con_priv;
@@ -2667,7 +2714,11 @@ void cmdq_thread_dump(struct mbox_chan *chan, struct cmdq_pkt *cl_pkt,
 /* if pc match end and irq flag on, dump irq status */
 	if (curr_pa == end_pa && irq) {
 		cmdq_util_msg("gic dump not support irq id:%u\n", cmdq->irq[mtk_cmdq]);
+#if IS_REACHABLE(CONFIG_MTK_IRQ_DBG)
 		mt_irq_dump_status(cmdq->irq[mtk_cmdq]);
+#else
+		cmdq_util_msg("irq status diagnostic unavailable");
+#endif
 	}
 
 	if (inst_out)
@@ -3133,6 +3184,16 @@ static void cmdq_remove(struct platform_device *pdev)
 
 static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 {
+#ifdef TB132FU_CMDQ_NORMAL_ONLY
+	struct cmdq_pkt *pkt = data;
+	struct cmdq_thread *thread = chan->con_priv;
+
+	if (!pkt)
+		return -EINVAL;
+	/* Never execute a protected packet through the normal controller. */
+	if (pkt->sec_data || (thread->idx >= 8 && thread->idx <= 11))
+		return -EOPNOTSUPP;
+#endif
 	cmdq_task_exec(data, chan->con_priv);
 	return 0;
 }
@@ -3141,6 +3202,11 @@ static int cmdq_mbox_startup(struct mbox_chan *chan)
 {
 	struct cmdq_thread *thread = chan->con_priv;
 
+#ifdef TB132FU_CMDQ_NORMAL_ONLY
+	/* Normal MDP owns thread 12; 8..11 remain unavailable here. */
+	if (thread->idx >= 8 && thread->idx <= 11)
+		return -EOPNOTSUPP;
+#endif
 	thread->occupied = true;
 	return 0;
 }
@@ -3193,9 +3259,20 @@ EXPORT_SYMBOL(cmdq_alloc_user_pool);
 static struct mbox_chan *cmdq_xlate(struct mbox_controller *mbox,
 		const struct of_phandle_args *sp)
 {
-	int ind = sp->args[0];
+	int ind;
 	struct cmdq_thread *thread;
 
+#ifdef TB132FU_CMDQ_NORMAL_ONLY
+	if (sp->args_count != 3)
+		return ERR_PTR(-EINVAL);
+#endif
+	ind = sp->args[0];
+#ifdef TB132FU_CMDQ_NORMAL_ONLY
+	if (ind < 0)
+		return ERR_PTR(-EINVAL);
+	if (ind >= 8 && ind <= 11)
+		return ERR_PTR(-EOPNOTSUPP);
+#endif
 	if (ind >= mbox->num_chans)
 		return ERR_PTR(-EINVAL);
 
@@ -3852,6 +3929,56 @@ static struct platform_driver cmdq_drv = {
 	}
 };
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static __init int cmdq_drv_init(void)
+{
+	int ret, cleanup_ret;
+
+	/* Enforce the source-proven built-in registration/error path. */
+	if (THIS_MODULE || cmdq_drv.driver.groups || cmdq_drv.driver.mod_name) {
+		pr_err("TB132FU_CMDQ_INIT phase=builtin-admission err=%d\n", -EINVAL);
+		return -EINVAL;
+	}
+	ret = cmdq_helper_init();
+	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=helper-prepare err=%d\n", ret);
+		return ret;
+	}
+	/* One selected initcall owns platform, utility, normal and secure ordering. */
+	cmdq_platform_initial_init();
+	ret = cmdq_util_init();
+	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=utility err=%d\n", ret);
+		cleanup_ret = cmdq_helper_initial_abort();
+		if (cleanup_ret)
+			cmdq_err("initial helper state retained after abort refusal:%d", cleanup_ret);
+		return ret;
+	}
+	ret = cmdq_helper_initial_start();
+	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=helper-start err=%d\n", ret);
+		cmdq_err("published utility state retained after worker start error:%d", ret);
+		return ret;
+	}
+	ret = platform_driver_register(&cmdq_drv);
+	if (ret) {
+		pr_err("TB132FU_CMDQ_INIT phase=platform-register err=%d\n", ret);
+		cmdq_err("platform registration failed:%d; exposed built-in state retained", ret);
+		return ret;
+	}
+#ifndef TB132FU_CMDQ_NORMAL_ONLY
+	ret = cmdq_sec_initial_init();
+	if (ret)
+		cmdq_err("secure initialization failed:%d; exposed built-in state retained", ret);
+#else
+	cmdq_msg("first-panel normal-only CMDQ: secure commands unavailable");
+#endif
+	pr_info("TB132FU_CMDQ_INIT complete ret=%d\n", ret);
+	/* Negative registration is not success/readiness and is not retry-safe. */
+	return ret;
+}
+
+#else
 static __init int cmdq_drv_init(void)
 {
 	u32 err = 0;
@@ -3868,18 +3995,75 @@ static __init int cmdq_drv_init(void)
 
 	return 0;
 }
+#endif
 
-void cmdq_mbox_enable(void *chan)
+enum tb132fu_cmdq_owner { CMDQ_OWNER_NONE, CMDQ_OWNER_CAMERA, CMDQ_OWNER_VDEC };
+
+/* The display uses the original void API and can be the first shared GCE
+ * owner. Authenticate that actual acquisition, rather than rejecting every
+ * camera/codec borrower merely because display started the epoch. No new
+ * reference, token initialization or power transition is performed here.
+ * Both APIs already pair one controller clock acquisition with its last put.
+ */
+static bool tb132fu_cmdq_legacy_epoch_valid(struct cmdq *cmdq,
+ int clock_error, int timer_error, unsigned int clock_before,
+ unsigned int timer_before)
+{
+#if !IS_ENABLED(CONFIG_MTK_MMINFRA)
+ if (!of_machine_is_compatible("lenovo,tb132fu") ||
+     !cmdq->mbox.dev || !cmdq->mbox.dev->of_node ||
+     !of_device_is_compatible(cmdq->mbox.dev->of_node, "mediatek,mt6885-gce") ||
+     of_property_present(cmdq->mbox.dev->of_node, "power-domains") ||
+     cmdq->base_pa != 0x10228000 || !cmdq->base ||
+     !cmdq->pwr_control_by_mminfra || cmdq->pd_mminfra_1 ||
+     cmdq->fast_mtcmos || cmdq->gce_vm || cmdq->prebuilt_enable ||
+     cmdq->hw_trace_built_in || cmdq_hw_trace || cmdq->camera_poisoned ||
+     IS_ERR_OR_NULL(cmdq->clock) || IS_ERR_OR_NULL(cmdq->clock_timer) ||
+     __clk_get_hw(cmdq->clock) == __clk_get_hw(cmdq->clock_timer) ||
+     clock_error || timer_error ||
+     clock_before == UINT_MAX || timer_before == UINT_MAX ||
+     __clk_get_enable_count(cmdq->clock) != clock_before + 1 ||
+     __clk_get_enable_count(cmdq->clock_timer) != timer_before + 1 ||
+     !__clk_is_enabled(cmdq->clock) || !__clk_is_enabled(cmdq->clock_timer) ||
+     (mminfra_power_cb && !mminfra_power_cb()) ||
+     (mminfra_gce_cg && !mminfra_gce_cg(cmdq->hwid)))
+  return false;
+ return true;
+#else
+ return false;
+#endif
+}
+
+static int cmdq_mbox_enable_internal(void *chan, bool checked,
+ enum tb132fu_cmdq_owner owner)
 {
 #if IS_ENABLED(CONFIG_VIRTIO_CMDQ)
+	if (checked)
+		return -EOPNOTSUPP;
 	virtio_cmdq_mbox_enable(chan);
+	return 0;
 #else
-	struct cmdq *cmdq = container_of(((struct mbox_chan *)chan)->mbox,
-		typeof(*cmdq), mbox);
+	struct cmdq *cmdq;
+	struct mbox_chan *mbox_chan = chan;
+	bool strict_pm = false, strict_mminfra_vote = false;
+ bool camera = owner == CMDQ_OWNER_CAMERA, vdec = owner == CMDQ_OWNER_VDEC;
+ unsigned int *owned_usage;
+ unsigned int dec_clock_before = 0, dec_timer_before = 0;
+ bool dec_snapshot = false, dec_clock_enabled = false, dec_timer_enabled = false;
+	bool strict_clock = false, strict_timer = false;
+	unsigned int legacy_clock_before = UINT_MAX, legacy_timer_before = UINT_MAX;
+	int legacy_clock_error = -ENODEV, legacy_timer_error = -ENODEV;
+	const char *phase = "admission";
+	int strict_err = 0;
 	struct cmdq_thread *thread;
 	s32 usage, i, ret, thd_usage;
 
+	if (checked && (!chan || !of_machine_is_compatible("lenovo,tb132fu")))
+		return -EOPNOTSUPP;
+	cmdq = container_of(mbox_chan->mbox, typeof(*cmdq), mbox);
+
 	mutex_lock(&cmdq->mbox_mutex);
+ owned_usage = vdec ? cmdq->vdec_usage : cmdq->camera_usage;
 
 	usage = atomic_read(&cmdq->usage);
 	if (cmdq->suspended) {
@@ -3889,7 +4073,7 @@ void cmdq_mbox_enable(void *chan)
 			cmdq->hwid, usage, cmdq->suspended);*/
 		WARN_ON(1);
 		mutex_unlock(&cmdq->mbox_mutex);
-		return;
+		return checked ? -EBUSY : 0;
 	}
 
 	for (i = 0; i < ARRAY_SIZE(cmdq->thread); i++)
@@ -3903,12 +4087,97 @@ void cmdq_mbox_enable(void *chan)
 			cmdq->hwid, usage, i, chan);*/
 		WARN_ON(1);
 		mutex_unlock(&cmdq->mbox_mutex);
-		return;
+		return checked ? -EINVAL : 0;
+	}
+ if ((camera || vdec) && (cmdq->camera_poisoned ||
+     (vdec && cmdq->vdec_quarantined[i]) ||
+     owned_usage[i] == UINT_MAX || usage == INT_MAX ||
+     atomic_read(&cmdq->thread[i].usage) == INT_MAX)) {
+  mutex_unlock(&cmdq->mbox_mutex);
+  return cmdq->camera_poisoned ? -EIO : -EOVERFLOW;
+ }
+ /* Acquire every fallible power/clock prerequisite before counters or
+	 * GCE MMIO. Use the backend selected by cmdq_genpd_init(): older trees
+	 * attach a runtime-PM domain, while this 6.12 DT intentionally selects
+	 * the mminfra vote API when it has no power-domains property.
+	 */
+	if (checked) {
+		if (cmdq->fast_mtcmos ||
+		    (!cmdq->pwr_control_by_mminfra && !cmdq->pd_mminfra_1) ||
+		    !cmdq->clock || !cmdq->clock_timer) {
+			strict_err = -ENODEV;
+			goto strict_fail;
+		}
+		if (usage && !cmdq->tb132fu_checked_active) {
+			phase = "unchecked-epoch";
+			strict_err = -EBUSY;
+			goto strict_fail;
+		}
+		if (!usage) {
+   if (vdec) {
+    dec_clock_before = __clk_get_enable_count(cmdq->clock);
+    dec_timer_before = __clk_get_enable_count(cmdq->clock_timer);
+    dec_clock_enabled = __clk_is_enabled(cmdq->clock);
+    dec_timer_enabled = __clk_is_enabled(cmdq->clock_timer);
+    dec_snapshot = true;
+    if (dec_clock_before == UINT_MAX || dec_timer_before == UINT_MAX) {
+     strict_err = -EOVERFLOW; goto strict_fail;
+    }
+   }
+			if (cmdq->pwr_control_by_mminfra) {
+				phase = "mminfra-vote";
+#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+				strict_err = mtk_mminfra_on_off(true,
+					cmdq->mminfra_all_on_pwr_idx, MM_TYPE_CMDQ);
+#else
+				strict_err = 0;
+#endif
+				if (strict_err)
+					goto strict_fail;
+				strict_mminfra_vote = true;
+			} else {
+				phase = "runtime-pm";
+				strict_err = pm_runtime_resume_and_get(cmdq->pd_mminfra_1);
+				if (strict_err < 0)
+					goto strict_fail;
+				strict_pm = true;
+			}
+			if (mminfra_power_cb && !mminfra_power_cb()) {
+				strict_err = -EIO;
+				goto strict_fail;
+			}
+			phase = "gce-clock";
+			strict_err = clk_prepare_enable(cmdq->clock);
+			if (strict_err)
+				goto strict_fail;
+			strict_clock = true;
+   if (vdec && (__clk_get_enable_count(cmdq->clock) != dec_clock_before + 1 ||
+                !__clk_is_enabled(cmdq->clock))) {
+    strict_err = -EIO; goto strict_fail;
+   }
+			phase = "gce-timer-clock";
+			strict_err = clk_prepare_enable(cmdq->clock_timer);
+			if (strict_err)
+				goto strict_fail;
+			strict_timer = true;
+   if (vdec && (__clk_get_enable_count(cmdq->clock_timer) != dec_timer_before + 1 ||
+                !__clk_is_enabled(cmdq->clock_timer))) {
+    strict_err = -EIO; goto strict_fail;
+   }
+			if (mminfra_gce_cg && !mminfra_gce_cg(cmdq->hwid)) {
+				phase = "gce-clock-observation";
+				strict_err = -EIO;
+				goto strict_fail;
+			}
+			cmdq->tb132fu_checked_active = true;
+		}
 	}
 	cmdq_log("%s: hwid:%hu usage:%d idx:%d usage:%d", __func__,
 		cmdq->hwid, usage, i, atomic_read(&cmdq->thread[i].usage));
 
-	thd_usage = atomic_inc_return(&cmdq->thread[i].usage);
+ thd_usage = atomic_inc_return(&cmdq->thread[i].usage);
+ if (camera || vdec)
+  owned_usage[i]++;
 
 	//skip_fast_mtcmos
 	if (thd_usage == 1 && cmdq->fast_mtcmos && cmdq->thread[i].skip_fast_mtcmos) {
@@ -3931,6 +4200,12 @@ void cmdq_mbox_enable(void *chan)
 	usage = atomic_inc_return(&cmdq->usage);
 	if (usage == 1) {
 		unsigned long flags;
+
+		if (!checked && !IS_ERR_OR_NULL(cmdq->clock) &&
+		    !IS_ERR_OR_NULL(cmdq->clock_timer)) {
+			legacy_clock_before = __clk_get_enable_count(cmdq->clock);
+			legacy_timer_before = __clk_get_enable_count(cmdq->clock_timer);
+		}
 		cmdq_log_level(CMDQ_PWR_CHECK, "%s: hwid:%hu usage:%d idx:%d usage:%d",
 			__func__, cmdq->hwid, usage, i,
 			atomic_read(&cmdq->thread[i].usage));
@@ -3939,7 +4214,7 @@ void cmdq_mbox_enable(void *chan)
 			cmdq_mtcmos_mminfra_ao(cmdq, true);
 
 		//power
-		if (!cmdq->fast_mtcmos &&
+		if (!cmdq->fast_mtcmos && !checked &&
 			(cmdq->pd_mminfra_1 || cmdq->pwr_control_by_mminfra)) {
 			int ret;
 #ifndef CMDQ_SKIP_BY_CMDQ_BUILT
@@ -3960,22 +4235,24 @@ void cmdq_mbox_enable(void *chan)
 		cmdq_mtcmos_by_fast(cmdq, true);
 
 		// clock
-		if (cmdq->clock) {
+		if (cmdq->clock && !checked) {
 			ret = clk_prepare_enable(cmdq->clock);
+			legacy_clock_error = ret;
 			if (ret)
 				cmdq_err("hwid:%hu usage:%d clock cannot enable:%d",
 					cmdq->hwid, usage, ret);
 		}
 
-		if (cmdq->clock_timer) {
+		if (cmdq->clock_timer && !checked) {
 			ret = clk_prepare_enable(cmdq->clock_timer);
+			legacy_timer_error = ret;
 			if (ret)
 				cmdq_err(
 					"hwid:%hu usage:%d clock_timer cannot enable:%d",
 					cmdq->hwid, usage, ret);
 		}
 
-		if (mminfra_gce_cg && !mminfra_gce_cg(cmdq->hwid))
+		if (!checked && mminfra_gce_cg && !mminfra_gce_cg(cmdq->hwid))
 			cmdq_err("hwid:%hu usage:%d gce clock not enable",
 				cmdq->hwid, usage);
 
@@ -4047,6 +4324,10 @@ void cmdq_mbox_enable(void *chan)
 				CMDQ_LOG_FEAT_PERF);
 
 		cmdq_mtcmos_by_fast(cmdq, false);
+		if (!checked && tb132fu_cmdq_legacy_epoch_valid(cmdq,
+		    legacy_clock_error, legacy_timer_error,
+		    legacy_clock_before, legacy_timer_before))
+			cmdq->tb132fu_checked_active = true;
 	}
 
 	if (thd_usage == 1) {
@@ -4054,7 +4335,271 @@ void cmdq_mbox_enable(void *chan)
 		thread->mbox_en = sched_clock();
 	}
 	mutex_unlock(&cmdq->mbox_mutex);
+	return 0;
+
+strict_fail:
+ /* DEC accepts only fitted CONFIG_MTK_MMINFRA=n/no-domain mechanics. Keep
+  * ambiguous CCF inverse owned, but do not invent usage>0 and let IRQ touch
+  * MMIO when a failed enable never committed controller power. */
+ if (vdec) {
+  if (strict_timer) clk_disable_unprepare(cmdq->clock_timer);
+  if (strict_clock) clk_disable_unprepare(cmdq->clock);
+  if (!cmdq->vdec_first_error) {
+   cmdq->vdec_first_error = strict_err;
+   dev_err(cmdq->mbox.dev,
+    "TB132FU_CMDQ_CODEC_ENABLE_FAIL hwid=%u phase=%s err=%d usage=%d checked=%u thread=%u\n",
+    cmdq->hwid, phase, strict_err, usage, cmdq->tb132fu_checked_active, i);
+  }
+  if (dec_snapshot &&
+      (__clk_get_enable_count(cmdq->clock) != dec_clock_before ||
+       __clk_get_enable_count(cmdq->clock_timer) != dec_timer_before ||
+       __clk_is_enabled(cmdq->clock) != dec_clock_enabled ||
+       __clk_is_enabled(cmdq->clock_timer) != dec_timer_enabled)) {
+   cmdq->vdec_quarantined[i] = true;
+   cmdq->camera_poisoned = true; /* Existing controller-wide poison. */
+   if (!cmdq->vdec_inverse_error) cmdq->vdec_inverse_error = -EIO;
+  }
+  mutex_unlock(&cmdq->mbox_mutex);
+  return strict_err;
+ }
+	if (strict_timer)
+		clk_disable_unprepare(cmdq->clock_timer);
+	if (strict_clock)
+		clk_disable_unprepare(cmdq->clock);
+	if (strict_pm)
+		pm_runtime_put_sync(cmdq->pd_mminfra_1);
+	if (strict_mminfra_vote) {
+#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+		ret = mtk_mminfra_on_off(false,
+			cmdq->mminfra_all_on_pwr_idx, MM_TYPE_CMDQ);
+		if (ret)
+			dev_err(cmdq->mbox.dev,
+				"TB132FU_CMDQ_ROLLBACK_FAIL hwid=%u err=%d\n",
+				cmdq->hwid, ret);
 #endif
+	}
+	dev_err(cmdq->mbox.dev,
+		"TB132FU_CMDQ_ENABLE_FAIL hwid=%u phase=%s err=%d backend=%s idx=%u\n",
+		cmdq->hwid, phase, strict_err,
+		cmdq->pwr_control_by_mminfra ? "mminfra" : "runtime-pm",
+		cmdq->mminfra_all_on_pwr_idx);
+	mutex_unlock(&cmdq->mbox_mutex);
+	return strict_err;
+#endif
+}
+
+int tb132fu_cmdq_mbox_enable_checked(void *chan)
+{
+	return cmdq_mbox_enable_internal(chan, true, CMDQ_OWNER_NONE);
+}
+EXPORT_SYMBOL_GPL(tb132fu_cmdq_mbox_enable_checked);
+
+int cmdq_mbox_camera_enable(void *chan)
+{
+ return cmdq_mbox_enable_internal(chan, true, CMDQ_OWNER_CAMERA);
+}
+EXPORT_SYMBOL_GPL(cmdq_mbox_camera_enable);
+
+/* Called with mbox_mutex and the producer ticket still held. The selected
+ * MT6893 backend has no runtime-PM domain and CONFIG_MTK_MMINFRA=n; its vote
+ * helper is an inline no-op, so no power vote was acquired or is retired here.
+ * Real GCE/timer CCF references are checked independently. SCPSYS/MM floors
+ * remain owned by the qualified built-in provider and are never put here.
+ */
+static int cmdq_mbox_camera_last_disable(struct cmdq *cmdq,
+                                       struct cmdq_thread *owned,
+                                       unsigned int *owned_usage, bool vdec)
+{
+#if !IS_ENABLED(CONFIG_MTK_MMINFRA)
+ struct mbox_chan *locked[CMDQ_THR_MAX_COUNT];
+ struct cmdq_thread *thread;
+ unsigned long flags;
+ unsigned int i, count = 0, clock_before, timer_before;
+ bool timer_put = false, clock_put = false, restore_failed = false;
+ int ret = 0, restore;
+
+ if (!of_machine_is_compatible("lenovo,tb132fu") ||
+     !cmdq->mbox.dev || !cmdq->mbox.dev->of_node ||
+     of_property_present(cmdq->mbox.dev->of_node, "power-domains") ||
+     !cmdq->pwr_control_by_mminfra || cmdq->pd_mminfra_1 ||
+     cmdq->fast_mtcmos || cmdq->gce_vm || cmdq->prebuilt_enable ||
+     cmdq->hw_trace_built_in || cmdq_hw_trace ||
+     IS_ERR_OR_NULL(cmdq->clock) || IS_ERR_OR_NULL(cmdq->clock_timer) ||
+     !cmdq->base || !cmdq->gce_thread_nr ||
+     cmdq->gce_thread_nr > ARRAY_SIZE(cmdq->thread) ||
+     cmdq->irq[mtk_cmdq] <= 0)
+  return -EOPNOTSUPP;
+ clock_before = __clk_get_enable_count(cmdq->clock);
+ timer_before = __clk_get_enable_count(cmdq->clock_timer);
+ if (!clock_before || !timer_before ||
+     __clk_get_hw(cmdq->clock) == __clk_get_hw(cmdq->clock_timer) ||
+     !__clk_is_enabled(cmdq->clock) || !__clk_is_enabled(cmdq->clock_timer))
+  return -EIO;
+ local_irq_save(flags);
+ for (i = 0; i < ARRAY_SIZE(cmdq->thread); i++) {
+  thread = &cmdq->thread[i];
+  if (thread->chan) {
+   if (!spin_trylock(&thread->chan->lock)) {
+    ret = -EBUSY;
+    goto unlock;
+   }
+   locked[count++] = thread->chan;
+  }
+  if (!list_empty(&thread->task_busy_list) || thread->dirty ||
+      thread->thread_timeout ||
+      (thread != owned && atomic_read(&thread->usage)) ||
+      (thread->occupied && (!thread->base ||
+       (readl(thread->base + CMDQ_THR_ENABLE_TASK) & CMDQ_THR_ENABLED)))) {
+   ret = -EBUSY;
+   goto unlock;
+  }
+ }
+ /* The source IRQ handler treats all mask bits set as no pending IRQ.
+  * Preserve that documented polarity; a pending hardware IRQ is not idle.
+  */
+ if ((readl(cmdq->base + CMDQ_CURR_IRQ_STATUS) &
+      GENMASK(cmdq->gce_thread_nr - 1, 0)) !=
+     GENMASK(cmdq->gce_thread_nr - 1, 0)) {
+  ret = -EBUSY;
+  goto unlock;
+ }
+ /* Reserve our exact refs only while every producer is excluded. New IRQs
+  * see usage0 and never touch GCE MMIO; synchronizing drains any IRQ that
+  * observed usage1 before this reservation. No spinlock spans CCF or sync.
+  */
+ owned_usage[owned->idx]--;
+ atomic_dec(&owned->usage);
+ atomic_dec(&cmdq->usage);
+unlock:
+ while (count)
+  spin_unlock(&locked[--count]->lock);
+ local_irq_restore(flags);
+ if (ret)
+  return ret;
+ synchronize_irq(cmdq->irq[mtk_cmdq]);
+ clk_disable_unprepare(cmdq->clock_timer);
+ timer_put = true;
+ if (__clk_get_enable_count(cmdq->clock_timer) != timer_before - 1 ||
+     __clk_is_enabled(cmdq->clock_timer) != (timer_before > 1)) {
+  ret = -EIO;
+  goto restore;
+ }
+ clk_disable_unprepare(cmdq->clock);
+ clock_put = true;
+ if (__clk_get_enable_count(cmdq->clock) != clock_before - 1 ||
+     __clk_is_enabled(cmdq->clock) != (clock_before > 1)) {
+  ret = -EIO;
+  goto restore;
+ }
+ cmdq->tb132fu_checked_active = false;
+ owned->mbox_dis = sched_clock();
+ return 0;
+restore:
+ /* Failed readback is not proof of which inverse ran. Restore a real CCF
+  * acquisition and preserve all source storage/counts; poison forbids reuse.
+  * A failed restore remains a hard failure protected by the native reset.
+  */
+ if (clock_put) {
+  restore = clk_prepare_enable(cmdq->clock);
+  if (restore) {
+   restore_failed = true;
+   if (!vdec) ret = restore;
+   else if (!cmdq->vdec_inverse_error) cmdq->vdec_inverse_error = restore;
+  }
+ }
+ if (timer_put) {
+  restore = clk_prepare_enable(cmdq->clock_timer);
+  if (restore) {
+   restore_failed = true;
+   if (!vdec) ret = restore;
+   else if (!cmdq->vdec_inverse_error) cmdq->vdec_inverse_error = restore;
+  }
+ }
+ /* On DEC restore failure keep a separate retained/quarantined owner;
+  * do not advertise usage>0 to IRQ code if real clocks are not established.
+  * The caller retains its native deadline/client despite this negative return.
+  * Camera restoration behavior remains exactly its existing contract. */
+ if (vdec && (restore_failed ||
+              __clk_get_enable_count(cmdq->clock) != clock_before ||
+              __clk_get_enable_count(cmdq->clock_timer) != timer_before ||
+              !__clk_is_enabled(cmdq->clock) || !__clk_is_enabled(cmdq->clock_timer))) {
+  cmdq->vdec_quarantined[owned->idx] = true;
+  cmdq->tb132fu_checked_active = false;
+  if (!cmdq->vdec_inverse_error) cmdq->vdec_inverse_error = -EIO;
+ } else {
+  owned_usage[owned->idx]++;
+  atomic_inc(&owned->usage);
+  atomic_inc(&cmdq->usage);
+ }
+ cmdq->camera_poisoned = true;
+ return ret;
+#else
+ return -EOPNOTSUPP;
+#endif
+}
+
+static int cmdq_mbox_owned_disable(struct mbox_chan *chan, bool vdec)
+{
+ struct cmdq *cmdq;
+ struct cmdq_thread *thread;
+ unsigned int *owned_usage;
+ unsigned long flags;
+ int usage, thd_usage, ret = 0;
+
+ if (!chan || !chan->mbox || !chan->con_priv)
+  return -EINVAL;
+ cmdq = container_of(chan->mbox, struct cmdq, mbox);
+ thread = chan->con_priv;
+ owned_usage = vdec ? cmdq->vdec_usage : cmdq->camera_usage;
+ mutex_lock(&cmdq->mbox_mutex);
+ if (thread->idx >= ARRAY_SIZE(cmdq->thread) ||
+     thread != &cmdq->thread[thread->idx]) {
+  ret = -EINVAL;
+  goto out;
+ }
+ usage = atomic_read(&cmdq->usage);
+ thd_usage = atomic_read(&thread->usage);
+ if (cmdq->camera_poisoned || cmdq->suspended || !cmdq->tb132fu_checked_active ||
+     cmdq->fast_mtcmos || thread->chan != chan ||
+     !owned_usage[thread->idx] ||
+     thd_usage < owned_usage[thread->idx] || usage < thd_usage) {
+  ret = -EUCLEAN;
+  goto out;
+ }
+ if (usage == 1) {
+  ret = cmdq_mbox_camera_last_disable(cmdq, thread, owned_usage, vdec);
+  goto out;
+ }
+ /* Another checked reference keeps real controller power/clocks owned. */
+ spin_lock_irqsave(&chan->lock, flags);
+ if (thd_usage == 1 && (!list_empty(&thread->task_busy_list) ||
+                        thread->dirty || thread->thread_timeout ||
+                        (vdec && (readl(thread->base + CMDQ_THR_ENABLE_TASK) &
+                                  CMDQ_THR_ENABLED)))) {
+  ret = -EBUSY;
+ } else {
+  owned_usage[thread->idx]--;
+  atomic_dec(&thread->usage);
+  atomic_dec(&cmdq->usage);
+  if (thd_usage == 1)
+   thread->mbox_dis = sched_clock();
+ }
+ spin_unlock_irqrestore(&chan->lock, flags);
+out:
+ if (vdec && ret && ret != -EBUSY && !cmdq->vdec_first_error)
+  cmdq->vdec_first_error = ret;
+ mutex_unlock(&cmdq->mbox_mutex);
+ return ret;
+}
+int cmdq_mbox_camera_disable(struct mbox_chan *chan)
+{ return cmdq_mbox_owned_disable(chan, false); }
+EXPORT_SYMBOL_GPL(cmdq_mbox_camera_disable);
+
+#include "tb132fu-vdec-cmdq.inc"
+
+void cmdq_mbox_enable(void *chan)
+{
+	cmdq_mbox_enable_internal(chan, false, CMDQ_OWNER_NONE);
 }
 EXPORT_SYMBOL(cmdq_mbox_enable);
 
@@ -4125,6 +4670,8 @@ void cmdq_mbox_disable(void *chan)
 		WARN_ON(1);
 	} else if (usage == 1) {
 		unsigned long flags;
+
+		cmdq->tb132fu_checked_active = false;
 
 		cmdq_log_level(CMDQ_PWR_CHECK, "%s: hwid:%hu usage:%d idx:%d usage:%d",
 			__func__, cmdq->hwid, usage, i,
@@ -4787,6 +5334,15 @@ void cmdq_set_outpin_event(struct cmdq_client *cl, bool ena)
 }
 EXPORT_SYMBOL(cmdq_set_outpin_event);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int __init tb132fu_native_register_cmdq(void)
+{
+	if (!tb132fu_native_screen_registration_allowed(TB132FU_NATIVE_CMDQ))
+		return -EPERM;
+	return cmdq_drv_init();
+}
+#else
 module_init(cmdq_drv_init);
+#endif
 
 MODULE_LICENSE("GPL v2");

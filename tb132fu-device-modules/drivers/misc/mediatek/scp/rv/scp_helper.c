@@ -4,6 +4,7 @@
  */
 
 #include <linux/module.h>       /* needed by all modules */
+#include <linux/capability.h>
 #include <linux/init.h>         /* needed by module macros */
 #include <linux/fs.h>           /* needed by file_operations* */
 #include <linux/miscdevice.h>   /* needed by miscdevice* */
@@ -21,20 +22,19 @@
 #include <linux/syscore_ops.h>
 #include <linux/suspend.h>
 #include <linux/timer.h>
+#include <linux/wait.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_fdt.h>
 #include <linux/ioport.h>
+#include <linux/overflow.h>
 #include <linux/io.h>
-#include <linux/err.h>
-#include <linux/debugfs.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_guard.h>
 //#include <mt-plat/sync_write.h>
 //#include <mt-plat/aee.h>
 #include <linux/delay.h>
-#include <linux/mfd/syscon.h> /* need by regmap infracfg_ao_clk */
-#include <clk-fmeter.h>
 #include "scp_feature_define.h"
 #include "scp_err_info.h"
 #include "scp_helper.h"
@@ -48,8 +48,8 @@
 #include "scp_reservedmem_define.h"
 #endif
 
-#if IS_ENABLED(CONFIG_MTK_EMI_LEGACY)
-#include "soc/mediatek/emi.h"
+#if ENABLE_SCP_EMI_PROTECTION
+#include <soc/mediatek/emi.h>
 #endif
 
 /* scp mbox/ipi related */
@@ -57,33 +57,21 @@
 #include "scp_ipi.h"
 
 #include "scp_hwvoter_dbg.h"
+#include "scp_tb132fu.h"
 
-#include "mtk-afe-external.h"
-#include "sap.h"
-
-/* scp chre manager header */
-#include "scp_chre_manager.h"
-
-#include "scp_low_pwr_dbg.h"
-#include "scp_tmon_dbg.h"
+#if IS_BUILTIN(CONFIG_NANOHUB)
+extern int mtk_nanohub_boot_wait_arm(u32 *generation);
+extern int mtk_nanohub_boot_wait_ready(u32 generation,
+		unsigned long timeout_jiffies);
+extern void mtk_nanohub_boot_wait_abort(u32 generation, int error);
+#endif
 
 /* scp semaphore timeout count definition */
 #define SEMAPHORE_TIMEOUT 5000
 #define SEMAPHORE_3WAY_TIMEOUT 5000
 /* scp ready timeout definition */
-#define SCP_READY_TIMEOUT (10 * HZ) /* 30 seconds*/
+#define SCP_READY_TIMEOUT (3 * HZ) /* 30 seconds*/
 #define SCP_A_TIMER 0
-
-#define DEBUG_CMD_BUFFER_SZ  0x40000
-#define MAX_RETRY_BEFORE_KE 30
-
-int retry_count_before_KE;
-
-/* scp resume apmcu ipi debug flag */
-bool scp_ipi_resume_dbg;
-
-/* scp pm notify flag*/
-unsigned int scp_pm_notify_support;
 
 /* scp ipi message buffer */
 uint32_t msg_scp_ready0, msg_scp_ready1;
@@ -92,25 +80,19 @@ char msg_scp_err_info0[40], msg_scp_err_info1[40];
 /* scp ready status for notify*/
 unsigned int scp_ready[SCP_CORE_TOTAL];
 
-/* scp kasan load config info */
-struct scp_kasan_info_st scp_kasan_info;
-
 /* scp enable status*/
 unsigned int scp_enable[SCP_CORE_TOTAL];
-
-bool system_shutdown;
 
 /* scp dvfs variable*/
 unsigned int last_scp_expected_freq;
 unsigned int scp_expected_freq;
-unsigned int last_sap_expected_freq;
-unsigned int sap_expected_freq;
 unsigned int scp_current_freq;
 unsigned int scp_dvfs_cali_ready;
 
 /*scp awake variable*/
 int scp_awake_counts[SCP_CORE_TOTAL];
-unsigned int scp_awake_timeout;
+/* debug flag for Dump timeout*/
+unsigned int debug_dumptimeout_flag;
 
 unsigned int scp_recovery_flag[SCP_CORE_TOTAL];
 #define SCP_A_RECOVERY_OK	0x44
@@ -125,9 +107,7 @@ struct scp_region_info_st *scp_region_info;
 struct scp_region_info_st scp_region_info_copy;
 
 struct scp_work_struct scp_sys_reset_work;
-struct scp_work_struct scp_sys_thermal_work;
 struct wakeup_source *scp_reset_lock;
-unsigned int scp_thermal_wq_support;
 
 DEFINE_SPINLOCK(scp_reset_spinlock);
 
@@ -135,6 +115,9 @@ DEFINE_SPINLOCK(scp_reset_spinlock);
 void __iomem *scp_ap_dram_virt;
 void __iomem *scp_loader_virt;
 void __iomem *scp_regdump_virt;
+static phys_addr_t scp_fw_mem_base;
+static phys_addr_t scp_fw_mem_size;
+static bool scp_region_validated;
 
 
 phys_addr_t scp_mem_base_phys;
@@ -149,11 +132,19 @@ unsigned char *scp_recv_buff[SCP_CORE_TOTAL];
 static struct workqueue_struct *scp_workqueue;
 
 static struct workqueue_struct *scp_reset_workqueue;
-static struct workqueue_struct *scp_thermal_workqueue;
-
+static bool scp_platform_registered;
+static bool scpsys_platform_registered;
+static bool scp_pm_registered;
+static bool scp_files_registered;
+static bool scp_excep_started;
+static bool scp_legacy_ipi_started;
+static unsigned long scp_internal_ipis;
+static void scp_recovery_unmap(void);
+static int scp_region_info_revalidate(void);
 
 #if SCP_LOGGER_ENABLE
 static struct workqueue_struct *scp_logger_workqueue;
+static bool scp_logger_started;
 #endif
 #if SCP_BOOT_TIME_OUT_MONITOR
 struct scp_timer {
@@ -166,17 +157,195 @@ static struct scp_work_struct scp_A_notify_work;
 
 static unsigned int scp_timeout_times;
 
-struct scp_resource_dump_info_st scp_resource_dump_info;
-struct scp_clk_fmeter_dump_info_st scp_clk_fmeter_dump_info;
-
 static DEFINE_MUTEX(scp_A_notify_mutex);
 static DEFINE_MUTEX(scp_feature_mutex);
 static DEFINE_MUTEX(scp_register_sensor_mutex);
+static DEFINE_MUTEX(scp_startup_mutex);
+static DECLARE_WAIT_QUEUE_HEAD(scp_startup_terminal_wait);
+static bool scp_sensor_autostart_selected;
+static bool scp_sensor_autostart_evaluated;
 
 char *core_ids[SCP_CORE_TOTAL] = {"SCP A"};
 DEFINE_SPINLOCK(scp_awake_spinlock);
 /* set flag after driver initial done */
 static bool driver_init_done;
+enum scp_startup_phase {
+	SCP_STARTUP_UNBOUND,
+	SCP_STARTUP_MAPPED,
+	SCP_STARTUP_REGISTERING_POWER,
+	SCP_STARTUP_POWER_REGISTERED,
+	SCP_STARTUP_ACQUIRING_POWER,
+	SCP_STARTUP_POWER_ACQUIRED,
+	SCP_STARTUP_PREPARING_POWER,
+	SCP_STARTUP_POWER_READY,
+	SCP_STARTUP_ASSERTING_RESET,
+	SCP_STARTUP_RESET_HELD,
+	SCP_STARTUP_STARTING_FIRMWARE,
+	SCP_STARTUP_ACTIVE,
+};
+struct scp_device_lifetime {
+	struct platform_device *pdev;
+	bool irq_requested[2];
+	bool irq_wake[2];
+	unsigned long mbox_requested;
+	unsigned long mbox_wake;
+	bool ipi_registered;
+	bool reserve_mapped;
+	bool resources_mapped;
+	bool reset_held;
+	bool activation_attempted;
+	bool activation_started;
+	bool activated;
+	bool stopping;
+	bool controlled_failure_queued;
+	bool controlled_failure_finished;
+	bool startup_reset_resource_held;
+	bool startup_reset_pll_held;
+	bool controlled_stop_resource_held;
+	bool controlled_stop_pll_held;
+	bool quiesce_resource_held;
+	bool quiesce_pll_held;
+	unsigned int controlled_failure_type;
+	unsigned int activation_phase;
+	int activation_error;
+	int activation_stop_error;
+	int activation_inverse_error;
+	struct task_struct *bootstrap_ipi_owner;
+};
+static struct scp_device_lifetime scp_lifetime;
+
+#define TB132FU_SCP_RESET_ASSERTED	0x0000ff00
+#define TB132FU_SCP_RESET_RELEASED	0x0000ff01
+
+struct scp_reset_snapshot {
+	u32 set[2];
+	u32 clear[2];
+	u32 status[2];
+	u32 pc[2];
+};
+
+static void scp_capture_reset_snapshot(struct scp_reset_snapshot *snapshot);
+static int scp_assert_powered_resets(struct scp_reset_snapshot *before,
+		struct scp_reset_snapshot *after);
+static int scp_release_core0_reset(void);
+
+static bool scp_startup_ipi_owner_is_current(void)
+{
+	return !in_interrupt() &&
+		smp_load_acquire(&scp_lifetime.bootstrap_ipi_owner) == current;
+}
+
+bool scp_startup_awake_lock_admitted(enum scp_core_id id)
+{
+	unsigned long flags;
+	bool admitted;
+
+	if (id != SCP_A_ID || !scp_startup_ipi_owner_is_current())
+		return false;
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	admitted = scp_lifetime.bootstrap_ipi_owner == current &&
+		scp_lifetime.activation_attempted &&
+		scp_lifetime.activation_started &&
+		scp_lifetime.activation_phase == SCP_STARTUP_STARTING_FIRMWARE &&
+		scp_lifetime.resources_mapped && scp_lifetime.ipi_registered &&
+		!scp_lifetime.reset_held && !scp_lifetime.activated &&
+		!scp_lifetime.stopping &&
+		!scp_lifetime.controlled_failure_queued &&
+		scp_lifetime.activation_error == -EINPROGRESS &&
+		!scp_lifetime.activation_inverse_error &&
+		scp_lifetime.startup_reset_resource_held &&
+		scp_lifetime.startup_reset_pll_held;
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	return admitted;
+}
+
+bool scp_startup_awake_unlock_admitted(enum scp_core_id id)
+{
+	/* Once pre_cb acquired the hardware awake lock, a concurrently queued
+	 * STOP must not prevent post_cb from releasing it.  The positive-count
+	 * check itself is performed under scp_awake_spinlock by the caller.
+	 */
+	return id == SCP_A_ID && scp_startup_ipi_owner_is_current();
+}
+
+static int scp_startup_ipi_scope_open(void)
+{
+	unsigned long flags;
+	int ret = -ESTALE;
+
+	if (in_interrupt())
+		return -EWOULDBLOCK;
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	if (scp_lifetime.activation_attempted &&
+	    scp_lifetime.activation_started &&
+	    scp_lifetime.activation_phase == SCP_STARTUP_STARTING_FIRMWARE &&
+	    scp_lifetime.resources_mapped && scp_lifetime.ipi_registered &&
+	    !scp_lifetime.reset_held && !scp_lifetime.activated &&
+	    !scp_lifetime.stopping &&
+	    !scp_lifetime.controlled_failure_queued &&
+	    scp_lifetime.activation_error == -EINPROGRESS &&
+	    !scp_lifetime.activation_inverse_error &&
+	    scp_lifetime.startup_reset_resource_held &&
+	    scp_lifetime.startup_reset_pll_held &&
+	    !scp_lifetime.bootstrap_ipi_owner) {
+		smp_store_release(&scp_lifetime.bootstrap_ipi_owner, current);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	return ret;
+}
+
+static int scp_startup_ipi_scope_close(void)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	if (!scp_startup_ipi_owner_is_current())
+		return -ESTALE;
+	spin_lock_irqsave(&scp_awake_spinlock, flags);
+	if (scp_awake_counts[SCP_A_ID] != 0)
+		ret = -EBUSY;
+	spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	if (scp_lifetime.bootstrap_ipi_owner != current)
+		ret = -ESTALE;
+	else
+		smp_store_release(&scp_lifetime.bootstrap_ipi_owner, NULL);
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	return ret;
+}
+
+static void scp_startup_ipi_scope_reset_retire(void)
+{
+	unsigned long flags;
+
+	/* Called only after both powered reset SET readbacks were verified and
+	 * cancel_work_sync joined the READY owner.  That proof permits retiring
+	 * an unresolved post-callback count without pretending it was unlocked.
+	 */
+	spin_lock_irqsave(&scp_awake_spinlock, flags);
+	scp_awake_counts[SCP_A_ID] = 0;
+	spin_unlock_irqrestore(&scp_awake_spinlock, flags);
+	smp_store_release(&scp_lifetime.bootstrap_ipi_owner, NULL);
+}
+
+static void scp_startup_record_failure(int error, int inverse)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	if (scp_lifetime.activation_attempted) {
+		if (!scp_lifetime.activation_error ||
+		    scp_lifetime.activation_error == -EINPROGRESS)
+			scp_lifetime.activation_error = error;
+		if (inverse && !scp_lifetime.activation_inverse_error)
+			scp_lifetime.activation_inverse_error = inverse;
+	}
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+}
+
 struct scp_ipi_irq {
 	const char *name;
 	int order;
@@ -201,46 +370,96 @@ struct scp_ipi_irq scp_ipi_irqs[] = {
 };
 #define IRQ_NUMBER  (sizeof(scp_ipi_irqs)/sizeof(struct scp_ipi_irq))
 
-struct mtk_pin_dump scp_pin_dump[SCP_IPI_COUNT] = {
-	[0 ... SCP_IPI_COUNT-1] = {
-		.last_seq = -1,
-		.count = -1,
-	}
-};
-
-static unsigned int scp_ipi_dump_timout = 100;
-
-void dump_u1u2_clock(void)
+static int scp_firmware_reserve_authenticate(void)
 {
-	if(scp_clk_fmeter_dump_info.en) {
-		pr_notice("[scp] u2 clock %d\n", mt_get_fmeter_freq(scp_clk_fmeter_dump_info.fm_ulposc_ck, VLPCK));
-		pr_notice("[scp] u1 clock %d\n", mt_get_fmeter_freq(scp_clk_fmeter_dump_info.fm_ulposc2_ck, VLPCK));
+#if IS_ENABLED(CONFIG_OF_RESERVED_MEM)
+	struct device_node *node;
+	struct reserved_mem *rmem;
+	phys_addr_t limit;
+	int ret = 0;
+
+	node = of_find_node_by_path("/reserved-memory/mblock-23-SCP-reserved");
+	if (!node)
+		return -ENODEV;
+	if (!of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "mediatek,SCP-reserved") ||
+	    !of_property_read_bool(node, "no-map")) {
+		ret = -EINVAL;
+		goto out;
 	}
+	rmem = of_reserved_mem_lookup(node);
+	if (!rmem || !rmem->size || !IS_ALIGNED(rmem->base, PAGE_SIZE) ||
+	    !IS_ALIGNED(rmem->size, PAGE_SIZE) ||
+	    check_add_overflow(rmem->base, rmem->size, &limit)) {
+		ret = -ERANGE;
+		goto out;
+	}
+	/* Store the authenticated interval, not a fixed address. */
+	scp_fw_mem_base = rmem->base;
+	scp_fw_mem_size = rmem->size;
+out:
+	of_node_put(node);
+	return ret;
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
-static int scp_resume_cb(struct device *dev)
+#define TB132FU_SCP_REGDUMP_BASE 0x10700000U
+#define TB132FU_SCP_REGDUMP_SIZE 0x000b0000U
+
+static bool scp_regdump_range_valid(u32 start, u32 size)
+{
+	u32 end;
+
+	/* scp_reg_base_phy is derived from the already authenticated cfg DT
+	 * resource.  The fitted boot ABI maps one SCP register aperture and the
+	 * unchanged dump table reaches offset 0xa5110 within it.
+	 */
+	if (scp_reg_base_phy != TB132FU_SCP_REGDUMP_BASE ||
+	    start != scp_reg_base_phy || size != TB132FU_SCP_REGDUMP_SIZE ||
+	    (start & 0xfff) || (size & 0xfff) ||
+	    check_add_overflow(start, size, &end) ||
+	    end != TB132FU_SCP_REGDUMP_BASE + TB132FU_SCP_REGDUMP_SIZE)
+		return false;
+	return true;
+}
+
+static bool scp_fw_range_valid(u32 start, size_t size)
+{
+	phys_addr_t end, limit;
+
+	if (!size || check_add_overflow((phys_addr_t)start, size, &end) ||
+	    check_add_overflow(scp_fw_mem_base, scp_fw_mem_size, &limit))
+		return false;
+	return start >= scp_fw_mem_base && end <= limit;
+}
+
+static void scp_ipi_table_uninit(void)
+{
+	vfree(scp_ipi_legacy_id[0].msg_1);
+	vfree(scp_ipi_legacy_id[0].msg_0);
+	scp_ipi_legacy_id[0].msg_1 = NULL;
+	scp_ipi_legacy_id[0].msg_0 = NULL;
+	vfree(scp_mbox_pin_recv);
+	vfree(scp_mbox_pin_send);
+	vfree(scp_mbox_info);
+	scp_mbox_pin_recv = NULL;
+	scp_mbox_pin_send = NULL;
+	scp_mbox_info = NULL;
+	scp_mboxdev.pin_recv_table = NULL;
+	scp_mboxdev.pin_send_table = NULL;
+	scp_mboxdev.info_table = NULL;
+	scp_mboxdev.recv_count = 0;
+	scp_mboxdev.send_count = 0;
+	scp_mboxdev.count = 0;
+}
+
+static int scp_ipi_dbg_resume_noirq(struct device *dev)
 {
 	int i = 0;
 	int ret = 0;
-	int mbox, j;
-	uint32_t ipi_index = 0;
 	bool state = false;
-	unsigned int msg;
-
-	pr_notice("[SCP] %s\n", __func__);
-
-	if (scp_ipi_resume_dbg)	{
-		for (mbox = 0; mbox < 5; mbox++) {
-			ipi_index = mtk_mbox_get_index_record(&scp_mboxdev, mbox);
-			for (j = 0; j < scp_mboxdev.recv_count; j++) {
-				if ((ipi_index & (0x1 << scp_mbox_pin_recv[j].pin_index))
-						&& scp_mbox_pin_recv[j].mbox == mbox)
-					pr_notice("[SCP] resume mbox%d ipi id =%d\n",
-						mbox,
-						scp_mbox_pin_recv[j].chan_id);
-			}
-		}
-	}
 
 	for (i = 0; i < IRQ_NUMBER; i++) {
 		ret = irq_get_irqchip_state(scp_ipi_irqs[i].irq_no,
@@ -253,58 +472,6 @@ static int scp_resume_cb(struct device *dev)
 			break;
 		}
 	}
-	if (scp_pm_notify_support) {
-		msg = PM_AP_RESUME;
-		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCP_PM_NOTIFY_0,
-				0, &msg, IPI_OUT_SIZE_SCP_PM_NOTIFY_0, 0);
-		if (ret)
-			pr_notice("[SCP] %s IPI_OUT_SCP_PM_NOTIFY_0 failed\n", __func__);
-		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCP_PM_NOTIFY_1,
-				0, &msg, IPI_OUT_SIZE_SCP_PM_NOTIFY_1, 0);
-		if (ret)
-			pr_notice("[SCP] %s IPI_OUT_SCP_PM_NOTIFY_1 failed\n", __func__);
-	}
-	return 0;
-}
-
-static int scp_suspend_cb(struct device *dev)
-{
-	int ret;
-	int mbox = 0;
-	unsigned int msg;
-
-	pr_notice("[SCP] %s\n", __func__);
-	if (scp_ipi_resume_dbg) {
-		for (mbox = 0; mbox < 5; mbox++)
-			mtk_mbox_clr_index_record(&scp_mboxdev, mbox);
-	}
-	if (scp_pm_notify_support) {
-		msg = PM_AP_SUSPEND;
-		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCP_PM_NOTIFY_0,
-				0, &msg, IPI_OUT_SIZE_SCP_PM_NOTIFY_0, 0);
-		if (ret)
-			pr_notice("[SCP] %s IPI_OUT_SCP_PM_NOTIFY_0 failed\n", __func__);
-		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCP_PM_NOTIFY_1,
-				0, &msg, IPI_OUT_SIZE_SCP_PM_NOTIFY_1, 0);
-		if (ret)
-			pr_notice("[SCP] %s IPI_OUT_SCP_PM_NOTIFY_1 failed\n", __func__);
-	}
-	return 0;
-}
-
-int scp_wdt_pending_check(unsigned int num)
-{
-	int ret = 0;
-	bool state = false;
-
-	if (num >= 2) {
-		pr_notice("scp_wdt_peding_check with wrong id\n");
-		return 0;
-	}
-
-	ret = irq_get_irqchip_state(scp_ipi_irqs[num].irq_no, IRQCHIP_STATE_PENDING, &state);
-	if (!ret && state)
-		return 1;
 
 	return 0;
 }
@@ -447,40 +614,24 @@ int scp_get_semaphore_3way(int flag)
 	unsigned int cnt;
 	unsigned long spin_flags;
 	unsigned int read_back;
-	void __iomem *sema_reg;
-	int scp_awake_flag = 0;
 
 	/* return -1 to prevent from access when driver not ready */
 	if (!driver_init_done)
 		return SEMAPHORE_NOT_INIT;
-
-	if (scpreg.cfgreg_ap_en)
-		sema_reg = scpreg.cfgreg_ap + 0x0008;
-	else
-		sema_reg = SCP_3WAY_SEMAPHORE;
-
-	pr_notice("[SCP] get 3way semaphore, flag = %d\n", flag);
-
-	/* Need to awawke scp avoid peri off */
-	if (scp_awake_lock((void *)SCP_A_ID) == -1) {
-		scp_awake_flag = -1;
-		pr_notice("[SCP] %s: awake scp fail\n", __func__);
-		return ret;
-	}
 
 	/* spinlock context safe*/
 	spin_lock_irqsave(&scp_awake_spinlock, spin_flags);
 
 	flag = flag * 4 + 2;
 
-	read_back = (readl(sema_reg) >> flag) & 0x1;
+	read_back = (readl(SCP_3WAY_SEMAPHORE) >> flag) & 0x1;
 	if (read_back == 0) {
 		cnt = SEMAPHORE_3WAY_TIMEOUT;
 
 		while (cnt-- > 0) {
-			writel((1 << flag), sema_reg);
+			writel((1 << flag), SCP_3WAY_SEMAPHORE);
 
-			read_back = (readl(sema_reg) >> flag) & 0x1;
+			read_back = (readl(SCP_3WAY_SEMAPHORE) >> flag) & 0x1;
 			if (read_back == 1) {
 				ret = SEMAPHORE_SUCCESS;
 				break;
@@ -494,11 +645,6 @@ int scp_get_semaphore_3way(int flag)
 	}
 
 	spin_unlock_irqrestore(&scp_awake_spinlock, spin_flags);
-
-	if(scp_awake_flag == 0) {
-		if (scp_awake_unlock((void *)SCP_A_ID) == -1)
-			pr_notice("[SCP] %s: awake unlock fail\n", __func__);
-	}
 
 	return ret;
 }
@@ -516,36 +662,20 @@ int scp_release_semaphore_3way(int flag)
 	int ret = SEMAPHORE_FAIL;
 	unsigned long spin_flags;
 	unsigned int read_back;
-	void __iomem *sema_reg;
-	int scp_awake_flag = 0;
 
 	/* return -1 to prevent from access when driver not ready */
 	if (!driver_init_done)
 		return SEMAPHORE_NOT_INIT;
-
-	if (scpreg.cfgreg_ap_en)
-		sema_reg = scpreg.cfgreg_ap + 0x0008;
-	else
-		sema_reg = SCP_3WAY_SEMAPHORE;
-
-	pr_notice("[SCP] release 3way semaphore, flag = %d\n", flag);
-
-	/* Need to awawke scp avoid peri off */
-	if (scp_awake_lock((void *)SCP_A_ID) == -1) {
-		scp_awake_flag = -1;
-		pr_notice("[SCP] %s: awake scp fail\n", __func__);
-		return ret;
-	}
 
 	/* spinlock context safe*/
 	spin_lock_irqsave(&scp_awake_spinlock, spin_flags);
 
 	flag = flag * 4 + 2;
 
-	read_back = (readl(sema_reg) >> flag) & 0x1;
+	read_back = (readl(SCP_3WAY_SEMAPHORE) >> flag) & 0x1;
 	if (read_back == 1) {
-		writel((1 << flag), sema_reg);
-		read_back = (readl(sema_reg) >> flag) & 0x1;
+		writel((1 << flag), SCP_3WAY_SEMAPHORE);
+		read_back = (readl(SCP_3WAY_SEMAPHORE) >> flag) & 0x1;
 		if (read_back == 0)
 			ret = SEMAPHORE_SUCCESS;
 		else
@@ -555,11 +685,6 @@ int scp_release_semaphore_3way(int flag)
 	}
 
 	spin_unlock_irqrestore(&scp_awake_spinlock, spin_flags);
-
-	if(scp_awake_flag == 0) {
-		if (scp_awake_unlock((void *)SCP_A_ID) == -1)
-			pr_notice("[SCP] %s: awake unlock fail\n", __func__);
-	}
 
 	return ret;
 }
@@ -587,17 +712,15 @@ static void scp_A_register_notify_pending(void)
 	struct notifier_block *nb = NULL;
 
 	spin_lock(&notify_register_spinlock);
-	if (unlikely(register_curr != &register_notify_pending)) {
-		while (node->next) {
-			nb = node->next;
-			node->next = node->next->next;
-			spin_unlock(&notify_register_spinlock);
-			/* should not call blocking API in atomic context */
-			scp_A_register_notify(nb);
-			spin_lock(&notify_register_spinlock);
-		}
-		register_curr = &register_notify_pending;
+	while (node->next) {
+		nb = node->next;
+		node->next = node->next->next;
+		spin_unlock(&notify_register_spinlock);
+		/* should not call blocking API in atomic context */
+		scp_A_register_notify(nb);
+		spin_lock(&notify_register_spinlock);
 	}
+	register_curr = &register_notify_pending;
 	spin_unlock(&notify_register_spinlock);
 }
 
@@ -607,17 +730,15 @@ static void scp_A_unregister_notify_pending(void)
 	struct notifier_block *nb = NULL;
 
 	spin_lock(&notify_unregister_spinlock);
-	if (unlikely(unregister_curr != &unregister_notify_pending)) {
-		while (node->next) {
-			nb = node->next;
-			node->next = node->next->next;
-			spin_unlock(&notify_unregister_spinlock);
-			/* should not call blocking API in atomic context */
-			scp_A_unregister_notify(nb);
-			spin_lock(&notify_unregister_spinlock);
-		}
-		unregister_curr = &unregister_notify_pending;
+	while (node->next) {
+		nb = node->next;
+		node->next = node->next->next;
+		spin_unlock(&notify_unregister_spinlock);
+		/* should not call blocking API in atomic context */
+		scp_A_unregister_notify(nb);
+		spin_lock(&notify_unregister_spinlock);
 	}
+	unregister_curr = &unregister_notify_pending;
 	spin_unlock(&notify_unregister_spinlock);
 }
 /*
@@ -629,32 +750,26 @@ static void scp_A_unregister_notify_pending(void)
 void scp_A_register_notify(struct notifier_block *nb)
 {
 	pr_debug("%s start\n", __func__);
-	spin_lock(&notify_register_spinlock);
 	switch (atomic_read(&scp_A_notifier_status)) {
 	/*
 	 * if user register nb after SCP ready event, should notify
 	 * user the ready event, too.
 	 */
 	case SCP_EVENT_READY:
-		spin_unlock(&notify_register_spinlock);
 		nb->notifier_call(nb, SCP_EVENT_READY, NULL);
-		pr_debug("%s callback finished\n", __func__);
 		blocking_notifier_chain_register(&scp_A_notifier_list, nb);
-		pr_debug("%s register finished\n", __func__);
+		pr_debug("%s callback finished\n", __func__);
 		break;
 	case SCP_EVENT_STOP:
-		spin_unlock(&notify_register_spinlock);
 		blocking_notifier_chain_register(&scp_A_notifier_list, nb);
 		pr_debug("%s register finished\n", __func__);
 		break;
 	case SCP_EVENT_NOTIFYING:
+		spin_lock(&notify_register_spinlock);
 		register_curr->next = nb;
 		register_curr = register_curr->next;
+		spin_unlock(&notify_register_spinlock);
 		pr_debug("%s pending finished\n", __func__);
-		spin_unlock(&notify_register_spinlock);
-		break;
-	default:
-		spin_unlock(&notify_register_spinlock);
 		break;
 	}
 	pr_debug("%s end\n", __func__);
@@ -670,19 +785,15 @@ EXPORT_SYMBOL_GPL(scp_A_register_notify);
  */
 void scp_A_unregister_notify(struct notifier_block *nb)
 {
-	spin_lock(&notify_unregister_spinlock);
 	switch (atomic_read(&scp_A_notifier_status)) {
 	case SCP_EVENT_STOP:
 	case SCP_EVENT_READY:
-		spin_unlock(&notify_unregister_spinlock);
 		blocking_notifier_chain_unregister(&scp_A_notifier_list, nb);
 		break;
 	case SCP_EVENT_NOTIFYING:
+		spin_lock(&notify_unregister_spinlock);
 		unregister_curr->next = nb;
 		unregister_curr = unregister_curr->next;
-		spin_unlock(&notify_unregister_spinlock);
-		break;
-	default:
 		spin_unlock(&notify_unregister_spinlock);
 		break;
 	}
@@ -692,19 +803,11 @@ EXPORT_SYMBOL_GPL(scp_A_unregister_notify);
 
 void scp_schedule_work(struct scp_work_struct *scp_ws)
 {
-	if (!scp_workqueue) {
-		pr_debug("%s scp_workqueue not exist\n", __func__);
-		return;
-	}
 	queue_work(scp_workqueue, &scp_ws->work);
 }
 
 void scp_schedule_reset_work(struct scp_work_struct *scp_ws)
 {
-	if (!scp_reset_workqueue) {
-		pr_debug("%s scp_reset_workqueue not exist\n", __func__);
-		return;
-	}
 	queue_work(scp_reset_workqueue, &scp_ws->work);
 }
 
@@ -712,18 +815,9 @@ void scp_schedule_reset_work(struct scp_work_struct *scp_ws)
 #if SCP_LOGGER_ENABLE
 void scp_schedule_logger_work(struct scp_work_struct *scp_ws)
 {
-	if (!scp_logger_workqueue) {
-		pr_debug("%s scp_logger_workqueue not exist\n", __func__);
-		return;
-	}
 	queue_work(scp_logger_workqueue, &scp_ws->work);
 }
 #endif
-
-void scp_schedule_thermal_work(struct scp_work_struct *scp_ws)
-{
-	queue_work(scp_thermal_workqueue, &scp_ws->work);
-}
 
 /*
  * callback function for work struct
@@ -738,73 +832,112 @@ static void scp_A_notify_ws(struct work_struct *ws)
 	struct scp_work_struct *sws =
 		container_of(ws, struct scp_work_struct, work);
 	unsigned int scp_notify_flag = sws->flags;
+	unsigned long reset_flags;
+	int ret, inverse = 0, scope_ret;
+	bool refuse_commit = false;
 
-
-#if SCP_RECOVERY_SUPPORT
-	if (atomic_read(&scp_reset_status) == RESET_STATUS_START_WDT) {
-		pr_notice("[SCP] recovery fail, recovery again\n");
-		atomic_set(&scp_reset_status, RESET_STATUS_START);
-		scp_send_reset_wq(RESET_TYPE_WDT);
-		return;
-	}
-	pr_notice("[SCP] recovery success\n");
-	atomic_set(&scp_reset_status, RESET_STATUS_STOP);
-#endif
 
 	if (scp_notify_flag) {
-		scp_recovery_flag[SCP_A_ID] = SCP_A_RECOVERY_OK;
+		spin_lock_irqsave(&scp_reset_spinlock, reset_flags);
+		if (scp_lifetime.controlled_failure_queued ||
+		    scp_lifetime.activated || READ_ONCE(scp_ready[SCP_A_ID])) {
+			spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
+			return;
+		}
+		spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
+		/* Firmware owns the TCM snapshot while running.  Never publish
+		 * READY if it changed any host-mapped image/dump/DRAM interval or
+		 * advertised an image larger than the authenticated TCM/reservation.
+		 */
+		ret = scp_region_info_revalidate();
+		if (ret) {
+			pr_notice("[SCP] refusing READY with invalid region_info\n");
+			scp_startup_record_failure(ret, 0);
+			WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+			atomic_set(&scp_reset_status, RESET_STATUS_START_WDT);
+			scp_send_reset_wq(RESET_TYPE_WDT);
+			return;
+		}
+		writel(0xff, SCP_TO_SPM_REG); /* patch: clear SPM interrupt */
 
-		if (scpreg.cfgreg_ap_en)
-			writel(0xff, (scpreg.cfgreg_ap + 0x0018)); /* move ipc clear to cfgreg_ap */
-		else
-			writel(0xff, SCP_TO_SPM_REG); /* patch: clear SPM interrupt */
-
-		scp_ready[SCP_A_ID] = 1;
-		/* once scp recovery success reset timeout reset count */
-		scp_timeout_times = 0;
-
-	if (scp_dvfs_feature_enable()) {
-		uint32_t cali_times = 0;
-
-		while (!sync_ulposc_cali_data_to_scp()) {
-			/*
-			 * Although notify_ipi has been sent,
-			 * the scp seems stop again, try to wait WDT.
-			 */
-			pr_notice("[SCP] cali #%d fail\n", ++cali_times);
-			msleep(2000);
-			if (atomic_read(&scp_reset_status) == RESET_STATUS_START_WDT ||
-				cali_times >= 20) {
-				pr_notice("[SCP] cali fail, do recovery\n");
-				atomic_set(&scp_reset_status, RESET_STATUS_START);
+		if (scp_dvfs_feature_enable()) {
+			ret = scp_startup_ipi_scope_open();
+			if (!ret)
+				ret = sync_ulposc_cali_data_to_scp();
+			scope_ret = scp_startup_ipi_scope_close();
+			if (!ret && scope_ret)
+				ret = scope_ret;
+			if (ret) {
+				pr_notice("[SCP] refusing READY after calibration sync failure\n");
+				scp_startup_record_failure(ret, 0);
+				WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+				WRITE_ONCE(scp_dvfs_cali_ready, 0);
+				atomic_set(&scp_reset_status, RESET_STATUS_START_WDT);
 				scp_send_reset_wq(RESET_TYPE_WDT);
 				return;
 			}
-		}
-		/* release pll clock after scp ulposc calibration */
-		scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
 
-		/*
-		 * Calling sync_ulposc_cali_data_to_scp() will resets the frequency request
-		 * so we need to request freq again in recovery flow.
-		 */
-		if (atomic_read(&scp_reset_status) != RESET_STATUS_STOP) {
-			scp_expected_freq = scp_get_freq();
-			scp_awake_lock((void *)SCP_A_ID);
-			scp_current_freq = readl(CURRENT_FREQ_REG);
-			scp_awake_unlock((void *)SCP_A_ID);
-			if (scp_request_freq()) {
-				pr_notice("[SCP] %s: req_freq fail\n", __func__);
-				WARN_ON(1);
+			if (scp_lifetime.activation_attempted) {
+				ret = scp_dvfs_startup_retire_clocks(true,
+					&scp_lifetime.startup_reset_resource_held,
+					&scp_lifetime.startup_reset_pll_held,
+					&inverse);
+				if (ret) {
+					pr_notice("[SCP] refusing READY after startup clock inverse %d/%d\n",
+						ret, inverse);
+					scp_startup_record_failure(ret, inverse);
+					WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+					WRITE_ONCE(scp_dvfs_cali_ready, 0);
+					atomic_set(&scp_reset_status,
+						RESET_STATUS_START_WDT);
+					scp_send_reset_wq(RESET_TYPE_WDT);
+					return;
+				}
+			} else {
+				/* Legacy non-private startup retains its existing inverse. */
+				scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
 			}
 		}
-	}
 
-		scp_dvfs_cali_ready = 1;
+		spin_lock_irqsave(&scp_reset_spinlock, reset_flags);
+		if (scp_lifetime.controlled_failure_queued ||
+		    scp_lifetime.stopping) {
+			spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
+			return;
+		}
+		if (scp_lifetime.activation_attempted &&
+		    (!scp_lifetime.activation_started ||
+		     scp_lifetime.activation_phase != SCP_STARTUP_STARTING_FIRMWARE ||
+		     scp_lifetime.activation_error != -EINPROGRESS ||
+		     scp_lifetime.activation_inverse_error ||
+		     !scp_lifetime.resources_mapped || !scp_lifetime.ipi_registered ||
+		     scp_lifetime.reset_held || scp_lifetime.activated ||
+		     scp_lifetime.startup_reset_resource_held ||
+		     scp_lifetime.startup_reset_pll_held)) {
+			if (!scp_lifetime.activation_error ||
+			    scp_lifetime.activation_error == -EINPROGRESS)
+				scp_lifetime.activation_error = -ESTALE;
+			refuse_commit = true;
+		}
+		if (refuse_commit) {
+			spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
+			WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+			WRITE_ONCE(scp_dvfs_cali_ready, 0);
+			atomic_set(&scp_reset_status, RESET_STATUS_START_WDT);
+			scp_send_reset_wq(RESET_TYPE_WDT);
+			return;
+		}
+		WRITE_ONCE(scp_dvfs_cali_ready, 1);
+		WRITE_ONCE(scp_ready[SCP_A_ID], 1);
+		scp_recovery_flag[SCP_A_ID] = SCP_A_RECOVERY_OK;
+		if (scp_lifetime.activation_attempted) {
+			scp_lifetime.activated = true;
+			scp_lifetime.activation_error = 0;
+			scp_lifetime.activation_phase = SCP_STARTUP_ACTIVE;
+		}
+		spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
 		pr_debug("[SCP] notify blocking call\n");
 		scp_extern_notify(SCP_EVENT_READY);
-		/* release dram */
-		scp_lpm_rel_dram();
 	}
 
 
@@ -812,13 +945,24 @@ static void scp_A_notify_ws(struct work_struct *ws)
 	pr_debug("[SCP] clear scp reset flag and unlock\n");
 
 	/* request pll clock before turn on scp */
-	if (scp_dvfs_feature_enable())
+	if (scp_dvfs_feature_enable() &&
+	    !scp_lifetime.activation_attempted)
 		scp_resource_req(SCP_REQ_RELEASE);
 
-	__pm_relax(scp_reset_lock);
-
 	/* register scp dvfs*/
+	msleep(2000);
+	__pm_relax(scp_reset_lock);
 	scp_register_feature(RTOS_FEATURE_ID);
+#if SCP_RECOVERY_SUPPORT
+	if (atomic_read(&scp_reset_status) == RESET_STATUS_START_WDT) {
+		pr_notice("[SCP] recovery fail, recovery again\n");
+		atomic_set(&scp_reset_status, RESET_STATUS_START);
+		scp_send_reset_wq(RESET_TYPE_WDT);
+	} else {
+		pr_notice("[SCP] recovery success\n");
+		atomic_set(&scp_reset_status, RESET_STATUS_STOP);
+	}
+#endif
 }
 
 
@@ -912,18 +1056,39 @@ static void scp_wait_ready_timeout(struct timer_list *t)
 static int scp_A_ready_ipi_handler(unsigned int id, void *prdata, void *data,
 				    unsigned int len)
 {
-	unsigned int scp_image_size = *(unsigned int *)data;
+	unsigned int scp_image_size;
 
-	if (!scp_ready[SCP_A_ID])
-		scp_A_set_ready();
-
-	/*verify scp image size*/
+	/* Direct-mode mtk_mbox_isr converts the fitted one-slot recv_table
+	 * entry to bytes before invoking this callback.  Require exactly the
+	 * one u32 payload and do not queue work before validating its value.
+	 */
+	if (!data || len != sizeof(scp_image_size)) {
+		pr_notice("[SCP] invalid READY message data=%p len=%u\n", data, len);
+		if (scp_lifetime.activation_attempted) {
+			scp_startup_record_failure(-EINVAL, 0);
+			WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+			WRITE_ONCE(scp_dvfs_cali_ready, 0);
+			atomic_set(&scp_reset_status, RESET_STATUS_START_WDT);
+			scp_send_reset_wq(RESET_TYPE_WDT);
+		}
+		return -EINVAL;
+	}
+	scp_image_size = *(unsigned int *)data;
 	if (scp_image_size != SCP_A_TCM_SIZE) {
 		pr_notice("[SCP]image size ERROR! AP=0x%x,SCP=0x%x\n",
 					SCP_A_TCM_SIZE, scp_image_size);
-		WARN_ON(1);
+		if (scp_lifetime.activation_attempted) {
+			scp_startup_record_failure(-EINVAL, 0);
+			WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+			WRITE_ONCE(scp_dvfs_cali_ready, 0);
+			atomic_set(&scp_reset_status, RESET_STATUS_START_WDT);
+			scp_send_reset_wq(RESET_TYPE_WDT);
+		}
+		return -EINVAL;
 	}
 
+	if (!scp_ready[SCP_A_ID])
+		scp_A_set_ready();
 	pr_debug("[SCP] ramdump init\n");
 	scp_ram_dump_init();
 
@@ -947,7 +1112,7 @@ static int scp_err_info_handler(unsigned int id, void *prdata, void *data,
 		pr_notice("[SCP] error: incorrect size %d of error_info\n",
 				len);
 		WARN_ON(1);
-		return 0;
+		return -1;
 	}
 
 	/* Ensure the context[] is terminated by the NULL character. */
@@ -955,23 +1120,9 @@ static int scp_err_info_handler(unsigned int id, void *prdata, void *data,
 	pr_notice("[SCP] Error_info: case id: %u\n", info->case_id);
 	pr_notice("[SCP] Error_info: sensor id: %u\n", info->sensor_id);
 	pr_notice("[SCP] Error_info: context: %s\n", info->context);
-
 	return 0;
 }
 
-static int scp_check_kasan_handler(unsigned int id, void *prdata, void *data,
-				 unsigned int len)
-{
-	struct scp_kasan_info_st *info = (struct scp_kasan_info_st *)data;
-
-	if(info->ubsan_en)
-		pr_debug("[SCP] scp ubsan is enable\n");
-
-	if(info->asan_en)
-		pr_debug("[SCP] scp asan is enable\n");
-
-	return 0;
-}
 
 /*
  * @return: 1 if scp is ready for running tasks
@@ -999,8 +1150,8 @@ int reset_scp(int reset)
 {
 	scp_extern_notify(SCP_EVENT_STOP);
 
-	/* request pll clock before turn on scp */
 	if (scp_dvfs_feature_enable())
+		/* request pll clock before turn on scp */
 		scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
 
 	if (reset & 0x0f) { /* do reset */
@@ -1032,6 +1183,32 @@ int reset_scp(int reset)
 	return 0;
 }
 
+/*
+ * TODO: what should we do when hibernation ?
+ */
+static int scp_pm_event(struct notifier_block *notifier
+			, unsigned long pm_event, void *unused)
+{
+	int retval;
+
+	switch (pm_event) {
+	case PM_POST_HIBERNATION:
+		pr_debug("[SCP] %s: reboot\n", __func__);
+		retval = reset_scp(SCP_ALL_REBOOT);
+		if (retval < 0) {
+			retval = -EINVAL;
+			pr_debug("[SCP] %s: reboot fail\n", __func__);
+		}
+		return NOTIFY_DONE;
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block scp_pm_notifier_block = {
+	.notifier_call = scp_pm_event,
+	.priority = 0,
+};
+
 
 static inline ssize_t scp_A_status_show(struct device *kobj
 			, struct device_attribute *attr, char *buf)
@@ -1044,25 +1221,13 @@ static inline ssize_t scp_A_status_show(struct device *kobj
 
 DEVICE_ATTR_RO(scp_A_status);
 
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
 static inline ssize_t scp_A_reg_status_show(struct device *kobj
 			, struct device_attribute *attr, char *buf)
 {
 	int len = 0;
 
-	int scp_awake_flag = 0;
-
-	/* Need to awawke scp avoid peri off */
-	if (scp_awake_lock((void *)SCP_A_ID) == -1) {
-		scp_awake_flag = -1;
-		pr_notice("[SCP] %s: awake scp fail\n", __func__);
-	}
-
 	scp_dump_last_regs();
 	scp_show_last_regs();
-	sap_dump_last_regs();
-	sap_show_last_regs();
-
 	len += scnprintf(buf + len, PAGE_SIZE - len,
 		"c0h0_status = %08x\n", c0_m->status);
 	len += scnprintf(buf + len, PAGE_SIZE - len,
@@ -1124,36 +1289,10 @@ core1:
 		"c1h1_sp_latch = %08x\n", c1_t1_m->sp_latch);
 
 end:
-	len += sap_print_last_regs(buf + len, PAGE_SIZE - len);
-
-	if (scp_awake_flag == 0) {
-		if (scp_awake_unlock((void *)SCP_A_ID) == -1)
-			pr_notice("[SCP] %s: awake unlock fail\n", __func__);
-	}
-
 	return len;
 }
 
 DEVICE_ATTR_RO(scp_A_reg_status);
-
-
-static inline ssize_t scp_A_get_asan_config_show(struct device *kobj
-			, struct device_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, (scp_kasan_info.asan_en) ? "scp asan is enable\n" :
-					"scp asan is disable\n");
-}
-
-DEVICE_ATTR_RO(scp_A_get_asan_config);
-
-static inline ssize_t scp_A_get_ubsan_config_show(struct device *kobj
-			, struct device_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE, (scp_kasan_info.ubsan_en) ? "scp ubsan is enable\n" :
-					"scp ubsan is disable\n");
-}
-
-DEVICE_ATTR_RO(scp_A_get_ubsan_config);
 
 static inline ssize_t scp_A_db_test_store(struct device *kobj
 		, struct device_attribute *attr, const char *buf, size_t count)
@@ -1178,6 +1317,7 @@ static inline ssize_t scp_A_db_test_store(struct device *kobj
 
 DEVICE_ATTR_WO(scp_A_db_test);
 
+#ifdef SCP_DEBUG_NODE_ENABLE
 static ssize_t scp_ee_enable_show(struct device *kobj
 	, struct device_attribute *attr, char *buf)
 {
@@ -1228,19 +1368,29 @@ enum ipi_debug_opt {
 	IPI_TRACKING_OFF,
 	IPI_TRACKING_ON,
 	IPIMON_SHOW,
-	IPI_TEST,
-	IPI_RESUME_DEBUG_ON,
-	IPI_RESUME_DEBUG_OFF,
 };
+
+static inline ssize_t scp_ipi_test_show(struct device *kobj
+			, struct device_attribute *attr, char *buf)
+{
+	unsigned int value = 0x5A5A;
+	int ret;
+
+	if (scp_ready[SCP_A_ID]) {
+		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_TEST_0, 0, &value,
+				   PIN_OUT_SIZE_TEST_0, 0);
+		return scnprintf(buf, PAGE_SIZE
+			, "SCP A ipi send ret=%d\n", ret);
+	} else
+		return scnprintf(buf, PAGE_SIZE, "SCP A is not ready\n");
+}
 
 static inline ssize_t scp_ipi_test_store(struct device *kobj
 		, struct device_attribute *attr, const char *buf, size_t n)
 {
 	unsigned int opt;
-	unsigned int value = 0x5A5A;
-	int ret, magic;
 
-	if (sscanf(buf, "%d %d", &magic, &opt) != 2)
+	if (kstrtouint(buf, 10, &opt) != 0)
 		return -EINVAL;
 
 	switch (opt) {
@@ -1251,28 +1401,6 @@ static inline ssize_t scp_ipi_test_store(struct device *kobj
 	case IPIMON_SHOW:
 		ipi_monitor_dump(&scp_ipidev);
 		break;
-	case IPI_TEST:
-		if (magic != 666)
-			return -EINVAL;
-
-		if (scp_ready[SCP_A_ID]) {
-			ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_TEST_0, 0, &value,
-					PIN_OUT_SIZE_TEST_0, 0);
-			if (ret)
-				pr_notice("[SCP] %s IPI_OUT_TEST_0 failed\n", __func__);
-		} else
-			return -EPERM;
-		break;
-	case IPI_RESUME_DEBUG_ON:
-		if (magic != 666)
-			return -EINVAL;
-		scp_ipi_resume_dbg = true;
-		break;
-	case IPI_RESUME_DEBUG_OFF:
-		if (magic != 666)
-			return -EINVAL;
-		scp_ipi_resume_dbg = false;
-		break;
 	default:
 		pr_info("cmd '%d' is not supported.\n", opt);
 		break;
@@ -1281,57 +1409,13 @@ static inline ssize_t scp_ipi_test_store(struct device *kobj
 	return n;
 }
 
-DEVICE_ATTR_WO(scp_ipi_test);
+DEVICE_ATTR_RW(scp_ipi_test);
 
 #endif
 
 #if SCP_RECOVERY_SUPPORT
-
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-static inline ssize_t scp_reset_counts_show(struct device *kobj
-		, struct device_attribute *attr, char *buf)
-{
-	return scnprintf(buf, PAGE_SIZE
-			, "%d\n", scp_reset_counts);
-}
-DEVICE_ATTR_RO(scp_reset_counts);
-#endif
-
-
-static void scp_write_reset_register_with_retry(int cpu_id)
-{
-	unsigned int wdt_cur_val = 0, retry_cnt = 100;
-
-	do {
-		switch (cpu_id) {
-		case 0:
-			writel(V_INSTANT_WDT, R_CORE0_WDT_CFG);
-			wdt_cur_val = readl(R_CORE0_WDT_CUR_VAL);
-			break;
-		case 1:
-			writel(V_INSTANT_WDT, R_CORE1_WDT_CFG);
-			wdt_cur_val = readl(R_CORE1_WDT_CUR_VAL);
-			break;
-		default:
-			pr_notice("[SCP] %s: invalid cpu id: %d\n", __func__, cpu_id);
-		}
-		retry_cnt--;
-	} while (wdt_cur_val !=0 && retry_cnt != 0);
-
-	if (retry_cnt == 0)
-		pr_notice("[SCP] manually wdt reset not work.\n");
-}
-
 void scp_wdt_reset(int cpu_id)
 {
-	int scp_awake_flag = 0;
-
-	/* Need to awawke scp avoid peri off */
-	if (scp_awake_lock((void *)SCP_A_ID) == -1) {
-		scp_awake_flag = -1;
-		pr_notice("[SCP] %s: awake scp fail\n", __func__);
-	}
-
 #if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)
 	if (scpreg.secure_dump) {
 		switch (cpu_id) {
@@ -1342,26 +1426,22 @@ void scp_wdt_reset(int cpu_id)
 			scp_do_wdt_set(1);
 			break;
 		}
-
-		if (sap_enabled() && cpu_id == sap_get_core_id())
-			scp_do_wdt_set(cpu_id);
 	} else {
 #else
 	{
 #endif
-
-	scp_write_reset_register_with_retry(cpu_id);
-
+	switch (cpu_id) {
+	case 0:
+		writel(V_INSTANT_WDT, R_CORE0_WDT_CFG);
+		break;
+	case 1:
+		writel(V_INSTANT_WDT, R_CORE1_WDT_CFG);
+		break;
 	}
-
-	if(scp_awake_flag == 0) {
-		if (scp_awake_unlock((void *)SCP_A_ID) == -1)
-			pr_notice("[SCP] %s: awake unlock fail\n", __func__);
 	}
 }
 EXPORT_SYMBOL(scp_wdt_reset);
 
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
 /*
  * trigger wdt manually (debug use)
  * Warning! watch dog may be refresh just after you set
@@ -1370,28 +1450,15 @@ static ssize_t wdt_reset_store(struct device *dev
 		, struct device_attribute *attr, const char *buf, size_t count)
 {
 	unsigned int value = 0;
-	int ret;
-	struct scpctl_cmd_s cmd;
-	char *prompt = "[SCPCTL]:";
 
 	if (!buf || count == 0)
 		return count;
 	pr_notice("[SCP] %s: %8s\n", __func__, buf);
-	cmd.type = SCPCTL_DEBUG_LOGIN;
-	cmd.op = SCP_DEBUG_MAGIC_PATTERN;
-	ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCPCTL_1, 0, &cmd,
-			PIN_OUT_SIZE_SCPCTL_1, 0);
-	if (ret != IPI_ACTION_DONE)
-		pr_notice("%s failed, %d\n", prompt, ret);
-	mdelay(10);
-
 	if (kstrtouint(buf, 10, &value) == 0) {
 		if (value == 666)
 			scp_wdt_reset(0);
 		else if (value == 667)
 			scp_wdt_reset(1);
-		else if (value == 668)
-			scp_wdt_reset(sap_get_core_id());
 	}
 	return count;
 }
@@ -1412,8 +1479,17 @@ static ssize_t scp_reset_store(struct device *dev
 
 	if (magic != 666)
 		return -EINVAL;
+	/* This fitted driver uses the private one-shot owner and its checked
+	 * controlled STOP.  The legacy command path bypasses both lifetimes.
+	 */
+	if (trigger == 1 && READ_ONCE(scp_lifetime.pdev))
+		return -EOPNOTSUPP;
 
 	scp_reset_counts = counts;
+	if (trigger == 1) {
+		scp_reset_by_cmd = 1;
+		scp_send_reset_wq(RESET_TYPE_CMD);
+	}
 	return n;
 }
 
@@ -1431,8 +1507,9 @@ static ssize_t recovery_flag_show(struct device *dev
 static ssize_t recovery_flag_store(struct device *dev
 		, struct device_attribute *attr, const char *buf, size_t count)
 {
-	int tmp;
+	int ret, tmp;
 
+	ret = kstrtoint(buf, 10, &tmp);
 	if (kstrtoint(buf, 10, &tmp) < 0) {
 		pr_debug("scp_recovery_flag error\n");
 		return count;
@@ -1444,72 +1521,15 @@ static ssize_t recovery_flag_store(struct device *dev
 DEVICE_ATTR_RW(recovery_flag);
 
 #endif
-#endif
+
 /******************************************************************************
  *****************************************************************************/
 static struct miscdevice scp_device = {
 	.minor = MISC_DYNAMIC_MINOR,
 	.name = "scp",
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
 	.fops = &scp_A_log_file_ops
-#endif
 };
 
-static ssize_t scp_debug_read(struct file *filp, char __user *buf,
-			      size_t count, loff_t *pos)
-{
-	char *buffer = NULL;
-	size_t n = 0, size = 0;
-
-	/* use logger memory (offset from end) */
-	buffer = (char *)scp_get_reserve_mem_virt(SCP_A_LOGGER_MEM_ID);
-	size = scp_get_reserve_mem_size(SCP_A_LOGGER_MEM_ID);
-
-	if (buffer && (size > DEBUG_CMD_BUFFER_SZ)) {
-		buffer = buffer + size - DEBUG_CMD_BUFFER_SZ;
-		n = strnlen(buffer, DEBUG_CMD_BUFFER_SZ);
-	}
-
-	return simple_read_from_buffer(buf, count, pos, buffer, n);
-}
-
-static ssize_t scp_debug_write(struct file *filp, const char __user *buffer,
-			       size_t count, loff_t *ppos)
-{
-	char *vaddr = NULL;
-	unsigned int data[2]; /* addr, size */
-	int offset;
-	int ret;
-
-	/* use logger memory (offset from end) */
-	vaddr = (char *)scp_get_reserve_mem_virt(SCP_A_LOGGER_MEM_ID);
-	offset = scp_get_reserve_mem_size(SCP_A_LOGGER_MEM_ID) - DEBUG_CMD_BUFFER_SZ;
-
-	if (!vaddr || offset < 0)
-		return -EFAULT;
-
-	if (copy_from_user(vaddr + offset,
-			   buffer, min(count, (size_t)DEBUG_CMD_BUFFER_SZ)))
-		return -EFAULT;
-
-	data[0] = scp_get_reserve_mem_phys(SCP_A_LOGGER_MEM_ID) + offset;
-	data[1] = DEBUG_CMD_BUFFER_SZ;
-
-	if (scp_ready[SCP_A_ID]) {
-		ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_DEBUG_CMD, 0, data,
-				PIN_OUT_SIZE_DEBUG_CMD, 0);
-		if (ret)
-			pr_notice("[SCP] %s IPI_OUT_DEBUG_CMD failed\n", __func__);
-	}
-
-	return count;
-}
-
-const struct file_operations scp_debug_ops = {
-	.open = simple_open,
-	.read = scp_debug_read,
-	.write = scp_debug_write,
-};
 
 /*
  * register /dev and /sys files
@@ -1524,7 +1544,7 @@ static int create_files(void)
 		pr_notice("[SCP] misc register failed\n");
 		return ret;
 	}
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
+
 #if SCP_LOGGER_ENABLE
 	ret = device_create_file(scp_device.this_device
 					, &dev_attr_scp_mobile_log);
@@ -1536,10 +1556,12 @@ static int create_files(void)
 	if (unlikely(ret != 0))
 		return ret;
 
+#ifdef SCP_DEBUG_NODE_ENABLE
 	ret = device_create_file(scp_device.this_device
 					, &dev_attr_scp_A_mobile_log_UT);
 	if (unlikely(ret != 0))
 		return ret;
+#endif  // SCP_DEBUG_NODE_ENABLE
 
 	ret = device_create_file(scp_device.this_device
 					, &dev_attr_scp_A_get_last_log);
@@ -1552,21 +1574,11 @@ static int create_files(void)
 	if (unlikely(ret != 0))
 		return ret;
 
-	ret = device_create_file(scp_device.this_device
-					, &dev_attr_scp_A_get_asan_config);
-	if (unlikely(ret != 0))
-		return ret;
-
-	ret = device_create_file(scp_device.this_device
-					, &dev_attr_scp_A_get_ubsan_config);
-	if (unlikely(ret != 0))
-		return ret;
-#endif
 	ret = device_create_bin_file(scp_device.this_device
 					, &bin_attr_scp_dump);
 	if (unlikely(ret != 0))
 		return ret;
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
+
 	ret = device_create_file(scp_device.this_device
 					, &dev_attr_scp_A_reg_status);
 	if (unlikely(ret != 0))
@@ -1578,6 +1590,7 @@ static int create_files(void)
 	if (unlikely(ret != 0))
 		return ret;
 
+#ifdef SCP_DEBUG_NODE_ENABLE
 	ret = device_create_file(scp_device.this_device
 					, &dev_attr_scp_ee_enable);
 	if (unlikely(ret != 0))
@@ -1598,16 +1611,9 @@ static int create_files(void)
 					, &dev_attr_scp_ipi_test);
 	if (unlikely(ret != 0))
 		return ret;
+#endif  // SCP_DEBUG_NODE_ENABLE
 
 #if SCP_RECOVERY_SUPPORT
-
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-	ret = device_create_file(scp_device.this_device
-			, &dev_attr_scp_reset_counts);
-	if (unlikely(ret != 0))
-		return ret;
-#endif
-
 	ret = device_create_file(scp_device.this_device
 					, &dev_attr_wdt_reset);
 	if (unlikely(ret != 0))
@@ -1634,20 +1640,48 @@ static int create_files(void)
 
 	if (unlikely(ret != 0))
 		return ret;
-#endif
 
-#if IS_ENABLED(CONFIG_DEBUG_FS)
-	debugfs_create_file("scp_dbg", S_IFREG | 0644, NULL,
-			    NULL, &scp_debug_ops);
-#endif
 	return 0;
+}
+
+static void remove_files(void)
+{
+	if (!scp_device.this_device)
+		return;
+#if SCP_LOGGER_ENABLE
+	device_remove_file(scp_device.this_device, &dev_attr_scp_mobile_log);
+	device_remove_file(scp_device.this_device,
+			   &dev_attr_scp_A_logger_wakeup_AP);
+#ifdef SCP_DEBUG_NODE_ENABLE
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_mobile_log_UT);
+#endif
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_get_last_log);
+#endif
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_status);
+	device_remove_bin_file(scp_device.this_device, &bin_attr_scp_dump);
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_reg_status);
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_db_test);
+#ifdef SCP_DEBUG_NODE_ENABLE
+	device_remove_file(scp_device.this_device, &dev_attr_scp_ee_enable);
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_awake_lock);
+	device_remove_file(scp_device.this_device, &dev_attr_scp_A_awake_unlock);
+	device_remove_file(scp_device.this_device, &dev_attr_scp_ipi_test);
+#endif
+#if SCP_RECOVERY_SUPPORT
+	device_remove_file(scp_device.this_device, &dev_attr_wdt_reset);
+	device_remove_file(scp_device.this_device, &dev_attr_scp_reset);
+	device_remove_file(scp_device.this_device, &dev_attr_recovery_flag);
+#endif
+	device_remove_file(scp_device.this_device, &dev_attr_log_filter);
+	device_remove_file(scp_device.this_device, &dev_attr_scpctl);
+	misc_deregister(&scp_device);
 }
 
 #if SCP_RESERVED_MEM && defined(CONFIG_OF_RESERVED_MEM)
 #define SCP_MEM_RESERVED_KEY "mediatek,reserve-memory-scp_share"
 int scp_reserve_mem_of_init(struct reserved_mem *rmem)
 {
-	pr_usrdebug("[SCP]%s %pa %pa\n", __func__, &rmem->base, &rmem->size);
+	pr_notice("[SCP]%s %pa %pa\n", __func__, &rmem->base, &rmem->size);
 	scp_mem_base_phys = (phys_addr_t) rmem->base;
 	scp_mem_size = (phys_addr_t) rmem->size;
 
@@ -1660,7 +1694,7 @@ RESERVEDMEM_OF_DECLARE(scp_reserve_mem_init
 
 phys_addr_t scp_get_reserve_mem_phys(enum scp_reserve_mem_id_t id)
 {
-	if (id >= NUMS_MEM_ID) {
+	if ((unsigned int)id >= NUMS_MEM_ID) {
 		pr_notice("[SCP] no reserve memory for %d", id);
 		return 0;
 	} else
@@ -1670,7 +1704,7 @@ EXPORT_SYMBOL_GPL(scp_get_reserve_mem_phys);
 
 phys_addr_t scp_get_reserve_mem_virt(enum scp_reserve_mem_id_t id)
 {
-	if (id >= NUMS_MEM_ID) {
+	if ((unsigned int)id >= NUMS_MEM_ID) {
 		pr_notice("[SCP] no reserve memory for %d", id);
 		return 0;
 	} else
@@ -1680,7 +1714,7 @@ EXPORT_SYMBOL_GPL(scp_get_reserve_mem_virt);
 
 phys_addr_t scp_get_reserve_mem_size(enum scp_reserve_mem_id_t id)
 {
-	if (id >= NUMS_MEM_ID) {
+	if ((unsigned int)id >= NUMS_MEM_ID) {
 		pr_notice("[SCP] no reserve memory for %d", id);
 		return 0;
 	} else
@@ -1691,178 +1725,238 @@ EXPORT_SYMBOL_GPL(scp_get_reserve_mem_size);
 #if SCP_RESERVED_MEM && defined(CONFIG_OF)
 static int scp_reserve_memory_ioremap(struct platform_device *pdev)
 {
-#define MEMORY_TBL_ELEM_NUM (3)
-	unsigned int num = (unsigned int)(sizeof(scp_reserve_mblock)
-			/ sizeof(scp_reserve_mblock[0]));
-	enum scp_reserve_mem_id_t id;
-	phys_addr_t accumlate_memory_size = 0;
-	struct device_node *rmem_node;
+	struct scp_reserve_mblock blocks[NUMS_MEM_ID] = { 0 };
+	struct device_node *node;
 	struct reserved_mem *rmem;
-	const char *mem_key;
-	unsigned int scp_mem_num = 0;
-	unsigned int i, m_idx, m_size, m_alignment;
+	const char *key;
+	void __iomem *mapping;
+	phys_addr_t base, size, end;
+	u64 offset = 0;
+	unsigned long seen = 0;
+	u32 id, bytes;
+	int cells, i, ret;
+
+	/* Retain the fitted two-cell K52 table and dynamic reservation. No
+	 * partially parsed addresses may escape through the public getters.
+	 */
+	BUILD_BUG_ON(ARRAY_SIZE(scp_reserve_mblock) != NUMS_MEM_ID);
+	if (scp_mem_base_virt)
+		return -EBUSY;
+	ret = of_property_read_string(pdev->dev.of_node, "scp_mem_key", &key);
+	if (ret)
+		return ret;
+	if (strcmp(key, "mediatek,reserve-memory-scp_share"))
+		return -EINVAL;
+	node = of_find_node_by_path("/reserved-memory/reserve-memory-scp_share");
+	if (!node)
+		return -ENODEV;
+	if (!of_device_is_compatible(node, key) ||
+	    !of_property_read_bool(node, "no-map")) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	rmem = of_reserved_mem_lookup(node);
+	if (!rmem) {
+		ret = -EPROBE_DEFER;
+		goto put_node;
+	}
+	base = rmem->base;
+	size = rmem->size;
+	/* Both endpoints must be in the firmware's accessible remap window. */
+	if (size != 0x320000 || base < 0x50000000 ||
+	    !IS_ALIGNED(base, 0x1000000) ||
+	    check_add_overflow(base, size, &end) || end > 0x90000000ULL) {
+		ret = -ERANGE;
+		goto put_node;
+	}
+	cells = of_property_count_u32_elems(pdev->dev.of_node, "scp_mem_tbl");
+	if (cells <= 0 || cells % 2 || cells > 2 * NUMS_MEM_ID) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	for (i = 0; i < cells; i += 2) {
+		ret = of_property_read_u32_index(pdev->dev.of_node, "scp_mem_tbl", i, &id);
+		if (ret)
+			goto put_node;
+		ret = of_property_read_u32_index(pdev->dev.of_node, "scp_mem_tbl", i + 1, &bytes);
+		if (ret)
+			goto put_node;
+		if (id >= NUMS_MEM_ID || (seen & BIT(id))) {
+			ret = -EINVAL;
+			goto put_node;
+		}
+		seen |= BIT(id);
+		blocks[id].num = id;
+		blocks[id].size = bytes;
+	}
+	if (blocks[SCP_A_SECDUMP_MEM_ID].size ||
+	    blocks[SENS_MEM_ID].size != 0x100000 ||
+	    blocks[SENS_SUPER_MEM_ID].size != 0x10000 ||
+	    blocks[SENS_LIST_MEM_ID].size != 0x1000 ||
+	    blocks[SENS_DEBUG_MEM_ID].size != 0x2000) {
+		ret = -EINVAL;
+		goto put_node;
+	}
+	for (i = 0; i < NUMS_MEM_ID; i++) {
+		blocks[i].num = i;
+		blocks[i].start_phys = base + offset;
+		if (check_add_overflow(offset, blocks[i].size, &offset) || offset > size) {
+			ret = -EOVERFLOW;
+			goto put_node;
+		}
+	}
+	mapping = ioremap_wc(base, size);
+	if (!mapping) {
+		ret = -ENOMEM;
+		goto put_node;
+	}
+	for (i = 0; i < NUMS_MEM_ID; i++)
+		blocks[i].start_virt = (uintptr_t)mapping + blocks[i].start_phys - base;
+	memcpy(scp_reserve_mblock, blocks, sizeof(blocks));
+	scp_mem_base_phys = base;
+	scp_mem_size = size;
+	smp_wmb();
+	scp_mem_base_virt = (uintptr_t)mapping;
+	ret = 0;
+put_node:
+	of_node_put(node);
+	return ret;
+}
+
+static void scp_reserve_memory_unmap(void)
+{
+	void __iomem *mapping = (void __iomem *)(uintptr_t)scp_mem_base_virt;
+
+	/* The provider teardown drains client and IPI ingress before this. */
+	scp_mem_base_virt = 0;
+	scp_mem_base_phys = 0;
+	scp_mem_size = 0;
+	memset(scp_reserve_mblock, 0, sizeof(scp_reserve_mblock));
+	if (mapping)
+		iounmap(mapping);
+}
+
+#endif
+
+#if ENABLE_SCP_EMI_PROTECTION
+int set_scp_mpu(void)
+{
+#if IS_ENABLED(CONFIG_MTK_EMI_LEGACY)
+	struct emimpu_region_t md_region = {};
+	phys_addr_t end;
+	int free_ret;
 	int ret;
 
-	if (num != NUMS_MEM_ID) {
-		pr_notice("[SCP] number of entries of reserved memory %u / %u\n",
-			num, NUMS_MEM_ID);
-		BUG_ON(1);
-		return -1;
-	}
-	/* Get reserved memory */
-	ret = of_property_read_string(pdev->dev.of_node, "scp-mem-key",
-			&mem_key);
-	if (ret) {
-		pr_info("[SCP] cannot find property\n");
-		return -EINVAL;
-	}
+	/* The fitted v1 provider panics on an unaligned interval.  The shared
+	 * reservation was authenticated before publication; reject any drift
+	 * before allocating a descriptor or issuing an SMC.
+	 */
+	if (!scp_mem_base_virt || scp_mem_size != 0x320000 ||
+	    !IS_ALIGNED(scp_mem_base_phys, 0x10000) ||
+	    !IS_ALIGNED(scp_mem_size, 0x10000) ||
+	    check_add_overflow(scp_mem_base_phys, scp_mem_size - 1, &end))
+		return -ERANGE;
 
-	rmem_node = of_find_compatible_node(NULL, NULL, mem_key);
+	ret = mtk_emimpu_init_region(&md_region, MPU_REGION_ID_SCP_SMEM);
+	if (ret)
+		return ret;
+	ret = mtk_emimpu_set_addr(&md_region, scp_mem_base_phys, end);
+	if (ret)
+		goto free_region;
+	/* init_region leaves all fitted domains forbidden.  Retain the K52
+	 * shared-memory policy by opening only AP/D0 and SCP/D3.
+	 */
+	ret = mtk_emimpu_set_apc(&md_region, MPU_DOMAIN_D0,
+		MTK_EMIMPU_NO_PROTECTION);
+	if (ret)
+		goto free_region;
+	ret = mtk_emimpu_set_apc(&md_region, MPU_DOMAIN_D3,
+		MTK_EMIMPU_NO_PROTECTION);
+	if (ret)
+		goto free_region;
+	ret = mtk_emimpu_set_protection(&md_region);
 
-	if (!rmem_node) {
-		pr_info("[SCP] no node for reserved memory\n");
-		return -EINVAL;
-	}
-
-	rmem = of_reserved_mem_lookup(rmem_node);
-	if (!rmem) {
-		pr_info("[SCP] cannot lookup reserved memory\n");
-		return -EINVAL;
-	}
-
-	scp_mem_base_phys = (phys_addr_t) rmem->base;
-	scp_mem_size = (phys_addr_t) rmem->size;
-
-	pr_usrdebug("[SCP] %s is called, 0x%x, 0x%x",
-		__func__,
-		(unsigned int)scp_mem_base_phys,
-		(unsigned int)scp_mem_size);
-
-	/* Set reserved memory table */
-	scp_mem_num = of_property_count_u32_elems(
-				pdev->dev.of_node,
-				"scp-mem-tbl")
-				/ MEMORY_TBL_ELEM_NUM;
-	if (scp_mem_num <= 0) {
-		pr_notice("[SCP] scp-mem-tbl not found\n");
-		scp_mem_num = 0;
-	}
-
-	for (i = 0; i < scp_mem_num; i++) {
-		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"scp-mem-tbl",
-				i * MEMORY_TBL_ELEM_NUM,
-				&m_idx);
-		if (ret) {
-			pr_notice("Cannot get memory index(%d)\n", i);
-			return -1;
-		}
-
-		if (m_idx >= NUMS_MEM_ID) {
-			pr_notice("[SCP] skip unexpected index, %d\n", m_idx);
-			continue;
-		}
-
-		/* Probe memory size of feature that user register */
-		if (i == 0 && scpreg.secure_dump) {
-			/* secure_dump */
-			m_size = scp_get_secure_dump_size();
-			m_size += sap_get_secure_dump_size();
-		} else {
-			ret = of_property_read_u32_index(pdev->dev.of_node,
-					"scp-mem-tbl",
-					(i * MEMORY_TBL_ELEM_NUM) + 1,
-					&m_size);
-		}
-		if (ret) {
-			pr_notice("Cannot get memory size(%d)\n", i);
-			return -1;
-		}
-
-		/* Probe memory alignment of feature that user register */
-		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"scp-mem-tbl",
-				(i * MEMORY_TBL_ELEM_NUM) + 2,
-				&m_alignment);
-		if (ret) {
-			pr_notice("Cannot get memory alignment(%d)\n", i);
-			return -1;
-		}
-
-		scp_reserve_mblock[m_idx].size = m_size;
-		scp_reserve_mblock[m_idx].alignment = m_alignment;
-		pr_notice("@@@@ reserved: <%d  %x  %x>\n", m_idx, m_size, m_alignment);
-	}
-
-	scp_mem_base_virt = (phys_addr_t)(size_t)ioremap_wc(scp_mem_base_phys,
-		scp_mem_size);
-	pr_debug("[SCP] rsrv_phy_base = 0x%llx, len:0x%llx\n",
-		(uint64_t)scp_mem_base_phys, (uint64_t)scp_mem_size);
-	pr_debug("[SCP] rsrv_vir_base = 0x%llx, len:0x%llx\n",
-		(uint64_t)scp_mem_base_virt, (uint64_t)scp_mem_size);
-
-	for (id = 0; id < NUMS_MEM_ID; id++) {
-		if (scp_reserve_mblock[id].alignment) {
-			accumlate_memory_size = (accumlate_memory_size +
-					scp_reserve_mblock[id].alignment - 1)
-				& ~(scp_reserve_mblock[id].alignment - 1);
-		}
-		scp_reserve_mblock[id].start_phys = scp_mem_base_phys +
-			accumlate_memory_size;
-		scp_reserve_mblock[id].start_virt = scp_mem_base_virt +
-			accumlate_memory_size;
-		accumlate_memory_size += scp_reserve_mblock[id].size;
-#ifdef DEBUG
-		pr_debug("[SCP] [%d] phys:0x%llx, virt:0x%llx, len:0x%llx\n",
-			id, (uint64_t)scp_reserve_mblock[id].start_phys,
-			(uint64_t)scp_reserve_mblock[id].start_virt,
-			(uint64_t)scp_reserve_mblock[id].size);
-#endif  // DEBUG
-	}
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-	BUG_ON(accumlate_memory_size > scp_mem_size);
+free_region:
+	free_ret = mtk_emimpu_free_region(&md_region);
+	if (!ret)
+		ret = free_ret;
+	return ret;
+#else
+	return -EOPNOTSUPP;
 #endif
-#ifdef DEBUG
-	for (id = 0; id < NUMS_MEM_ID; id++) {
-		uint64_t start_phys = (uint64_t)scp_get_reserve_mem_phys(id);
-		uint64_t start_virt = (uint64_t)scp_get_reserve_mem_virt(id);
-		uint64_t len = (uint64_t)scp_get_reserve_mem_size(id);
-
-		pr_notice("[SCP][rsrv_mem-%d] phy:0x%llx - 0x%llx, len:0x%llx\n",
-			id, start_phys, start_phys + len - 1, len);
-		pr_notice("[SCP][rsrv_mem-%d] vir:0x%llx - 0x%llx, len:0x%llx\n",
-			id, start_virt, start_virt + len - 1, len);
-	}
-#endif  // DEBUG
-	return 0;
 }
 #endif
 
-#if IS_ENABLED(CONFIG_MTK_EMI_LEGACY)
-void set_scp_mpu(void)
+#ifndef CONFIG_SOIS_BOOST_CPU
+void scp_register_feature(enum feature_id id)
 {
-	struct emimpu_region_t md_region = {};
+	int ret = 0;
 
-	int ret = mtk_emimpu_init_region(&md_region, MPU_REGION_ID_SCP_SMEM);
-
-	if (ret == -1) {
-		pr_notice("[SCP] %s: emimpu_region init fail\n", __func__);
-		WARN_ON(1);
-	} else {
-		mtk_emimpu_set_addr(&md_region, scp_mem_base_phys,
-			scp_mem_base_phys + scp_mem_size - 1);
-		mtk_emimpu_set_apc(&md_region, MPU_DOMAIN_D0,
-			MTK_EMIMPU_NO_PROTECTION);
-		mtk_emimpu_set_apc(&md_region, MPU_DOMAIN_D3,
-			MTK_EMIMPU_NO_PROTECTION);
-		if (mtk_emimpu_set_protection(&md_region))
-			pr_notice("[SCP]mtk_emimpu_set_protection fail\n");
-		mtk_emimpu_free_region(&md_region);
+	/*prevent from access when scp is down*/
+	if (!scp_ready[SCP_A_ID]) {
+		pr_debug("[SCP] %s: not ready, scp=%u\n", __func__,
+			scp_ready[SCP_A_ID]);
+		return;
 	}
+
+	/* prevent from access when scp dvfs cali isn't done */
+	if (!scp_dvfs_cali_ready) {
+		pr_debug("[SCP] %s: dvfs cali not ready, scp_dvfs_cali=%u\n",
+		__func__, scp_dvfs_cali_ready);
+		return;
+	}
+
+	if (id >= NUM_FEATURE_ID) {
+		pr_notice("[SCP] %s, invalid feature id:%u, max id:%u\n",
+			__func__, id, NUM_FEATURE_ID - 1);
+		return;
+	}
+	/* because feature_table is a global variable,
+	 * use mutex lock to protect it from accessing in the same time
+	 */
+	mutex_lock(&scp_feature_mutex);
+
+	feature_table[id].enable = 1;
+	if (scp_dvfs_feature_enable())
+		scp_expected_freq = scp_get_freq();
+
+	scp_current_freq = readl(CURRENT_FREQ_REG);
+#if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)
+	/* if secure_dump is enabled, expected_freq is sent in scp_request_freq() */
+	if (!scpreg.secure_dump) {
+#else
+	{
+#endif
+	writel(scp_expected_freq, EXPECTED_FREQ_REG);
+	}
+
+	/* send request only when scp is not down */
+	if (scp_ready[SCP_A_ID]) {
+		if (scp_current_freq != scp_expected_freq) {
+			if (scp_dvfs_feature_enable()) {
+				/* set scp freq. */
+				ret = scp_request_freq();
+				if (ret == -1) {
+					pr_notice("[SCP]%s request_freq fail\n", __func__);
+					WARN_ON(1);
+				}
+			}
+		}
+	} else {
+		pr_notice("[SCP]Not send SCP DVFS request because SCP is down\n");
+		WARN_ON(1);
+	}
+
+	mutex_unlock(&scp_feature_mutex);
 }
+EXPORT_SYMBOL_GPL(scp_register_feature);
 #endif
 
+#ifdef CONFIG_SOIS_BOOST_CPU
 static void scp_control_feature(enum feature_id id, bool enable)
+#else
+void scp_deregister_feature(enum feature_id id)
+#endif
 {
 	int ret = 0;
 
@@ -1887,14 +1981,16 @@ static void scp_control_feature(enum feature_id id, bool enable)
 	}
 	mutex_lock(&scp_feature_mutex);
 
+#ifdef CONFIG_SOIS_BOOST_CPU
 	feature_table[id].enable = enable;
+#else
+	feature_table[id].enable = 0;
+#endif
 
 	if (scp_dvfs_feature_enable())
 		scp_expected_freq = scp_get_freq();
 
-	scp_awake_lock((void *)SCP_A_ID);
 	scp_current_freq = readl(CURRENT_FREQ_REG);
-	scp_awake_unlock((void *)SCP_A_ID);
 #if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)
 	/* if secure_dump is enabled, expected_freq is sent in scp_request_freq() */
 	if (!scpreg.secure_dump) {
@@ -1906,23 +2002,25 @@ static void scp_control_feature(enum feature_id id, bool enable)
 
 	/* send request only when scp is not down */
 	if (scp_ready[SCP_A_ID]) {
+		if (scp_current_freq != scp_expected_freq) {
 			/* set scp freq. */
-			if (scp_dvfs_feature_enable())
+			if (scp_dvfs_feature_enable()) {
 				ret = scp_request_freq();
-
-			if (ret < 0) {
-				pr_notice("[SCP] %s: req_freq fail\n", __func__);
-				/* WARN_ON(1); */
+				if (ret == -1) {
+					pr_notice("[SCP] %s: req_freq fail\n", __func__);
+					WARN_ON(1);
+				}
 			}
-
+		}
 	} else {
 		pr_notice("[SCP]Not send SCP DVFS request because SCP is down\n");
-		/* WARN_ON(1); */
+		WARN_ON(1);
 	}
 
 	mutex_unlock(&scp_feature_mutex);
 }
 
+#ifdef CONFIG_SOIS_BOOST_CPU
 void scp_register_feature(enum feature_id id)
 {
 	scp_control_feature(id, true);
@@ -1933,42 +2031,121 @@ void scp_deregister_feature(enum feature_id id)
 {
 	scp_control_feature(id, false);
 }
+#endif
+
 EXPORT_SYMBOL_GPL(scp_deregister_feature);
 
 /*scp sensor type register*/
-int sensor_control_scp(enum feature_id id, int freq)
+#ifdef CONFIG_SOIS_BOOST_CPU
+void scp_register_sensor(enum feature_id id, int sensor_id)
+#else
+void scp_register_sensor(enum feature_id id, enum scp_sensor_id sensor_id)
+#endif
 {
-	pr_debug("[SCP]feature_id:%d, freq:%d\n", id, freq);
+	uint32_t i;
+
+	/* prevent from access when scp is down */
+	if (!scp_ready[SCP_A_ID])
+		return;
 
 	if (id != SENS_FEATURE_ID) {
 		pr_debug("[SCP]register sensor id err");
-		return -EINVAL;
+		return;
 	}
+
+#ifdef CONFIG_SOIS_BOOST_CPU
+	if (sensor_id >= NUM_SENSOR_TYPE) {
+		pr_info("[SCP] sensor id not in sensor freq table");
+		return;
+	}
+#endif
+
 	/* because feature_table is a global variable
 	 * use mutex lock to protect it from
 	 * accessing in the same time
 	 */
 	mutex_lock(&scp_register_sensor_mutex);
-	if (freq) {
-		feature_table[id].freq = freq;
-		/* register sensor */
-		scp_control_feature(id, true);
-	} else
-		scp_control_feature(id, false);
+	for (i = 0; i < NUM_SENSOR_TYPE; i++) {
+		if (sensor_type_table[i].feature == sensor_id)
+			sensor_type_table[i].enable = 1;
+	}
+
+	/* register sensor*/
+#ifdef CONFIG_SOIS_BOOST_CPU
+	scp_control_feature(id, true);
+#else
+	scp_register_feature(id);
+#endif
 	mutex_unlock(&scp_register_sensor_mutex);
 
-	return 0;
 }
-EXPORT_SYMBOL_GPL(sensor_control_scp);
 
-/* scp dram region manage
- * 0: not probed, -1: disable, 1: enable
- */
-int get_scp_dram_region_manage(void)
+#ifdef CONFIG_SOIS_BOOST_CPU
+EXPORT_SYMBOL_GPL(scp_register_sensor);
+#endif
+
+/*scp sensor type deregister*/
+#ifdef CONFIG_SOIS_BOOST_CPU
+void scp_deregister_sensor(enum feature_id id, int sensor_id)
+#else
+void scp_deregister_sensor(enum feature_id id, enum scp_sensor_id sensor_id)
+#endif
 {
-	return scpreg.scp_dram_region;
+#ifdef CONFIG_SOIS_BOOST_CPU
+	bool feature_enable = false;
+#endif
+
+	uint32_t i;
+
+	/* prevent from access when scp is down */
+	if (!scp_ready[SCP_A_ID])
+		return;
+
+	if (id != SENS_FEATURE_ID) {
+		pr_debug("[SCP]deregister sensor id err");
+		return;
+	}
+
+#ifdef CONFIG_SOIS_BOOST_CPU
+	if (sensor_id < 0 || sensor_id >= NUM_SENSOR_TYPE) {
+		pr_info("[SCP] sensor id not in sensor freq table");
+		return;
+	}
+#endif
+
+	/* because feature_table is a global variable
+	 * use mutex lock to protect it from
+	 * accessing in the same time
+	 */
+	mutex_lock(&scp_register_sensor_mutex);
+
+#ifdef CONFIG_SOIS_BOOST_CPU
+	if (sensor_type_table[sensor_id].feature == sensor_id)
+		sensor_type_table[sensor_id].enable = 0;
+
+	for (i = 0; i < NUM_SENSOR_TYPE; i++) {
+		if (sensor_type_table[i].enable)
+			feature_enable = true;
+	}
+#else
+	for (i = 0; i < NUM_SENSOR_TYPE; i++) {
+		if (sensor_type_table[i].feature == sensor_id)
+			sensor_type_table[i].enable = 0;
+	}
+#endif
+
+	/* deregister sensor*/
+#ifdef CONFIG_SOIS_BOOST_CPU
+	scp_control_feature(id, feature_enable);
+#else
+	scp_deregister_feature(id);
+#endif
+	mutex_unlock(&scp_register_sensor_mutex);
 }
-EXPORT_SYMBOL_GPL(get_scp_dram_region_manage);
+
+#ifdef CONFIG_SOIS_BOOST_CPU
+EXPORT_SYMBOL_GPL(scp_deregister_sensor);
+#endif
 
 /*
  * apps notification
@@ -1984,8 +2161,10 @@ void scp_extern_notify(enum SCP_NOTIFY_EVENT notify_status)
 	 * if there is some user (un)register when notifier is notifying,
 	 * should (un)register them after the notify action is finish.
 	 */
-	scp_A_register_notify_pending();
-	scp_A_unregister_notify_pending();
+	if (unlikely(register_curr != &register_notify_pending))
+		scp_A_register_notify_pending();
+	if (unlikely(unregister_curr != &unregister_notify_pending))
+		scp_A_unregister_notify_pending();
 	mutex_unlock(&scp_A_notify_mutex);
 }
 
@@ -2060,24 +2239,31 @@ void print_clk_registers(void)
 	unsigned int value;
 
 	// 0x24000 ~ 0x24160 (inclusive)
-	for (offset = 0x0000; offset <= 0x0170; offset += 4) {
+	for (offset = 0x0000; offset <= 0x0160; offset += 4) {
 		value = (unsigned int)readl(cfg + offset);
 		pr_notice("[SCP] cfg[0x%04x]: 0x%08x\n", offset, value);
 	}
 	// 0x21000 ~ 0x210144 (inclusive)
-	for (offset = 0x0000; offset <= 0x0160; offset += 4) {
+	for (offset = 0x0000; offset <= 0x0144; offset += 4) {
 		value = (unsigned int)readl(clkctrl + offset);
 		pr_notice("[SCP] clk[0x%04x]: 0x%08x\n", offset, value);
 	}
 	// 0x30000 ~ 0x30114 (inclusive)
-	for (offset = 0x0000; offset <= 0x01b0; offset += 4) {
+	for (offset = 0x0000; offset <= 0x0114; offset += 4) {
 		value = (unsigned int)readl(cfg_core0 + offset);
 		pr_notice("[SCP] cfg_core0[0x%04x]: 0x%08x\n", offset, value);
+	}
+	if (debug_dumptimeout_flag == 1) {
+	// 0x31000 ~ 0x31428 DMA register
+		for (offset = 0x0000; offset <= 0x0428; offset += 4) {
+			value = (unsigned int)readl(cfg_core0 + 0x1000 + offset);
+			pr_notice("[SCP] cfg_core0_dma[0x%04x]: 0x%08x\n", offset, value);
+		}
 	}
 	if (scpreg.core_nums == 1)
 		return;
 	// 0x40000 ~ 0x40114 (inclusive)
-	for (offset = 0x0000; offset <= 0x01b0; offset += 4) {
+	for (offset = 0x0000; offset <= 0x0114; offset += 4) {
 		value = (unsigned int)readl(cfg_core1 + offset);
 		pr_notice("[SCP] cfg_core1[0x%04x]: 0x%08x\n", offset, value);
 	}
@@ -2088,62 +2274,184 @@ void scp_reset_wait_timeout(void)
 {
 	uint32_t core0_halt = 0;
 	uint32_t core1_halt = 0;
-	bool sap_halt = false;
-	unsigned long c0, c1;
 	/* make sure scp is in idle state */
 	int timeout = 50; /* max wait 1s */
 
-	while (timeout) {
+	while (timeout--) {
 		core0_halt = readl(R_CORE0_STATUS) & B_CORE_HALT;
 		core1_halt = scpreg.core_nums == 2? readl(R_CORE1_STATUS) & B_CORE_HALT: 1;
-		sap_halt = is_sap_halted();
-		if (core0_halt && core1_halt && sap_halt) {
+		if (core0_halt && core1_halt) {
 			/* SCP stops any activities
 			 * and parks at wfi
 			 */
-			pr_notice("[SCP] check cpu stauts WFI OK\n");
 			break;
 		}
 		mdelay(20);
-		timeout--;
 	}
 
-	/* print log check scp ee GPR_COREX_REBOOT status*/
-	c0 = readl(SCP_GPR_CORE0_REBOOT);
-	c1 = scpreg.core_nums == 2 ? readl(SCP_GPR_CORE1_REBOOT) :
-			CORE_RDY_TO_REBOOT;
-	pr_notice("[SCP] %s() SCP GPR in wfi c0:%lx c1:%lx, sap:%d\n",
-		__func__, c0, c1, is_sap_ready_to_reboot());
-	if (timeout == 0) {
-		retry_count_before_KE++;
-		pr_notice("[SCP] reset timeout... %d\n",retry_count_before_KE);
-		if (scpreg.recovery_wfi_detect && (retry_count_before_KE >= MAX_RETRY_BEFORE_KE))
-			BUG_ON(1);
-		else
-			msleep(10000); /* reserve time to let aee finish its job */
-	}
+	if (timeout == 0)
+		pr_notice("[SCP] reset timeout, still reset scp\n");
 
 }
 
+static void wait_scp_ready_to_reboot(void)
+{
+	int retry = 0;
+	unsigned long c0, c1;
+
+	/* clr after SCP side INT trigger,
+	 * or SCP may lost INT max wait = 200ms
+	 */
+	for (retry = 200; retry > 0; retry--) {
+		c0 = readl(SCP_GPR_CORE0_REBOOT);
+		c1 = scpreg.core_nums == 2 ? readl(SCP_GPR_CORE1_REBOOT) :
+			CORE_RDY_TO_REBOOT;
+
+		if ((c0 == CORE_RDY_TO_REBOOT) && (c1 == CORE_RDY_TO_REBOOT))
+			break;
+		usleep_range(1000, 1100);
+	}
+
+	if (retry == 0)
+		pr_notice("[SCP] SCP don't stay in wfi c0:%lx c1:%lx\n", c0, c1);
+}
+
+static int scp_retire_reset_clock_owner(bool *resource_held,
+		bool *pll_held, int *inverse_error)
+{
+	int ret = 0, tmp;
+
+	if (!resource_held || !pll_held || !inverse_error)
+		return -EINVAL;
+	*inverse_error = 0;
+	if (!scp_lifetime.reset_held)
+		return -EBUSY;
+	if (*pll_held) {
+		tmp = scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
+		if (tmp)
+			ret = tmp;
+		else
+			*pll_held = false;
+	}
+	/* Never release the shared resource while its PLL inverse is unresolved. */
+	if (!*pll_held && *resource_held) {
+		tmp = scp_resource_req(SCP_REQ_RELEASE);
+		if (tmp && !ret)
+			ret = tmp;
+		if (!tmp)
+			*resource_held = false;
+	}
+	*inverse_error = ret;
+	return ret;
+}
 /*
  * callback function for work struct
  * NOTE: this function may be blocked
  * and should not be called in interrupt context
  * @param ws:   work struct
  */
+static void scp_controlled_failure_stop(unsigned int scp_reset_type)
+{
+	unsigned long flags;
+	int ret = 0, inverse = 0;
+	struct scp_reset_snapshot before, after;
+	bool resource_held = false, pll_held = false;
+
+	mutex_lock(&scp_startup_mutex);
+#if SCP_BOOT_TIME_OUT_MONITOR
+	del_timer_sync(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+	/* A queued READY must not republish clients after STOP. */
+	cancel_work_sync(&scp_A_notify_work.work);
+	scp_extern_notify(SCP_EVENT_STOP);
+	if (scp_reset_type == RESET_TYPE_WDT)
+		scp_show_last_regs();
+	wait_scp_ready_to_reboot();
+	WRITE_ONCE(scp_ready[SCP_A_ID], 0);
+	WRITE_ONCE(scp_dvfs_cali_ready, 0);
+	WRITE_ONCE(driver_init_done, false);
+	__pm_stay_awake(scp_reset_lock);
+	print_clk_registers();
+	scp_aed(scp_reset_type, SCP_A_ID);
+	scp_logger_init_set(0);
+
+	/* Transfer any continuous startup ownership before acquiring a missing
+	 * prerequisite.  The resource request is a shared hardware state, not a
+	 * refcounted per-caller lease, so it must have one retirement ledger.
+	 */
+	ret = scp_dvfs_startup_take_clocks(&resource_held, &pll_held);
+	if (!ret) {
+		scp_lifetime.startup_reset_resource_held = false;
+		scp_lifetime.startup_reset_pll_held = false;
+		scp_lifetime.controlled_stop_resource_held = resource_held;
+		scp_lifetime.controlled_stop_pll_held = pll_held;
+	}
+	if (!ret && !resource_held) {
+		ret = scp_resource_req(SCP_REQ_26M);
+		if (!ret) {
+			resource_held = true;
+			scp_lifetime.controlled_stop_resource_held = true;
+		}
+	}
+	if (!ret && !pll_held) {
+		ret = scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
+		if (!ret) {
+			pll_held = true;
+			scp_lifetime.controlled_stop_pll_held = true;
+		}
+	}
+	if (!ret) {
+		ret = scp_assert_powered_resets(&before, &after);
+		if (!ret)
+			scp_startup_ipi_scope_reset_retire();
+	}
+	/* If reset cannot be proved, retain every acquired prerequisite.  Releasing
+	 * 26 MHz or its PLL while firmware may still run would turn a diagnosed
+	 * stop failure into an unowned hardware transition.
+	 */
+	if (scp_lifetime.reset_held)
+		scp_retire_reset_clock_owner(
+			&scp_lifetime.controlled_stop_resource_held,
+			&scp_lifetime.controlled_stop_pll_held, &inverse);
+	scp_lifetime.activation_stop_error = ret;
+	scp_lifetime.activation_inverse_error = inverse;
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	scp_lifetime.controlled_failure_finished = true;
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	dev_err(&scp_lifetime.pdev->dev,
+		"SCP controlled failure stopped=%u cause=%d stop=%d inverse=%d; automatic restart disabled\n",
+		scp_lifetime.reset_held,
+		scp_lifetime.activation_error, ret, inverse);
+	mutex_unlock(&scp_startup_mutex);
+	wake_up_all(&scp_startup_terminal_wait);
+}
+
 void scp_sys_reset_ws(struct work_struct *ws)
 {
 	struct scp_work_struct *sws = container_of(ws
 					, struct scp_work_struct, work);
 	unsigned int scp_reset_type = sws->flags;
 	unsigned long spin_flags;
+	bool controlled_failure;
 
-	pr_notice("[SCP] %s(): remain %d times\n", __func__, scp_reset_counts);
+	spin_lock_irqsave(&scp_reset_spinlock, spin_flags);
+	controlled_failure = scp_lifetime.activation_attempted &&
+		scp_lifetime.controlled_failure_queued &&
+		scp_lifetime.controlled_failure_type == scp_reset_type &&
+		scp_reset_type != RESET_TYPE_CMD;
+	spin_unlock_irqrestore(&scp_reset_spinlock, spin_flags);
+	if (controlled_failure) {
+		scp_controlled_failure_stop(scp_reset_type);
+		return;
+	}
+
+	pr_debug("[SCP] %s(): remain %d times\n", __func__, scp_reset_counts);
 	/*notify scp functions stop*/
-	pr_notice("[SCP] %s(): scp_extern_notify\n", __func__);
+	pr_debug("[SCP] %s(): scp_extern_notify\n", __func__);
 	scp_extern_notify(SCP_EVENT_STOP);
 	if (scp_reset_type == RESET_TYPE_WDT)
 		scp_show_last_regs();
+	wait_scp_ready_to_reboot();
 	/*
 	 *   scp_ready:
 	 *   SCP_PLATFORM_STOP  = 0,
@@ -2158,14 +2466,6 @@ void scp_sys_reset_ws(struct work_struct *ws)
 	if (scp_dvfs_feature_enable())
 		scp_resource_req(SCP_REQ_26M);
 
-	/* request dram */
-	scp_lpm_req_dram();
-
-	/* dump scp related resource information */
-	scp_reousrce_dump();
-
-	dump_u1u2_clock();
-
 	/* print_clk and scp_aed before pll enable to keep ori CLK_SEL */
 	print_clk_registers();
 	/*workqueue for scp ee, scp reset by cmd will not trigger scp ee*/
@@ -2177,7 +2477,6 @@ void scp_sys_reset_ws(struct work_struct *ws)
 	/* logger disable must after scp_aed() */
 	scp_logger_init_set(0);
 
-	/*request pll clock before turn off scp */
 	if (scp_dvfs_feature_enable()) {
 		pr_debug("[SCP] %s(): scp_pll_ctrl_set\n", __func__);
 		scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
@@ -2189,14 +2488,10 @@ void scp_sys_reset_ws(struct work_struct *ws)
 	if (scpreg.secure_dump) {
 		if ((scp_reset_type == RESET_TYPE_TIMEOUT) ||
 			(scp_reset_type == RESET_TYPE_AWAKE)) {
-			scp_reset_wait_timeout();
 			scp_do_rstn_set(0);
 			pr_notice("[SCP] rstn core0 %x core1 %x\n",
 			readl(R_CORE0_SW_RSTN_SET), readl(R_CORE1_SW_RSTN_SET));
 		} else {
-			/* reset type scp WDT or CMD*/
-			/* make sure scp is in idle state */
-			scp_reset_wait_timeout();
 			scp_do_rstn_set(1); /* write CORE_REBOOT_OK to SCP_GPR_CORE0_REBOOT */
 			pr_notice("[SCP] rstn core0 %x core1 %x\n",
 			readl(R_CORE0_SW_RSTN_SET), readl(R_CORE1_SW_RSTN_SET));
@@ -2212,7 +2507,7 @@ void scp_sys_reset_ws(struct work_struct *ws)
 		writel(1, R_CORE1_SW_RSTN_SET);
 		dsb(SY); /* may take lot of time */
 		pr_notice("[SCP] rstn core0 %x core1 %x\n",
-			readl(R_CORE0_SW_RSTN_SET), readl(R_CORE1_SW_RSTN_SET));
+		readl(R_CORE0_SW_RSTN_SET), readl(R_CORE1_SW_RSTN_SET));
 	} else {
 		/* reset type scp WDT or CMD*/
 		/* make sure scp is in idle state */
@@ -2277,53 +2572,47 @@ void scp_sys_reset_ws(struct work_struct *ws)
  */
 void scp_send_reset_wq(enum SCP_RESET_TYPE type)
 {
-	scp_sys_reset_work.flags = (unsigned int) type;
-	scp_sys_reset_work.id = SCP_A_ID;
-	if (scp_reset_counts > 0) {
-		scp_reset_counts--;
-		scp_schedule_reset_work(&scp_sys_reset_work);
+	unsigned long flags;
+	bool controlled = false, schedule = false;
+	int cause;
+
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	if (type == RESET_TYPE_CMD && scp_lifetime.pdev) {
+		spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+		pr_notice("[SCP] fitted owner refuses legacy command reset\n");
+		return;
 	}
+	if (scp_lifetime.controlled_failure_queued) {
+		spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+		return;
+	}
+	if (scp_lifetime.activation_attempted && type != RESET_TYPE_CMD) {
+		cause = type == RESET_TYPE_TIMEOUT ? -ETIMEDOUT : -EIO;
+		scp_lifetime.controlled_failure_queued = true;
+		scp_lifetime.controlled_failure_finished = false;
+		scp_lifetime.controlled_failure_type = type;
+		if (!scp_lifetime.activation_error ||
+		    scp_lifetime.activation_error == -EINPROGRESS)
+			scp_lifetime.activation_error = cause;
+		controlled = true;
+		schedule = true;
+	} else if (scp_reset_counts > 0) {
+		scp_reset_counts--;
+		schedule = true;
+	}
+	if (schedule) {
+		scp_sys_reset_work.flags = (unsigned int)type;
+		scp_sys_reset_work.id = SCP_A_ID;
+	}
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	if (!schedule)
+		return;
+	if (controlled)
+		pr_notice("[SCP] queue one controlled failure stop type=%u cause=%d\n",
+			type, scp_lifetime.activation_error);
+	scp_schedule_reset_work(&scp_sys_reset_work);
 }
 #endif
-
-void scp_send_thermal_wq(enum SCP_THERMAL_TYPE type)
-{
-	scp_sys_thermal_work.flags = (unsigned int) type;
-	scp_sys_thermal_work.id = SCP_A_ID;
-	scp_schedule_thermal_work(&scp_sys_thermal_work);
-}
-EXPORT_SYMBOL_GPL(scp_send_thermal_wq);
-
-void scp_sys_thermal_ws(struct work_struct *ws)
-{
-	struct scp_work_struct *sws = container_of(ws
-			, struct scp_work_struct, work);
-	unsigned int scp_thermal_type = sws->flags;
-	struct scpctl_cmd_s cmd;
-	int ret;
-
-	pr_notice("[SCP] %s(), type = %d\n", __func__, scp_thermal_type);
-
-	if (!scp_thermal_wq_support) {
-		pr_notice("thermal wq disable, bypass it\n");
-		return;
-	}
-
-	if (scp_thermal_type >= NUM_SCP_THERMAL_TYPE) {
-		pr_notice("[SCP] %s() error thermal type %u", __func__, scp_thermal_type);
-		return;
-	}
-
-	cmd.type = SCPCTL_THERMAL_EVENT;
-	cmd.op = scp_thermal_type;
-
-	ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCPCTL_1, 0, &cmd,
-			PIN_OUT_SIZE_SCPCTL_1, 0);
-
-	if (ret != IPI_ACTION_DONE)
-		pr_notice("[SCP] %s() ipi failed, scp_thermal_type = %d\n"
-				, __func__, scp_thermal_type);
-}
 
 int scp_check_resource(void)
 {
@@ -2340,79 +2629,185 @@ int scp_check_resource(void)
 }
 
 #if SCP_RECOVERY_SUPPORT
-void scp_region_info_init(void)
+static void scp_region_info_log(const char *stage,
+		const struct scp_region_info_st *info)
 {
-#if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)
-	uint32_t scp_region_info_copy_arr[sizeof(scp_region_info_copy)/sizeof(uint32_t)];
-	uint32_t i;
+	pr_notice("[SCP] region_info %s loader=%08x/%08x firmware=%08x/%08x dram=%08x/%08x backup=%08x struct=%08x uart=%08x task=%08x ctl=%08x regdump=%08x/%08x params=%08x\n",
+		stage, info->ap_loader_start, info->ap_loader_size,
+		info->ap_firmware_start, info->ap_firmware_size,
+		info->ap_dram_start, info->ap_dram_size,
+		info->ap_dram_backup_start, info->struct_size,
+		info->scp_log_thru_ap_uart, info->TaskContext_ptr,
+		info->scpctl, info->regdump_start, info->regdump_size,
+		info->ap_params_start);
+}
 
-	pr_debug("[SCP] scp_region_info_init\n");
-	/*get scp loader/firmware info from tfa. */
-	if (scpreg.secure_dump) {
+static int scp_region_info_read_validate(struct scp_region_info_st *info)
+{
+	size_t dram_map_size;
 
-		for (i = 0; i < sizeof(scp_region_info_copy_arr)/sizeof(uint32_t); i++)
-			scp_region_info_copy_arr[i] = scp_do_get_region_info(i);
-
-		memcpy_from_scp(&scp_region_info_copy,
-			&scp_region_info_copy_arr, sizeof(scp_region_info_copy));
-
-	} else {
-#else
-	{
-#endif
-		/*get scp loader/firmware info from scp sram*/
-		scp_region_info = (SCP_TCM + SCP_REGION_INFO_OFFSET);
-		pr_debug("[SCP] scp_region_info = %p\n", scp_region_info);
-		memcpy_from_scp(&scp_region_info_copy,
-			scp_region_info, sizeof(scp_region_info_copy));
+	if (!info || SCP_REGION_INFO_OFFSET > scpreg.scp_tcmsize ||
+	    sizeof(*info) > scpreg.scp_tcmsize - SCP_REGION_INFO_OFFSET) {
+		pr_notice("[SCP] region_info reject tcm-bounds offset=%x size=%zu tcm=%u\n",
+			SCP_REGION_INFO_OFFSET, sizeof(*info), scpreg.scp_tcmsize);
+		return -ERANGE;
 	}
+	scp_region_info = (SCP_TCM + SCP_REGION_INFO_OFFSET);
+	memcpy_from_scp(info, scp_region_info, sizeof(*info));
+	scp_region_info_log("snapshot", info);
+	/* The fitted bootloader publishes the loader, dump and optional DRAM
+	 * recovery ranges in this legacy structure.  struct_size and the
+	 * ap_firmware pair are retained ABI metadata, but neither the K52 nor the
+	 * Lyriq RV recovery path consumes them.
+	 */
+	if (!info->ap_loader_size) {
+		pr_notice("[SCP] region_info reject loader-size-zero\n");
+		return -ERANGE;
+	}
+	if (info->ap_loader_size > scpreg.scp_tcmsize) {
+		pr_notice("[SCP] region_info reject loader-size-tcm size=%08x tcm=%08x\n",
+			info->ap_loader_size, scpreg.scp_tcmsize);
+		return -ERANGE;
+	}
+	if (!scp_fw_range_valid(info->ap_loader_start,
+				info->ap_loader_size)) {
+		pr_notice("[SCP] region_info reject loader-range start=%08x size=%08x\n",
+			info->ap_loader_start, info->ap_loader_size);
+		return -ERANGE;
+	}
+	if (!info->regdump_size) {
+		pr_notice("[SCP] region_info reject regdump-size-zero\n");
+		return -ERANGE;
+	}
+	if (!scp_regdump_range_valid(info->regdump_start, info->regdump_size)) {
+		pr_notice("[SCP] region_info reject regdump-window start=%08x size=%08x base=%08x\n",
+			info->regdump_start, info->regdump_size, scp_reg_base_phy);
+		return -ERANGE;
+	}
+	if (info->ap_dram_size) {
+		if (check_mul_overflow(round_up((size_t)info->ap_dram_size,
+					       (size_t)1024), (size_t)4,
+				       &dram_map_size)) {
+			pr_notice("[SCP] region_info reject dram-size-overflow size=%08x\n",
+				info->ap_dram_size);
+			return -ERANGE;
+		}
+		if (!scp_fw_range_valid(info->ap_dram_start, dram_map_size)) {
+			pr_notice("[SCP] region_info reject dram-range start=%08x map=%zx\n",
+				info->ap_dram_start, dram_map_size);
+			return -ERANGE;
+		}
+		if (!scp_fw_range_valid(info->ap_dram_backup_start,
+					info->ap_dram_size)) {
+			pr_notice("[SCP] region_info reject dram-backup-range start=%08x size=%08x\n",
+				info->ap_dram_backup_start, info->ap_dram_size);
+			return -ERANGE;
+		}
+	}
+	return 0;
+}
+
+static int scp_region_info_init(void)
+{
+	int ret;
+
+	ret = scp_region_info_read_validate(&scp_region_info_copy);
+	if (!ret)
+		scp_region_validated = true;
+	return ret;
+}
+
+static int scp_region_info_revalidate(void)
+{
+	struct scp_region_info_st fresh;
+	int ret;
+
+	ret = scp_region_info_read_validate(&fresh);
+	if (ret)
+		return ret;
+	if (!scp_region_validated) {
+		pr_notice("[SCP] region_info reject revalidate-not-initialized\n");
+		return -ESTALE;
+	}
+	if (
+	    fresh.ap_loader_start != scp_region_info_copy.ap_loader_start ||
+	    fresh.ap_loader_size != scp_region_info_copy.ap_loader_size ||
+	    fresh.ap_dram_size != scp_region_info_copy.ap_dram_size ||
+	    (fresh.ap_dram_size &&
+	     (fresh.ap_dram_start != scp_region_info_copy.ap_dram_start ||
+	      fresh.ap_dram_backup_start !=
+			scp_region_info_copy.ap_dram_backup_start)) ||
+	    fresh.regdump_start != scp_region_info_copy.regdump_start ||
+	    fresh.regdump_size != scp_region_info_copy.regdump_size) {
+		pr_notice("[SCP] region_info reject consumed-fields-changed\n");
+		return -ESTALE;
+	}
+	return 0;
 }
 #else
-void scp_region_info_init(void) {}
+static int scp_region_info_init(void) { return 0; }
+static int scp_region_info_revalidate(void) { return 0; }
 #endif
 
-void scp_recovery_init(void)
+static void scp_recovery_unmap(void)
+{
+	if (scp_ap_dram_virt)
+		iounmap(scp_ap_dram_virt);
+	if (scp_regdump_virt)
+		iounmap(scp_regdump_virt);
+	if (scp_loader_virt)
+		iounmap(scp_loader_virt);
+	scp_ap_dram_virt = NULL;
+	scp_regdump_virt = NULL;
+	scp_loader_virt = NULL;
+	scp_region_validated = false;
+}
+
+static int scp_recovery_init(void)
 {
 #if SCP_RECOVERY_SUPPORT
-	/*create wq for scp reset*/
-	scp_reset_workqueue = create_singlethread_workqueue("SCP_RESET_WQ");
-	/*init reset work*/
-	INIT_WORK(&scp_sys_reset_work.work, scp_sys_reset_ws);
+	size_t dram_map_size;
 
-	if(!scpreg.secure_dump) {
-		scp_loader_virt = ioremap_wc(
-			scp_region_info_copy.ap_loader_start,
-			scp_region_info_copy.ap_loader_size);
-		pr_notice("[SCP] loader image mem: virt:0x%llx - 0x%llx\n",
-			(uint64_t)(phys_addr_t)scp_loader_virt,
-			(uint64_t)(phys_addr_t)scp_loader_virt +
-			(phys_addr_t)scp_region_info_copy.ap_loader_size);
-	}
-
-	/*init wake,
-	 *this is for prevent scp pll cpu clock disabled during reset flow
-	 */
-	scp_reset_lock = wakeup_source_register(NULL, "scp reset wakelock");
-	/* init reset by cmd flag */
-	scp_reset_by_cmd = 0;
-
+	scp_loader_virt = ioremap_wc(
+		scp_region_info_copy.ap_loader_start,
+		scp_region_info_copy.ap_loader_size);
+	if (!scp_loader_virt)
+		return -ENOMEM;
+	pr_debug("[SCP] loader image mem: virt:0x%llx - 0x%llx\n",
+		(uint64_t)(phys_addr_t)scp_loader_virt,
+		(uint64_t)(phys_addr_t)scp_loader_virt +
+		(phys_addr_t)scp_region_info_copy.ap_loader_size);
 	scp_regdump_virt = ioremap(
 			scp_region_info_copy.regdump_start,
 			scp_region_info_copy.regdump_size);
+	if (!scp_regdump_virt)
+		goto fail;
 	pr_debug("[SCP] scp_regdump_virt map: 0x%x + 0x%x\n",
 		scp_region_info_copy.regdump_start,
 		scp_region_info_copy.regdump_size);
 
 	if ((int)(scp_region_info_copy.ap_dram_size) > 0) {
 		/*if l1c enable, map it (include backup) */
+		if (check_mul_overflow(round_up((size_t)
+				scp_region_info_copy.ap_dram_size, (size_t)1024),
+				(size_t)4, &dram_map_size))
+			goto fail;
 		scp_ap_dram_virt = ioremap_wc(
 		scp_region_info_copy.ap_dram_start,
-		ROUNDUP(scp_region_info_copy.ap_dram_size, 1024)*4);
+		dram_map_size);
+		if (!scp_ap_dram_virt)
+			goto fail;
 
 	pr_notice("[SCP] scp_ap_dram_virt map: 0x%x + 0x%x\n",
 		scp_region_info_copy.ap_dram_start,
 		scp_region_info_copy.ap_dram_size);
 	}
+#endif
+	return 0;
+#if SCP_RECOVERY_SUPPORT
+fail:
+	scp_recovery_unmap();
+	return -ENOMEM;
 #endif
 }
 
@@ -2424,16 +2819,16 @@ static int scp_feature_table_probe(struct platform_device *pdev)
 	int i, ret, feature_num, feature_id, frequency, core_id;
 
 	feature_num = of_property_count_u32_elems(
-			pdev->dev.of_node, "scp-feature-tbl")
+			pdev->dev.of_node, "scp_feature_tbl")
 			/ 3;
 	if (feature_num <= 0) {
-		pr_notice("[SCP] scp-feature-tbl not found\n");
+		pr_notice("[SCP] scp_feature_tbl not found\n");
 		return -1;
 	}
 
 	for (i = 0; i < feature_num; ++i) {
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-			"scp-feature-tbl",
+			"scp_feature_tbl",
 			i * feaure_tbl_item_size,
 			&feature_id);
 
@@ -2443,16 +2838,9 @@ static int scp_feature_table_probe(struct platform_device *pdev)
 			return -1;
 		}
 
-		if (feature_id != feature_table[i].feature) {
-			pr_notice("[SCP] %s: feature id don't match(%d:%d):line %d\n",
-				__func__, feature_id, feature_table[i].feature,
-				__LINE__);
-			return -1;
-		}
-
 		/* because feature_table data member is bit-field */
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-			"scp-feature-tbl",
+			"scp_feature_tbl",
 			i * feaure_tbl_item_size + 1,
 			&frequency);
 
@@ -2461,10 +2849,10 @@ static int scp_feature_table_probe(struct platform_device *pdev)
 				__func__, i, __LINE__);
 			return -1;
 		}
-		feature_table[i].freq = frequency;
+		feature_table[feature_id].freq = frequency;
 
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-			"scp-feature-tbl",
+			"scp_feature_tbl",
 			i * feaure_tbl_item_size + 2,
 			&core_id);
 
@@ -2473,7 +2861,7 @@ static int scp_feature_table_probe(struct platform_device *pdev)
 				__func__, i, __LINE__);
 			return -1;
 		}
-		feature_table[i].sys_id = core_id;
+		feature_table[feature_id].sys_id = core_id;
 	}
 	return 0;
 }
@@ -2484,33 +2872,16 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 		send_item_num = 3,
 		recv_item_num = 4
 	};
-	u32 i, ret, mbox_id, recv_opt, recv_cells_mode, recv_cells_num, lock, buf_full_opt,
-			cb_ctx_opt;
-	ret = of_property_read_u32(pdev->dev.of_node, "mbox-count"
+	u32 i, ret, mbox_id, recv_opt;
+	of_property_read_u32(pdev->dev.of_node, "mbox_count"
 						, &scp_mboxdev->count);
-	if (ret) {
+	if (!scp_mboxdev->count) {
 		pr_notice("[SCP] mbox count not found\n");
 		return false;
 	}
-	/* mode 0 or no defined #recv-cells_mode => 4 elements : id, mbox,
-	 * recv_size, recv_opt
-	 */
-	/* mode 1 => 7 elements : id, mbox, recv_size, recv_opt, lock, buf_full_opt,
-	 * cb_ctx_opt
-	 */
-	ret = of_property_read_u32(pdev->dev.of_node, "#recv-cells-mode"
-						, &recv_cells_mode);
-	if (ret) {
-		recv_cells_num = recv_item_num;
-	} else {
-		if (recv_cells_mode == 1)
-			recv_cells_num = 7;
-		else
-			recv_cells_num = recv_item_num;
-	}
 
 	scp_mboxdev->send_count = of_property_count_u32_elems(
-				pdev->dev.of_node, "send-table")
+				pdev->dev.of_node, "send_table")
 				/ send_item_num;
 	if (scp_mboxdev->send_count <= 0) {
 		pr_notice("[SCP] scp send table not found\n");
@@ -2518,8 +2889,8 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 	}
 
 	scp_mboxdev->recv_count = of_property_count_u32_elems(
-				pdev->dev.of_node, "recv-table")
-				/ recv_cells_num;
+				pdev->dev.of_node, "recv_table")
+				/ recv_item_num;
 	if (scp_mboxdev->recv_count <= 0) {
 		pr_notice("[SCP] scp recv table not found\n");
 		return false;
@@ -2546,7 +2917,7 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 	scp_mbox_pin_send = scp_mboxdev->pin_send_table;
 	for (i = 0; i < scp_mboxdev->send_count; ++i) {
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"send-table",
+				"send_table",
 				i * send_item_num,
 				&scp_mbox_pin_send[i].chan_id);
 		if (ret) {
@@ -2554,7 +2925,7 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 			return false;
 		}
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"send-table",
+				"send_table",
 				i * send_item_num + 1,
 				&mbox_id);
 		if (ret) {
@@ -2564,17 +2935,13 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 		/* because mbox and recv_opt is a bit-field */
 		scp_mbox_pin_send[i].mbox = mbox_id;
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"send-table",
+				"send_table",
 				i * send_item_num + 2,
 				&scp_mbox_pin_send[i].msg_size);
 		if (ret) {
 			pr_notice("[SCP]%s:Cannot get pin size (%d):%d\n", __func__, i, __LINE__);
 			return false;
 		}
-
-		if (scp_mbox_pin_send[i].chan_id == IPI_IN_SCP_HOST_CHRE)
-			scp_mbox_pin_send[i].send_opt = 1;  //CHRE ack pin
-
 	}
 	/* alloc and init recv table */
 	scp_mboxdev->pin_recv_table = vzalloc(sizeof(struct mtk_mbox_pin_recv) * scp_mboxdev->recv_count);
@@ -2585,116 +2952,76 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 	scp_mbox_pin_recv = scp_mboxdev->pin_recv_table;
 	for (i = 0; i < scp_mboxdev->recv_count; ++i) {
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"recv-table",
-				i * recv_cells_num,
+				"recv_table",
+				i * recv_item_num,
 				&scp_mbox_pin_recv[i].chan_id);
 		if (ret) {
-			pr_notice("[SCP]%s:Cannot get ipi id (%d):%d\n", __func__, i,
-						__LINE__);
+			pr_notice("[SCP]%s:Cannot get ipi id (%d):%d\n", __func__, i,__LINE__);
 			return false;
 		}
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"recv-table",
-				i * recv_cells_num + 1,
+				"recv_table",
+				i * recv_item_num + 1,
 				&mbox_id);
 		if (ret) {
-			pr_notice("[SCP] %s:Cannot get mbox id (%d):%d\n", __func__, i,
-						__LINE__);
+			pr_notice("[SCP] %s:Cannot get mbox id (%d):%d\n", __func__, i, __LINE__);
 			return false;
 		}
 		/* because mbox and recv_opt is a bit-field */
 		scp_mbox_pin_recv[i].mbox = mbox_id;
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"recv-table",
-				i * recv_cells_num + 2,
+				"recv_table",
+				i * recv_item_num + 2,
 				&scp_mbox_pin_recv[i].msg_size);
 		if (ret) {
-			pr_notice("[SCP]%s:Cannot get pin size (%d):%d\n", __func__, i,
-						__LINE__);
+			pr_notice("[SCP]%s:Cannot get pin size (%d):%d\n", __func__, i, __LINE__);
 			return false;
 		}
 		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"recv-table",
-				i * recv_cells_num + 3,
+				"recv_table",
+				i * recv_item_num + 3,
 				&recv_opt);
 		if (ret) {
-			pr_notice("[SCP]%s:Cannot get recv opt (%d):%d\n", __func__, i,
-						__LINE__);
+			pr_notice("[SCP]%s:Cannot get recv opt (%d):%d\n", __func__, i, __LINE__);
 			return false;
 		}
 		/* because mbox and recv_opt is a bit-field */
 		scp_mbox_pin_recv[i].recv_opt = recv_opt;
-		if (recv_cells_mode == 1) {
-			ret = of_property_read_u32_index(pdev->dev.of_node,
-					"recv-table",
-					i * recv_cells_num + 4,
-					&lock);
-			if (ret) {
-				pr_notice("[SCP]%s:Cannot get lock (%d):%d\n", __func__, i,
-							__LINE__);
-				return false;
-			}
-			/* because lock is a bit-field */
-			scp_mbox_pin_recv[i].lock = lock;
-			ret = of_property_read_u32_index(pdev->dev.of_node,
-					"recv-table",
-					i * recv_cells_num + 5,
-					&buf_full_opt);
-			if (ret) {
-				pr_notice("[SCP]%s:Cannot get buf_full_opt (%d):%d\n", __func__, i,
-							__LINE__);
-				return false;
-			}
-			/* because buf_full_opt is a bit-field */
-			scp_mbox_pin_recv[i].buf_full_opt = buf_full_opt;
-			ret = of_property_read_u32_index(pdev->dev.of_node,
-					"recv-table",
-					i * recv_cells_num + 6,
-					&cb_ctx_opt);
-			if (ret) {
-				pr_notice("[SCP]%s:Cannot get cb_ctx_opt (%d):%d\n", __func__, i,
-							__LINE__);
-				return false;
-			}
-			/* because cb_ctx_opt is a bit-field */
-			scp_mbox_pin_recv[i].cb_ctx_opt = cb_ctx_opt;
-		}
-
 	}
 
 
 	/* wrapper_ipi_init */
-	if (!of_get_property(pdev->dev.of_node, "legacy-table", NULL)) {
+	if (!of_get_property(pdev->dev.of_node, "legacy_table", NULL)) {
 		pr_notice("[SCP]%s: wrapper_ipi don't exist\n", __func__);
 		return true;
 	}
 	ret = of_property_read_u32_index(pdev->dev.of_node,
-			"legacy-table", 0, &scp_ipi_legacy_id[0].out_id_0);
+			"legacy_table", 0, &scp_ipi_legacy_id[0].out_id_0);
 	if (ret) {
 		pr_notice("[SCP]%s:Cannot get out_id_0\n", __func__);
 	}
 	ret = of_property_read_u32_index(pdev->dev.of_node,
-			"legacy-table", 1, &scp_ipi_legacy_id[0].out_id_1);
+			"legacy_table", 1, &scp_ipi_legacy_id[0].out_id_1);
 	if (ret) {
 		pr_notice("[SCP]%s:Cannot get out_id_1\n", __func__);
 	}
 	ret = of_property_read_u32_index(pdev->dev.of_node,
-			"legacy-table", 2, &scp_ipi_legacy_id[0].in_id_0);
+			"legacy_table", 2, &scp_ipi_legacy_id[0].in_id_0);
 	if (ret) {
 		pr_notice("[SCP]%s:Cannot get in_id_0\n", __func__);
 	}
 	ret = of_property_read_u32_index(pdev->dev.of_node,
-			"legacy-table", 3, &scp_ipi_legacy_id[0].in_id_1);
+			"legacy_table", 3, &scp_ipi_legacy_id[0].in_id_1);
 	if (ret) {
 		pr_notice("[SCP]%s:Cannot get in_id_1\n", __func__);
 	}
 	ret = of_property_read_u32_index(pdev->dev.of_node,
-			"legacy-table", 4, &scp_ipi_legacy_id[0].out_size);
+			"legacy_table", 4, &scp_ipi_legacy_id[0].out_size);
 	if (ret) {
 		pr_notice("[%s]:Cannot get out_size\n", __func__);
 	}
 	ret = of_property_read_u32_index(pdev->dev.of_node,
-			"legacy-table", 5, &scp_ipi_legacy_id[0].in_size);
+			"legacy_table", 5, &scp_ipi_legacy_id[0].in_size);
 	if (ret) {
 		pr_notice("[SCP]%s:Cannot get in_size\n", __func__);
 	}
@@ -2711,205 +3038,881 @@ static bool scp_ipi_table_init(struct mtk_mbox_device *scp_mboxdev, struct platf
 	return true;
 }
 
-void scp_reousrce_dump(void)
+static void scp_ipi_table_release(void *unused)
 {
-	u32 i, idx;
-	int cur_uv;
-	void __iomem *scp_resource_regdump_virt;
+	scp_ipi_table_uninit();
+}
 
-	pr_notice("[SCP]%s\n", __func__);
-	if ((scp_resource_dump_info.en) == 1) {
-		for (i = 0; i < (scp_resource_dump_info.scp_regulator_cnt); i++) {
-			cur_uv =
-				regulator_get_voltage(scp_resource_dump_info.scp_regulator[i]);
-			pr_notice("[SCP] regulator[%d]=%d\n", i, cur_uv);
+static int scp_internal_ipi_register(unsigned int id, mbox_pin_cb_t cb,
+				     void *buf)
+{
+	int ret;
+
+	if (id >= BITS_PER_LONG)
+		return -E2BIG;
+	ret = mtk_ipi_register(&scp_ipidev, id, cb, NULL, buf);
+	if (ret != IPI_ACTION_DONE)
+		return ret < 0 ? ret : -EIO;
+	scp_internal_ipis |= BIT(id);
+	return 0;
+}
+
+static void scp_internal_ipis_uninit(void)
+{
+	unsigned int id;
+
+	for (id = 0; id < BITS_PER_LONG; id++) {
+		if (!(scp_internal_ipis & BIT(id)))
+			continue;
+		mtk_ipi_unregister(&scp_ipidev, id);
+	}
+	scp_internal_ipis = 0;
+	if (scp_legacy_ipi_started) {
+		scp_legacy_ipi_uninit();
+		scp_legacy_ipi_started = false;
+	}
+}
+
+static void scp_runtime_close_ingress(void)
+{
+#if SCP_LOGGER_ENABLE
+	if (scp_logger_started) {
+		scp_logger_uninit();
+		scp_logger_started = false;
+	}
+	if (scp_logger_workqueue) {
+		destroy_workqueue(scp_logger_workqueue);
+		scp_logger_workqueue = NULL;
+	}
+#endif
+	if (scp_files_registered) {
+		remove_files();
+		scp_files_registered = false;
+	}
+	if (scp_pm_registered) {
+		unregister_pm_notifier(&scp_pm_notifier_block);
+		scp_pm_registered = false;
+	}
+	scp_internal_ipis_uninit();
+}
+
+static void scp_runtime_release(void)
+{
+	if (scp_excep_started) {
+		scp_excep_cleanup();
+		scp_excep_started = false;
+	}
+	scp_recovery_unmap();
+}
+
+static int scp_runtime_start(void)
+{
+	int ret;
+
+	ret = scp_region_info_init();
+	if (ret)
+		return ret;
+	ret = scp_recovery_init();
+	if (ret)
+		return ret;
+	ret = scp_excep_init();
+	if (ret)
+		goto fail;
+	scp_excep_started = true;
+
+	if (mbox_check_recv_table(IPI_IN_SCP_MPOOL_0)) {
+		if (scp_legacy_ipi_init() != SCP_IPI_DONE) {
+			ret = -EIO;
+			goto fail;
 		}
+		scp_legacy_ipi_started = true;
+	}
+	if (mbox_check_recv_table(IPI_IN_SCP_READY_0)) {
+		ret = scp_internal_ipi_register(IPI_IN_SCP_READY_0,
+				(void *)scp_A_ready_ipi_handler, &msg_scp_ready0);
+		if (ret)
+			goto fail;
+	}
+	if (mbox_check_recv_table(IPI_IN_SCP_READY_1)) {
+		ret = scp_internal_ipi_register(IPI_IN_SCP_READY_1,
+				(void *)scp_A_ready_ipi_handler, &msg_scp_ready1);
+		if (ret)
+			goto fail;
+	}
+	ret = scp_internal_ipi_register(IPI_IN_SCP_ERROR_INFO_0,
+			(void *)scp_err_info_handler, msg_scp_err_info0);
+	if (ret)
+		goto fail;
+	ret = scp_internal_ipi_register(IPI_IN_SCP_ERROR_INFO_1,
+			(void *)scp_err_info_handler, msg_scp_err_info1);
+	if (ret)
+		goto fail;
 
-		for (i = 0; i < (scp_resource_dump_info.dump_regs_cnt); i++) {
-			scp_resource_regdump_virt =
-				ioremap(scp_resource_dump_info.dump_regs[i].addr,
-						scp_resource_dump_info.dump_regs[i].size);
-			for (idx = 0; idx < scp_resource_dump_info.dump_regs[i].size ; idx += 4) {
-				pr_notice("[SCP] reg[0x%x] = 0x%x\n",
-						(scp_resource_dump_info.dump_regs[i].addr) + idx,
-						readl(scp_resource_regdump_virt + idx));
+	ret = register_pm_notifier(&scp_pm_notifier_block);
+	if (ret)
+		goto fail;
+	scp_pm_registered = true;
+	ret = create_files();
+	if (ret)
+		goto fail;
+	scp_files_registered = true;
+	if (scp_hwvoter_support) {
+		ret = scp_hw_voter_dbg_init();
+		if (ret)
+			goto fail;
+	}
+#if SCP_LOGGER_ENABLE
+	scp_logger_workqueue = create_singlethread_workqueue("SCP_LOG_WQ");
+	if (!scp_logger_workqueue) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	ret = scp_logger_init(scp_get_reserve_mem_virt(SCP_A_LOGGER_MEM_ID),
+			      scp_get_reserve_mem_size(SCP_A_LOGGER_MEM_ID));
+	if (ret < 0)
+		goto fail;
+	scp_logger_started = true;
+#endif
+#if ENABLE_SCP_EMI_PROTECTION
+	ret = set_scp_mpu();
+	if (ret)
+		goto fail;
+#endif
+#ifdef SCP_PARAMS_TO_SCP_SUPPORT
+	ret = params_to_scp();
+	if (ret)
+		goto fail;
+#endif
+	if (scp_dvfs_feature_enable()) {
+		ret = scp_init_vcore_request();
+		if (ret)
+			goto fail;
+	}
+	WRITE_ONCE(driver_init_done, true);
+	dev_info(&scp_lifetime.pdev->dev,
+		 "SCP power/runtime prepared; releasing core0 reset\n");
+	ret = scp_release_core0_reset();
+	if (ret)
+		goto fail;
+#if SCP_BOOT_TIME_OUT_MONITOR
+	mod_timer(&scp_ready_timer[SCP_A_ID].tl, jiffies + SCP_READY_TIMEOUT);
+#endif
+	return 0;
+
+fail:
+	WRITE_ONCE(driver_init_done, false);
+	return ret ?: -EIO;
+}
+
+static int scp_device_quiesce(bool notify_clients)
+{
+	struct platform_device *pdev = scp_lifetime.pdev;
+	struct scp_reset_snapshot before, after;
+	int i, ret = 0, inverse = 0;
+
+	if (!pdev || scp_lifetime.stopping)
+		return 0;
+	scp_lifetime.stopping = true;
+
+	/* Finish any queued READY publication before publishing STOP.  Client
+	 * STOP callbacks close their send threads and unregister legacy handlers.
+	 */
+	cancel_work_sync(&scp_A_notify_work.work);
+#if SCP_RECOVERY_SUPPORT
+	cancel_work_sync(&scp_sys_reset_work.work);
+#endif
+	if (notify_clients &&
+	    atomic_read(&scp_A_notifier_status) == SCP_EVENT_READY)
+		scp_extern_notify(SCP_EVENT_STOP);
+	WRITE_ONCE(driver_init_done, false);
+	for (i = 0; i < SCP_CORE_TOTAL; i++)
+		WRITE_ONCE(scp_ready[i], 0);
+	/* Close DVFS/proc ingress and join any frequency/calibration actor while
+	 * mailbox ACK IRQs are still live.  A failed endpoint inverse retains the
+	 * IPI device and every mapping for an exact retry.
+	 */
+	ret = scp_dvfs_runtime_stop();
+	if (ret) {
+		scp_lifetime.stopping = false;
+		return ret;
+	}
+
+#if SCP_BOOT_TIME_OUT_MONITOR
+	del_timer_sync(&scp_ready_timer[SCP_A_ID].tl);
+#endif
+
+	/* No callback can run after the following synchronization points. */
+	for (i = 0; i < 2; i++) {
+		if (scp_lifetime.irq_wake[i]) {
+			disable_irq_wake(i ? scpreg.irq1 : scpreg.irq0);
+			scp_lifetime.irq_wake[i] = false;
+		}
+		if (scp_lifetime.irq_requested[i])
+			disable_irq_nosync(i ? scpreg.irq1 : scpreg.irq0);
+	}
+	for (i = 0; i < scp_mboxdev.count; i++) {
+		if (!(scp_lifetime.mbox_requested & BIT(i)))
+			continue;
+		if (scp_lifetime.mbox_wake & BIT(i))
+			disable_irq_wake(scp_mbox_info[i].irq_num);
+		disable_irq_nosync(scp_mbox_info[i].irq_num);
+	}
+	for (i = 0; i < 2; i++)
+		if (scp_lifetime.irq_requested[i])
+			synchronize_irq(i ? scpreg.irq1 : scpreg.irq0);
+	for (i = 0; i < scp_mboxdev.count; i++)
+		if (scp_lifetime.mbox_requested & BIT(i))
+			synchronize_irq(scp_mbox_info[i].irq_num);
+	tasklet_kill(&scp_A_irq0_tasklet);
+	tasklet_kill(&scp_A_irq1_tasklet);
+	scp_runtime_close_ingress();
+	/* A prior controlled STOP may have proved reset but retained a partial
+	 * clock inverse.  Finish that exact ledger before any teardown.
+	 */
+	if (scp_lifetime.reset_held &&
+	    (scp_lifetime.controlled_stop_resource_held ||
+	     scp_lifetime.controlled_stop_pll_held)) {
+		ret = scp_retire_reset_clock_owner(
+			&scp_lifetime.controlled_stop_resource_held,
+			&scp_lifetime.controlled_stop_pll_held, &inverse);
+		if (ret) {
+			scp_lifetime.activation_inverse_error = inverse;
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+	}
+	if (scp_lifetime.reset_held &&
+	    (scp_lifetime.quiesce_resource_held ||
+	     scp_lifetime.quiesce_pll_held)) {
+		ret = scp_retire_reset_clock_owner(
+			&scp_lifetime.quiesce_resource_held,
+			&scp_lifetime.quiesce_pll_held, &inverse);
+		if (ret) {
+			scp_lifetime.activation_inverse_error = inverse;
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+	}
+
+	/* The firmware cannot retain ownership of AP-published buffers after the
+	 * inverse.  Assert reset only after every interrupt producer is drained.
+	 */
+	if (scp_lifetime.resources_mapped && scp_lifetime.activation_started &&
+	    !scp_lifetime.reset_held) {
+		bool resource_held = false, pll_held = false;
+
+		ret = scp_dvfs_startup_take_clocks(&resource_held, &pll_held);
+		if (ret) {
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+		scp_lifetime.startup_reset_resource_held = false;
+		scp_lifetime.startup_reset_pll_held = false;
+		scp_lifetime.quiesce_resource_held = resource_held;
+		scp_lifetime.quiesce_pll_held = pll_held;
+		if (!resource_held) {
+			ret = scp_resource_req(SCP_REQ_26M);
+			if (ret) {
+				scp_lifetime.stopping = false;
+				return ret;
 			}
+			resource_held = true;
+			scp_lifetime.quiesce_resource_held = true;
 		}
-	} else {
-		pr_notice("[SCP] resource dump disable\n");
+		if (!pll_held) {
+			ret = scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
+			if (ret) {
+				scp_lifetime.stopping = false;
+				return ret;
+			}
+			pll_held = true;
+			scp_lifetime.quiesce_pll_held = true;
+		}
+		ret = scp_assert_powered_resets(&before, &after);
+		if (ret) {
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+		scp_startup_ipi_scope_reset_retire();
+		ret = scp_retire_reset_clock_owner(
+			&scp_lifetime.quiesce_resource_held,
+			&scp_lifetime.quiesce_pll_held, &inverse);
+		if (ret) {
+			scp_lifetime.activation_inverse_error = inverse;
+			scp_lifetime.stopping = false;
+			return ret;
+		}
 	}
+	/* If reset was already held before quiesce, transfer and retire any
+	 * remaining continuous startup ledger now.  This covers a partial READY
+	 * inverse without claiming stale ownership or disabling the clock twice.
+	 */
+	if (scp_lifetime.reset_held &&
+	    (scp_lifetime.startup_reset_resource_held ||
+	     scp_lifetime.startup_reset_pll_held)) {
+		ret = scp_dvfs_startup_take_clocks(
+			&scp_lifetime.quiesce_resource_held,
+			&scp_lifetime.quiesce_pll_held);
+		if (ret) {
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+		scp_lifetime.startup_reset_resource_held = false;
+		scp_lifetime.startup_reset_pll_held = false;
+		ret = scp_retire_reset_clock_owner(
+			&scp_lifetime.quiesce_resource_held,
+			&scp_lifetime.quiesce_pll_held, &inverse);
+		if (ret) {
+			scp_lifetime.activation_inverse_error = inverse;
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+	}
+
+	if (scp_lifetime.ipi_registered) {
+		ret = mtk_ipi_scp_device_unregister(&scp_ipidev, pdev,
+						    &scp_mboxdev);
+		if (ret) {
+			scp_lifetime.stopping = false;
+			return ret;
+		}
+		scp_lifetime.ipi_registered = false;
+	}
+	if (scp_lifetime.activation_started)
+		scp_runtime_release();
+	if (scp_lifetime.reserve_mapped) {
+		scp_reserve_memory_unmap();
+		scp_lifetime.reserve_mapped = false;
+	}
+	return 0;
 }
 
-static bool scp_clk_fmeter_dump_init(struct platform_device *pdev)
+static int scp_device_activate(struct platform_device *pdev);
+
+static void scp_capture_reset_snapshot(struct scp_reset_snapshot *snapshot)
 {
-	const char *scp_clk_fmeter_dump_flag = NULL;
-	u32 ret;
-
-	/* check if the property exists or not */
-	if (!of_property_read_string(pdev->dev.of_node, "scp-clk-fmeter-dump",
-				&scp_clk_fmeter_dump_flag)) {
-		if (!strncmp(scp_clk_fmeter_dump_flag, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp clk fmeter dump enabled\n");
-			scp_clk_fmeter_dump_info.en = 1;
-		} else {
-			pr_notice("[SCP] scp clk fmeter dump disable\n");
-			scp_clk_fmeter_dump_info.en = 0;
-			return true;
-		}
-	} else {
-		pr_notice("[SCP] scp resource dump not support\n");
-		scp_clk_fmeter_dump_info.en = 0;
-		return true;
-	}
-
-	ret = of_property_read_u32(pdev->dev.of_node, "scp-u1-id",
-			&scp_clk_fmeter_dump_info.fm_ulposc_ck);
-	if (ret) {
-		scp_clk_fmeter_dump_info.fm_ulposc_ck = 0;
-		pr_notice("[SCP] dump fm_ulposc_ck not defined.\n");
-	}
-
-	ret = of_property_read_u32(pdev->dev.of_node, "scp-u2-id",
-			&scp_clk_fmeter_dump_info.fm_ulposc2_ck);
-	if (ret) {
-		scp_clk_fmeter_dump_info.fm_ulposc2_ck = 0;
-		pr_notice("[SCP] dump fm_ulposc_ck2 not defined.\n");
-	}
-
-	return true;
+	snapshot->set[0] = readl(R_CORE0_SW_RSTN_SET);
+	snapshot->set[1] = readl(R_CORE1_SW_RSTN_SET);
+	snapshot->clear[0] = readl(R_CORE0_SW_RSTN_CLR);
+	snapshot->clear[1] = readl(R_CORE1_SW_RSTN_CLR);
+	snapshot->status[0] = readl(R_CORE0_STATUS);
+	snapshot->status[1] = readl(R_CORE1_STATUS);
+	snapshot->pc[0] = readl(R_CORE0_MON_PC);
+	snapshot->pc[1] = readl(R_CORE1_MON_PC);
 }
 
-
-static bool scp_resource_dump_init(struct platform_device *pdev)
+static int scp_assert_powered_resets(struct scp_reset_snapshot *before,
+		struct scp_reset_snapshot *after)
 {
-	const char *scp_resource_dump_flag = NULL;
-	u32 i, ret;
-	char buf[10];
+	scp_capture_reset_snapshot(before);
+	writel(1, R_CORE0_SW_RSTN_SET);
+	writel(1, R_CORE1_SW_RSTN_SET);
+	dsb(SY);
+	scp_capture_reset_snapshot(after);
+	dev_info(&scp_lifetime.pdev->dev,
+		 "SCP powered reset before set=%08x/%08x clr=%08x/%08x status=%08x/%08x pc=%08x/%08x after set=%08x/%08x clr=%08x/%08x status=%08x/%08x pc=%08x/%08x\n",
+		 before->set[0], before->set[1], before->clear[0], before->clear[1],
+		 before->status[0], before->status[1], before->pc[0], before->pc[1],
+		 after->set[0], after->set[1], after->clear[0], after->clear[1],
+		 after->status[0], after->status[1], after->pc[0], after->pc[1]);
+	if (after->set[0] != TB132FU_SCP_RESET_ASSERTED ||
+	    after->set[1] != TB132FU_SCP_RESET_ASSERTED)
+		return -EIO;
+	scp_lifetime.reset_held = true;
+	scp_lifetime.activated = false;
+	return 0;
+}
 
-	if (!of_property_read_string(pdev->dev.of_node, "scp-resource-dump",
-				&scp_resource_dump_flag)) {
-		if (!strncmp(scp_resource_dump_flag, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp resource dump enabled\n");
-			scp_resource_dump_info.en = 1;
-		} else {
-			pr_notice("[SCP] scp resource dump disable\n");
-			scp_resource_dump_info.en = 0;
-			return true;
-		}
+static int scp_release_core0_reset(void)
+{
+	struct scp_reset_snapshot before, after, inverse_before, inverse_after;
+	int first, inverse;
+
+	if (!scp_lifetime.reset_held ||
+	    !scp_lifetime.startup_reset_resource_held ||
+	    !scp_lifetime.startup_reset_pll_held)
+		return -ESTALE;
+	/* The mux helper is idempotent for an already-owned clock.  Check the
+	 * real provider return before the only reset-release write.
+	 */
+	first = scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
+	if (first)
+		return first;
+	scp_capture_reset_snapshot(&before);
+	writel((unsigned int)scp_mem_base_phys, DRAM_RESV_ADDR_REG);
+	writel((unsigned int)scp_mem_size, DRAM_RESV_SIZE_REG);
+	scp_lifetime.reset_held = false;
+	writel(1, R_CORE0_SW_RSTN_CLR);
+	dsb(SY);
+	scp_capture_reset_snapshot(&after);
+	dev_info(&scp_lifetime.pdev->dev,
+		 "SCP core0 release before clr=%08x set=%08x after clr=%08x set=%08x status=%08x pc=%08x\n",
+		 before.clear[0], before.set[0], after.clear[0], after.set[0],
+		 after.status[0], after.pc[0]);
+	if (after.clear[0] == TB132FU_SCP_RESET_RELEASED)
+		return 0;
+	first = -EIO;
+	inverse = scp_assert_powered_resets(&inverse_before, &inverse_after);
+	if (inverse)
+		scp_lifetime.activation_inverse_error = inverse;
+	return first;
+}
+
+static int scp_hold_resets(void)
+{
+	struct scp_reset_snapshot before, after;
+	int ret;
+
+	/* Power preparation transfers one continuous 26 MHz hold.  Do not issue
+	 * another request or nested clock enable around reset classification.
+	 */
+	if (!scp_lifetime.startup_reset_resource_held ||
+	    !scp_lifetime.startup_reset_pll_held)
+		return -ESTALE;
+	ret = scp_assert_powered_resets(&before, &after);
+	if (ret)
+		return ret;
+	/* Firmware release and READY calibration consume this continuous clock
+	 * ownership.  It is retired only by the checked READY path.
+	 */
+	return scp_dvfs_startup_reset_verified();
+}
+
+static int scp_startup_once_locked(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	unsigned long reset_flags;
+	int ret;
+
+	lockdep_assert_held(&scp_startup_mutex);
+	if (scp_lifetime.pdev != pdev || !scp_lifetime.resources_mapped ||
+	    scp_lifetime.reset_held || scp_lifetime.stopping ||
+	    scp_lifetime.activation_phase != SCP_STARTUP_MAPPED) {
+		return -ESTALE;
+	}
+	if (scp_lifetime.activation_attempted)
+		return -EALREADY;
+	/* Publish one-shot admission before the first fallible power operation.
+	 * A failed transaction stays failed and held in reset until removal.
+	 */
+	scp_lifetime.activation_attempted = true;
+	scp_lifetime.activation_error = -EINPROGRESS;
+	scp_lifetime.activation_phase = SCP_STARTUP_REGISTERING_POWER;
+	dev_info(dev, "SCP startup phase %u: registering fitted power rail\n",
+		 scp_lifetime.activation_phase);
+	ret = scp_dvfs_startup_register_power();
+	if (ret)
+		goto failed;
+	scp_lifetime.activation_phase = SCP_STARTUP_POWER_REGISTERED;
+	dev_info(dev, "SCP startup phase %u: acquiring power transaction\n",
+		 scp_lifetime.activation_phase);
+	scp_lifetime.activation_phase = SCP_STARTUP_ACQUIRING_POWER;
+	ret = scp_dvfs_startup_acquire_power();
+	if (ret)
+		goto failed;
+	scp_lifetime.activation_phase = SCP_STARTUP_POWER_ACQUIRED;
+	scp_lifetime.activation_phase = SCP_STARTUP_PREPARING_POWER;
+	dev_info(dev,
+		 "SCP startup phase %u: preparing power under continuous 26 MHz hold\n",
+		 scp_lifetime.activation_phase);
+	ret = scp_dvfs_startup_prepare(
+			&scp_lifetime.startup_reset_resource_held,
+			&scp_lifetime.startup_reset_pll_held);
+	if (ret)
+		goto failed;
+	scp_lifetime.activation_phase = SCP_STARTUP_POWER_READY;
+	scp_lifetime.activation_phase = SCP_STARTUP_ASSERTING_RESET;
+	dev_info(dev, "SCP startup phase %u: asserting both powered core resets\n",
+		 scp_lifetime.activation_phase);
+	ret = scp_hold_resets();
+	if (ret)
+		goto failed;
+	scp_lifetime.activation_phase = SCP_STARTUP_RESET_HELD;
+	dev_info(dev, "SCP powered reset verified; starting firmware\n");
+	scp_lifetime.activation_started = true;
+	scp_lifetime.activation_phase = SCP_STARTUP_STARTING_FIRMWARE;
+	ret = scp_device_activate(pdev);
+	if (ret)
+		goto failed;
+	spin_lock_irqsave(&scp_reset_spinlock, reset_flags);
+	if (scp_lifetime.controlled_failure_queued) {
+		ret = scp_lifetime.activation_error;
+		if (!ret || ret == -EINPROGRESS)
+			ret = -EIO;
+		scp_lifetime.activation_error = ret;
 	} else {
-		pr_notice("[SCP] scp resource dump not support\n");
-		scp_resource_dump_info.en = 0;
-		return true;
+		/* The caller admits and launches the one-shot transaction.  ACTIVE and
+		 * error=0 are published only by the checked firmware READY worker.
+		 */
+		ret = 0;
 	}
+	spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
+	if (ret < 0)
+		goto failed_log;
+	return 0;
+failed:
+	spin_lock_irqsave(&scp_reset_spinlock, reset_flags);
+	if (!scp_lifetime.controlled_failure_queued)
+		scp_lifetime.activation_error = ret;
+	else
+		ret = scp_lifetime.activation_error;
+	spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
+failed_log:
+	dev_err(dev, "SCP one-shot startup failed %d; reset/ownership retained\n",
+		ret);
+	return ret;
+}
 
-	ret = of_property_read_u32(pdev->dev.of_node, "scp-supply-num",
-			&scp_resource_dump_info.scp_regulator_cnt);
+static ssize_t scp_startup_once_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	int ret;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (!sysfs_streq(buf, "start"))
+		return -EINVAL;
+	mutex_lock(&scp_startup_mutex);
+	if (scp_sensor_autostart_selected && scp_sensor_autostart_evaluated)
+		ret = -EALREADY;
+	else
+		ret = scp_startup_once_locked(pdev);
+	mutex_unlock(&scp_startup_mutex);
+	return ret ?: count;
+}
+static DEVICE_ATTR_WO(scp_startup_once);
+
+static ssize_t scp_startup_state_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	ssize_t len;
+
+	mutex_lock(&scp_startup_mutex);
+	len = sysfs_emit(buf,
+		"resources=%u reset_held=%u attempted=%u active=%u phase=%u error=%d stop_error=%d inverse_error=%d retry_blocked=%u startup_resource=%u startup_pll=%u stop_resource=%u stop_pll=%u quiesce_resource=%u quiesce_pll=%u dvfs=%d\n",
+		scp_lifetime.resources_mapped, scp_lifetime.reset_held,
+		scp_lifetime.activation_attempted,
+		scp_lifetime.activated, scp_lifetime.activation_phase,
+		scp_lifetime.activation_error,
+		scp_lifetime.activation_stop_error,
+		scp_lifetime.activation_inverse_error,
+		scp_lifetime.controlled_failure_queued,
+		scp_lifetime.startup_reset_resource_held,
+		scp_lifetime.startup_reset_pll_held,
+		scp_lifetime.controlled_stop_resource_held,
+		scp_lifetime.controlled_stop_pll_held,
+		scp_lifetime.quiesce_resource_held,
+		scp_lifetime.quiesce_pll_held,
+		scp_dvfs_probe_ready());
+	mutex_unlock(&scp_startup_mutex);
+	return len;
+}
+static DEVICE_ATTR_RO(scp_startup_state);
+
+static struct attribute *scp_startup_attrs[] = {
+	&dev_attr_scp_startup_once.attr,
+	&dev_attr_scp_startup_state.attr,
+	NULL,
+};
+static const struct attribute_group scp_startup_group = {
+	.attrs = scp_startup_attrs,
+};
+
+static int __init scp_sensor_autostart_option(char *value)
+{
+	if (!strcmp(value, "1"))
+		scp_sensor_autostart_selected = true;
+	else if (strcmp(value, "0"))
+		return 0;
+	return 1;
+}
+__setup("tb132fu.scp_sensor_autostart=", scp_sensor_autostart_option);
+
+static int scp_sensor_autostart_admission(void)
+{
+	struct tb132fu_camera_guard_snapshot guard;
+	int ret;
+
+	if (!READ_ONCE(scp_lifetime.pdev) ||
+	    !READ_ONCE(scp_lifetime.resources_mapped))
+		return -EPROBE_DEFER;
+	ret = scp_dvfs_resources_ready();
+	if (ret)
+		return ret;
+	ret = tb132fu_camera_guard_snapshot(&guard);
+	if (ret)
+		return ret;
+	if (!guard.enabled)
+		return -EACCES;
+	if (guard.error)
+		return guard.error;
+	if (guard.owner_tgid)
+		return -EBUSY;
+	/* snapshot.ready combines freshness, the retained CPU ceiling, reset
+	 * readiness and the 55 C admission threshold.  Preserve retry only for an
+	 * incomplete snapshot; a fresh over-temperature sample is terminal. */
+	if (guard.max_mC >= 55000)
+		return -ERANGE;
+	if (!guard.ready)
+		return -EAGAIN;
+	return 0;
+}
+
+static bool scp_sensor_autostart_stop_done(void)
+{
+	unsigned long flags;
+	bool done;
+
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	done = scp_lifetime.controlled_failure_finished;
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	return done;
+}
+
+static int scp_sensor_autostart_stop(int first_error)
+{
+	long waited;
+
+	scp_startup_record_failure(first_error, 0);
+	scp_send_reset_wq(RESET_TYPE_WDT);
+	waited = wait_event_timeout(scp_startup_terminal_wait,
+		scp_sensor_autostart_stop_done(),
+		msecs_to_jiffies(SCP_SENSOR_STOP_RETIRE_MS));
+	if (!waited) {
+		dev_err(&scp_lifetime.pdev->dev,
+			"SCP automatic startup STOP retirement timed out; publication remains closed\n");
+		return -ETIMEDOUT;
+	}
+	return first_error;
+}
+
+static int __init scp_sensor_autostart_init(void)
+{
+#if IS_BUILTIN(CONFIG_NANOHUB)
+	unsigned long deadline;
+	struct platform_device *pdev;
+	u32 generation = 0;
+	int ret;
+#endif
+
+	if (!scp_sensor_autostart_selected)
+		return 0;
+#if !IS_BUILTIN(CONFIG_NANOHUB)
+	pr_err("[SCP] automatic sensor startup requires built-in Nanohub\n");
+	return -EOPNOTSUPP;
+#else
+	/* Native guardian initialization is initcall7; this initcall7s waiter
+	 * permits only not-ready/deferred observations before consuming the one
+	 * hardware attempt.  It acquires no camera or idle ownership. */
+	deadline = jiffies +
+		msecs_to_jiffies(SCP_SENSOR_AUTOSTART_ADMIT_MS);
+	do {
+		ret = scp_sensor_autostart_admission();
+		if (ret != -EAGAIN && ret != -EPROBE_DEFER)
+			break;
+		if (time_after_eq(jiffies, deadline))
+			break;
+		msleep(20);
+	} while (1);
+
+	mutex_lock(&scp_startup_mutex);
+	if (scp_sensor_autostart_evaluated) {
+		mutex_unlock(&scp_startup_mutex);
+		return -EALREADY;
+	}
+	scp_sensor_autostart_evaluated = true;
+	if (!ret)
+		ret = scp_sensor_autostart_admission();
 	if (ret) {
-		pr_notice("[SCP] VSCP is not defined.\n");
-		scp_resource_dump_info.scp_regulator_cnt = 0;
-		return false;
+		/* This is an evaluated admission refusal, not a hardware attempt.
+		 * Keep the 16-field state schema and prevent a later post-HAL start. */
+		scp_lifetime.activation_error = ret;
+		mutex_unlock(&scp_startup_mutex);
+		pr_err("[SCP] automatic sensor startup admission refused %d\n", ret);
+		return ret;
 	}
-
-	ret = of_property_read_u32(pdev->dev.of_node, "scp-resource-reg-dump-cell",
-			&scp_resource_dump_info.regs_cell);
+	pdev = scp_lifetime.pdev;
+	ret = mtk_nanohub_boot_wait_arm(&generation);
 	if (ret) {
-		pr_notice("[SCP] dump regs cell %d not defined.\n",
-				scp_resource_dump_info.regs_cell);
-		return false;
+		scp_lifetime.activation_error = ret;
+		mutex_unlock(&scp_startup_mutex);
+		dev_err(&pdev->dev,
+			"SCP automatic sensor manager arm failed %d\n", ret);
+		return ret;
+	}
+	ret = scp_startup_once_locked(pdev);
+	mutex_unlock(&scp_startup_mutex);
+	if (ret) {
+		mtk_nanohub_boot_wait_abort(generation, ret);
+		if (READ_ONCE(scp_lifetime.activation_attempted))
+			scp_sensor_autostart_stop(ret);
+		return ret;
 	}
 
-	scp_resource_dump_info.dump_regs_cnt = of_property_count_u32_elems(
-			pdev->dev.of_node, "scp-resource-reg-dump")
-		/ (scp_resource_dump_info.regs_cell);
+	ret = mtk_nanohub_boot_wait_ready(generation,
+		msecs_to_jiffies(SCP_SENSOR_MANAGER_READY_MS));
+	if (ret) {
+		int stop_ret = scp_sensor_autostart_stop(ret);
 
-	if (scp_resource_dump_info.dump_regs_cnt <= 0) {
-		pr_notice("[SCP] scp-resource-reg-dump not found\n");
-		return false;
+		dev_err(&pdev->dev,
+			"SCP automatic sensor manager failed %d stop=%d\n",
+			ret, stop_ret);
+		return ret;
 	}
+	dev_info(&pdev->dev,
+		 "SCP automatic sensor manager ready before Android init generation=%u\n",
+		 generation);
+	return 0;
+#endif
+}
 
-	/* alloc and init send table */
-	pr_notice("[SCP] regulor_cnts = %d\n",
-			scp_resource_dump_info.scp_regulator_cnt);
-	pr_notice("[SCP] dump_regs_cnt = %d\n",
-			scp_resource_dump_info.dump_regs_cnt);
+static int scp_device_activate(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int ret = 0, cleanup_ret, i = 0;
 
-	if ((scp_resource_dump_info.scp_regulator_cnt) > SCP_MAX_REGULATOR_NUM) {
-		pr_notice("[SCP] Error: Regulator cnt %d too much\n",
-				(scp_resource_dump_info.scp_regulator_cnt));
-		return false;
+	scp_lifetime.activation_started = true;
+
+	scpreg.irq0 = platform_get_irq_byname(pdev, "ipc0");
+	if (scpreg.irq0 < 0) {
+		ret = scpreg.irq0;
+		goto fail;
 	}
+	ret = devm_request_irq(dev, scpreg.irq0, scp_A_irq_handler,
+			       IRQF_TRIGGER_NONE, "SCP IPC0", NULL);
+	if (ret)
+		goto fail;
+	scp_lifetime.irq_requested[0] = true;
+	scp_A_irq0_tasklet.data = scpreg.irq0;
+	ret = enable_irq_wake(scpreg.irq0);
+	if (ret)
+		goto fail;
+	scp_lifetime.irq_wake[0] = true;
 
+	scpreg.irq1 = platform_get_irq_byname(pdev, "ipc1");
+	if (scpreg.irq1 < 0) {
+		ret = scpreg.irq1;
+		goto fail;
+	}
+	ret = devm_request_irq(dev, scpreg.irq1, scp_A_irq_handler,
+			       IRQF_TRIGGER_NONE, "SCP IPC1", NULL);
+	if (ret)
+		goto fail;
+	scp_lifetime.irq_requested[1] = true;
+	scp_A_irq1_tasklet.data = scpreg.irq1;
+	ret = enable_irq_wake(scpreg.irq1);
+	if (ret)
+		goto fail;
+	scp_lifetime.irq_wake[1] = true;
 
-	/* alloc and reg dump table */
-	scp_resource_dump_info.dump_regs =
-		vzalloc(sizeof(struct scp_reg_dump_st)*
-				(scp_resource_dump_info.dump_regs_cnt));
-
-	for (i = 0; i < (scp_resource_dump_info.scp_regulator_cnt); i++) {
-		ret = snprintf(buf, 10, "vscp%d", i);
-		if (ret >= 10) {
-			pr_notice("[%s]: Error: vscp name len: %d\n", __func__, ret);
-			return false;
+	/* probe mbox info from dts */
+	if (!scp_ipi_table_init(&scp_mboxdev, pdev)) {
+		ret = -ENODEV;
+		scp_ipi_table_uninit();
+		goto fail;
+	}
+	ret = devm_add_action_or_reset(dev, scp_ipi_table_release, NULL);
+	if (ret)
+		goto fail;
+	if (scp_mboxdev.count != 5 || scp_mboxdev.count > BITS_PER_LONG) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	/* create mbox dev */
+	pr_debug("[SCP] mbox probe\n");
+	for (i = 0; i < scp_mboxdev.count; i++) {
+		ret = mtk_mbox_probe_managed(pdev, &scp_mboxdev, i);
+		if (ret < 0 || scp_mboxdev.info_table[i].irq_num < 0) {
+			pr_notice("[SCP] mbox%d probe fail %d\n", i, ret);
+			ret = ret < 0 ? ret : -ENODEV;
+			goto fail;
 		}
+		scp_lifetime.mbox_requested |= BIT(i);
 
-		scp_resource_dump_info.scp_regulator[i] =
-			devm_regulator_get_optional(&pdev->dev, buf);
-		if (!IS_ERR(scp_resource_dump_info.scp_regulator[i])
-				&& scp_resource_dump_info.scp_regulator[i]) {
-			pr_notice("[SCP] regulator used for %s was found\n", buf);
-		} else {
-			pr_notice("[SCP] Error: regulator used for %s was not found\n", buf);
-			return false;
+		ret = enable_irq_wake(scp_mboxdev.info_table[i].irq_num);
+		if (ret < 0) {
+			pr_notice("[SCP]mbox%d enable irq fail %d\n", i, ret);
+			goto fail;
 		}
+		scp_lifetime.mbox_wake |= BIT(i);
+		mbox_setup_pin_table(i);
 	}
 
-	for (i = 0; i < (scp_resource_dump_info.dump_regs_cnt); i++) {
-		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"scp-resource-reg-dump",
-				i * (scp_resource_dump_info.regs_cell),
-				&scp_resource_dump_info.dump_regs[i].addr);
+	/* Reuse the seven owned Linux IRQ mappings.  A second
+	 * irq_of_parse_and_map() reference would need a separate dispose path.
+	 */
+	scp_ipi_irqs[0].irq_no = scpreg.irq0;
+	scp_ipi_irqs[1].irq_no = scpreg.irq1;
+	for (i = 0; i < scp_mboxdev.count; i++)
+		scp_ipi_irqs[i + 2].irq_no = scp_mbox_info[i].irq_num;
 
-		ret = of_property_read_u32_index(pdev->dev.of_node,
-				"scp-resource-reg-dump",
-				(i * (scp_resource_dump_info.regs_cell))+1,
-				&scp_resource_dump_info.dump_regs[i].size);
-	}
-	for (i = 0; i < (scp_resource_dump_info.dump_regs_cnt); i++) {
-		pr_notice("[SCP] dump reg[%d] = 0x%x, size = 0x%x\n", i,
-				scp_resource_dump_info.dump_regs[i].addr,
-				scp_resource_dump_info.dump_regs[i].size);
-	}
+	ret = mtk_ipi_device_register(&scp_ipidev, pdev, &scp_mboxdev,
+				      SCP_IPI_COUNT);
+	if (ret)
+		goto fail;
+	scp_lifetime.ipi_registered = true;
 
-	return true;
+#if SCP_RESERVED_MEM && defined(CONFIG_OF)
+
+	/*scp resvered memory*/
+	pr_notice("[SCP] scp_reserve_memory_ioremap\n");
+	ret = scp_reserve_memory_ioremap(pdev);
+	if (ret) {
+		pr_notice("[SCP]scp_reserve_memory_ioremap failed\n");
+		goto fail;
+	}
+	scp_lifetime.reserve_mapped = true;
+#endif
+
+	/* scp feature table probe */
+	ret = scp_feature_table_probe(pdev);
+	if (ret) {
+		pr_notice("[SCP] feature_table_probe failed\n");
+		goto fail;
+	}
+	/* scp memorydump size probe */
+	ret = memorydump_size_probe(pdev);
+	if (ret)
+		goto fail;
+	ret = scp_runtime_start();
+	if (ret)
+		goto fail;
+
+	/* Firmware launch is not runtime completion.  READY publishes ACTIVE. */
+	return 0;
+
+fail:
+	cleanup_ret = scp_device_quiesce(false);
+	return cleanup_ret ? cleanup_ret : ret;
 }
 
 static int scp_device_probe(struct platform_device *pdev)
 {
-	int ret = 0, i = 0;
+	int ret = 0, cleanup_ret;
 	struct resource *res;
 	const char *core_status = NULL;
 	const char *scp_hwvoter = NULL;
 	const char *secure_dump = NULL;
-	const char *scp_dram_region = NULL;
+	const char *debug_dumptimeout = NULL;
 	struct device *dev = &pdev->dev;
-	struct device_node *node;
-	const char *scp_pm_notify = NULL;
-	const char *scp_low_pwr_dbg = NULL;
-	const char *scp_cfgreg_ap_en = NULL;
-	const char *scp_ipc_wa = NULL;
-	const char *scp_read_infra_irq_sta_en = NULL;
-	const char *scp_scpsys_regmap_en = NULL;
-	const char *scp_mbrain = NULL;
-	const char *scp_thermal_wq = NULL;
-	const char *scp_recovery_wfi_detect = NULL;
-	const char *scp_ipi_timeout_bugon = NULL;
-	const char *scp_task_monitor_dbg = NULL;
+
+	ret = scp_dvfs_resources_ready();
+	if (ret)
+		return dev_err_probe(dev, ret, "SCP DVFS/power provider not ready\n");
+
+	ret = scp_tb132fu_authenticate(pdev);
+	if (ret)
+		return dev_err_probe(dev, ret, "fitted SCP resource/firmware route refused\n");
+	ret = scp_firmware_reserve_authenticate();
+	if (ret)
+		return dev_err_probe(dev, ret, "fitted SCP firmware reservation refused\n");
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	scpreg.sram = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.sram)) {
 		pr_notice("[SCP] scpreg.sram error\n");
-		return -1;
+		return PTR_ERR(scpreg.sram);
 	}
 	scpreg.total_tcmsize = (unsigned int)resource_size(res);
 	pr_debug("[SCP] sram base = 0x%px %x\n"
@@ -2917,11 +3920,11 @@ static int scp_device_probe(struct platform_device *pdev)
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 	scp_reg_base_phy = res->start & 0xfff00000;
-	pr_usrdebug("[SCP] scp_reg_base_phy = 0x%x\n", scp_reg_base_phy);
+	pr_notice("[SCP] scp_reg_base_phy = 0x%x\n", scp_reg_base_phy);
 	scpreg.cfg = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.cfg)) {
 		pr_notice("[SCP] scpreg.cfg error\n");
-		return -1;
+		return PTR_ERR(scpreg.cfg);
 	}
 	pr_debug("[SCP] cfg base = 0x%px\n", scpreg.cfg);
 
@@ -2929,7 +3932,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	scpreg.clkctrl = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.clkctrl)) {
 		pr_notice("[SCP] scpreg.clkctrl error\n");
-		return -1;
+		return PTR_ERR(scpreg.clkctrl);
 	}
 	pr_debug("[SCP] clkctrl base = 0x%px\n", scpreg.clkctrl);
 
@@ -2937,7 +3940,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	scpreg.cfg_core0 = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.cfg_core0)) {
 		pr_debug("[SCP] scpreg.cfg_core0 error\n");
-		return -1;
+		return PTR_ERR(scpreg.cfg_core0);
 	}
 	pr_debug("[SCP] cfg_core0 base = 0x%px\n", scpreg.cfg_core0);
 
@@ -2945,7 +3948,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	scpreg.cfg_core1 = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.cfg_core1)) {
 		pr_debug("[SCP] scpreg.cfg_core1 error\n");
-		return -1;
+		return PTR_ERR(scpreg.cfg_core1);
 	}
 	pr_debug("[SCP] cfg_core1 base = 0x%px\n", scpreg.cfg_core1);
 
@@ -2953,7 +3956,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	scpreg.bus_tracker = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.bus_tracker)) {
 		pr_debug("[SCP] scpreg.bus_tracker error\n");
-		return -1;
+		return PTR_ERR(scpreg.bus_tracker);
 	}
 	pr_debug("[SCP] bus_tracker base = 0x%px\n", scpreg.bus_tracker);
 
@@ -2961,7 +3964,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	scpreg.l1cctrl = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.l1cctrl)) {
 		pr_debug("[SCP] scpreg.l1cctrl error\n");
-		return -1;
+		return PTR_ERR(scpreg.l1cctrl);
 	}
 	pr_debug("[SCP] l1cctrl base = 0x%px\n", scpreg.l1cctrl);
 
@@ -2969,20 +3972,12 @@ static int scp_device_probe(struct platform_device *pdev)
 	scpreg.cfg_sec = devm_ioremap_resource(dev, res);
 	if (IS_ERR((void const *) scpreg.cfg_sec)) {
 		pr_debug("[SCP] scpreg.cfg_sec error\n");
-		return -1;
+		return PTR_ERR(scpreg.cfg_sec);
 	}
 	pr_debug("[SCP] cfg_sec base = 0x%px\n", scpreg.cfg_sec);
 
-	/* scp-dram-region */
-	scpreg.scp_dram_region = -1;
-	if (!of_property_read_string(pdev->dev.of_node, "scp-dram-region", &scp_dram_region)) {
-		if (!strncmp(scp_dram_region, "enable", strlen("enable"))) {
-			pr_notice("[SCP] dram region enabled\n");
-			scpreg.scp_dram_region = 1;
-		}
-	}
 
-	of_property_read_u32(pdev->dev.of_node, "scp-sram-size"
+	of_property_read_u32(pdev->dev.of_node, "scp_sramSize"
 						, &scpreg.scp_tcmsize);
 	if (!scpreg.scp_tcmsize) {
 		pr_notice("[SCP] total_tcmsize not found\n");
@@ -2991,7 +3986,7 @@ static int scp_device_probe(struct platform_device *pdev)
 	pr_debug("[SCP] scpreg.scp_tcmsize = %d\n", scpreg.scp_tcmsize);
 
 	/* scp core 0 */
-	if (of_property_read_string(pdev->dev.of_node, "core-0", &core_status))
+	if (of_property_read_string(pdev->dev.of_node, "core_0", &core_status))
 		return -1;
 
 	if (strcmp(core_status, "enable") != 0)
@@ -3001,7 +3996,7 @@ static int scp_device_probe(struct platform_device *pdev)
 		scp_enable[SCP_A_ID] = 1;
 	}
 
-	of_property_read_string(pdev->dev.of_node, "scp-hwvoter", &scp_hwvoter);
+	of_property_read_string(pdev->dev.of_node, "scp_hwvoter", &scp_hwvoter);
 	if (scp_hwvoter) {
 		if (strcmp(scp_hwvoter, "enable") != 0) {
 			pr_notice("[SCP] scp_hwvoter not enable\n");
@@ -3015,7 +4010,7 @@ static int scp_device_probe(struct platform_device *pdev)
 		pr_notice("[SCP] scp_hwvoter not support: %d\n", scp_hwvoter_support);
 	}
 
-	of_property_read_u32(pdev->dev.of_node, "core-nums"
+	of_property_read_u32(pdev->dev.of_node, "core_nums"
 						, &scpreg.core_nums);
 	if (!scpreg.core_nums) {
 		pr_notice("[SCP] core number not found\n");
@@ -3029,296 +4024,51 @@ static int scp_device_probe(struct platform_device *pdev)
 
 	/* secure_dump */
 	scpreg.secure_dump = 0;
-	if (!of_property_read_string(pdev->dev.of_node, "secure-dump", &secure_dump)) {
+	if (!of_property_read_string(pdev->dev.of_node, "secure_dump", &secure_dump)) {
 		if (!strncmp(secure_dump, "enable", strlen("enable"))) {
 			pr_notice("[SCP] secure dump enabled\n");
 			scpreg.secure_dump = 1;
 		}
 	}
 
-	/* scp pm notify*/
-	scp_pm_notify_support = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-pm-notify", &scp_pm_notify)){
-		if (!strncmp(scp_pm_notify, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_pm_notify enabled\n");
-			scp_pm_notify_support = 1;
+	debug_dumptimeout_flag = 0;
+	if (!of_property_read_string(pdev->dev.of_node, "debug_dumptimeout", &debug_dumptimeout)) {
+		if (!strncmp(debug_dumptimeout, "enable", strlen("enable"))) {
+			pr_notice("[SCP] debug dump timeout enabled\n");
+			debug_dumptimeout_flag = 1;
 		}
 	}
+	if (scp_lifetime.pdev)
+		return -EBUSY;
+	memset(&scp_lifetime, 0, sizeof(scp_lifetime));
+	scp_lifetime.pdev = pdev;
 
-	/* scp thermal wq support*/
-	scp_thermal_wq_support = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-thermal-wq", &scp_thermal_wq)){
-		if (!strncmp(scp_thermal_wq, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_thermal_wq enabled\n");
-			scp_thermal_wq_support = 1;
-		}
-	}
-
-	/* scp cfgreg_ap */
-	scpreg.cfgreg_ap_en = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-cfgreg-ap-en", &scp_cfgreg_ap_en)){
-		if (!strncmp(scp_cfgreg_ap_en, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_cfgreg_ap_en enabled\n");
-			scpreg.cfgreg_ap_en = 1;
-		}
-	}
-	if(scpreg.cfgreg_ap_en) {
-		res = platform_get_resource(pdev, IORESOURCE_MEM, 28);
-		scpreg.cfgreg_ap = devm_ioremap_resource(dev, res);
-		if (IS_ERR((void const *) scpreg.cfgreg_ap)) {
-			pr_debug("[SCP] scpreg.cfgreg_ap error\n");
-			return -1;
-		}
-		pr_debug("[SCP] cfgreg_ap base = 0x%p\n", scpreg.cfgreg_ap);
-	}
-
-	/* scp ipc wa */
-	scpreg.ipc_wa = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-ipc-wa", &scp_ipc_wa)){
-		if (!strncmp(scp_ipc_wa, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_ipc_wa enabled\n");
-			scpreg.ipc_wa = 1;
-		}
-	}
-
-	/* scp low power debug */
-	scpreg.low_pwr_dbg = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-low-pwr-dbg", &scp_low_pwr_dbg)){
-		if (!strncmp(scp_low_pwr_dbg, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_low_pwr_dbg enabled\n");
-			scpreg.low_pwr_dbg = 1;
-		}
-	}
-
-	/* scp read infra irq from SCP_INFRA_IRQ_STA */
-	scpreg.read_infra_irq_sta_en = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-read-infra-irq-status", &scp_read_infra_irq_sta_en)){
-		if (!strncmp(scp_read_infra_irq_sta_en, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_read_infra_irq_sta_en enabled\n");
-			scpreg.read_infra_irq_sta_en = 1;
-			pr_notice("[SCP] scpreg.read_infra_irq_sta_en = %d\n", scpreg.read_infra_irq_sta_en);
-		}
-	}
-
-	/* scp scpsys map from infracfg_ao_clk */
-	scpreg.scpsys_regmap_en = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-scpsys-regmap", &scp_scpsys_regmap_en)){
-		if (!strncmp(scp_scpsys_regmap_en, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_scpsys_regmap_en enabled\n");
-			scpreg.scpsys_regmap_en = 1;
-			pr_notice("[SCP] scpreg.scpsys_regmap_en = %d\n", scpreg.scpsys_regmap_en);
-		}
-	}
-	/* scp mbrain debug */
-	scpreg.mbrain = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-mbrain", &scp_mbrain)){
-		if (!strncmp(scp_mbrain, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_mbrain enabled\n");
-			scpreg.mbrain = 1;
-		}
-	}
-
-	/* scp recovery wfi detect */
-	scpreg.recovery_wfi_detect = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-recovery-wfi-detect", &scp_recovery_wfi_detect)){
-		if (!strncmp(scp_recovery_wfi_detect, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_recovery_wfi_detect enabled\n");
-			scpreg.recovery_wfi_detect = 1;
-		}
-	}
-
-	/* scp ipi timeout retry > N times bugon */
-	scpreg.ipi_timeout_bugon = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-ipi-timeout-bugon", &scp_ipi_timeout_bugon)){
-		if (!strncmp(scp_ipi_timeout_bugon, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_ipi_timeout_bugon enabled\n");
-			scpreg.ipi_timeout_bugon = 1;
-		}
-	}
-
-	ret = of_property_read_u32(pdev->dev.of_node, "awake-timeout"
-								, &scp_awake_timeout);
-	if(ret) {
-		pr_notice("[SCP] awake-timeout is not defined.\n");
-		scp_awake_timeout = 100000;
-	}
-
-	/* scp task monitor debug */
-	scpreg.task_monitor_dbg = 0;
-	if (!of_property_read_string(pdev->dev.of_node,
-				"scp-task-monitor-dbg", &scp_task_monitor_dbg)){
-		if (!strncmp(scp_task_monitor_dbg, "enable", strlen("enable"))) {
-			pr_notice("[SCP] scp_task_monitor_dbg enabled\n");
-			scpreg.task_monitor_dbg = 1;
-		}
-	}
-
-	pr_notice("[SCP] scp_awake_timeout = %d\n", scp_awake_timeout);
-
-	scpreg.irq0 = platform_get_irq_byname(pdev, "ipc0");
-	if (scpreg.irq0 < 0)
-		pr_notice("[SCP] get ipc0 irq failed\n");
-	else {
-		pr_debug("ipc0 %d\n", scpreg.irq0);
-		ret = request_irq(scpreg.irq0, scp_A_irq_handler,
-			IRQF_TRIGGER_NONE, "SCP IPC0", NULL);
-		if (ret < 0)
-			pr_notice("[SCP]ipc0 require fail %d %d\n",
-				scpreg.irq0, ret);
-		else {
-			scp_A_irq0_tasklet.data = scpreg.irq0;
-			ret = enable_irq_wake(scpreg.irq0);
-			if (ret < 0)
-				pr_notice("[SCP] ipc0 wake fail:%d,%d\n",
-					scpreg.irq0, ret);
-		}
-	}
-
-	scpreg.irq1 = platform_get_irq_byname(pdev, "ipc1");
-	if (scpreg.irq1 < 0)
-		pr_notice("[SCP] get ipc1 irq failed\n");
-	else {
-		pr_debug("ipc1 %d\n", scpreg.irq1);
-		ret = request_irq(scpreg.irq1, scp_A_irq_handler,
-			IRQF_TRIGGER_NONE, "SCP IPC1", NULL);
-		if (ret < 0)
-			pr_notice("[SCP]ipc1 require irq fail %d %d\n",
-				scpreg.irq1, ret);
-		else {
-			scp_A_irq1_tasklet.data = scpreg.irq1;
-			ret = enable_irq_wake(scpreg.irq1);
-			if (ret < 0)
-				pr_notice("[SCP] irq wake fail:%d,%d\n",
-					scpreg.irq1, ret);
-		}
-	}
-
-	/* probe mbox info from dts */
-	if (!scp_ipi_table_init(&scp_mboxdev, pdev))
-		return -ENODEV;
-	/* create mbox dev */
-	pr_debug("[SCP] mbox probe\n");
-	for (i = 0; i < scp_mboxdev.count; i++) {
-		scp_mbox_info[i].mbdev = &scp_mboxdev;
-		ret = mtk_mbox_probe(pdev, scp_mbox_info[i].mbdev, i);
-		if (ret < 0 || scp_mboxdev.info_table[i].irq_num < 0) {
-			pr_notice("[SCP] mbox%d probe fail\n", i);
-			continue;
-		}
-
-		ret = enable_irq_wake(scp_mboxdev.info_table[i].irq_num);
-		if (ret < 0) {
-			pr_notice("[SCP]mbox%d enable irq fail\n", i);
-			continue;
-		}
-		mbox_setup_pin_table(i);
-	}
-
-	for (i = 0; i < IRQ_NUMBER; i++) {
-		if (scp_ipi_irqs[i].name == NULL)
-			continue;
-
-		node = of_find_compatible_node(NULL, NULL,
-					      scp_ipi_irqs[i].name);
-		if (!node) {
-			pr_info("[SCP] find '%s' node failed\n",
-				scp_ipi_irqs[i].name);
-			continue;
-		}
-		scp_ipi_irqs[i].irq_no =
-			irq_of_parse_and_map(node, scp_ipi_irqs[i].order);
-		if (!scp_ipi_irqs[i].irq_no)
-			pr_info("[SCP] get '%s' fail\n", scp_ipi_irqs[i].name);
-	}
-
-	ret = mtk_ipi_device_register(&scp_ipidev, pdev, &scp_mboxdev,
-				      SCP_IPI_COUNT);
+	scp_lifetime.resources_mapped = true;
+	scp_lifetime.activation_phase = SCP_STARTUP_MAPPED;
+	ret = devm_device_add_group(dev, &scp_startup_group);
 	if (ret)
-		pr_notice("[SCP] ipi_dev_register fail, ret %d\n", ret);
+		goto fail;
+	dev_info(dev, "SCP resources mapped without reset or power mutation; startup default-inert\n");
+	return 0;
 
-	if (!scp_resource_dump_init(pdev))
-		return -ENODEV;
-
-	if (!scp_clk_fmeter_dump_init(pdev))
-		return -ENODEV;
-
-#if SCP_RESERVED_MEM && defined(CONFIG_OF)
-	/* scp memorydump size probe */
-	ret = memorydump_size_probe(pdev);
-	if (ret)
-		return ret;
-
-	/*scp resvered memory*/
-	pr_notice("[SCP] scp_reserve_memory_ioremap\n");
-	ret = scp_reserve_memory_ioremap(pdev);
-	if (ret) {
-		pr_notice("[SCP]scp_reserve_memory_ioremap failed\n");
-		return ret;
-	}
-#endif
-
-	/* scp feature table probe */
-	ret = scp_feature_table_probe(pdev);
-	if (ret) {
-		pr_notice("[SCP] feature_table_probe failed\n");
-		return ret;
-	}
-
-	/* scp scpsys remap from infracfg_ao_clk */
-	if (scpreg.scpsys_regmap_en) {
-		scpreg.scpsys_regmap = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
-							"scp-infracfg");
-		if (!scpreg.scpsys_regmap) {
-			pr_notice("[SCP]: get scpsys regmap failed\n");
-			return -1;
-		}
-	}
-
+fail:
+	cleanup_ret = scp_device_quiesce(false);
+	if (cleanup_ret)
+		return cleanup_ret;
+	scp_lifetime.pdev = NULL;
 	return ret;
-}
-
-static void scp_device_shutdown(struct platform_device *dev)
-{
-	int ret;
-	struct scpctl_cmd_s cmd;
-
-	cmd.type = 5; // AP_SHUTDOWN
-	cmd.op = (SCP_PREFIX_PATTERN | 0x1);
-
-	ret = mtk_ipi_send(&scp_ipidev, IPI_OUT_SCPCTL_1, 0, &cmd,
-			PIN_OUT_SIZE_SCPCTL_1, 0);
-	if (ret != IPI_ACTION_DONE)
-		pr_notice("%s failed, %d\n", __func__, ret);
-
-		mdelay(10);
-
-	system_shutdown = true;
 }
 
 static void scp_device_remove(struct platform_device *dev)
 {
-	if (scp_mbox_info) {
-		kfree(scp_mbox_info);
-		scp_mbox_info = NULL;
-	}
-	if (scp_mbox_pin_recv) {
-		kfree(scp_mbox_pin_recv);
-		scp_mbox_pin_recv = NULL;
-	}
-	if (scp_mbox_pin_send) {
-		kfree(scp_mbox_pin_send);
-		scp_mbox_pin_send = NULL;
-	}
+	int ret;
+
+	if (scp_lifetime.pdev != dev)
+		return;
+	ret = scp_device_quiesce(true);
+	if (WARN_ON(ret))
+		return;
+	scp_lifetime.pdev = NULL;
 }
 
 static int scpsys_device_probe(struct platform_device *pdev)
@@ -3331,15 +4081,18 @@ static int scpsys_device_probe(struct platform_device *pdev)
 	scpreg.scpsys = devm_ioremap_resource(dev, res);
 	//pr_notice("[SCP] scpreg.scpsys = %x\n", scpreg.scpsys);
 	if (IS_ERR((void const *) scpreg.scpsys)) {
-		pr_notice("[SCP] scpreg.scpsys error\n");
+		pr_notice("[SCP] scpreg.sram error\n");
 		return -1;
 	}
 	return ret;
 }
 
-static const struct dev_pm_ops scp_pm_ops = {
-	.resume_noirq = scp_resume_cb,
-	.suspend_noirq = scp_suspend_cb,
+static void scpsys_device_remove(struct platform_device *dev)
+{
+}
+
+static const struct dev_pm_ops scp_ipi_dbg_pm_ops = {
+	.resume_noirq = scp_ipi_dbg_resume_noirq,
 };
 
 static const struct of_device_id scp_of_ids[] = {
@@ -3349,7 +4102,6 @@ static const struct of_device_id scp_of_ids[] = {
 
 static struct platform_driver mtk_scp_device = {
 	.probe = scp_device_probe,
-	.shutdown = scp_device_shutdown,
 	.remove = scp_device_remove,
 	.driver = {
 		.name = "scp",
@@ -3357,17 +4109,19 @@ static struct platform_driver mtk_scp_device = {
 #ifdef CONFIG_OF
 		.of_match_table = scp_of_ids,
 #endif
-		.pm = &scp_pm_ops,
+		.pm = &scp_ipi_dbg_pm_ops,
+		.suppress_bind_attrs = true,
 	},
 };
 
 static const struct of_device_id scpsys_of_ids[] = {
-	{ .compatible = "mediatek,infracfg_ao", },
+	{ .compatible = "mediatek,scpinfra", },
 	{}
 };
 
 static struct platform_driver mtk_scpsys_device = {
 	.probe = scpsys_device_probe,
+	.remove = scpsys_device_remove,
 	.driver = {
 		.name = "scpsys",
 		.owner = THIS_MODULE,
@@ -3377,287 +4131,129 @@ static struct platform_driver mtk_scpsys_device = {
 	},
 };
 
-int notify_scp_semaphore_event(struct notifier_block *nb,
-			       unsigned long event, void *v)
-{
-	int status = NOTIFY_DONE;
-
-	if (event == NOTIFIER_SCP_3WAY_SEMAPHORE_GET) {
-		status = scp_get_semaphore_3way(SEMA_SCP_3WAY_AUDIOREG);
-		status = (status == SEMAPHORE_SUCCESS) ? NOTIFY_STOP : NOTIFY_BAD;
-	} else if (event == NOTIFIER_SCP_3WAY_SEMAPHORE_RELEASE) {
-		scp_release_semaphore_3way(SEMA_SCP_3WAY_AUDIOREG);
-		status = NOTIFY_STOP;
-	}
-
-	return status;
-}
-
-static struct notifier_block scp_semaphore_init_notifier = {
-	.notifier_call = notify_scp_semaphore_event,
-};
 
 /*
  * driver initialization entry point
  */
 static int __init scp_init(void)
 {
-	int ret = 0;
-	int i = 0;
-	scp_ipi_resume_dbg = false;
-	/* scp platform initialise */
-	pr_debug("[SCP2] %s begins\n", __func__);
+	int ret, i;
 
-	/* scp ready static flag initialise */
-	for (i = 0; i < SCP_CORE_TOTAL ; i++) {
+#if SCP_BOOT_TIME_OUT_MONITOR
+	scp_ready_timer[SCP_A_ID].tid = SCP_A_TIMER;
+	timer_setup(&scp_ready_timer[SCP_A_ID].tl, scp_wait_ready_timeout, 0);
+	scp_timeout_times = 0;
+#endif
+	pr_debug("[SCP2] %s begins\n", __func__);
+	for (i = 0; i < SCP_CORE_TOTAL; i++) {
 		scp_enable[i] = 0;
 		scp_ready[i] = 0;
 	}
 	scp_dvfs_cali_ready = 0;
 
-	pr_notice("scp_dvfs_init status = %d\n", scp_dvfs_init());
-	wait_scp_dvfs_init_done();
+	ret = scp_dvfs_init();
+	if (ret)
+		return ret;
 
-	if (scp_dvfs_feature_enable()) {
-		/* pll maybe gate, request pll before access any scp reg/sram */
-		scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
-		/* keep Univpll */
-		scp_resource_req(SCP_REQ_26M);
+	/* Every IRQ-visible object exists before either platform probe can enable
+	 * a direct or mailbox interrupt.  DVFS may still be probe-deferred; the
+	 * SCP device probe checks that nonblocking readiness contract.
+	 */
+	scp_awake_init();
+	INIT_WORK(&scp_A_notify_work.work, scp_A_notify_ws);
+	INIT_WORK(&scp_sys_reset_work.work, scp_sys_reset_ws);
+	scp_workqueue = create_singlethread_workqueue("SCP_WQ");
+	if (!scp_workqueue) {
+		ret = -ENOMEM;
+		goto err_dvfs;
 	}
+#if SCP_RECOVERY_SUPPORT
+	scp_reset_workqueue = create_singlethread_workqueue("SCP_RESET_WQ");
+	if (!scp_reset_workqueue) {
+		ret = -ENOMEM;
+		goto err_workqueue;
+	}
+	scp_reset_lock = wakeup_source_register(NULL, "scp reset wakelock");
+	if (!scp_reset_lock) {
+		ret = -ENOMEM;
+		goto err_reset_workqueue;
+	}
+	scp_reset_by_cmd = 0;
+#endif
+
+	/* The SCP resource probe consumes SCPSYS mappings and the DVFS provider.
+	 * Register suppliers first; an unready power backend returns
+	 * -EPROBE_DEFER from scp_device_probe without touching MMIO.
+	 */
+	ret = platform_driver_register(&mtk_scpsys_device);
+	if (ret)
+		goto err_reset_lock;
+	scpsys_platform_registered = true;
 
 	ret = platform_driver_register(&mtk_scp_device);
-	if (ret) {
-		pr_notice("[SCP] scp probe fail %d\n", ret);
-		goto err_without_unregister;
-	}
-
-	if (!scpreg.scpsys_regmap_en) {
-		ret = platform_driver_register(&mtk_scpsys_device);
-		if (ret) {
-			pr_notice("[SCP] scpsys probe fail %d\n", ret);
-			goto err;
-		}
-	}
-
-	/* skip initial if dts status = "disable" */
-	if (!scp_enable[SCP_A_ID]) {
-		pr_notice("[SCP] scp disabled!!\n");
-		goto err;
-	}
-
-#if SCP_BOOT_TIME_OUT_MONITOR
-	scp_ready_timer[SCP_A_ID].tid = SCP_A_TIMER;
-	timer_setup(&(scp_ready_timer[SCP_A_ID].tl), scp_wait_ready_timeout, 0);
-	scp_timeout_times = 0;
-#endif
-	sap_init();
-	/* scp platform initialise */
-	scp_region_info_init();
-	pr_debug("[SCP] platform init\n");
-	scp_awake_init();
-	scp_workqueue = create_singlethread_workqueue("SCP_WQ");
-	ret = scp_excep_init();
-	if (ret) {
-		pr_notice("[SCP]Excep Init Fail\n");
-		goto err;
-	}
-
-	INIT_WORK(&scp_A_notify_work.work, scp_A_notify_ws);
-
-	if (mbox_check_recv_table(IPI_IN_SCP_MPOOL_0))
-		scp_legacy_ipi_init();
-	else
-		pr_info("Skip legacy ipi init\n");
-
-	if (mbox_check_recv_table(IPI_IN_SCP_READY_0))
-		mtk_ipi_register(&scp_ipidev, IPI_IN_SCP_READY_0,
-			(void *)scp_A_ready_ipi_handler, NULL, &msg_scp_ready0);
-	else
-		pr_info("Dosen't support IPI_IN_SCP_READY_0");
-
-	if (mbox_check_recv_table(IPI_IN_SCP_READY_1))
-		mtk_ipi_register(&scp_ipidev, IPI_IN_SCP_READY_1,
-			(void *)scp_A_ready_ipi_handler, NULL, &msg_scp_ready1);
-	else
-		pr_info("Dosen't support IPI_IN_SCP_READY_1");
-
-	mtk_ipi_register(&scp_ipidev, IPI_IN_SCP_ERROR_INFO_0,
-			(void *)scp_err_info_handler, NULL, msg_scp_err_info0);
-
-	mtk_ipi_register(&scp_ipidev, IPI_IN_SCP_ERROR_INFO_1,
-			(void *)scp_err_info_handler, NULL, msg_scp_err_info1);
-
-	mtk_ipi_register(&scp_ipidev, IPI_IN_KASAN_CHECK,
-			(void *)scp_check_kasan_handler, NULL, &scp_kasan_info);
-
-	/* scp sysfs initialise */
-	pr_debug("[SCP] sysfs init\n");
-	ret = create_files();
-	if (unlikely(ret != 0)) {
-		pr_notice("[SCP] create files failed\n");
-		goto err;
-	}
-
-	/* scp hwvoter debug init */
-	if (scp_hwvoter_support)
-		scp_hw_voter_dbg_init();
-
-#if SCP_LOGGER_ENABLE
-	/* scp logger initialise */
-	pr_debug("[SCP] logger init\n");
-	/*create wq for scp logger*/
-	scp_logger_workqueue = create_singlethread_workqueue("SCP_LOG_WQ");
-	if (scp_logger_init(scp_get_reserve_mem_virt(SCP_A_LOGGER_MEM_ID),
-			scp_get_reserve_mem_size(SCP_A_LOGGER_MEM_ID)) == -1) {
-		pr_notice("[SCP] scp_logger_init_fail\n");
-		goto err;
-	}
-#endif
-
-#if IS_ENABLED(CONFIG_MTK_EMI_LEGACY)
-	set_scp_mpu();
-#endif
-
-	/* scp chre manager init for channel and device node */
-	scp_chre_manager_init();
-
-	scp_recovery_init();
-
-	pr_notice("[SCP] thermal wq init\n");
-	scp_thermal_workqueue = create_singlethread_workqueue("SCP_THERMAL_WQ");
-	INIT_WORK(&scp_sys_thermal_work.work, scp_sys_thermal_ws);
-
-#ifdef SCP_PARAMS_TO_SCP_SUPPORT
-	/* The function, sending parameters to scp must be anchored before
-	 * 1. disabling 26M, 2. resetting SCP
-	 */
-	if (params_to_scp() != 0)
-		goto err;
-#endif
-
-	/* remember to release pll */
-	if (scp_dvfs_feature_enable())
-		scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
-
-	driver_init_done = true;
-	if (!system_shutdown)
-		reset_scp(SCP_ALL_ENABLE);
-
-	if (scp_dvfs_feature_enable())
-		scp_init_vcore_request();
-
-	register_3way_semaphore_notifier(&scp_semaphore_init_notifier);
-
-	/* Enable mbrain profile for low power debug  */
-	if(scpreg.mbrain)
-		scp_sys_res_mbrain_plat_init();
-
-	/* Enable mbrain profile for task monitor */
-	if(scpreg.task_monitor_dbg)
-		scp_sys_tmon_mbrain_plat_init();
-
-	return ret;
-err:
-	platform_driver_unregister(&mtk_scp_device);
-err_without_unregister:
-	/* remember to release scp_dvfs resource */
-	if (scp_dvfs_feature_enable()) {
-		scp_resource_req(SCP_REQ_RELEASE);
-		scp_pll_ctrl_set(PLL_DISABLE, CLK_26M);
-	}
-		scp_dvfs_exit();
+	if (ret)
+		goto err_scpsys;
+	scp_platform_registered = true;
 	return 0;
+
+err_scpsys:
+	platform_driver_unregister(&mtk_scpsys_device);
+	scpsys_platform_registered = false;
+err_reset_lock:
+#if SCP_RECOVERY_SUPPORT
+	if (scp_reset_lock) {
+		wakeup_source_unregister(scp_reset_lock);
+		scp_reset_lock = NULL;
+	}
+err_reset_workqueue:
+	if (scp_reset_workqueue) {
+		cancel_work_sync(&scp_sys_reset_work.work);
+		destroy_workqueue(scp_reset_workqueue);
+		scp_reset_workqueue = NULL;
+	}
+#endif
+err_workqueue:
+	cancel_work_sync(&scp_A_notify_work.work);
+	destroy_workqueue(scp_workqueue);
+	scp_workqueue = NULL;
+err_dvfs:
+	scp_dvfs_exit();
+	return ret;
 }
 
-/*
- * driver exit point
- */
 static void __exit scp_exit(void)
 {
-#if SCP_BOOT_TIME_OUT_MONITOR
-	int i = 0;
-#endif
-
-	unregister_3way_semaphore_notifier(&scp_semaphore_init_notifier);
-
+	if (scp_platform_registered) {
+		platform_driver_unregister(&mtk_scp_device);
+		scp_platform_registered = false;
+	}
+	if (scpsys_platform_registered) {
+		platform_driver_unregister(&mtk_scpsys_device);
+		scpsys_platform_registered = false;
+	}
 	scp_dvfs_exit();
-
-#if SCP_LOGGER_ENABLE
-	scp_logger_uninit();
-#endif
-
-	free_irq(scpreg.irq0, NULL);
-	free_irq(scpreg.irq1, NULL);
-	misc_deregister(&scp_device);
-	scp_chre_manager_exit();
-	sap_exit();
-	flush_workqueue(scp_workqueue);
-	destroy_workqueue(scp_workqueue);
-
 #if SCP_RECOVERY_SUPPORT
-	flush_workqueue(scp_reset_workqueue);
-	destroy_workqueue(scp_reset_workqueue);
+	if (scp_reset_workqueue) {
+		cancel_work_sync(&scp_sys_reset_work.work);
+		destroy_workqueue(scp_reset_workqueue);
+		scp_reset_workqueue = NULL;
+	}
+	if (scp_reset_lock) {
+		wakeup_source_unregister(scp_reset_lock);
+		scp_reset_lock = NULL;
+	}
 #endif
-
-#if SCP_LOGGER_ENABLE
-	flush_workqueue(scp_logger_workqueue);
-	destroy_workqueue(scp_logger_workqueue);
-#endif
-
-	flush_workqueue(scp_thermal_workqueue);
-	destroy_workqueue(scp_thermal_workqueue);
-
-#if SCP_BOOT_TIME_OUT_MONITOR
-	for (i = 0; i < SCP_CORE_TOTAL ; i++)
-		del_timer(&scp_ready_timer[i].tl);
-#endif
+	if (scp_workqueue) {
+		cancel_work_sync(&scp_A_notify_work.work);
+		destroy_workqueue(scp_workqueue);
+		scp_workqueue = NULL;
+	}
 }
 
 device_initcall_sync(scp_init);
+late_initcall_sync(scp_sensor_autostart_init);
 module_exit(scp_exit);
 
 MODULE_DESCRIPTION("MEDIATEK Module SCP driver");
 MODULE_AUTHOR("Mediatek");
 MODULE_LICENSE("GPL");
-
-/*
- * ipi dump scp function
- */
-static void scp_dump_function(void)
-{
-	scp_dump_last_regs();
-	scp_show_last_regs();
-	sap_dump_last_regs();
-	sap_show_last_regs();
-
-	/* dump scp related resource information */
-	scp_reousrce_dump();
-	print_clk_registers();
-}
-
-void scp_plat_ipi_timeout_cb(int ipi_id)
-{
-	unsigned long flags = 0;
-	struct mtk_ipi_chan_table *chan;
-
-	chan = &scp_ipidev.table[ipi_id];
-	pr_info("[SCP] ipi timeoutcb id: %d, seq: %d\n", ipi_id, chan->ipi_seqno);
-	spin_lock_irqsave(&scp_ipidev.lock_monitor, flags);
-	if (scp_pin_dump[ipi_id].last_seq == chan->ipi_seqno) {
-		scp_pin_dump[ipi_id].count++;
-	} else {
-		scp_pin_dump[ipi_id].last_seq = chan->ipi_seqno;
-		scp_pin_dump[ipi_id].count = 1;
-	}
-
-	if (scp_pin_dump[ipi_id].count > SCP_IPI_DUMP_TIMEOUT) {
-		scp_dump_function();
-		scp_pin_dump[ipi_id].count = 0;
-		if (scpreg.ipi_timeout_bugon) {
-			/* trigger coredump */
-			scp_do_halt_set();
-			scp_send_reset_wq(RESET_TYPE_TIMEOUT);
-		}
-	}
-	spin_unlock_irqrestore(&scp_ipidev.lock_monitor, flags);
-}

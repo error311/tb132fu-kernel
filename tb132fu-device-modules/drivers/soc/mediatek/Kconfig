@@ -5,6 +5,20 @@
 menu "MediaTek SoC drivers"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 
+config TB132FU_MT6893_DDR_CAMERA_OWNED
+	bool "TB132FU guarded legacy DDR camera vote owner"
+	depends on ARM64 && OF && ARCH_MEDIATEK && HAS_IOMEM
+	depends on MTK_SMI=y && TB132FU_MT6893_CAM_RAWA_OWNED
+	depends on !MTK_DVFSRC && !MTK_DVFSRC_LEGACY
+	depends on !INTERCONNECT_MTK_MMQOS_COMMON && !MTK_MMDVFS
+	depends on !MTK_MMDVFS_LEGACY && !MTK_MMDVFS_VCP && !MTK_QOS_FRAMEWORK
+	depends on !MTK_SMI_BWC
+	help
+	  Built-in passive exact-board owner. Probe does not initialize firmware,
+	  policy, DRAM or VCORE. Root must explicitly arm authenticated firmware;
+	  only a live committed native camera cohort can acquire/update its vote.
+	  Shared-word drift and uncertain failures retain the lifetime and votes.
+
 config MTK_DVFSRC
 	tristate "MediaTek DVFSRC Support"
 	depends on ARCH_MEDIATEK

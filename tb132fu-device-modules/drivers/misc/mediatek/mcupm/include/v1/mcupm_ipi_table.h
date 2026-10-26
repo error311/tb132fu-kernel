@@ -78,6 +78,49 @@ extern struct mtk_ipi_device mcupm_ipidev;
  * init_base_reg: mbox initialize register
  * mbox lock    : lock of mbox
  */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Exact original wire fields; runtime locks/completions are initialized by
+ * real staged mailbox and IPI registration before any IRQ can be enabled.
+ */
+struct mtk_mbox_info mcupm_mbox_table[MCUPM_MBOX_TOTAL] = {
+	{ .id = 0, .slot = MBOX_TABLE_SIZE, .opt = MBOX_OPT_SMEM, .enable = 1 },
+	{ .id = 1, .slot = MBOX_TABLE_SIZE, .opt = MBOX_OPT_SMEM, .enable = 1 },
+	{ .id = 2, .slot = MBOX_TABLE_SIZE, .opt = MBOX_OPT_SMEM, .enable = 1 },
+	{ .id = 3, .slot = MBOX_TABLE_SIZE, .opt = MBOX_OPT_SMEM, .enable = 1 },
+	{ .id = 4, .slot = MBOX_TABLE_SIZE, .opt = MBOX_OPT_SMEM, .enable = 1 },
+};
+
+struct mtk_mbox_pin_send mcupm_mbox_pin_send[] = {
+	{ .mbox = 0, .offset = PIN_S_OFFSET_PLATFORM, .send_opt = 1,
+	  .msg_size = PIN_S_MSG_SIZE_PLATFORM, .pin_index = 0, .chan_id = CH_S_PLATFORM },
+	{ .mbox = 1, .offset = PIN_S_OFFSET_CPU_DVFS, .send_opt = 1,
+	  .msg_size = PIN_S_MSG_SIZE_CPU_DVFS, .pin_index = 1, .chan_id = CH_S_CPU_DVFS },
+	{ .mbox = 2, .offset = PIN_S_OFFSET_FHCTL, .send_opt = 1,
+	  .msg_size = PIN_S_MSG_SIZE_FHCTL, .pin_index = 2, .chan_id = CH_S_FHCTL },
+	{ .mbox = 3, .offset = PIN_S_OFFSET_MCDI, .send_opt = 1,
+	  .msg_size = PIN_S_MSG_SIZE_MCDI, .pin_index = 3, .chan_id = CH_S_MCDI },
+	{ .mbox = 4, .offset = PIN_S_OFFSET_SUSPEND, .send_opt = 1,
+	  .msg_size = PIN_S_MSG_SIZE_SUSPEND, .pin_index = 4, .chan_id = CH_S_SUSPEND },
+};
+
+struct mtk_mbox_pin_recv mcupm_mbox_pin_recv[] = {
+	{ .mbox = 0, .offset = PIN_R_OFFSET_PLATFORM, .recv_opt = 1,
+	  .buf_full_opt = MBOX_BUF_FULL_ASSERT, .cb_ctx_opt = MBOX_CB_IN_ISR,
+	  .msg_size = PIN_R_MSG_SIZE_PLATFORM, .pin_index = 0, .chan_id = CH_S_PLATFORM },
+	{ .mbox = 1, .offset = PIN_R_OFFSET_CPU_DVFS, .recv_opt = 0,
+	  .buf_full_opt = MBOX_BUF_FULL_ASSERT, .cb_ctx_opt = MBOX_CB_IN_ISR,
+	  .msg_size = PIN_R_MSG_SIZE_CPU_DVFS, .pin_index = 1, .chan_id = CH_S_CPU_DVFS },
+	{ .mbox = 2, .offset = PIN_R_OFFSET_FHCTL, .recv_opt = 1,
+	  .buf_full_opt = MBOX_BUF_FULL_ASSERT, .cb_ctx_opt = MBOX_CB_IN_ISR,
+	  .msg_size = PIN_R_MSG_SIZE_FHCTL, .pin_index = 2, .chan_id = CH_S_FHCTL },
+	{ .mbox = 3, .offset = PIN_R_OFFSET_MCDI, .recv_opt = 0,
+	  .buf_full_opt = MBOX_BUF_FULL_ASSERT, .cb_ctx_opt = MBOX_CB_IN_ISR,
+	  .msg_size = PIN_R_MSG_SIZE_MCDI, .pin_index = 3, .chan_id = CH_S_MCDI },
+	{ .mbox = 4, .offset = PIN_R_OFFSET_SUSPEND, .recv_opt = 0,
+	  .buf_full_opt = MBOX_BUF_FULL_ASSERT, .cb_ctx_opt = MBOX_CB_IN_ISR,
+	  .msg_size = PIN_R_MSG_SIZE_SUSPEND, .pin_index = 4, .chan_id = CH_S_SUSPEND },
+};
+#else
 struct mtk_mbox_info mcupm_mbox_table[MCUPM_MBOX_TOTAL] = {
 	{0, 0, 0, MBOX_TABLE_SIZE, 1, 1, 0, 0, 0, 0, 0, 0, 0,
 		{ { { { 0 } } } }, {0, 0, 0} },
@@ -165,6 +208,7 @@ struct mtk_mbox_pin_recv mcupm_mbox_pin_recv[] = {
 		{0, 0, 0, 0, 0, 0} },
 };
 
+#endif
 #define MCUPM_TOTAL_SEND_PIN     (sizeof(mcupm_mbox_pin_send) \
 				  / sizeof(struct mtk_mbox_pin_send))
 #define MCUPM_TOTAL_RECV_PIN     (sizeof(mcupm_mbox_pin_recv) \

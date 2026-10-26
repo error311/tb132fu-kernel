@@ -131,3 +131,5 @@ source "$(KCONFIG_EXT_PREFIX)/drivers/video/backlight/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)/drivers/trusty/Kconfig"
 
 source "$(KCONFIG_EXT_PREFIX)/drivers/moto/Kconfig"
+
+source "tb132fu-device-modules/drivers/media/platform/tb132fu-k52-vcodec/Kconfig"

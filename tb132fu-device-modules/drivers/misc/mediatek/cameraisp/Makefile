@@ -24,3 +24,6 @@ obj-$(CONFIG_MTK_CAMERA_ISP_SUPPORT) += dpe/
 obj-$(CONFIG_MTK_CAMERA_ISP_SUPPORT) += mfb/
 obj-y += fdvt/
 obj-$(CONFIG_MTK_CAMERA_ISP_PDA_SUPPORT) += pda/
+
+# TB132FU MSS-only owning frontend; legacy MFB/MSF remains disabled.
+obj-$(CONFIG_MTK_TB132FU_MSS_NATIVE) += mss/

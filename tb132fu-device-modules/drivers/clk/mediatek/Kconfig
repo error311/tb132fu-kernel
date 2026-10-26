@@ -965,6 +965,49 @@ config COMMON_CLK_MT6893_AUDIOSYS
 	  If you wish to use clock resources from the audiosys device,
 	  say Y. Otherwise, say N.
 
+config TB132FU_MT6893_AUDIOSYS
+	tristate "TB132FU MT6893 audiosys clock provider"
+	depends on ARCH_MEDIATEK && !COMMON_CLK_MT6893_AUDIOSYS
+	help
+	  Publish the tablet's audiosys clocks using the isolated MT6893
+	  clock helpers supplied by the TB132FU kernel core.
+
+config TB132FU_MT6893_IMPE
+	tristate "TB132FU MT6893 east I2C clock provider"
+	depends on ARCH_MEDIATEK && !COMMON_CLK_MT6893_IMP_IIC_WRAP_E
+	help
+	  Publish the east I2C clock gates for the tablet's speaker bus.
+
+config TB132FU_MT6893_CAM_MAIN_OWNED
+	bool "TB132FU MT6893 CAM-main clocks used by the live DT"
+	depends on TB132FU_MT6893_CLOCK_BUILTIN=y
+	depends on MTK_TB132FU_DRM_V1_COHORT=y
+	depends on COMMON_CLK_MT6893_CAMSYS_MAIN=n
+	help
+	  Publish only CAM-main indices used by the qualified TB132FU DT.
+	  CAM power ownership is separately reviewed.
+
+config TB132FU_MT6893_CAM_RAWA_OWNED
+	bool "TB132FU MT6893 passive CAM RAWA power and clock provider"
+	depends on TB132FU_MT6893_CAM_MAIN_OWNED=y
+	depends on COMMON_CLK_MT6893_CAMSYS_RAWA=n
+	help
+	  Publish only the K52-compatible RAWA child power clock and three
+	  RAWA clocks for the exact TB132FU DT. Publication does not prepare
+	  RAWA power or expose the camera ISP to userspace.
+
+config TB132FU_MT6893_IMG2_IPE_OWNED
+	bool "TB132FU MT6893 passive IMG2 and IPE power and clock providers"
+	depends on TB132FU_MT6893_CLOCK_BUILTIN=y
+	depends on MTK_TB132FU_DRM_V1_COHORT=y
+	depends on COMMON_CLK_MT6893_IMGSYS2=n
+	depends on COMMON_CLK_MT6893_IPESYS=n
+	help
+	  Publish K52-compatible PG_ISP2/PG_IPE and only the IMG2/IPE clocks
+	  needed for a later root-owned no-DMA idle preflight. The larb dummy
+	  gates have no direct MMIO operation; publication does not power either
+	  domain or enable its disabled SMI larb.
+
 config COMMON_CLK_MT6893_CAMSYS_MAIN
 	tristate "Clock driver for MediaTek MT6893 camsys_main"
 	depends on COMMON_CLK_MT6893

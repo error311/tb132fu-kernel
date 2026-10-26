@@ -111,7 +111,6 @@ void __iomem *mtk_bwm_mmsys_mapping_MT6991(struct mtk_ddp_comp *comp)
 
 void __iomem *mtk_vdisp_ao_mapping_MT6993(struct mtk_ddp_comp *comp)
 {
-	struct mtk_drm_private *priv = comp->mtk_crtc->base.dev->dev_private;
 	struct mtk_ddp_comp *vdisp_ao_comp;
 
 	vdisp_ao_comp = mtk_ddp_comp_find_by_id(&comp->mtk_crtc->base, DDP_COMPONENT_VDISP_AO);
@@ -328,7 +327,7 @@ void mtk_bwm_calc_ratio(struct mtk_ddp_comp *comp)
 								all_layer_compress_ratio_table[i].peak_ratio);
 						aee_trigger = false;
 						mtk_bwm_dump(comp);
-						DDPINFO("i %d j %d avl %d avg %d peak %d ar %d pr %d key %d\n",
+						DDPINFO("i %d j %d avl %d avg %d peak %d ar %d pr %d key %llu\n",
 							i, j, avail_layer, avg_val, peak_val,
 							all_layer_compress_ratio_table[i].average_ratio,
 							all_layer_compress_ratio_table[i].peak_ratio,
@@ -411,8 +410,6 @@ bool bwm_compr_l_config_AFBC_V1_2(struct mtk_ddp_comp *comp,
 	unsigned int modifier = 0;
 	unsigned long record0 = 0;
 	unsigned long record1 = 0;
-	unsigned long record2 = 0;
-	unsigned long record3 = 0;
 	s32 reg_val;
 	void __iomem *aid_sel_baddr = 0;
 	unsigned int aid_sel_offset = 0;

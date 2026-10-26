@@ -6,6 +6,12 @@
 #ifndef __MTK_DISP_DSC_H__
 #define __MTK_DISP_DSC_H__
 
+struct mtk_ddp_comp;
+struct cmdq_pkt;
+
+int mtk_dsc_tb132fu_inherited_config(struct mtk_ddp_comp *comp,
+				   struct cmdq_pkt *handle);
+
 struct mtk_disp_dsc_data {
 	bool support_shadow;
 	bool need_bypass_shadow;

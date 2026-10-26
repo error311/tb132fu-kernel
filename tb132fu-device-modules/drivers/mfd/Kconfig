@@ -171,3 +171,29 @@ config MTK_PMIC_ADB_EN
 	  command. This feature is expected to be enabled in userdebug and eng
 	  loads, but not in user loads. Therefore, this config is used to
 	  distinguish which loads need to enable this feature.
+
+config MTK_TB132FU_MT6360_TORCH
+	bool "TB132FU fitted battery-only MT6360 torch and still flash"
+	default n
+	depends on ARM64 && OF && I2C && REGMAP_I2C
+	depends on DEVICE_MODULES_MFD_MT6360=y
+	depends on BATTERY_BQ27XXX=y && BATTERY_BQ27XXX_I2C=y
+	depends on MTK_TB132FU_NATIVE_GUARDIAN=y
+	depends on TB132FU_CAMERA_CPU_QOS_GUARD=y
+	depends on MTK_TB132FU_LVTS_PROTECTION=y
+	depends on THERMAL=y && HIGH_RES_TIMERS && PM_SLEEP
+	depends on !MTK_FLASHLIGHT
+	depends on DEVICE_MODULES_MFD_MT6397=y && MTK_PBM=y
+	depends on MTK_GPU_SUPPORT=y && MTK_GPUFREQ_V2=y
+	depends on MTK_GPU_LEGACY=y && MTK_GPU_MT6893_SUPPORT=y
+	depends on !MTK_BATTERY_OC_POWER_THROTTLING
+	depends on !MTK_DYNAMIC_LOADING_POWER_THROTTLING
+	depends on !MEDIATEK_MT635X_AUXADC && !BATTERY_MT6359P
+	help
+	  Fitted finite MT6360 torch/strobe with one protected channel. Requires
+	  real native generation ownership, fitted BQ27541 fresh readings,
+	  unplugged input, CPU19-zone thermal admission, exclusive fault
+	  IRQ, bounded expiry and verified physical OFF before retirement.
+	  Higher currents require the exclusive MT6359P OC/FG/PTIM owner,
+	  checked CPU/GPU budget reservation and physical OFF before inverse.
+	  Does not grant charging/HV policy or PD; default activation is off.

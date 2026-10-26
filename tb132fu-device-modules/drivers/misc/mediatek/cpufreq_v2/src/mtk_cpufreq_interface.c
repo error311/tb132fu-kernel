@@ -66,7 +66,16 @@ out:
 /* cpuferq cpu level */
 static int cpufreq_cpu_level_proc_show(struct seq_file *m, void *v)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	unsigned int level;
+	int ret = mt_cpufreq_get_admitted_level(&level);
+
+	if (ret)
+		return ret;
+	seq_printf(m, "cpufreq cpu level = %u\n", level);
+#else
 	seq_printf(m, "cpufreq cpu level = %d\n", _mt_cpufreq_get_cpu_level());
+#endif
 
 	return 0;
 }
@@ -760,6 +769,17 @@ PROC_FOPS_RW(cpufreq_freq);
 PROC_FOPS_RW(cpufreq_volt);
 PROC_FOPS_RW(cpufreq_turbo_mode);
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+static struct proc_dir_entry *tb132fu_cpufreq_proc_root;
+
+/* Only the permanent CPU owner calls this, after publication failure. */
+void tb132fu_cpufreq_procfs_remove(void)
+{
+	proc_remove(tb132fu_cpufreq_proc_root);
+	tb132fu_cpufreq_proc_root = NULL;
+}
+#endif
+
 int cpufreq_procfs_init(void)
 {
 	struct proc_dir_entry *dir = NULL;
@@ -800,6 +820,10 @@ int cpufreq_procfs_init(void)
 		PROC_ENTRY(cpufreq_turbo_mode),
 	};
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (tb132fu_cpufreq_proc_root)
+		return -EBUSY;
+#endif
 	dir = proc_mkdir("cpufreq", NULL);
 
 	if (!dir) {
@@ -811,8 +835,15 @@ int cpufreq_procfs_init(void)
 	for (i = 0; i < ARRAY_SIZE(entries); i++) {
 		if (!proc_create
 		    (entries[i].name, 0664, dir, entries[i].fops))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		{
+#endif
 			tag_pr_notice("%s(), create /proc/cpufreq/%s failed\n",
 				__func__, entries[i].name);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+			goto failed;
+		}
+#endif
 	}
 
 	for_each_cpu_dvfs(j, p) {
@@ -822,18 +853,37 @@ int cpufreq_procfs_init(void)
 			tag_pr_notice
 				("fail to create /proc/cpufreq/%s @ %s()\n",
 				p->name, __func__);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+			goto failed;
+#else
 			return -ENOMEM;
+#endif
 		}
 
 		for (i = 0; i < ARRAY_SIZE(cpu_entries); i++) {
 			if (!proc_create_data
 			    (cpu_entries[i].name, 0664,
 			    cpu_dir, cpu_entries[i].fops, p))
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+			{
+#endif
 				tag_pr_notice
 				("%s(), create /proc/cpufreq/%s/%s failed\n",
 				__func__, p->name, entries[i].name);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+				goto failed;
+			}
+#endif
 		}
 	}
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	tb132fu_cpufreq_proc_root = dir;
+#endif
 	return 0;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+failed:
+	proc_remove(dir);
+	return -ENOMEM;
+#endif
 }

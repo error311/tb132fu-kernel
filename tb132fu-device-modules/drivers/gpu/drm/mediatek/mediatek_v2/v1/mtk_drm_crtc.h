@@ -254,8 +254,9 @@ enum EVENT_TRIGGER_PT {
 	(DISP_SLOT_EXT_LAYER_PRE_AVG_RATIO(n) + 0x4)
 
 
-#define DISP_SLOT_SIZE            \
+#define DISP_SLOT_TB132FU_V90_POLL_Y \
 	(DISP_SLOT_EXT_LAYER_PRE_PEAK_RATIO(0x18) + 0x4)
+#define DISP_SLOT_SIZE (DISP_SLOT_TB132FU_V90_POLL_Y + 0x4)
 
 #if DISP_SLOT_SIZE > CMDQ_BUF_ALLOC_SIZE
 #error "DISP_SLOT_SIZE exceed CMDQ_BUF_ALLOC_SIZE"
@@ -1378,6 +1379,12 @@ struct mtk_crtc_state {
 	uint64_t prop_val[CRTC_PROP_MAX];
 	bool doze_changed;
 	bool disp_mode_changed;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	u32 tb132fu_constant_seq;
+	u32 tb132fu_constant_format;
+	u32 tb132fu_next_plane_seq;
+	u32 tb132fu_next_plane_format;
+#endif
 };
 
 struct mtk_cmdq_cb_data {
@@ -1402,12 +1409,30 @@ struct mtk_cmdq_cb_data {
 	ktime_t signal_ts;
 	struct cb_data_store *store_cb_data;
 	uint64_t pts;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	u32 tb132fu_constant_seq;
+	u32 tb132fu_constant_format;
+	u32 tb132fu_next_plane_seq;
+	u32 tb132fu_next_plane_format;
+#endif
 };
 #define TIGGER_INTERVAL_S(x) ((unsigned long long)x*1000*1000*1000)
 extern unsigned int disp_spr_bypass;
 
 int mtk_drm_crtc_enable_vblank(struct drm_crtc *crtc);
 void mtk_drm_crtc_disable_vblank(struct drm_crtc *crtc);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+u32 mtk_tb132fu_constant_commit_tag(struct drm_crtc *crtc, u32 format);
+u32 mtk_tb132fu_repaint_claim_plane(struct drm_crtc *crtc, u32 format);
+void mtk_tb132fu_repaint_queued(struct drm_device *dev, u32 type);
+void mtk_tb132fu_repaint_dequeued(struct drm_device *dev, u32 type);
+bool mtk_tb132fu_repaint_consume_rollback(struct drm_device *dev);
+void mtk_tb132fu_repaint_gpu_plan(struct drm_device *dev, int layer_num,
+		int gles_head, int gles_tail);
+void mtk_tb132fu_repaint_layering_probe(struct drm_device *dev);
+bool mtk_tb132fu_repaint_probe_active(void);
+void mtk_tb132fu_trigger_repaint(struct drm_device *dev);
+#endif
 bool mtk_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
 				 int *max_error,
 				 ktime_t *vblank_time,
@@ -1467,7 +1492,11 @@ int mtk_crtc_path_switch(struct drm_crtc *crtc, unsigned int path_sel,
 			 int need_lock);
 void mtk_need_vds_path_switch(struct drm_crtc *crtc);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int mtk_drm_crtc_first_enable(struct drm_crtc *crtc);
+#else
 void mtk_drm_crtc_first_enable(struct drm_crtc *crtc);
+#endif
 void mtk_drm_crtc_enable(struct drm_crtc *crtc, bool need_report_bw);
 void mtk_drm_crtc_disable(struct drm_crtc *crtc, bool need_wait);
 bool mtk_crtc_with_sub_path(struct drm_crtc *crtc, unsigned int ddp_mode);

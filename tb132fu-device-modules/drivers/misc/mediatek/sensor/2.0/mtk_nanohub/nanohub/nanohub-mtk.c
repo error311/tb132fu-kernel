@@ -60,6 +60,7 @@ static void nano_ipi_start(void)
 static void nano_ipi_stop(void)
 {
 	WRITE_ONCE(scp_nano_ipi_status, 0);
+	complete_all(&nanohub_ipi_rx.isr_comp);
 }
 
 static int nano_ipi_event(struct notifier_block *this,
@@ -121,6 +122,9 @@ int nanohub_ipi_read(void *data, u8 *rx, int max_length, int timeout)
 	if (wait_for_completion_interruptible_timeout(&nanohub_ipi_rx.isr_comp,
 		timeout) == 0) {
 		ret = 0;	/* return as empty packet */
+	} else if (!g_nanohub_ipi_data ||
+		   READ_ONCE(scp_nano_ipi_status) != 1) {
+		ret = ERROR_NACK;
 	} else {
 		ret = nanohub_ipi_rx.copy_size;
 		memcpy(rx, g_nanohub_ipi_data->data.comms.rx_buffer, ret);
@@ -145,7 +149,7 @@ static void nanohub_ipi_close(void *data)
 	up(&scp_nano_ipi_sem);
 }
 
-static void nanohub_ipi_comms_init(struct nanohub_ipi_data *ipi_data)
+static int nanohub_ipi_comms_init(struct nanohub_ipi_data *ipi_data)
 {
 	struct nanohub_comms *comms = &ipi_data->data.comms;
 
@@ -159,12 +163,14 @@ static void nanohub_ipi_comms_init(struct nanohub_ipi_data *ipi_data)
 	comms->read = nanohub_ipi_read;
 /*	comms->tx_buffer = kmalloc(4096, GFP_KERNEL | GFP_DMA); */
 	comms->rx_buffer = kmalloc(4096, GFP_KERNEL | GFP_DMA);
-	WARN_ON(comms->rx_buffer == NULL);
+	if (!comms->rx_buffer)
+		return -ENOMEM;
 	nanohub_ipi_rx.buff = comms->rx_buffer;
 	sema_init(&scp_nano_ipi_sem, 1);
+	return 0;
 }
 
-static int nanohub_ipi_remove(struct platform_device *pdev);
+static void nanohub_ipi_remove(struct platform_device *pdev);
 
 struct platform_device nanohub_ipi_pdev = {
 	.name = "nanohub_ipi",
@@ -206,6 +212,9 @@ void scp_to_ap_ipi_handler(int id, void *data, unsigned int len)
 		pr_debug("%02x ", data_p[i]);
 	pr_debug("\n");
 #endif
+	if (!g_nanohub_ipi_data || !data ||
+	    READ_ONCE(scp_nano_ipi_status) != 1 || len > 4096)
+		return;
 	nanohub_ipi_rx.copy_size = len;
 	memcpy(g_nanohub_ipi_data->data.comms.rx_buffer, data, len);
 	/*todo: check size ? */
@@ -230,11 +239,16 @@ int nanohub_ipi_probe(struct platform_device *pdev)
 
 	ipi_data->nanohub_dev = nano_dev;
 	nano_dev->drv_data = &ipi_data->data;
-	nanohub_probe(&pdev->dev, nano_dev);
+	if (!nanohub_probe(&pdev->dev, nano_dev)) {
+		status = SCP_IPI_ERROR;
+		goto exit_kfree;
+	}
 	platform_set_drvdata(pdev, &ipi_data->data.free_pool);
 	g_nanohub_ipi_data = ipi_data;
 
-	nanohub_ipi_comms_init(ipi_data);
+	status = nanohub_ipi_comms_init(ipi_data);
+	if (status)
+		goto exit_clear;
 	init_completion(&nanohub_ipi_rx.isr_comp);
 	status = scp_ipi_registration(IPI_CHRE,
 		scp_to_ap_ipi_handler, "chre_ap_rx");
@@ -242,7 +256,7 @@ int nanohub_ipi_probe(struct platform_device *pdev)
 	if (status != SCP_IPI_DONE) {
 		pr_err("nonahub: IPI_CHRE(%d) register fail, err:%d\n",
 			   IPI_CHRE, status);
-		goto exit_kfree;
+		goto exit_buffer;
 	}
 	/*init nano scp ipi status*/
 	WRITE_ONCE(scp_nano_ipi_status, 1);
@@ -250,15 +264,32 @@ int nanohub_ipi_probe(struct platform_device *pdev)
 
 	return 0;
 
+exit_buffer:
+	kfree(ipi_data->data.comms.rx_buffer);
+exit_clear:
+	nanohub_remove(nano_dev);
+	g_nanohub_ipi_data = NULL;
 exit_kfree:
 	kfree(nano_dev);
 	kfree(ipi_data);
 	return status;
 }
 
-static int nanohub_ipi_remove(struct platform_device *pdev)
+static void nanohub_ipi_remove(struct platform_device *pdev)
 {
-	return 0;
+	struct nanohub_ipi_data *ipi_data = g_nanohub_ipi_data;
+
+	if (!ipi_data)
+		return;
+	nano_ipi_stop();
+	scp_A_unregister_notify(&nano_ipi_notifier);
+	scp_ipi_unregistration(IPI_CHRE);
+	complete_all(&nanohub_ipi_rx.isr_comp);
+	nanohub_remove(ipi_data->nanohub_dev);
+	kfree(ipi_data->data.comms.rx_buffer);
+	kfree(ipi_data->nanohub_dev);
+	g_nanohub_ipi_data = NULL;
+	kfree(ipi_data);
 }
 
 static struct platform_driver nanohub_ipi_pdrv = {
@@ -295,4 +326,10 @@ err_unregister_device:
 	platform_device_unregister(&nanohub_ipi_pdev);
 err_exit:
 	return ret;
+}
+
+void nanohub_ipi_exit(void)
+{
+	platform_driver_unregister(&nanohub_ipi_pdrv);
+	platform_device_unregister(&nanohub_ipi_pdev);
 }

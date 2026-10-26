@@ -4,6 +4,10 @@
  */
 
 #include "mdp_common.h"
+#if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_ENABLED(CONFIG_MTK_MDP_MT6893)
+/* Private TB132FU predicate binds the actual selected platform enum. */
+#include "mdp_engine_mt6893.h"
+#endif
 #include "cmdq_device.h"
 #include "cmdq_record.h"
 #include "cmdq_reg.h"
@@ -20,7 +24,11 @@
 #include "mdp_pmqos.h"
 #include "mdp_dpc.h"
 
+#include <linux/sched/signal.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dip_mdp.h>
+#include "tb132fu_mdp_lifetime.h"
 #include "cmdq_helper_ext.h"
+#include "tb132fu_mdp_admission.h"
 
 #include <linux/dmapool.h>
 #include <linux/kernel.h>
@@ -137,6 +145,7 @@ struct mdp_pq_readback {
 
 struct mdp_context {
 	struct list_head tasks_wait;	/* task waiting for available thread */
+	struct list_head tasks_unsent;	/* failed, caller-owned, not in CMDQ */
 	struct mdp_thread thread[CMDQ_MAX_THREAD_COUNT];
 	struct EngineStruct engine[CMDQ_MAX_ENGINE_COUNT];
 
@@ -157,6 +166,17 @@ struct mdp_context {
 	struct mdp_pq_readback pq_readback;
 };
 static struct mdp_context mdp_ctx;
+
+/* mdp_thread_mutex protects this retained pre-submission unwind fault.
+ * Retained accounting is not a claim that every physical reference survived
+ * a partially failed supplier inverse. No retry may reuse that uncertainty.
+ */
+static struct {
+ bool latched;
+ s32 mailbox_error, inverse_error, thread;
+ u64 engine_flag;
+ const struct mbox_controller *controller;
+} tb132fu_mdp_admission_fault;
 static struct cmdq_buf_pool mdp_pool;
 atomic_t mdp_pool_cnt;
 static u32 mdp_pool_limit = 256;
@@ -366,11 +386,19 @@ static s32 cmdq_mdp_common_clock_enable(u64 engine_flag)
 		err = cmdq_mdp_enable_common_clock(true, engine_flag);
 		if (err != 0) {
 			CMDQ_ERR("%s common_clock_enable failed\n", __func__);
+			atomic_dec(&mdp_ctx.mdp_smi_usage);
+			return TASK_STATE_ERROR;
+		}
+	} else {
+		err = cmdq_mdp_get_func()->mdpEnableCommonClock(true,
+			engine_flag);
+		if (err != 0) {
+			CMDQ_ERR("%s LARB clock enable failed: %d\n",
+				__func__, err);
+			atomic_dec(&mdp_ctx.mdp_smi_usage);
 			return TASK_STATE_ERROR;
 		}
 	}
-	else
-		cmdq_mdp_get_func()->mdpEnableCommonClock(true, engine_flag);
 
 	CMDQ_PROF_MMP(mdp_mmp_get_event()->MDP_clock_smi,
 		MMPROFILE_FLAG_PULSE, smi_ref, 1);
@@ -393,6 +421,38 @@ static void cmdq_mdp_common_clock_disable(u64 engine_flag)
 
 	CMDQ_PROF_MMP(mdp_mmp_get_event()->MDP_clock_smi,
 		MMPROFILE_FLAG_PULSE, smi_ref, 0);
+}
+
+/* Only used when checked mailbox admission failed before engine ownership,
+ * task_count or packet/client publication. The selected MT6893 callback
+ * releases both requested suppliers and returns its first inverse failure.
+ */
+static s32 tb132fu_mdp_abort_common(struct cmdqRecStruct *handle,
+                                  struct cmdq_client *client, s32 primary)
+{
+ s32 inverse;
+
+ if (atomic_read(&mdp_ctx.mdp_smi_usage) <= 0)
+  inverse = -EUCLEAN;
+ else if (cmdq_mdp_get_func()->mdpGetLarbCount() == 1)
+  inverse = cmdq_mdp_enable_common_clock(false, handle->engineFlag);
+ else
+  inverse = cmdq_mdp_get_func()->mdpEnableCommonClock(false,
+                                                     handle->engineFlag);
+ if (!inverse) {
+  atomic_dec(&mdp_ctx.mdp_smi_usage);
+  return primary;
+ }
+ tb132fu_mdp_admission_fault.mailbox_error = primary;
+ tb132fu_mdp_admission_fault.inverse_error = inverse;
+ tb132fu_mdp_admission_fault.thread = handle->thread;
+ tb132fu_mdp_admission_fault.engine_flag = handle->engineFlag;
+ tb132fu_mdp_admission_fault.controller = client->chan->mbox;
+ tb132fu_mdp_admission_fault.latched = true;
+ CMDQ_ERR("checked MDP admission retained: controller=%s thread=%d engine=%llx mailbox=%d inverse=%d\n",
+          dev_name(client->chan->mbox->dev), handle->thread,
+          handle->engineFlag, primary, inverse);
+ return -EUCLEAN;
 }
 
 static s32 cmdq_mdp_clock_enable(u64 engine_flag)
@@ -453,6 +513,11 @@ void cmdq_mdp_reset_resource(void)
 }
 
 /* Use CMDQ as Resource Manager */
+struct tb132fu_mdp_resource_borrower {
+ struct list_head entry;
+ struct tb132fu_mdp_lifetime *life;
+};
+
 void cmdq_mdp_unlock_resource(struct work_struct *workItem)
 {
 	struct ResourceUnitStruct *res = NULL;
@@ -473,6 +538,8 @@ void cmdq_mdp_unlock_resource(struct work_struct *workItem)
 		res->delaying = false;
 		/* delay time is reached and unlock resource */
 		if (!res->availableCB) {
+   if (!list_empty(&res->camera_borrowers))
+    status = -EOPNOTSUPP;
 			/* print error message */
 			CMDQ_LOG("[Res]available CB func is NULL, event:%d\n",
 				res->lockEvent);
@@ -487,8 +554,21 @@ void cmdq_mdp_unlock_resource(struct work_struct *workItem)
 					res->lockEvent, status);
 			}
 		}
-	}
-	mutex_unlock(&mdp_resource_mutex);
+  {
+   struct tb132fu_mdp_resource_borrower *b, *next;
+
+   list_for_each_entry_safe(b, next, &res->camera_borrowers, entry) {
+    int previous_error = tb132fu_mdp_lifetime_status(b->life);
+
+    tb132fu_mdp_lifetime_put_at(b->life, TB132FU_MDP_RESOURCE, status, TB132FU_MDP_FAULT_RESOURCE_AVAILABLE);
+    if (!status && !previous_error) {
+     list_del(&b->entry);
+     kfree(b);
+    }
+   }
+  }
+ }
+ mutex_unlock(&mdp_resource_mutex);
 }
 
 void cmdq_mdp_init_resource(u32 engine_id,
@@ -509,6 +589,7 @@ void cmdq_mdp_init_resource(u32 engine_id,
 	res->engine_flag = (1LL << engine_id);
 	res->lockEvent = res_event;
 	INIT_DELAYED_WORK(&res->delayCheckWork, cmdq_mdp_unlock_resource);
+	INIT_LIST_HEAD(&res->camera_borrowers);
 	INIT_LIST_HEAD(&res->list_entry);
 	list_add_tail(&res->list_entry, &mdp_ctx.resource_list);
 }
@@ -532,10 +613,9 @@ void cmdq_mdp_enable_res(u64 engine_flag, bool enable)
 	mutex_unlock(&mdp_clock_mutex);
 }
 
-static void cmdq_mdp_lock_res_impl(struct ResourceUnitStruct *res,
+static void cmdq_mdp_lock_res_impl_locked(struct ResourceUnitStruct *res,
 	u64 engine_flag, bool from_notify)
 {
-	mutex_lock(&mdp_resource_mutex);
 
 	/* find matched engine */
 	if (from_notify)
@@ -559,7 +639,11 @@ static void cmdq_mdp_lock_res_impl(struct ResourceUnitStruct *res,
 
 			status = cb_func(res->lockEvent);
 
-			if (status < 0) {
+   if (status < 0) {
+    struct tb132fu_mdp_resource_borrower *b;
+
+    list_for_each_entry(b, &res->camera_borrowers, entry)
+     tb132fu_mdp_lifetime_put_at(b->life, TB132FU_MDP_RESOURCE, status, TB132FU_MDP_FAULT_RESOURCE_RELEASE_CALLBACK);
 				/* Error status print */
 				CMDQ_ERR("[Res]release CB %d fail:%d\n",
 					res->lockEvent, status);
@@ -575,7 +659,6 @@ static void cmdq_mdp_lock_res_impl(struct ResourceUnitStruct *res,
 			cancel_delayed_work(&res->delayCheckWork);
 		}
 	}
-	mutex_unlock(&mdp_resource_mutex);
 }
 
 /* Use CMDQ as Resource Manager */
@@ -584,8 +667,11 @@ void cmdq_mdp_lock_resource(u64 engine_flag, bool from_notify)
 	struct ResourceUnitStruct *res = NULL;
 
 	list_for_each_entry(res, &mdp_ctx.resource_list, list_entry) {
-		if (engine_flag & res->engine_flag)
-			cmdq_mdp_lock_res_impl(res, engine_flag, from_notify);
+  if (engine_flag & res->engine_flag) {
+   mutex_lock(&mdp_resource_mutex);
+   cmdq_mdp_lock_res_impl_locked(res, engine_flag, from_notify);
+   mutex_unlock(&mdp_resource_mutex);
+  }
 	}
 }
 
@@ -689,22 +775,66 @@ static s32 cmdq_mdp_lock_thread(struct cmdqRecStruct *handle)
 {
 	u64 engine_flag = handle->engineFlag;
 	s32 thread = handle->thread;
+	struct cmdq_client *client;
 	s32 err;
 
 	if (unlikely(thread < 0)) {
 		CMDQ_ERR("%s invalid thread:%d engine:0x%llx\n",
 			__func__, thread, engine_flag);
-		return TASK_STATE_ERROR;
+		return -EINVAL;
 	}
+	client = cmdq_helper_mbox_client(thread);
+	if (!client || !client->chan) {
+		CMDQ_ERR("%s missing mailbox client for thread:%d\n",
+			__func__, thread);
+		return -ENODEV;
+	}
+ /* A failed supplier inverse is terminal for new dispatch, including camera.
+  * Existing admitted owners retain their normal completion/inverse paths.
+  */
+ if (tb132fu_mdp_admission_fault.latched)
+  return -EUCLEAN;
+ /* Normal MT6893 readback packets cannot exist: their sole producer is
+  * secure-only. Refuse a malformed ordinary handle before any acquisition.
+  */
+ if (!handle->camera_life && !handle->secData.is_secure && handle->pkt_rb)
+  return -EOPNOTSUPP;
 	/* engine clocks enable flag decide here but call clock on before flush
 	 * common clock enable here to avoid disable when mdp engines still
 	 * need use for later tasks
 	 */
 	CMDQ_MSG("%s handle:0x%p pkt:0x%p engine:0x%016llx\n",
 		__func__, handle, handle->pkt, handle->engineFlag);
-	err = cmdq_mdp_common_clock_enable(handle->engineFlag);
-	if (err != 0)
-		return TASK_STATE_ERROR;
+ if (handle->camera_life) {
+  err = tb132fu_mdp_lifetime_hold(handle->camera_life, TB132FU_MDP_SUPPLIER);
+  if (err)
+   return err;
+  handle->camera_supplier_held = true;
+  err = cmdq_mdp_camera_common_clock(handle, true);
+ } else {
+  err = cmdq_mdp_common_clock_enable(handle->engineFlag);
+ }
+ if (err) {
+  tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_SUPPLIER, err, TB132FU_MDP_FAULT_COMMON_ENABLE);
+  return err;
+ }
+ handle->camera_common_acquired = !!handle->camera_life;
+
+ if (handle->camera_life) {
+  err = cmdq_mbox_camera_enable(client->chan);
+  if (err) {
+   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_SUPPLIER, err, TB132FU_MDP_FAULT_MBOX_ENABLE);
+   return err;
+  }
+  handle->camera_mbox_acquired = true;
+ } else if (!handle->secData.is_secure) {
+  /* Establish the same proven first GCE epoch used by camera clients.
+   * Never wait here: the ordinary inverse also needs mdp_thread_mutex.
+   */
+  err = tb132fu_cmdq_mbox_enable_checked(client->chan);
+  if (err)
+   return tb132fu_mdp_abort_common(handle, client, err);
+ }
 
 	CMDQ_PROF_START(current->pid, __func__);
 
@@ -716,14 +846,14 @@ static s32 cmdq_mdp_lock_thread(struct cmdqRecStruct *handle)
 	mdp_ctx.thread[thread].task_count++;
 
 	/* assign client since mdp acquire thread after create pkt */
-	handle->pkt->cl = cmdq_helper_mbox_client(thread);
+	handle->pkt->cl = client;
 
-	if (!handle->secData.is_secure)
-		cmdq_mbox_enable(((struct cmdq_client *) handle->pkt->cl)->chan);
+ if (!handle->camera_life) {
 #ifdef CMDQ_SECURE_PATH_SUPPORT
-	else
-		cmdq_sec_mbox_enable(((struct cmdq_client *) handle->pkt->cl)->chan);
+  if (handle->secData.is_secure)
+   cmdq_sec_mbox_enable(((struct cmdq_client *)handle->pkt->cl)->chan);
 #endif
+ }
 	if (handle->pkt_rb)
 		cmdq_mbox_enable(((struct cmdq_client *) handle->pkt_rb->cl)->chan);
 
@@ -741,15 +871,15 @@ static u64 cmdq_mdp_get_not_used_engine(const u64 engine_flag)
 	s32 owner_thd = CMDQ_INVALID_THREAD;
 
 	for (index = 0; index < CMDQ_MAX_ENGINE_COUNT; index++) {
-		if (!(engine_flag & (1LL << index)))
+		if (!(engine_flag & BIT_ULL(index)))
 			continue;
 
 		engine[index].userCount--;
 		if (engine[index].userCount <= 0) {
-			engine_not_use |= (1LL << index);
+			engine_not_use |= BIT_ULL(index);
 			owner_thd = engine[index].currOwner;
 			/* remove engine flag in assigned pThread */
-			thread[owner_thd].engine_flag &= ~(1LL << index);
+			thread[owner_thd].engine_flag &= ~BIT_ULL(index);
 			engine[index].currOwner = CMDQ_INVALID_THREAD;
 		}
 	}
@@ -769,7 +899,32 @@ void cmdq_mdp_unlock_thread(struct cmdqRecStruct *handle)
 	}
 	mutex_lock(&mdp_thread_mutex);
 
-	/* get not use engine using engine flag for disable clock. */
+ if (handle->camera_life) {
+  u64 retiring = 0;
+  u32 i;
+  int ret = tb132fu_mdp_lifetime_status(handle->camera_life);
+
+  for (i = 0; i < CMDQ_MAX_ENGINE_COUNT; i++) {
+   if (!(engine_flag & BIT_ULL(i)))
+    continue;
+   if (mdp_ctx.engine[i].userCount <= 0) {
+    ret = -EUCLEAN;
+    break;
+   }
+   if (mdp_ctx.engine[i].userCount == 1)
+    retiring |= BIT_ULL(i);
+  }
+  if (!ret)
+   ret = cmdq_mdp_camera_clock_off(retiring);
+  if (ret) {
+   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_SUPPLIER, ret, TB132FU_MDP_FAULT_ENGINE_OFF);
+   mutex_unlock(&mdp_thread_mutex);
+   return;
+  }
+  handle->camera_engine_retired = true;
+ }
+
+ /* get not use engine using engine flag for disable clock. */
 	handle->engine_clk = cmdq_mdp_get_not_used_engine(engine_flag);
 
 	if (!mdp_ctx.thread[thread].task_count)
@@ -811,7 +966,10 @@ static void cmdq_mdp_handle_unprepare(struct cmdqRecStruct *handle)
 		return;
 	}
 
-	/* only handle if this handle run by mdp flush and thread
+ if (tb132fu_mdp_lifetime_status(handle->camera_life))
+  return;
+
+ /* only handle if this handle run by mdp flush and thread
 	 * unlock thread usage when cmdq ending this handle
 	 */
 	cmdq_mdp_unlock_thread(handle);
@@ -824,11 +982,25 @@ static void cmdq_mdp_handle_stop(struct cmdqRecStruct *handle)
 		return;
 	}
 
-	/* make sure smi clock off at last */
+ /* A failed engine/controller proof must preserve every remaining supplier. */
+ if (tb132fu_mdp_lifetime_status(handle->camera_life))
+  return;
+
+ /* make sure smi clock off at last */
 	mutex_lock(&mdp_thread_mutex);
 
-	if (!handle->secData.is_secure)
-		cmdq_mbox_disable(((struct cmdq_client *) handle->pkt->cl)->chan);
+ if (handle->camera_life) {
+  int ret = handle->camera_mbox_acquired ?
+   cmdq_mbox_camera_disable(((struct cmdq_client *)handle->pkt->cl)->chan) : 0;
+
+  if (ret) {
+   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_SUPPLIER, ret, TB132FU_MDP_FAULT_MBOX_DISABLE);
+   mutex_unlock(&mdp_thread_mutex);
+   return;
+  }
+  handle->camera_mbox_acquired = false;
+ } else if (!handle->secData.is_secure)
+  cmdq_mbox_disable(((struct cmdq_client *)handle->pkt->cl)->chan);
 #ifdef CMDQ_SECURE_PATH_SUPPORT
 	else
 		cmdq_sec_mbox_disable(((struct cmdq_client *)handle->pkt->cl)->chan);
@@ -836,7 +1008,24 @@ static void cmdq_mdp_handle_stop(struct cmdqRecStruct *handle)
 	if (handle->pkt_rb)
 		cmdq_mbox_disable(((struct cmdq_client *) handle->pkt_rb->cl)->chan);
 
-	cmdq_mdp_common_clock_disable(handle->engineFlag);
+ if (handle->camera_life) {
+  int ret = tb132fu_mdp_lifetime_status(handle->camera_life);
+
+  if (!ret && handle->camera_common_acquired)
+   ret = cmdq_mdp_camera_common_clock(handle, false);
+  if (ret) {
+   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_SUPPLIER, ret, TB132FU_MDP_FAULT_COMMON_DISABLE);
+   mutex_unlock(&mdp_thread_mutex);
+   return;
+  }
+  handle->camera_common_acquired = false;
+  if (handle->camera_supplier_held) {
+   handle->camera_supplier_held = false;
+   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_SUPPLIER, 0, TB132FU_MDP_FAULT_SUPPLIER_RELEASE);
+  }
+ } else {
+  cmdq_mdp_common_clock_disable(handle->engineFlag);
+ }
 
 	mutex_unlock(&mdp_thread_mutex);
 }
@@ -929,13 +1118,16 @@ static s32 cmdq_mdp_get_sec_thread(void)
 }
 #endif
 
-static s32 cmdq_mdp_find_free_thread(struct cmdqRecStruct *handle)
+static s32 cmdq_mdp_find_free_thread(struct cmdqRecStruct *handle,
+	bool *fresh_acquire)
 {
 	bool conflict;
 	s32 thread = CMDQ_INVALID_THREAD;
 	u32 index;
 	struct mdp_thread *threads;
 	const u32 max_thd = cmdq_dev_get_thread_count();
+
+	*fresh_acquire = false;
 
 #ifdef CMDQ_SECURE_PATH_SUPPORT
 	if (cmdq_mdp_check_engine_waiting_unlock(handle) < 0)
@@ -989,6 +1181,7 @@ static s32 cmdq_mdp_find_free_thread(struct cmdqRecStruct *handle)
 		if (thread != CMDQ_INVALID_THREAD) {
 			threads[thread].acquired = true;
 			threads[thread].allow_dispatch = false;
+			*fresh_acquire = true;
 		} else if (!handle->engineFlag) {
 			/* for engine flag empty, assign acquired thread */
 			for (index = MDP_THREAD_START;
@@ -1010,6 +1203,7 @@ static s32 cmdq_mdp_consume_handle(void)
 	struct cmdqRecStruct *handle = NULL, *temp;
 	u32 index;
 	bool acquired = false;
+	bool fresh_acquire;
 	struct CmdqCBkStruct *callback = cmdq_core_get_group_cb();
 	bool secure_run = false;
 #ifdef CMDQ_SECURE_PATH_SUPPORT
@@ -1059,7 +1253,8 @@ static s32 cmdq_mdp_consume_handle(void)
 		}
 #endif
 
-		handle->thread = cmdq_mdp_find_free_thread(handle);
+		handle->thread = cmdq_mdp_find_free_thread(handle,
+			&fresh_acquire);
 		if (handle->thread == CMDQ_INVALID_THREAD) {
 			/* no available thread, keep wait */
 			mutex_unlock(&mdp_thread_mutex);
@@ -1077,12 +1272,31 @@ static s32 cmdq_mdp_consume_handle(void)
 		/* lock thread for counting and clk */
 		err = cmdq_mdp_lock_thread(handle);
 		if (err != 0) {
+			if (fresh_acquire) {
+				cmdq_core_release_thread(handle->scenario,
+					handle->thread);
+				mdp_ctx.thread[handle->thread].acquired = false;
+			}
+			if (!mdp_ctx.thread[handle->thread].task_count &&
+			    !mdp_ctx.thread[handle->thread].engine_flag &&
+			    !handle->secData.is_secure)
+				mdp_ctx.thread[handle->thread].allow_dispatch = true;
+			handle->thread = CMDQ_INVALID_THREAD;
+			handle->submission_error = err;
+			smp_store_release(&handle->submission_state,
+				CMDQ_SUBMISSION_UNSENT);
 			mutex_unlock(&mdp_thread_mutex);
+			cmdq_mdp_delay_check_unlock(handle->engineFlag);
 			CMDQ_ERR("fail to lock handle or power on: 0x%p\n", handle);
 
 			/* remove from list */
 			list_del_init(&handle->list_entry);
-			break;
+			list_add_tail(&handle->list_entry, &mdp_ctx.tasks_unsent);
+			wake_up_all(&mdp_thread_dispatch);
+			/* The failed head is gone. Inspect the next queued handle in
+			 * this pass; each failure removes one entry, so this is bounded.
+			 */
+			continue;
 		}
 		mutex_unlock(&mdp_thread_mutex);
 
@@ -1115,9 +1329,14 @@ static s32 cmdq_mdp_consume_handle(void)
 		/* flush handle */
 		err = cmdq_pkt_flush_async_ex(handle, 0, 0, false);
 		if (err < 0) {
-			/* change state so waiting thread may release it */
+			/* The helper released only a packet that never entered
+			 * mailbox ownership. Notify an already waiting caller.
+			 */
 			CMDQ_ERR("fail to flush handle:0x%p\n",
 				handle);
+			list_add_tail(&handle->list_entry,
+				&mdp_ctx.tasks_unsent);
+			wake_up_all(&mdp_thread_dispatch);
 			continue;
 		}
 
@@ -1850,6 +2069,42 @@ flush_err_end:
 	return err;
 }
 
+static int cmdq_mdp_camera_lock_resources(struct cmdqRecStruct *handle)
+{
+ struct ResourceUnitStruct *res;
+ struct tb132fu_mdp_resource_borrower *borrower;
+ int ret;
+
+ if (!handle->camera_life) {
+  cmdq_mdp_lock_resource(handle->engineFlag, false);
+  return 0;
+ }
+ list_for_each_entry(res, &mdp_ctx.resource_list, list_entry) {
+  if (!(handle->engineFlag & res->engine_flag))
+   continue;
+  borrower = kzalloc(sizeof(*borrower), GFP_KERNEL);
+  if (!borrower)
+   return -ENOMEM;
+  borrower->life = handle->camera_life;
+  mutex_lock(&mdp_resource_mutex);
+  ret = tb132fu_mdp_lifetime_hold(borrower->life, TB132FU_MDP_RESOURCE);
+  if (ret) {
+   mutex_unlock(&mdp_resource_mutex);
+   kfree(borrower);
+   return ret;
+  }
+  list_add_tail(&borrower->entry, &res->camera_borrowers);
+  /* The borrower exists before ownership changes or releaseCB observes it. */
+  cmdq_mdp_lock_res_impl_locked(res, handle->engineFlag, false);
+  ret = tb132fu_mdp_lifetime_status(handle->camera_life);
+  mutex_unlock(&mdp_resource_mutex);
+  if (ret)
+   return ret;
+ }
+ return 0;
+}
+
+
 s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
 {
 	struct list_head *insert_pos = &mdp_ctx.tasks_wait;
@@ -1858,13 +2113,45 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
 
 	CMDQ_MSG("dispatch handle:0x%p\n", handle);
 
-	/* set handle life cycle callback */
+ if (handle->camera_life)
+  return -EBUSY;
+ err = tb132fu_mdp_lifetime_open(task_tgid(current), &handle->camera_life);
+ if (err)
+  return err;
+ handle->camera_origin_admitted = true;
+ handle->camera_mdp_path = true;
+ if (handle->camera_life &&
+     !cmdq_mdp_camera_packet_supported(handle)) {
+  /* Wholly unpublished; no hardware/callback/resource ownership exists. */
+  tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_UNPUBLISHED_HANDLE);
+  handle->camera_life = NULL;
+  return -EOPNOTSUPP;
+ }
+
+ if (handle->camera_life &&
+     cmdq_core_is_group_flag(cmdq_mdp_get_func()->getGroupIsp(),
+                             handle->engineFlag)) {
+  err = tb132fu_mdp_lifetime_bind_dip(handle->camera_life,
+                                      task_tgid(current));
+  if (err) {
+   /* No CMDQ queue/controller/MDP clock has been published. */
+   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_DIP_BIND_REFUSAL);
+   handle->camera_life = NULL;
+   return err;
+  }
+ }
+
+ /* set handle life cycle callback */
 	handle->prepare = cmdq_mdp_handle_prepare;
 	handle->unprepare = cmdq_mdp_handle_unprepare;
 	handle->stop = cmdq_mdp_handle_stop;
 
 	/* lock resource to make sure task own it after dispatch to hw */
-	cmdq_mdp_lock_resource(handle->engineFlag, false);
+ err = cmdq_mdp_camera_lock_resources(handle);
+ if (err) {
+  tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE, err, TB132FU_MDP_FAULT_RESOURCE_LOCK);
+  return err;
+ }
 
 	/* change state to waiting before insert to prevent
 	 * other thread consume immediately
@@ -1873,6 +2160,15 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
 
 	/* assign handle into waiting list by priority */
 	CMDQ_MSG("assign handle into waiting list:0x%p\n", handle);
+	/* Camera CQ/TDRI allocations are CPU write-combined. Complete the
+	 * submitting task's stores before publishing to a dispatcher that may
+	 * run on another CPU. K52 ARM64 writel supplied dsb(st); 6.12 writel
+	 * supplies ordering via dmb(oshst). This retains the stronger camera
+	 * publication completion without changing ownership or DMA validation.
+	 */
+	if (handle->camera_life)
+		wmb();
+
 	mutex_lock(&mdp_task_mutex);
 	list_for_each_entry(entry, &mdp_ctx.tasks_wait, list_entry) {
 		if (entry->pkt->priority < handle->pkt->priority)
@@ -1888,7 +2184,15 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
 	if (err < 0)
 		CMDQ_ERR("consume handle in flush async fail:%d\n",err);
 
-	return err;
+	/* Another queued handle may have failed while this one remains waiting. */
+	if (smp_load_acquire(&handle->submission_state) ==
+	    CMDQ_SUBMISSION_UNSENT) {
+		mutex_lock(&mdp_task_mutex);
+		list_del_init(&handle->list_entry);
+		mutex_unlock(&mdp_task_mutex);
+		return handle->submission_error;
+	}
+	return 0;
 }
 
 struct cmdqRecStruct *cmdq_mdp_get_valid_handle(unsigned long job)
@@ -1905,6 +2209,14 @@ struct cmdqRecStruct *cmdq_mdp_get_valid_handle(unsigned long job)
 
 	if (!handle)
 		handle = cmdq_core_get_valid_handle(job);
+	if (!handle) {
+		list_for_each_entry(entry, &mdp_ctx.tasks_unsent, list_entry) {
+			if ((void *)job == entry) {
+				handle = entry;
+				break;
+			}
+		}
+	}
 
 	mutex_unlock(&mdp_task_mutex);
 
@@ -1920,42 +2232,54 @@ s32 cmdq_mdp_wait(struct cmdqRecStruct *handle,
 
 	CMDQ_TRACE_FORCE_BEGIN("%s wait valid thread, thd:%d flag:%llx\n",
 		__func__, handle->thread, handle->engineFlag);
+	if (smp_load_acquire(&handle->submission_state) ==
+	    CMDQ_SUBMISSION_UNSENT) {
+		/* Dispatcher may still be removing this handle from its list. */
+		mutex_lock(&mdp_task_mutex);
+		list_del_init(&handle->list_entry);
+		mutex_unlock(&mdp_task_mutex);
+		CMDQ_TRACE_FORCE_END();
+		return handle->submission_error;
+	}
 
-	/* we have to wait handle has valid thread first */
-	if (handle->thread == CMDQ_INVALID_THREAD) {
-		CMDQ_LOG("pid:%d handle:0x%p wait for valid thread first\n",
-			current->pid, handle);
-
-		/* wait for acquire thread
-		 * (this is done by cmdq_mdp_consume_handle
-		 */
+	/* A thread is assigned before mailbox submission finishes. Waiting on
+	 * the thread alone can race a pre-mailbox failure and hang in pkt wait.
+	 */
+	if (smp_load_acquire(&handle->submission_state) !=
+	    CMDQ_SUBMISSION_ADMITTED) {
 		waitq = wait_event_timeout(mdp_thread_dispatch,
-			(handle->thread != CMDQ_INVALID_THREAD),
+			(smp_load_acquire(&handle->submission_state) ==
+				CMDQ_SUBMISSION_ADMITTED ||
+			 smp_load_acquire(&handle->submission_state) ==
+				CMDQ_SUBMISSION_UNSENT),
 			msecs_to_jiffies(CMDQ_ACQUIRE_THREAD_TIMEOUT_MS));
-
-		if (waitq == 0 || handle->thread == CMDQ_INVALID_THREAD) {
-			mutex_lock(&mdp_task_mutex);
-			/* it's possible that the task was just consumed now.
-			 * so check again.
+		if (!waitq) {
+			/* The dispatcher holds this mutex across submission. Once it
+			 * drops it, a still-new handle is only on the waiting list.
 			 */
-			if (handle->thread == CMDQ_INVALID_THREAD) {
-				CMDQ_ERR(
-					"handle 0x%p timeout with invalid thread\n",
-					handle);
-				/* remove from waiting list,
-				 * so that it won't be consumed in the future
-				 */
+			mutex_lock(&mdp_task_mutex);
+			if (smp_load_acquire(&handle->submission_state) ==
+			    CMDQ_SUBMISSION_NEW) {
 				list_del_init(&handle->list_entry);
-				cmdq_task_destroy(handle);
-				mutex_unlock(&mdp_task_mutex);
-				CMDQ_TRACE_FORCE_END();
-				return -ETIMEDOUT;
+				handle->submission_error = -ETIMEDOUT;
+				smp_store_release(&handle->submission_state,
+					CMDQ_SUBMISSION_UNSENT);
+				cmdq_mdp_delay_check_unlock(handle->engineFlag);
 			}
-			/* valid thread, so we keep going */
 			mutex_unlock(&mdp_task_mutex);
 		}
 	}
 	CMDQ_TRACE_FORCE_END();
+	if (smp_load_acquire(&handle->submission_state) ==
+	    CMDQ_SUBMISSION_UNSENT) {
+		mutex_lock(&mdp_task_mutex);
+		list_del_init(&handle->list_entry);
+		mutex_unlock(&mdp_task_mutex);
+		return handle->submission_error;
+	}
+	if (smp_load_acquire(&handle->submission_state) !=
+	    CMDQ_SUBMISSION_ADMITTED)
+		return -EIO;
 
 	CMDQ_MSG("%s wait handle:0x%p thread:%d\n",
 		__func__, handle, handle->thread);
@@ -2005,6 +2329,8 @@ s32 cmdq_mdp_flush(struct cmdqCommandStruct *desc, bool user_space)
 	status = cmdq_mdp_flush_async(desc, user_space, &handle);
 	if (!handle || status < 0) {
 		CMDQ_ERR("mdp flush async failed:%d\n", status);
+		if (handle)
+			cmdq_task_destroy(handle);
 		return status;
 	}
 
@@ -2097,6 +2423,14 @@ void cmdq_mdp_release_task_by_file_node(void *file_node)
 		 * note that we use unlocked version since we already
 		 * hold mdp_task_mutex.
 		 */
+		list_del_init(&handle->list_entry);
+		cmdq_mdp_delay_check_unlock(handle->engineFlag);
+		cmdq_task_destroy(handle);
+	}
+	list_for_each_entry_safe(handle, temp, &mdp_ctx.tasks_unsent,
+		list_entry) {
+		if (handle->node_private != file_node)
+			continue;
 		list_del_init(&handle->list_entry);
 		cmdq_task_destroy(handle);
 	}
@@ -2399,6 +2733,7 @@ void cmdq_mdp_init(struct platform_device *pdev)
 	mdp_ctx.resource_check_queue =
 		create_singlethread_workqueue("cmdq_resource");
 	INIT_LIST_HEAD(&mdp_ctx.tasks_wait);
+	INIT_LIST_HEAD(&mdp_ctx.tasks_unsent);
 	INIT_LIST_HEAD(&mdp_ctx.resource_list);
 	INIT_WORK(&mdp_ctx.handle_consume_item, cmdq_mdp_consume_wait_item);
 	mdp_ctx.handle_consume_queue =
@@ -2707,7 +3042,7 @@ static u32 cmdq_mdp_get_larb_count_virtual(void)
 
 void cmdq_mdp_map_mmsys_VA(void)
 {
-	cmdq_mmsys_base = cmdq_dev_alloc_reference_VA_by_name("mmsys-config");
+	cmdq_mmsys_base = cmdq_dev_alloc_reference_VA_by_name("mmsys_config");
 }
 
 void cmdq_mdp_unmap_mmsys_VA(void)
@@ -3982,12 +4317,26 @@ int cmdq_mdp_loop_reset_impl(const unsigned long resetReg,
 	const u32 resetPollingValue, const s32 maxLoopCount)
 {
 	u32 poll_value = 0;
+	ktime_t timeout;
 	s32 ret;
 
 	CMDQ_REG_SET32(resetReg, resetWriteValue);
-	/* polling with 10ms timeout */
-	ret = readl_poll_timeout_atomic((void *)resetStateReg, poll_value,
-		(poll_value & resetMask) == resetPollingValue, 0, 10000);
+	/* Keep the K52 elapsed-time bound; zero-delay atomic polling in
+	 * Linux 6.12 accounts one nanosecond per MMIO read instead.
+	 */
+	timeout = ktime_add_us(ktime_get(), 10000);
+	for (;;) {
+		poll_value = readl((void __iomem *)resetStateReg);
+		if ((poll_value & resetMask) == resetPollingValue)
+			break;
+		if (ktime_compare(ktime_get(), timeout) > 0) {
+			/* Preserve the final read on expiry from the K52 poll. */
+			poll_value = readl((void __iomem *)resetStateReg);
+			break;
+		}
+		cpu_relax();
+	}
+	ret = (poll_value & resetMask) == resetPollingValue ? 0 : -ETIMEDOUT;
 	/* return polling result */
 	if (ret == -ETIMEDOUT) {
 		CMDQ_ERR(
@@ -4049,6 +4398,34 @@ int cmdq_mdp_loop_reset(u32 engine,
 
 	return 0;
 };
+
+int cmdq_mdp_camera_loop_off(u32 engine,
+ const unsigned long resetReg, const unsigned long resetStateReg,
+ const u32 resetMask, const u32 resetValue, const bool pollInitResult)
+{
+#ifdef CMDQ_PWR_AWARE
+ int ret;
+
+ if (!cmdq_mdp_get_func()->mdpClockIsOn(engine))
+  return 0;
+ ret = cmdq_mdp_loop_reset_impl(resetReg, 1, resetStateReg,
+                              resetMask, resetValue, CMDQ_MAX_LOOP_COUNT);
+ if (ret)
+  return ret;
+ if (pollInitResult) {
+  ret = cmdq_mdp_loop_reset_impl(resetReg, 0, resetStateReg,
+                               resetMask, 0, CMDQ_MAX_LOOP_COUNT);
+  if (ret)
+   return ret;
+ } else {
+  CMDQ_REG_SET32(resetReg, 0);
+ }
+ cmdq_mdp_get_func()->enableMdpClock(false, engine);
+ return 0;
+#else
+ return -EOPNOTSUPP;
+#endif
+}
 
 void cmdq_mdp_loop_off(u32 engine,
 	const unsigned long resetReg,
@@ -4907,17 +5284,6 @@ phys_addr_t cmdq_mdp_get_hw_reg_msb(u32 base, u16 offset)
 	return (mdp_base[base] + reg_msb_offset);
 }
 
-
-#if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
-u32 cmdq_mdp_get_hw_port(u32 base)
-{
-	if (base >= ENGBASE_COUNT) {
-		CMDQ_ERR("%s: invalid engine:%u\n", __func__, base);
-		return 0;
-	}
-	return mdp_engine_port[base];
-}
-#endif
 
 s32 cmdq_mdp_get_rdma_idx(u32 base)
 {

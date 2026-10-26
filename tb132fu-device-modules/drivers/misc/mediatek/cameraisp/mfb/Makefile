@@ -28,9 +28,11 @@ $(info "enter mfb makefile 1")
 
 # ifeq ($(CONFIG_MTK_CAMERA_MFB_ISP6S),m)
 # $(info "enter mfb makefile CONFIG_MTK_CAMERA_MFB_ISP6S")
-# obj-$(CONFIG_MTK_CAMERA_MFB_ISP6S) += camera_mfb_isp6s.o
-# camera_mfb_isp6s-objs += isp_6s/engine_request.o
-# camera_mfb_isp6s-objs += isp_6s/camera_mfb.o
+obj-$(CONFIG_MTK_CAMERA_MFB_ISP6S) += camera_mfb_isp6s.o
+camera_mfb_isp6s-objs += isp_6s/engine_request.o
+camera_mfb_isp6s-objs += isp_6s/camera_mfb.o
 # endif
 
 $(info "enter mfb makefile 2")
+# R29 compile-only selected vendor header routing.
+ccflags-y += -I$(srctree) -I$(DEVICE_MODULES_PATH)/include

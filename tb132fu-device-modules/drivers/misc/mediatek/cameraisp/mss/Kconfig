@@ -1,0 +1,12 @@
+config MTK_TB132FU_MSS_NATIVE
+	bool "TB132FU owned MSS frontend"
+	depends on ARM64 && OF && MTK_CAMERA_ISP_SUPPORT
+	depends on MTK_TB132FU_DRM_V1_COHORT && MTK_CAMERA_DIP_ISP6S = y
+	depends on MTK_TB132FU_CCU_NATIVE = y && TB132FU_CAMERA_CPU_QOS_GUARD
+	depends on TB132FU_MT6893_CAM_MAIN_OWNED = y
+	depends on !MTK_CAMERA_MFB_ISP6S
+	default n
+	help
+	  MSS-only camera-mfb UAPI with counted IMG supplier and MSS-only clock.
+	  Captures bounded copied request metadata and refuses unproved DMA jobs.
+	  The legacy MFB/MSF driver stays disabled; no raw register/mmap API.

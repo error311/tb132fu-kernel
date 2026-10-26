@@ -17,6 +17,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/spi/spi.h>
+#include <linux/of_address.h>
 
 #include "goodix_ts_core.h"
 #define TS_DRIVER_NAME		"gtx8_spi"
@@ -57,7 +58,8 @@ static int goodix_spi_read_bra(struct device *dev, unsigned int addr,
 	if (!rx_buf || !tx_buf) {
 		ts_err("alloc tx/rx_buf failed, size:%d",
 			SPI_READ_PREFIX_LEN + len);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto exit;
 	}
 
 	spi_message_init(&spi_msg);
@@ -107,7 +109,8 @@ static int goodix_spi_read(struct device *dev, unsigned int addr,
 	if (!rx_buf || !tx_buf) {
 		ts_err("alloc tx/rx_buf failed, size:%d",
 			SPI_READ_PREFIX_LEN - 1 + len);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto exit;
 	}
 
 	spi_message_init(&spi_msg);
@@ -189,11 +192,51 @@ static void goodix_pdev_release(struct device *dev)
 	kfree(goodix_pdev);
 }
 
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+static int goodix_tb132fu_spi_admit(struct spi_device *spi)
+{
+	struct resource res;
+	struct device_node *parent;
+	int gpio, ret;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893") ||
+	    !of_device_is_compatible(spi->dev.of_node, "goodix,gt9966") ||
+	    spi_get_chipselect(spi, 0) != 0 ||
+	    spi->max_speed_hz != 5000000)
+		return -ENODEV;
+	parent = of_get_parent(spi->dev.of_node);
+	if (!parent)
+		return -ENODEV;
+	ret = of_address_to_resource(parent, 0, &res);
+	if (!ret && (!of_device_is_compatible(parent, "mediatek,mt6765-spi") ||
+		     res.start != 0x11019000 || resource_size(&res) != 0x100))
+		ret = -ENODEV;
+	of_node_put(parent);
+	if (ret)
+		return ret;
+	/* Deferral must reach SPI probe before any child can drive output GPIOs. */
+	gpio = of_get_named_gpio(spi->dev.of_node, "goodix,irq-gpio", 0);
+	if (gpio < 0)
+		return gpio;
+	ret = gpio_to_irq(gpio);
+	return ret < 0 ? ret : 0;
+}
+#endif
+
 static int goodix_spi_probe(struct spi_device *spi)
 {
 	int ret = 0;
 
 	ts_info("goodix spi probe in");
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	ret = goodix_tb132fu_spi_admit(spi);
+	if (ret)
+		return ret;
+	if (goodix_pdev)
+		return -EBUSY;
+#endif
 
 	/* init spi_device */
 	spi->mode            = SPI_MODE_0;
@@ -218,6 +261,21 @@ static int goodix_spi_probe(struct spi_device *spi)
 	else
 		goodix_spi_bus.read = goodix_spi_read;
 	goodix_spi_bus.write = goodix_spi_write;
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	goodix_pdev = platform_device_alloc(GOODIX_CORE_DRIVER_NAME, 0);
+	if (!goodix_pdev)
+		return -ENOMEM;
+	goodix_pdev->dev.parent = &spi->dev;
+	ret = platform_device_add_data(goodix_pdev, &goodix_spi_bus,
+				       sizeof(goodix_spi_bus));
+	if (!ret)
+		ret = platform_device_add(goodix_pdev);
+	if (ret) {
+		platform_device_put(goodix_pdev);
+		goodix_pdev = NULL;
+	}
+	return ret;
+#endif
 	/* ts core device */
 	goodix_pdev = kzalloc(sizeof(struct platform_device), GFP_KERNEL);
 	if (!goodix_pdev)
@@ -256,6 +314,8 @@ err_pdev:
 void goodix_spi_remove(struct spi_device *spi)
 {
 	platform_device_unregister(goodix_pdev);
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		goodix_pdev = NULL;
 	///return 0;
 }
 

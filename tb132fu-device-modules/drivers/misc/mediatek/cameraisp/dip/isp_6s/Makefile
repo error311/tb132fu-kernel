@@ -31,5 +31,11 @@ ccflags-$(CONFIG_MTK_IOMMU_V2) += -I$(DEVICE_MODULES_PATH)/drivers/iommu
 ccflags-$(CONFIG_MTK_IOMMU_V2) += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include/
 ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/cmdq/mailbox/
 
-# obj-$(CONFIG_MTK_CAMERA_DIP_ISP6S) += camera_dip_isp6s.o
-# camera_dip_isp6s-objs += camera_dip.o
+obj-$(CONFIG_MTK_CAMERA_DIP_ISP6S) += camera_dip_isp6s.o
+camera_dip_isp6s-objs += camera_dip.o
+# R29 compile-only selected vendor header routing.
+ccflags-y += -I$(srctree) -I$(DEVICE_MODULES_PATH)/include
+
+# Use the exact native-port ABI already linked by tb132fu-legacy/iommu.
+ccflags-y := -I$(DEVICE_MODULES_PATH)/tb132fu-legacy/include $(ccflags-y)
+ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include/mt-plat/mt6885/include

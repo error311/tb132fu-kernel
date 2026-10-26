@@ -39,6 +39,10 @@
 #include "mtk_disp_dbi_count.h"
 
 
+int disp_pq_proxy_virtual_set_hw_relay(struct drm_crtc *crtc, void *data, int size);
+int disp_pq_proxy_virtual_get_pq_caps(struct drm_crtc *crtc,
+	unsigned int cmd, void *data, unsigned int size);
+
 #define REQUEST_MAX_COUNT 20
 #define CHECK_TRIGGER_DELAY 1
 #define TUNING_COMPS_MAX_COUNT 15
@@ -939,7 +943,7 @@ int mtk_drm_ioctl_pq_frame_config(struct drm_device *dev, void *data,
 	return ret;
 }
 
-int disp_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_handle,
+static int disp_pq_helper_frame_config_locked(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_handle,
 	void *data, bool user_lock)
 {
 	struct mtk_drm_pq_config_ctl *params = data;
@@ -1098,15 +1102,11 @@ int disp_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_han
 		cb_data->cmdq_handle = pq_cmdq_handle;
 		cb_data->misc = need_wait_done;
 
-		if (user_lock)
-			DDP_MUTEX_LOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
 
 		if (!(mtk_crtc->enabled)) {
 			DDPINFO("%s:%d, slepted\n", __func__, __LINE__);
 			cmdq_pkt_destroy(pq_cmdq_handle);
 			kfree(cb_data);
-			if (user_lock)
-				DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
 			if (need_wait_done) {
 				need_wait_done = false;
 				atomic_set(&pq_data->cfg_done, 1);
@@ -1144,7 +1144,6 @@ int disp_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_han
 
 		if (user_lock) {
 			mtk_vidle_user_power_release(DISP_VIDLE_USER_CRTC);
-			DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
 		}
 
 	}
@@ -1152,6 +1151,32 @@ int disp_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_han
 	mtk_drm_trace_end();
 
 	return 0;
+}
+
+/* Serialize payload cache construction with legacy synchronous submissions.
+ * Previously the ordinary ioctl acquired this lock only after component
+ * callbacks had already replaced the cached values used by resume.
+ */
+int disp_pq_helper_frame_config(struct drm_crtc *crtc, struct cmdq_pkt *cmdq_handle,
+	void *data, bool user_lock)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	bool lock;
+	int ret;
+
+	if (!crtc || !data)
+		return -EINVAL;
+	mtk_crtc = to_mtk_crtc(crtc);
+	lock = !cmdq_handle && user_lock;
+	if (lock)
+		DDP_MUTEX_LOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+	if (!mtk_crtc->enabled || !mtk_crtc->pq_data)
+		ret = -EAGAIN;
+	else
+		ret = disp_pq_helper_frame_config_locked(crtc, cmdq_handle, data, user_lock);
+	if (lock)
+		DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+	return ret;
 }
 
 static void disp_pq_helper_fill_tuning_table(struct mtk_ddp_comp *comp,
@@ -1569,10 +1594,9 @@ int disp_pq_proxy_virtual_set_hw_relay(struct drm_crtc *crtc, void *data, int si
 int disp_pq_proxy_virtual_get_pq_caps(struct drm_crtc *crtc,
 	unsigned int cmd, void *data, unsigned int size)
 {
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct DISP_PQ_CAPS *pq_caps = data;
 	struct mtk_ddp_comp *comp = NULL;
-	int i, j, ret, cap_num, pq_type;
+	int i, j, cap_num, pq_type;
 
 	cap_num = size / sizeof(struct DISP_PQ_HW_CAPS);
 	for_each_comp_in_cur_crtc_path(comp, to_mtk_crtc(crtc), i, j) {
