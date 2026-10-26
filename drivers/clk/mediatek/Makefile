@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
+obj-$(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN) += tb132fu-mt6893/
+obj-$(CONFIG_RESET_TB132FU_MT6893) += reset-tb132fu.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK) += clk-mtk.o clk-pll.o clk-gate.o clk-apmixed.o clk-cpumux.o reset.o clk-mux.o
 obj-$(CONFIG_COMMON_CLK_MEDIATEK_FHCTL) += clk-fhctl.o clk-pllfh.o
 
@@ -154,3 +156,8 @@ obj-$(CONFIG_COMMON_CLK_MT8365_VDEC) += clk-mt8365-vdec.o
 obj-$(CONFIG_COMMON_CLK_MT8365_VENC) += clk-mt8365-venc.o
 obj-$(CONFIG_COMMON_CLK_MT8516) += clk-mt8516-apmixedsys.o clk-mt8516.o
 obj-$(CONFIG_COMMON_CLK_MT8516_AUDSYS) += clk-mt8516-aud.o
+
+# Fitted accessory I2C0 clock, using the native CCF provider.
+ifeq ($(CONFIG_DEVICE_MODULES_I2C_MT65XX),y)
+obj-y += clk-mt6893-impc-tb132fu.o
+endif

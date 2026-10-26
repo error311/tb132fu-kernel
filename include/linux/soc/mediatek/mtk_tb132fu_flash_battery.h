@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef _MTK_TB132FU_FLASH_BATTERY_H
+#define _MTK_TB132FU_FLASH_BATTERY_H
+#include <linux/errno.h>
+#include <linux/kconfig.h>
+#include <linux/types.h>
+/* Fresh, fitted BQ27541 transaction, NOT a battery OCP provider or BAT_DET.
+ * This pack gauge has no BAT_DET flag. No device/zone pointer escapes.
+ * Sleepable; caller holds no flash, gauge, thermal, or native lock.
+ * Lifetime mutex drains this whole transaction before gauge removal.
+ * Negative return invalidates ALL fields; callers must inspect only ret==0.
+ */
+struct tb132fu_flash_battery_sample {
+ u64 started_ns, finished_ns;
+ int voltage_uV, current_uA, temperature_mC, soc_percent;
+ u16 flags;
+};
+#if IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_MT6360_TORCH)
+int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out);
+#else
+static inline int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out)
+{ return -EOPNOTSUPP; }
+#endif
+#endif

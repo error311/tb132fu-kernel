@@ -6,6 +6,7 @@
  */
 
 #include <dt-bindings/phy/phy.h>
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
@@ -308,6 +309,7 @@ struct u3phy_banks {
 };
 
 struct mtk_phy_instance {
+	bool tb132fu_bc11_owned;
 	struct phy *phy;
 	void __iomem *port_base;
 	union {
@@ -834,6 +836,33 @@ static void u2_phy_pll_26m_set(struct mtk_tphy *tphy,
 			 P2R_RG_U2PLL_FRA_EN | P2R_RG_U2PLL_REFCLK_SEL);
 }
 
+/* The fitted MT6893 port needs the vendor analogue power transaction. Keep
+ * generic V2 users unchanged and authenticate the actual static OF endpoint,
+ * as the existing fitted BC11 lease does. No private structure layout changes.
+ */
+static bool tb132fu_fitted_tphy(struct mtk_tphy *tphy,
+			      struct mtk_phy_instance *instance)
+{
+	struct device_node *node;
+	const char *path;
+	bool match;
+
+	if (!IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) ||
+	    !of_machine_is_compatible("lenovo,tb132fu") ||
+	    tphy->pdata->version != MTK_PHY_V2 || !instance->phy)
+		return false;
+	if (instance->type == PHY_TYPE_USB2 && instance->index == 0)
+		path = "/usb-phy0@11e40000/usb2-phy0@11e40000";
+	else if (instance->type == PHY_TYPE_USB3 && instance->index == 1)
+		path = "/usb-phy0@11e40000/usb3-phy0@11e40700";
+	else
+		return false;
+	node = of_find_node_by_path(path);
+	match = node && node == instance->phy->dev.of_node;
+	of_node_put(node);
+	return match;
+}
+
 static void u2_phy_instance_init(struct mtk_tphy *tphy,
 	struct mtk_phy_instance *instance)
 {
@@ -886,6 +915,27 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
+	bool fitted = tb132fu_fitted_tphy(tphy, instance);
+
+	/* K52 MT6893 and Lyriq k6893: recover the analogue block before
+	 * restoring VBUS. System power loss need not preserve probe-time setup.
+	 * The selected MTU3 caller serializes this with its BC11 lease.
+	 */
+	if (fitted) {
+		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
+		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
+		udelay(30);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_UART_EN);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_UART_EN);
+		mtk_phy_clear_bits(com + U3P_U2PHYACR4, P2C_U2_GPIO_CTR_MSK);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0,
+			P2C_FORCE_SUSPENDM | P2C_RG_XCVRSEL | P2C_RG_DATAIN |
+			P2C_DTM0_PART_MASK);
+		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+	}
 
 	/* OTG Enable */
 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
@@ -893,6 +943,12 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
 
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
+	if (fitted) {
+		/* Native PRE_EMP and the fitted legacy REV6 name are bits31:30. */
+		mtk_phy_update_field(com + U3P_USBPHYACR6, PA6_RG_U2_PRE_EMP,
+				     instance->pre_emphasis ?: 1);
+		udelay(800);
+	}
 
 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
 		mtk_phy_set_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
@@ -908,6 +964,15 @@ static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
 	struct u2phy_banks *u2_banks = &instance->u2_banks;
 	void __iomem *com = u2_banks->com;
 	u32 index = instance->index;
+	bool fitted = tb132fu_fitted_tphy(tphy, instance);
+	u32 value;
+
+	if (fitted) {
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_UART_EN);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_UART_EN);
+		mtk_phy_clear_bits(com + U3P_U2PHYACR4, P2C_U2_GPIO_CTR_MSK);
+		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_BC11_SW_EN);
+	}
 
 	/* OTG Disable */
 	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
@@ -915,6 +980,20 @@ static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
 
 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
+	if (fitted) {
+		mtk_phy_set_bits(com + U3P_U2PHYDTM0,
+				 P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
+		mdelay(2);
+		value = readl(com + U3P_U2PHYDTM0);
+		value &= ~P2C_RG_DATAIN;
+		value |= FIELD_PREP(P2C_RG_XCVRSEL, 1) | P2C_DTM0_PART_MASK;
+		writel(value, com + U3P_U2PHYDTM0);
+		mtk_phy_set_bits(com + U3P_USBPHYACR6,
+				 FIELD_PREP(PA6_RG_U2_PRE_EMP, 1));
+		udelay(800);
+		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
+		udelay(1);
+	}
 
 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
@@ -1157,10 +1236,13 @@ static void phy_parse_property(struct mtk_tphy *tphy,
 				 &instance->eye_term);
 	device_property_read_u32(dev, "mediatek,intr",
 				 &instance->intr);
-	device_property_read_u32(dev, "mediatek,discth",
-				 &instance->discth);
-	device_property_read_u32(dev, "mediatek,pre-emphasis",
-				 &instance->pre_emphasis);
+	if (device_property_read_u32(dev, "mediatek,discth", &instance->discth) &&
+	    tb132fu_fitted_tphy(tphy, instance))
+		device_property_read_u32(dev, "mediatek,eye-disc", &instance->discth);
+	if (device_property_read_u32(dev, "mediatek,pre-emphasis",
+				     &instance->pre_emphasis) &&
+	    tb132fu_fitted_tphy(tphy, instance))
+		device_property_read_u32(dev, "mediatek,eye-rev6", &instance->pre_emphasis);
 	dev_dbg(dev, "bc12:%d, src:%d, vrt:%d, term:%d, intr:%d, disc:%d\n",
 		instance->bc12_en, instance->eye_src,
 		instance->eye_vrt, instance->eye_term,
@@ -1423,7 +1505,12 @@ static int mtk_phy_power_on(struct phy *phy)
 	if (instance->type == PHY_TYPE_USB2) {
 		u2_phy_instance_power_on(tphy, instance);
 		hs_slew_rate_calibrate(tphy, instance);
-	} else if (instance->type == PHY_TYPE_PCIE) {
+		if (tb132fu_fitted_tphy(tphy, instance))
+			u2_phy_props_set(tphy, instance);
+	} else if (instance->type == PHY_TYPE_PCIE ||
+		   (instance->type == PHY_TYPE_USB3 &&
+		    tb132fu_fitted_tphy(tphy, instance))) {
+		/* These native CHIP reset operations exactly match K52 USB3. */
 		pcie_phy_instance_power_on(tphy, instance);
 	}
 
@@ -1437,7 +1524,9 @@ static int mtk_phy_power_off(struct phy *phy)
 
 	if (instance->type == PHY_TYPE_USB2)
 		u2_phy_instance_power_off(tphy, instance);
-	else if (instance->type == PHY_TYPE_PCIE)
+	else if (instance->type == PHY_TYPE_PCIE ||
+		 (instance->type == PHY_TYPE_USB3 &&
+		  tb132fu_fitted_tphy(tphy, instance)))
 		pcie_phy_instance_power_off(tphy, instance);
 
 	return 0;
@@ -1460,6 +1549,34 @@ static int mtk_phy_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 	struct mtk_phy_instance *instance = phy_get_drvdata(phy);
 	struct mtk_tphy *tphy = dev_get_drvdata(phy->dev.parent);
 
+	/* Fitted no-data MTU3 lease uses only BC11 routing, never USB role.
+	 * Generic USB mode changes are refused while that exact route is owned. */
+	if ((submode == 1 || submode == 2) &&
+	    of_machine_is_compatible("lenovo,tb132fu") &&
+	    instance->type == PHY_TYPE_USB2 &&
+	    phy->dev.of_node && of_node_name_eq(phy->dev.of_node, "usb2-phy0")) {
+		struct device_node *node = of_find_node_by_path(
+			"/usb-phy0@11e40000/usb2-phy0@11e40000");
+		void __iomem *reg = instance->u2_banks.com + U3P_USBPHYACR6;
+		u32 old, want, got;
+		bool match = node && phy->dev.of_node == node;
+		of_node_put(node);
+		if (!match || !of_machine_is_compatible("lenovo,tb132fu") ||
+		    instance->type != PHY_TYPE_USB2 || mode != PHY_MODE_USB_DEVICE)
+			return -EXDEV;
+		old = readl(reg);
+		if (submode == 1 && (instance->tb132fu_bc11_owned ||
+		    (old & PA6_RG_U2_BC11_SW_EN))) return -EBUSY;
+		if (submode == 2 && !instance->tb132fu_bc11_owned) return -EPERM;
+		want = submode == 1 ? old | PA6_RG_U2_BC11_SW_EN :
+			old & ~PA6_RG_U2_BC11_SW_EN;
+		instance->tb132fu_bc11_owned = true; /* uncertain before mutation */
+		writel(want, reg); got = readl(reg);
+		if (got != want) return -EIO;
+		if (submode == 2) instance->tb132fu_bc11_owned = false;
+		return 0;
+	}
+	if (instance->tb132fu_bc11_owned) return -EBUSY;
 	if (instance->type == PHY_TYPE_USB2)
 		u2_phy_instance_set_mode(tphy, instance, mode);
 

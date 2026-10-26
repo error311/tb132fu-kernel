@@ -24,6 +24,7 @@
 #include <linux/slab.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
+#include <linux/soc/mediatek/mtk_tb132fu_cpu_idle.h>
 #include <linux/syscore_ops.h>
 #include <linux/swait.h>
 #include <linux/ftrace.h>
@@ -51,6 +52,21 @@ const char *mem_sleep_states[PM_SUSPEND_MAX];
 suspend_state_t mem_sleep_current = PM_SUSPEND_TO_IDLE;
 suspend_state_t mem_sleep_default = PM_SUSPEND_MAX;
 suspend_state_t pm_suspend_target_state;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG) && defined(CONFIG_PM_SLEEP_DEBUG)
+/* Private requested state is available during the PREPARE notifier, before
+ * the exported DPM target is published. Serialized by system PM mutex. */
+static suspend_state_t tb132fu_quiescent_target = PM_SUSPEND_ON;
+bool tb132fu_quiescent_pm_requested(void)
+{
+ int level = READ_ONCE(pm_test_level);
+
+ return mutex_is_locked(&system_transition_mutex) &&
+        READ_ONCE(tb132fu_quiescent_target) == PM_SUSPEND_TO_IDLE &&
+        (level == TEST_NONE || level == TEST_DEVICES ||
+         level == TEST_PLATFORM);
+}
+#endif
+
 EXPORT_SYMBOL_GPL(pm_suspend_target_state);
 
 unsigned int pm_suspend_global_flags;
@@ -101,6 +117,12 @@ static void s2idle_enter(void)
 	raw_spin_unlock_irq(&s2idle_lock);
 
 	cpus_read_lock();
+	if (tb132fu_system_s2idle_begin()) {
+		cpus_read_unlock();
+		pm_system_wakeup();
+		raw_spin_lock_irq(&s2idle_lock);
+		goto out;
+	}
 
 	/* Push all the CPUs into the idle loop. */
 	wake_up_all_idle_cpus();
@@ -152,7 +174,17 @@ static void s2idle_loop(void)
 			s2idle_ops->check();
 
 		s2idle_enter();
+		cpus_read_lock();
+		if (tb132fu_system_s2idle_episode() < 0)
+			pm_system_wakeup();
+		cpus_read_unlock();
 	}
+	/* Keep the fitted owner across native reentry. Close and drain it
+	 * only on final exit, before any cold supplier restoration.
+	 */
+	cpus_read_lock();
+	tb132fu_system_s2idle_drain();
+	cpus_read_unlock();
 
 	pm_pr_dbg("resume from suspend-to-idle\n");
 }
@@ -366,6 +398,13 @@ static int suspend_prepare(suspend_state_t state)
 	if (!sleep_state_supported(state))
 		return -EPERM;
 
+	/* Do not run PREPARE/rollback notifiers for an unrequested fitted trial.
+	 * The system PM mutex serializes this path; this filter grants nothing.
+	 */
+	error = tb132fu_system_s2idle_intent_check();
+	if (error)
+		return error;
+
 	pm_prepare_console();
 
 	error = pm_notifier_call_chain_robust(PM_SUSPEND_PREPARE, PM_POST_SUSPEND);
@@ -536,6 +575,14 @@ int suspend_devices_and_enter(suspend_state_t state)
 	} while (!error && !wakeup && platform_suspend_again(state));
 
  Resume_devices:
+	/* Also covers early DPM/prepare/test failures which never entered
+	 * s2idle_loop(). The fitted drain is idempotent after final exit.
+	 */
+	if (state == PM_SUSPEND_TO_IDLE) {
+		cpus_read_lock();
+		tb132fu_system_s2idle_drain();
+		cpus_read_unlock();
+	}
 	trace_android_vh_resume_begin(NULL);
 	suspend_test_start();
 	dpm_resume_end(PMSG_RESUME);
@@ -605,6 +652,9 @@ static int enter_state(suspend_state_t state)
 
 	pm_pr_dbg("Preparing system for sleep (%s)\n", mem_sleep_labels[state]);
 	pm_suspend_clear_flags();
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG) && defined(CONFIG_PM_SLEEP_DEBUG)
+	WRITE_ONCE(tb132fu_quiescent_target, state);
+#endif
 	error = suspend_prepare(state);
 	if (error)
 		goto Unlock;
@@ -623,6 +673,9 @@ static int enter_state(suspend_state_t state)
 	pm_pr_dbg("Finishing wakeup.\n");
 	suspend_finish();
  Unlock:
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG) && defined(CONFIG_PM_SLEEP_DEBUG)
+	WRITE_ONCE(tb132fu_quiescent_target, PM_SUSPEND_ON);
+#endif
 	mutex_unlock(&system_transition_mutex);
 	return error;
 }

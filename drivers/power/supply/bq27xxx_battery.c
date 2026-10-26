@@ -2049,6 +2049,17 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
+/* K52 exposes nominal available charge to Android as charge_counter.
+ * Preserve that board ABI; this is the gauge estimate in uAh, not a new
+ * independent measurement or a modification of the reported percentage.
+ */
+static bool bq27xxx_tb132fu_charge_counter(struct bq27xxx_device_info *di)
+{
+	return di->chip == BQ27541 &&
+		of_machine_is_compatible("lenovo,tb132fu") &&
+		of_device_is_compatible(di->dev->of_node, "ti,bq27541");
+}
+
 static int bq27xxx_battery_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -2107,6 +2118,11 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		else
 			ret = bq27xxx_battery_read_rc(di, val);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		if (!bq27xxx_tb132fu_charge_counter(di))
+			return -EINVAL;
+		ret = bq27xxx_battery_read_nac(di, val);
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_FULL:
 		ret = bq27xxx_battery_read_fcc(di, val);
 		break;
@@ -2160,6 +2176,7 @@ static void bq27xxx_battery_mutex_destroy(void *data)
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 {
 	struct power_supply_desc *psy_desc;
+	enum power_supply_property *props;
 	struct power_supply_config psy_cfg = {
 		.of_node = di->dev->of_node,
 		.drv_data = di,
@@ -2186,6 +2203,16 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	psy_desc->type = POWER_SUPPLY_TYPE_BATTERY;
 	psy_desc->properties = bq27xxx_chip_data[di->chip].props;
 	psy_desc->num_properties = bq27xxx_chip_data[di->chip].props_size;
+	if (bq27xxx_tb132fu_charge_counter(di)) {
+		props = devm_kmalloc_array(di->dev, psy_desc->num_properties + 1,
+					 sizeof(*props), GFP_KERNEL);
+		if (!props)
+			return -ENOMEM;
+		memcpy(props, psy_desc->properties,
+		       psy_desc->num_properties * sizeof(*props));
+		props[psy_desc->num_properties++] = POWER_SUPPLY_PROP_CHARGE_COUNTER;
+		psy_desc->properties = props;
+	}
 	psy_desc->get_property = bq27xxx_battery_get_property;
 	psy_desc->external_power_changed = bq27xxx_external_power_changed;
 

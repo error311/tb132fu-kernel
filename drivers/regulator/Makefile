@@ -203,3 +203,12 @@ obj-$(CONFIG_REGULATOR_WM8400) += wm8400-regulator.o
 obj-$(CONFIG_REGULATOR_WM8994) += wm8994-regulator.o
 
 ccflags-$(CONFIG_REGULATOR_DEBUG) += -DDEBUG
+
+# Fitted TB132FU standalone LDO bank; the shared transfer gate is builtin.
+ifeq ($(CONFIG_DEVICE_MODULES_MFD_MT6360),y)
+ifeq ($(CONFIG_DEVICE_MODULES_REGULATOR_MT6360),y)
+ifeq ($(CONFIG_CRC8),y)
+obj-y += tb132fu-mt6360-ldo.o
+endif
+endif
+endif

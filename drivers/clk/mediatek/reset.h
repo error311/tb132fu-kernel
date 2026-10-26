@@ -69,4 +69,19 @@ struct mtk_clk_rst_data {
 int mtk_register_reset_controller_with_dev(struct device *dev,
 					   const struct mtk_clk_rst_desc *desc);
 
+/**
+ * mtk_register_reset_controller_with_regmap - Register a reset device using an existing map
+ * @dev: Device whose own OF node remains the reset-controller phandle owner.
+ * @desc: Reset layout; must outlive all controls belonging to @dev.
+ * @regmap: Existing genuine provider map, owned by the caller/provider.
+ *
+ * The map is borrowed, never released or remapped here. Its owner must
+ * outlive this controller. Reset registration/storage are devm managed.
+ * Mapped OF IDs are logical indices; operations receive hardware IDs.
+ * Return: zero on successful registration, negative errno otherwise.
+ */
+int mtk_register_reset_controller_with_regmap(struct device *dev,
+					     const struct mtk_clk_rst_desc *desc,
+					     struct regmap *regmap);
+
 #endif /* __DRV_CLK_MTK_RESET_H */

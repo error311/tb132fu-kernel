@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/of.h>
 #include <linux/device.h>
 #include <linux/wait.h>
 #include <linux/err.h>
@@ -114,7 +115,100 @@ struct i2c_hid {
 	struct work_struct	panel_follower_prepare_work;
 	bool			is_panel_follower;
 	bool			prepare_work_finished;
+	struct work_struct	tb132fu_connection_work;
+	bool tb132fu_keyboard, tb132fu_connected, tb132fu_input_ready;
+	bool tb132fu_input_registered;
+	bool tb132fu_accessory;
+	int tb132fu_irq_disabled, tb132fu_first_error;
 };
+
+/* A failed fitted-bus read must not turn the level IRQ into an error storm.
+ * Retain the first failure and keep the device/context alive; no reset actor.
+ * The bit owns exactly one disable depth across IRQ, PM and probe inverses.
+ */
+static void tb132fu_hid_irq_disable(struct i2c_hid *ihid, bool sync)
+{
+ if (!ihid->tb132fu_accessory) {
+  if (sync) disable_irq(ihid->client->irq);
+  else disable_irq_nosync(ihid->client->irq);
+  return;
+ }
+ if (cmpxchg(&ihid->tb132fu_irq_disabled, 0, 1) == 0)
+  disable_irq_nosync(ihid->client->irq);
+ if (sync)
+  synchronize_irq(ihid->client->irq);
+}
+
+static int tb132fu_hid_irq_enable(struct i2c_hid *ihid)
+{
+ if (!ihid->tb132fu_accessory) {
+  enable_irq(ihid->client->irq);
+  return 0;
+ }
+ if (READ_ONCE(ihid->tb132fu_first_error))
+  return READ_ONCE(ihid->tb132fu_first_error);
+ if (cmpxchg(&ihid->tb132fu_irq_disabled, 1, 0) == 1)
+  enable_irq(ihid->client->irq);
+ return READ_ONCE(ihid->tb132fu_first_error);
+}
+
+static void tb132fu_hid_io_fault(struct i2c_hid *ihid, int error)
+{
+ if (!ihid->tb132fu_accessory || error >= 0)
+  return;
+ if (cmpxchg(&ihid->tb132fu_first_error, 0, error) == 0) {
+  WRITE_ONCE(ihid->tb132fu_input_ready, false);
+  tb132fu_hid_irq_disable(ihid, false);
+  dev_err(&ihid->client->dev, "first HID I2C failure=%d; IRQ stopped, context retained\n", error);
+ }
+}
+
+/* K52 report0x06 gives physical pogo attachment. Keep hidraw alive while
+ * retiring only input endpoints, and serialize list changes against HID input
+ * reports and HID driver removal using the native driver_input_lock.
+ */
+static void tb132fu_keyboard_connection_work(struct work_struct *work)
+{
+ struct i2c_hid *ihid = container_of(work, struct i2c_hid, tb132fu_connection_work);
+ struct hid_device *hid = ihid->hid;
+ int ret;
+
+ down(&hid->driver_input_lock);
+ if (!READ_ONCE(ihid->tb132fu_input_ready) || !hid->driver)
+  goto unlock;
+ if (READ_ONCE(ihid->tb132fu_connected) && !ihid->tb132fu_input_registered) {
+  ret = hidinput_connect(hid, 0);
+  if (ret) {
+   dev_err(&ihid->client->dev, "physical keyboard input registration failed: %d\n", ret);
+   goto unlock;
+  }
+  hid->claimed |= HID_CLAIMED_INPUT;
+  ihid->tb132fu_input_registered = true;
+ } else if (!READ_ONCE(ihid->tb132fu_connected) && ihid->tb132fu_input_registered) {
+  hidinput_disconnect(hid);
+  hid->claimed &= ~HID_CLAIMED_INPUT;
+  ihid->tb132fu_input_registered = false;
+ }
+unlock:
+ up(&hid->driver_input_lock);
+}
+
+static void tb132fu_keyboard_quiesce(struct i2c_hid *ihid)
+{
+ if (!ihid->tb132fu_keyboard)
+  return;
+ WRITE_ONCE(ihid->tb132fu_input_ready, false);
+ synchronize_irq(ihid->client->irq);
+ cancel_work_sync(&ihid->tb132fu_connection_work);
+}
+
+static void tb132fu_keyboard_ready(struct i2c_hid *ihid)
+{
+ if (!ihid->tb132fu_keyboard || READ_ONCE(ihid->tb132fu_first_error))
+  return;
+ WRITE_ONCE(ihid->tb132fu_input_ready, true);
+ schedule_work(&ihid->tb132fu_connection_work);
+}
 
 static const struct i2c_hid_quirks {
 	__u16 idVendor;
@@ -192,6 +286,9 @@ static int i2c_hid_xfer(struct i2c_hid *ihid,
 	struct i2c_msg msgs[2] = { 0 };
 	int n = 0;
 	int ret;
+
+	if (READ_ONCE(ihid->tb132fu_first_error))
+		return READ_ONCE(ihid->tb132fu_first_error);
 
 	if (send_len) {
 		i2c_hid_dbg(ihid, "%s: cmd=%*ph\n",
@@ -523,8 +620,13 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 	if (size > ihid->bufsize)
 		size = ihid->bufsize;
 
+	if (READ_ONCE(ihid->tb132fu_first_error))
+		return;
 	ret = i2c_master_recv(ihid->client, ihid->inbuf, size);
 	if (ret != size) {
+		tb132fu_hid_io_fault(ihid, ret < 0 ? ret : -EIO);
+		if (ihid->tb132fu_accessory)
+			return;
 		if (ret < 0)
 			return;
 
@@ -562,6 +664,15 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 	}
 
 	i2c_hid_dbg(ihid, "input: %*ph\n", ret_size, ihid->inbuf);
+
+	if (ihid->tb132fu_keyboard && ret_size >= 9 && ihid->inbuf[2] == 0x06) {
+		bool connected = ihid->inbuf[3] & 1;
+		if (connected != READ_ONCE(ihid->tb132fu_connected)) {
+			WRITE_ONCE(ihid->tb132fu_connected, connected);
+			if (READ_ONCE(ihid->tb132fu_input_ready))
+				schedule_work(&ihid->tb132fu_connection_work);
+		}
+	}
 
 	if (test_bit(I2C_HID_STARTED, &ihid->flags)) {
 		if (ihid->hid->group != HID_GROUP_RMI)
@@ -812,12 +923,16 @@ static int i2c_hid_start(struct hid_device *hid)
 	i2c_hid_find_max_report(hid, HID_FEATURE_REPORT, &bufsize);
 
 	if (bufsize > ihid->bufsize) {
-		disable_irq(client->irq);
+		tb132fu_hid_irq_disable(ihid, true);
 		i2c_hid_free_buffers(ihid);
 
 		ret = i2c_hid_alloc_buffers(ihid, bufsize);
-		enable_irq(client->irq);
-
+		if (ret) {
+			if (!ihid->tb132fu_accessory)
+				enable_irq(client->irq); /* Retain generic upstream inverse. */
+			return ret;
+		}
+		ret = tb132fu_hid_irq_enable(ihid);
 		if (ret)
 			return ret;
 	}
@@ -961,15 +1076,19 @@ static int i2c_hid_core_suspend(struct i2c_hid *ihid, bool force_poweroff)
 	struct hid_device *hid = ihid->hid;
 	int ret;
 
+	tb132fu_keyboard_quiesce(ihid);
 	ret = hid_driver_suspend(hid, PMSG_SUSPEND);
-	if (ret < 0)
+	if (ret < 0) {
+		if (!force_poweroff)
+			tb132fu_keyboard_ready(ihid);
 		return ret;
+	}
 
 	/* Save some power */
 	if (!(ihid->quirks & I2C_HID_QUIRK_NO_SLEEP_ON_SUSPEND))
 		i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
 
-	disable_irq(client->irq);
+	tb132fu_hid_irq_disable(ihid, true);
 
 	if (force_poweroff || !device_may_wakeup(&client->dev))
 		i2c_hid_core_power_down(ihid);
@@ -983,10 +1102,15 @@ static int i2c_hid_core_resume(struct i2c_hid *ihid)
 	struct hid_device *hid = ihid->hid;
 	int ret;
 
-	if (!device_may_wakeup(&client->dev))
-		i2c_hid_core_power_up(ihid);
+	if (!device_may_wakeup(&client->dev)) {
+		ret = i2c_hid_core_power_up(ihid);
+		if (ret)
+			return ret;
+	}
 
-	enable_irq(client->irq);
+	ret = tb132fu_hid_irq_enable(ihid);
+	if (ret)
+		return ret;
 
 	/* On Goodix 27c6:0d42 wait extra time before device wakeup.
 	 * It's not clear why but if we send wakeup too early, the device will
@@ -1016,7 +1140,10 @@ static int i2c_hid_core_resume(struct i2c_hid *ihid)
 	if (ret)
 		return ret;
 
-	return hid_driver_reset_resume(hid);
+	ret = hid_driver_reset_resume(hid);
+	if (!ret)
+		tb132fu_keyboard_ready(ihid);
+	return ret;
 }
 
 /*
@@ -1044,6 +1171,13 @@ static int __i2c_hid_core_probe(struct i2c_hid *ihid)
 	hid->version = le16_to_cpu(ihid->hdesc.bcdVersion);
 	hid->vendor = le16_to_cpu(ihid->hdesc.wVendorID);
 	hid->product = le16_to_cpu(ihid->hdesc.wProductID);
+	if (hid->vendor == 0x17ef && hid->product == 0x613d &&
+	    ihid->tb132fu_accessory) {
+		/* Fitted DT labels are swapped: I2C9@61 is the observed ELAN pad.
+		 * Match the K52 keyboard IDs on either validated native endpoint.
+		 */
+		ihid->tb132fu_keyboard = true;
+	}
 
 	hid->initial_quirks |= i2c_hid_get_dmi_quirks(hid->vendor,
 						      hid->product);
@@ -1063,16 +1197,20 @@ static int i2c_hid_core_register_hid(struct i2c_hid *ihid)
 	struct hid_device *hid = ihid->hid;
 	int ret;
 
-	enable_irq(client->irq);
+	ret = tb132fu_hid_irq_enable(ihid);
+	if (ret)
+		return ret;
 
 	ret = hid_add_device(hid);
 	if (ret) {
 		if (ret != -ENODEV)
 			hid_err(client, "can't add hid device: %d\n", ret);
-		disable_irq(client->irq);
+		tb132fu_hid_irq_disable(ihid, true);
 		return ret;
 	}
 
+	ihid->tb132fu_input_registered = !list_empty(&hid->inputs);
+	tb132fu_keyboard_ready(ihid);
 	return 0;
 }
 
@@ -1221,6 +1359,16 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 
 	ihid->ops = ops;
 	ihid->client = client;
+	ihid->tb132fu_irq_disabled = 1; /* native request uses IRQF_NO_AUTOEN */
+	if (of_machine_is_compatible("lenovo,tb132fu") &&
+	    of_machine_is_compatible("mediatek,MT6893")) {
+		struct device_node *mouse = of_find_node_by_path("/i2c0@11015000/mouse@60");
+		struct device_node *keyboard = of_find_node_by_path("/i2c9@11CB1000/keyboard@61");
+		ihid->tb132fu_accessory = (mouse && client->dev.of_node == mouse) ||
+			(keyboard && client->dev.of_node == keyboard);
+		of_node_put(keyboard);
+		of_node_put(mouse);
+	}
 	ihid->wHIDDescRegister = cpu_to_le16(hid_descriptor_address);
 	ihid->is_panel_follower = drm_is_panel_follower(&client->dev);
 
@@ -1228,6 +1376,7 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 	mutex_init(&ihid->cmd_lock);
 	mutex_init(&ihid->reset_lock);
 	INIT_WORK(&ihid->panel_follower_prepare_work, ihid_core_panel_prepare_work);
+	INIT_WORK(&ihid->tb132fu_connection_work, tb132fu_keyboard_connection_work);
 
 	/* we need to allocate the command buffer without knowing the maximum
 	 * size of the reports. Let's use HID_MIN_BUFFER_SIZE, then we do the
@@ -1281,6 +1430,7 @@ int i2c_hid_core_probe(struct i2c_client *client, struct i2chid_ops *ops,
 
 err_free_irq:
 	free_irq(client->irq, ihid);
+	cancel_work_sync(&ihid->tb132fu_connection_work);
 err_power_down:
 	if (!ihid->is_panel_follower)
 		i2c_hid_core_power_down(ihid);
@@ -1307,6 +1457,7 @@ void i2c_hid_core_remove(struct i2c_client *client)
 	else
 		i2c_hid_core_suspend(ihid, true);
 
+	tb132fu_keyboard_quiesce(ihid);
 	hid = ihid->hid;
 	hid_destroy_device(hid);
 
@@ -1321,8 +1472,10 @@ void i2c_hid_core_shutdown(struct i2c_client *client)
 {
 	struct i2c_hid *ihid = i2c_get_clientdata(client);
 
+	tb132fu_keyboard_quiesce(ihid);
 	i2c_hid_set_power(ihid, I2C_HID_PWR_SLEEP);
 	free_irq(client->irq, ihid);
+	cancel_work_sync(&ihid->tb132fu_connection_work);
 
 	i2c_hid_core_shutdown_tail(ihid);
 }

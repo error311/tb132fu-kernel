@@ -581,6 +581,16 @@ static inline void v4l2_m2m_set_dst_buffered(struct v4l2_m2m_ctx *m2m_ctx,
 void v4l2_m2m_ctx_release(struct v4l2_m2m_ctx *m2m_ctx);
 
 /**
+ * v4l2_m2m_cancel_job() - abort and drain jobs without destroying either queue
+ * @m2m_ctx: context whose queued or running job is cancelled
+ *
+ * Driver abort completion must retire the running job. This may sleep and
+ * does not itself establish hardware/DMA idle. It leaves TRANS_ABORT set;
+ * normal streamoff/release can subsequently retire the retained queues.
+ */
+void v4l2_m2m_cancel_job(struct v4l2_m2m_ctx *m2m_ctx);
+
+/**
  * v4l2_m2m_buf_queue() - add a buffer to the proper ready buffers list.
  *
  * @m2m_ctx: m2m context assigned to the instance given by struct &v4l2_m2m_ctx

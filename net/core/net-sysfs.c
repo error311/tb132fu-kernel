@@ -901,6 +901,34 @@ int rps_cpumask_housekeeping(struct cpumask *mask)
 	return 0;
 }
 
+/* The MT6893 WLAN throughput policy needs to update RPS at runtime. Keep
+ * ownership of the private receive-queue layout and RPS lock in net core.
+ */
+int tb132fu_netdev_set_rps_mask(struct net_device *dev, unsigned int rxq,
+			       unsigned long cpus)
+{
+	cpumask_var_t mask;
+	unsigned int cpu;
+	int err;
+
+	if (!dev || !READ_ONCE(dev->_rx) ||
+	    rxq >= READ_ONCE(dev->real_num_rx_queues))
+		return -EINVAL;
+	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
+		return -ENOMEM;
+
+	cpumask_clear(mask);
+	for_each_set_bit(cpu, &cpus, BITS_PER_LONG)
+		if (cpu < nr_cpu_ids)
+			cpumask_set_cpu(cpu, mask);
+	err = rps_cpumask_housekeeping(mask);
+	if (!err)
+		err = netdev_rx_queue_set_rps_mask(&dev->_rx[rxq], mask);
+	free_cpumask_var(mask);
+	return err;
+}
+EXPORT_SYMBOL_GPL(tb132fu_netdev_set_rps_mask);
+
 static ssize_t store_rps_map(struct netdev_rx_queue *queue,
 			     const char *buf, size_t len)
 {

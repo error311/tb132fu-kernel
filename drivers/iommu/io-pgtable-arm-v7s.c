@@ -363,6 +363,25 @@ static arm_v7s_iopte arm_v7s_prot_to_pte(int prot, int lvl,
 	return pte;
 }
 
+/* K52 V2 uses the ordinary S bit as opt-in ACP, not a default route. */
+static bool arm_v7s_tb132fu_mdp_acp_cfg(const struct io_pgtable_cfg *cfg)
+{
+	return IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) &&
+		cfg->quirks == (IO_PGTABLE_QUIRK_ARM_NS |
+				IO_PGTABLE_QUIRK_NO_PERMS |
+				IO_PGTABLE_QUIRK_ARM_MTK_EXT |
+				IO_PGTABLE_QUIRK_TB132FU_MDP_ACP_OFF) &&
+		cfg->ias == 34 && cfg->oas == 35 && !cfg->coherent_walk;
+}
+
+static arm_v7s_iopte arm_v7s_tb132fu_mdp_acp_default(arm_v7s_iopte pte,
+		unsigned long iova, int lvl, const struct io_pgtable_cfg *cfg)
+{
+	if (arm_v7s_tb132fu_mdp_acp_cfg(cfg) && ((u64)iova >> 32) == 2)
+		pte &= ~(ARM_V7S_ATTR_S << ARM_V7S_ATTR_SHIFT(lvl));
+	return pte;
+}
+
 static int arm_v7s_pte_to_prot(arm_v7s_iopte pte, int lvl)
 {
 	int prot = IOMMU_READ;
@@ -456,6 +475,7 @@ static int arm_v7s_init_pte(struct arm_v7s_io_pgtable *data,
 		}
 
 	pte = arm_v7s_prot_to_pte(prot, lvl, cfg);
+	pte = arm_v7s_tb132fu_mdp_acp_default(pte, iova, lvl, cfg);
 	if (num_entries > 1)
 		pte = arm_v7s_pte_to_cont(pte, lvl);
 
@@ -636,6 +656,7 @@ static size_t arm_v7s_split_blk_unmap(struct arm_v7s_io_pgtable *data,
 	unmap_idx = ARM_V7S_LVL_IDX(iova, 2, cfg);
 
 	pte = arm_v7s_prot_to_pte(arm_v7s_pte_to_prot(blk_pte, 1), 2, cfg);
+	pte = arm_v7s_tb132fu_mdp_acp_default(pte, iova, 2, cfg);
 	if (num_entries > 1)
 		pte = arm_v7s_pte_to_cont(pte, 2);
 
@@ -795,7 +816,11 @@ static struct io_pgtable *arm_v7s_alloc_pgtable(struct io_pgtable_cfg *cfg,
 	if (cfg->quirks & ~(IO_PGTABLE_QUIRK_ARM_NS |
 			    IO_PGTABLE_QUIRK_NO_PERMS |
 			    IO_PGTABLE_QUIRK_ARM_MTK_EXT |
-			    IO_PGTABLE_QUIRK_ARM_MTK_TTBR_EXT))
+			    IO_PGTABLE_QUIRK_ARM_MTK_TTBR_EXT |
+			    IO_PGTABLE_QUIRK_TB132FU_MDP_ACP_OFF))
+		return NULL;
+	if ((cfg->quirks & IO_PGTABLE_QUIRK_TB132FU_MDP_ACP_OFF) &&
+	    !arm_v7s_tb132fu_mdp_acp_cfg(cfg))
 		return NULL;
 
 	/* If ARM_MTK_4GB is enabled, the NO_PERMS is also expected. */

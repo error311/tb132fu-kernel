@@ -31,6 +31,9 @@
 #include <linux/regulator/consumer.h>
 
 #include "i2c-hid.h"
+#if IS_BUILTIN(CONFIG_I2C_HID_OF)
+#include <linux/input/tb132fu-accessory.h>
+#endif
 
 struct i2c_hid_of {
 	struct i2chid_ops ops;
@@ -82,6 +85,11 @@ static int i2c_hid_of_probe(struct i2c_client *client)
 	u32 quirks = 0;
 	int ret;
 	u32 val;
+
+#if IS_BUILTIN(CONFIG_I2C_HID_OF)
+	if (tb132fu_accessory_hid_match(client))
+		return tb132fu_accessory_hid_probe(client);
+#endif
 
 	ihid_of = devm_kzalloc(dev, sizeof(*ihid_of), GFP_KERNEL);
 	if (!ihid_of)
@@ -155,6 +163,7 @@ static struct i2c_driver i2c_hid_of_driver = {
 		.name	= "i2c_hid_of",
 		.pm	= &i2c_hid_core_pm,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.suppress_bind_attrs = true,
 		.of_match_table = of_match_ptr(i2c_hid_of_match),
 	},
 

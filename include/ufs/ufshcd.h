@@ -342,6 +342,8 @@ struct ufs_pwr_mode_info {
  * @config_esi: called to config Event Specific Interrupt
  * @config_scsi_dev: called to configure SCSI device parameters
  * @freq_to_gear_speed: called to map clock frequency to the max supported gear speed
+ * @needs_wlun_ua_clear: reports that the device WLUN needs REQUEST SENSE
+ *	after every successful device initialization or reset
  */
 struct ufs_hba_variant_ops {
 	const char *name;
@@ -393,6 +395,7 @@ struct ufs_hba_variant_ops {
 	int	(*config_esi)(struct ufs_hba *hba);
 	void	(*config_scsi_dev)(struct scsi_device *sdev);
 	u32	(*freq_to_gear_speed)(struct ufs_hba *hba, unsigned long freq);
+	bool	(*needs_wlun_ua_clear)(struct ufs_hba *hba);
 };
 
 /* clock gating state  */
@@ -1004,6 +1007,7 @@ struct ufs_hba {
 	struct Scsi_Host *host;
 	struct device *dev;
 	struct scsi_device *ufs_device_wlun;
+	bool wlun_dev_clr_ua;
 
 #ifdef CONFIG_SCSI_UFS_HWMON
 	struct device *hwmon_device;

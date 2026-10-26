@@ -79,3 +79,5 @@ config MTK_SOCINFO
 	  manufacturer name, marketing name and soc name.
 
 endmenu
+
+source "drivers/soc/mediatek/tb132fu-venc-native/Kconfig"

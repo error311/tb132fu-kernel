@@ -113,3 +113,9 @@ obj-$(CONFIG_LOONGSON3_CPUFREQ)		+= loongson3_cpufreq.o
 obj-$(CONFIG_SH_CPU_FREQ)		+= sh-cpufreq.o
 obj-$(CONFIG_SPARC_US2E_CPUFREQ)	+= sparc-us2e-cpufreq.o
 obj-$(CONFIG_SPARC_US3_CPUFREQ)		+= sparc-us3-cpufreq.o
+
+# Private diagnostic camera guard; built in only.
+obj-$(CONFIG_TB132FU_CAMERA_CPU_QOS_GUARD) += tb132fu-camera-cpu-qos.o
+
+obj-$(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) += tb132fu-camera-native-guard.o
+obj-$(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) += tb132fu-camera-owner-identity.o

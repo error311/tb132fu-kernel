@@ -312,6 +312,51 @@ void persistent_ram_save_old(struct persistent_ram_zone *prz)
 	memcpy_fromio(prz->old_log + size - start, &buffer->data[0], start);
 }
 
+/* Fixed-size, best-effort diagnostic append. Reserve and publish metadata
+ * under one trylock; no allocation, ECC, retry, blocking lock or printk.
+ * Concurrent ordinary console overwrite is detectable by the record CRC,
+ * not a promise of persistence. Refusal leaves the zone entirely unchanged.
+ */
+bool notrace persistent_ram_try_write(struct persistent_ram_zone *prz,
+				     const void *s, unsigned int count)
+{
+	unsigned long flags;
+	size_t capacity, first, next;
+	int start, used;
+	bool written = false;
+
+	if (!prz || !s || !count || count > 1024 || !prz->buffer ||
+	    (prz->flags & PRZ_FLAG_NO_LOCK) || prz->ecc_info.ecc_size ||
+	    prz->size < offsetof(struct persistent_ram_buffer, data))
+		return false;
+	capacity = prz->buffer_size;
+	if (!capacity || capacity > INT_MAX || count > capacity ||
+	    capacity > prz->size - offsetof(struct persistent_ram_buffer, data))
+		return false;
+	if (!raw_spin_trylock_irqsave(&prz->buffer_lock, flags))
+		return false;
+	start = atomic_read(&prz->buffer->start);
+	used = atomic_read(&prz->buffer->size);
+	if (READ_ONCE(prz->buffer->sig) != PERSISTENT_RAM_SIG ||
+	    start < 0 || used < 0 || start >= capacity || used > capacity ||
+	    start > used)
+		goto out;
+	first = min_t(size_t, count, capacity - start);
+	memcpy(prz->buffer->data + start, s, first);
+	if (first < count)
+		memcpy(prz->buffer->data, (const char *)s + first, count - first);
+	/* Payload/checksum/END must precede the newly visible ring metadata. */
+	wmb();
+	next = (start + count) % capacity;
+	atomic_set(&prz->buffer->size, min_t(size_t, capacity, used + count));
+	atomic_set(&prz->buffer->start, next);
+	wmb();
+	written = true;
+out:
+	raw_spin_unlock_irqrestore(&prz->buffer_lock, flags);
+	return written;
+}
+
 int notrace persistent_ram_write(struct persistent_ram_zone *prz,
 	const void *s, unsigned int count)
 {
@@ -619,4 +664,70 @@ struct persistent_ram_zone *persistent_ram_new(phys_addr_t start, size_t size,
 err:
 	persistent_ram_free(&prz);
 	return ERR_PTR(ret);
+}
+
+// SPDX-License-Identifier: GPL-2.0-only
+/* Append only to the reviewed ram_core.c; uses its existing owned mapping. */
+
+int persistent_ram_tb132fu_copy_console(struct persistent_ram_zone *prz,
+		void *destination, size_t capacity,
+		struct tb132fu_live_console_header *header)
+{
+	struct persistent_ram_buffer *buffer;
+	struct tb132fu_live_console_header before;
+
+	/*
+	 * No allocation, mapping, repair, writes or old_log mutation here.
+	 * The owner must retain the zone and quiesce its complete console write
+	 * callback and erase path. buffer_lock alone does NOT do that.
+	 * This deliberately rejects wrapped logs: the host comparison needs a
+	 * literal prefix, not an inferred rotation or reconstructed byte stream.
+	 */
+	if (!prz || !destination || !header || !prz->buffer ||
+	    prz->type != PSTORE_TYPE_CONSOLE ||
+	    prz->flags != PRZ_FLAG_ZAP_OLD || prz->ecc_info.ecc_size ||
+	    capacity != prz->buffer_size || capacity != 0x3fff4 ||
+	    prz->size != 0x40000)
+		return -EINVAL;
+
+	buffer = prz->buffer;
+	before.signature = READ_ONCE(buffer->sig);
+	before.start = buffer_start(prz);
+	before.size = buffer_size(prz);
+	before.capacity = capacity;
+	if (before.signature != PERSISTENT_RAM_SIG || !before.size ||
+	    before.size >= capacity || before.start != before.size)
+		return -EINVAL;
+
+	memcpy_fromio(destination, buffer->data, before.size);
+	/* Order the completed data read before the final header observation. */
+	rmb();
+	if (READ_ONCE(buffer->sig) != before.signature ||
+	    buffer_start(prz) != before.start || buffer_size(prz) != before.size)
+		return -EAGAIN;
+
+	*header = before;
+	return 0;
+}
+
+/* Owner excludes complete console writes, erase, private tryappend and free.
+ * This reads actual mapped RAM in chronological ring order, including wrap. */
+int persistent_ram_tb132fu_copy_ring(struct persistent_ram_zone *prz,
+ void *dst, size_t capacity, size_t *copied)
+{
+ struct persistent_ram_buffer *b; size_t used, start, first;
+ if (!prz || !dst || !copied || !prz->buffer ||
+     prz->type != PSTORE_TYPE_CONSOLE || prz->flags != PRZ_FLAG_ZAP_OLD ||
+     prz->ecc_info.ecc_size || prz->size != 0x40000 ||
+     capacity != 0x3fff4 || prz->buffer_size != capacity) return -EINVAL;
+ b = prz->buffer; used = buffer_size(prz); start = buffer_start(prz);
+ if (READ_ONCE(b->sig) != PERSISTENT_RAM_SIG || used > capacity ||
+     start >= capacity || start > used || (used < capacity && start != used)) return -EBADMSG;
+ first = used == capacity ? capacity - start : used;
+ memcpy_fromio(dst, b->data + (used == capacity ? start : 0), first);
+ if (used == capacity && start) memcpy_fromio((u8 *)dst + first, b->data, start);
+ rmb();
+ if (READ_ONCE(b->sig) != PERSISTENT_RAM_SIG || buffer_size(prz) != used ||
+     buffer_start(prz) != start) return -EAGAIN;
+ *copied = used; return 0;
 }

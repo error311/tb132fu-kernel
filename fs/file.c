@@ -22,6 +22,7 @@
 #include <linux/close_range.h>
 #include <net/sock.h>
 #include <linux/init_task.h>
+#include <linux/soc/mediatek/mtk_tb132fu_vcodec_fd.h>
 
 #include "internal.h"
 
@@ -491,14 +492,15 @@ static unsigned int find_next_fd(struct fdtable *fdt, unsigned int start)
 /*
  * allocate a file descriptor, mark it busy.
  */
-static int alloc_fd(unsigned start, unsigned end, unsigned flags)
+static int alloc_fd_locked(struct files_struct *files, unsigned int start,
+			   unsigned int end, unsigned int flags)
+	__releases(files->file_lock) __acquires(files->file_lock)
 {
-	struct files_struct *files = current->files;
 	unsigned int fd;
 	int error;
 	struct fdtable *fdt;
 
-	spin_lock(&files->file_lock);
+	lockdep_assert_held(&files->file_lock);
 repeat:
 	fdt = files_fdtable(files);
 	fd = start;
@@ -545,8 +547,18 @@ repeat:
 #endif
 
 out:
-	spin_unlock(&files->file_lock);
 	return error;
+}
+
+static int alloc_fd(unsigned start, unsigned end, unsigned flags)
+{
+	struct files_struct *files = current->files;
+	int ret;
+
+	spin_lock(&files->file_lock);
+	ret = alloc_fd_locked(files, start, end, flags);
+	spin_unlock(&files->file_lock);
+	return ret;
 }
 
 int __get_unused_fd_flags(unsigned flags, unsigned long nofile)
@@ -1444,3 +1456,53 @@ int iterate_fd(struct files_struct *files, unsigned n,
 	return res;
 }
 EXPORT_SYMBOL(iterate_fd);
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
+/* The fitted 32-bit VCU protocol transports dma-buf FDs in its daemon's
+ * table. Hold a reference to that original table across this operation;
+ * never borrow or change current->files. The caller authenticates the
+ * daemon generation, file and buffer lease before and after this call.
+ * Success adds an FD-owned reference; failure changes no caller reference.
+ */
+int tb132fu_vdec_files_install(struct files_struct *files, struct file *file,
+			     unsigned int limit)
+{
+	struct fdtable *fdt;
+	int fd;
+
+	if (!files || !file || (file->f_mode & FMODE_BACKING))
+		return -EINVAL;
+	spin_lock(&files->file_lock);
+	fd = alloc_fd_locked(files, 0, limit, O_CLOEXEC);
+	if (fd >= 0) {
+		fdt = files_fdtable(files);
+		rcu_assign_pointer(fdt->fd[fd], get_file(file));
+	}
+	spin_unlock(&files->file_lock);
+	return fd;
+}
+
+/* expected has a caller-owned reference. Detach atomically only on an exact
+ * file match. The caller closes the returned FD reference outside every VCU,
+ * session and files lock, then retires its mapping record exactly once.
+ * This checks file identity, not close/dup generation of the numeric slot.
+ */
+struct file *tb132fu_vdec_files_detach(struct files_struct *files,
+				    unsigned int fd, struct file *expected)
+{
+	struct file *file;
+
+	if (!files || !expected)
+		return ERR_PTR(-EINVAL);
+	spin_lock(&files->file_lock);
+	file = files_lookup_fd_locked(files, fd);
+	if (!file)
+		file = ERR_PTR(-EBADF);
+	else if (file != expected)
+		file = ERR_PTR(-ESTALE);
+	else
+		file = file_close_fd_locked(files, fd);
+	spin_unlock(&files->file_lock);
+	return file;
+}
+#endif

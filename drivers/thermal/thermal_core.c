@@ -21,6 +21,12 @@
 #include <linux/string.h>
 #include <linux/of.h>
 #include <linux/suspend.h>
+#include <linux/soc/mediatek/mtk_tb132fu_cpu_idle.h>
+#include <linux/cpu.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_guard.h>
+#include <linux/ktime.h>
+#include <linux/limits.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_thermal.h>
 
 #include <trace/hooks/thermal.h>
 
@@ -43,6 +49,161 @@ static DEFINE_MUTEX(thermal_governor_lock);
 static struct thermal_governor *def_governor;
 
 static bool thermal_pm_suspended;
+
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+/* Order: camera provider lifetime -> thermal_list_lock -> tz->lock -> actual
+ * provider lifecycle/data locks. Provider remove/withdraw enters before
+ * acquiring any of those inner locks. No native or device mutex is acquired.
+ * All zone pointers below are stack-local and protected by thermal_list_lock.
+ */
+/* Only provider authentication during the complete sample may call this.
+ * The caller holds camera_thermal_lock and thermal_list_lock; callback storage
+ * and this zone cannot retire. NULL expected means require a real callback. */
+bool thermal_get_temp_matches(struct thermal_zone_device *tz,
+ int (*expected)(struct thermal_zone_device *, int *))
+{
+ return tz && tz->ops.get_temp &&
+  (!expected || tz->ops.get_temp == expected);
+}
+
+struct camera_thermal_provider {
+ struct device *dev;
+ struct device_node *node;
+ void *cookie;
+ tb132fu_camera_thermal_auth_fn auth;
+};
+static DEFINE_MUTEX(camera_thermal_lock);
+static struct camera_thermal_provider camera_thermal_providers[2];
+static const char * const camera_thermal_names[19] = {
+ "bq27541-0", "lvts_0", "lvts_1", "lvts_2", "lvts_3", "lvts_4",
+ "lvts_5", "lvts_6", "lvts_7", "lvts_8", "lvts_9", "lvts_10",
+ "lvts_11", "lvts_12", "lvts_13", "lvts_14", "lvts_15", "lvts_16", "lvts_17"
+};
+
+void tb132fu_camera_thermal_provider_withdraw(void *device)
+{
+ struct device *dev = device;
+ unsigned int i;
+
+ mutex_lock(&camera_thermal_lock);
+ for (i = 0; i < ARRAY_SIZE(camera_thermal_providers); i++) {
+  struct camera_thermal_provider *p = &camera_thermal_providers[i];
+  if (p->dev != dev)
+   continue;
+  of_node_put(p->node);
+  put_device(p->dev);
+  memset(p, 0, sizeof(*p));
+ }
+ mutex_unlock(&camera_thermal_lock);
+}
+
+int tb132fu_camera_thermal_provider_publish(
+ enum tb132fu_camera_thermal_provider id, struct device *dev,
+ struct device_node *node, void *cookie, tb132fu_camera_thermal_auth_fn auth)
+{
+ static const char * const paths[] = {
+  "/i2c8@11D04000/bq27xxx-battery@55", "/lvts@1100b000"
+ };
+ static const char * const compatibles[] = { "ti,bq27541", "mediatek,mt6893-lvts" };
+ struct device_node *canonical;
+ struct camera_thermal_provider *p;
+ int ret;
+
+ if ((unsigned int)id >= ARRAY_SIZE(paths) || !dev || !node || !cookie || !auth)
+  return -EINVAL;
+ if (!of_machine_is_compatible("lenovo,tb132fu") ||
+     !of_machine_is_compatible("mediatek,MT6893"))
+  return -ENODEV;
+ canonical = of_find_node_by_path(paths[id]);
+ if (!canonical || canonical != node || dev->of_node != node ||
+     !of_device_is_available(node) || !of_device_is_compatible(node, compatibles[id])) {
+  of_node_put(canonical);
+  return -EXDEV;
+ }
+ mutex_lock(&camera_thermal_lock);
+ p = &camera_thermal_providers[id];
+ if (p->dev) {
+  ret = -EEXIST;
+  goto out;
+ }
+ /* devm_add_action does not invoke the action on allocation failure. Using
+  * _or_reset under this mutex would recurse into withdrawal and deadlock.
+  * Probe/remove serialization owns dev across publication of this devres. */
+ ret = devm_add_action(dev, tb132fu_camera_thermal_provider_withdraw, dev);
+ if (ret)
+  goto out;
+ p->dev = get_device(dev);
+ p->node = canonical;
+ canonical = NULL;
+ p->cookie = cookie;
+ p->auth = auth;
+ ret = 0;
+out:
+ mutex_unlock(&camera_thermal_lock);
+ of_node_put(canonical);
+ return ret;
+}
+
+int tb132fu_camera_thermal_sample(struct tb132fu_camera_thermal_snapshot *out)
+{
+ struct thermal_zone_device *zones[19] = { NULL }, *tz;
+ struct camera_thermal_provider *p;
+ unsigned int i;
+ int ret = 0, temperature;
+
+ if (!out)
+  return -EINVAL;
+ memset(out, 0, sizeof(*out));
+ out->max_mC = INT_MIN;
+ out->started_ns = ktime_get_boottime_ns();
+ if (in_atomic() || irqs_disabled()) {
+  ret = -EWOULDBLOCK;
+  goto finished;
+ }
+ mutex_lock(&camera_thermal_lock);
+ if (!camera_thermal_providers[0].dev || !camera_thermal_providers[1].dev) {
+  ret = -ENODEV;
+  goto unlock_provider;
+ }
+ mutex_lock(&thermal_list_lock);
+ if (thermal_pm_suspended) { ret = -EHOSTDOWN; goto unlock_zones; }
+ /* First establish the complete unique roster and authenticate every actual
+  * callback before reading anything. A partial roster cannot grant a sample. */
+ list_for_each_entry(tz, &thermal_tz_list, node) {
+  for (i = 0; i < ARRAY_SIZE(zones); i++) {
+   if (strcmp(tz->type, camera_thermal_names[i]))
+    continue;
+   if (zones[i]) { ret = -EEXIST; goto unlock_zones; }
+   zones[i] = tz;
+  }
+ }
+ for (i = 0; i < ARRAY_SIZE(zones); i++) {
+  if (!zones[i]) { ret = -ENODEV; goto unlock_zones; }
+  p = &camera_thermal_providers[i ? 1 : 0];
+  ret = p->auth(zones[i], i, p->cookie);
+  if (ret)
+   goto unlock_zones;
+ }
+ for (i = 0; i < ARRAY_SIZE(zones); i++) {
+  ret = thermal_zone_get_temp(zones[i], &temperature);
+  if (ret)
+   goto unlock_zones;
+  out->sample_mC[i] = temperature;
+  out->max_mC = max(out->max_mC, temperature);
+  out->completed++;
+ }
+unlock_zones:
+ mutex_unlock(&thermal_list_lock);
+unlock_provider:
+ mutex_unlock(&camera_thermal_lock);
+finished:
+ out->finished_ns = ktime_get_boottime_ns();
+ return ret;
+}
+#endif
+
 
 /*
  * Governor section: set of functions to handle thermal governors
@@ -1761,12 +1922,44 @@ static int thermal_pm_notify(struct notifier_block *nb,
 			     unsigned long mode, void *_unused)
 {
 	struct thermal_zone_device *tz;
-	int irq_wakeable = 0;
+	int irq_wakeable = 0, guard_ret, cleanup_ret;
 
 	switch (mode) {
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
 	case PM_SUSPEND_PREPARE:
+		/* Park the private idle sampler while its collector is legal.
+		 * No thermal-list lock is held across guardian synchronization.
+		 */
+		if (mode != PM_SUSPEND_PREPARE && tb132fu_camera_guard_enabled())
+			return notifier_from_errno(-EOPNOTSUPP);
+		guard_ret = tb132fu_system_policy_prepare();
+		if (guard_ret)
+			return notifier_from_errno(guard_ret);
+		guard_ret = tb132fu_camera_guard_system_pm_prepare();
+		if (guard_ret) {
+			tb132fu_system_policy_complete();
+			return notifier_from_errno(guard_ret);
+		}
+		/* Arm before thermal freeze and before any DPM prepare ordering.
+		 * RTC operations remain sleepable, outside both provider/state locks. */
+		guard_ret = mtk_tb132fu_quiescent_pm_prepare();
+		if (!guard_ret) guard_ret = tb132fu_system_s2idle_prepare();
+		if (guard_ret) {
+			/* PREPARE rejection need not receive POST. Cold sensing is still
+			 * live here; clean nonmutating refusal can retire locally. */
+			cpus_read_lock();
+			tb132fu_system_s2idle_drain();
+			cpus_read_unlock();
+			cleanup_ret = tb132fu_camera_guard_system_pm_complete();
+			/* A failed critical inverse keeps its independent RTC wake;
+			 * future policy cycles remain closed until recovery.
+			 */
+			if (!cleanup_ret) cleanup_ret = tb132fu_system_policy_complete();
+			if (cleanup_ret)
+				pr_err("TB132FU automatic PM prepare cleanup: %d (first %d)\n", cleanup_ret, guard_ret);
+			return notifier_from_errno(guard_ret);
+		}
 		mutex_lock(&thermal_list_lock);
 
 		thermal_pm_suspended = true;
@@ -1785,6 +1978,10 @@ static int thermal_pm_notify(struct notifier_block *nb,
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
 	case PM_POST_SUSPEND:
+		/* Final fallback for failures before suspend_devices_and_enter. */
+		cpus_read_lock();
+		tb132fu_system_s2idle_drain();
+		cpus_read_unlock();
 		mutex_lock(&thermal_list_lock);
 
 		thermal_pm_suspended = false;
@@ -1799,6 +1996,19 @@ static int thermal_pm_notify(struct notifier_block *nb,
 		}
 
 		mutex_unlock(&thermal_list_lock);
+		/* Device .complete precedes PM_POST: keep native admission parked
+		 * until the thermal gate is cleared and every supplier resumed.
+		 * A guard failure remains visible locally; other POST notifiers run.
+		 */
+		guard_ret = tb132fu_camera_guard_system_pm_complete();
+		if (guard_ret)
+			pr_err("TB132FU_CAMERA_PM post-resume incomplete: %d; admission blocked\n", guard_ret);
+		else {
+			/* Retire RTC only after cold thermal/fresh-health/WDT inverse. */
+			guard_ret = tb132fu_system_policy_complete();
+			if (guard_ret)
+				pr_err("TB132FU automatic PM RTC retirement: %d\n", guard_ret);
+		}
 		break;
 	default:
 		break;

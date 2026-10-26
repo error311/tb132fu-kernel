@@ -4973,6 +4973,7 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
 	int retry_outer = 3;
 	int retry_inner;
+	int ret;
 
 start:
 	if (ufshcd_is_hba_active(hba))
@@ -4982,7 +4983,9 @@ start:
 	/* UniPro link is disabled at this point */
 	ufshcd_set_link_off(hba);
 
-	ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	if (ret)
+		return ret;
 
 	/* start controller initialization sequence */
 	ufshcd_hba_start(hba);
@@ -5019,7 +5022,9 @@ start:
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -5030,7 +5035,9 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 
 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
 		ufshcd_set_link_off(hba);
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* enable UIC related interrupts */
 		ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
@@ -5046,7 +5053,9 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 			return ret;
 		}
 
-		ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		if (ret)
+			return ret;
 	} else {
 		ret = ufshcd_hba_execute_hce(hba);
 	}
@@ -9097,6 +9106,10 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 		}
 	}
 
+	if (hba->vops && hba->vops->needs_wlun_ua_clear &&
+	    hba->vops->needs_wlun_ua_clear(hba))
+		WRITE_ONCE(hba->wlun_dev_clr_ua, true);
+
 	return 0;
 }
 
@@ -9693,6 +9706,41 @@ static int ufshcd_execute_start_stop(struct scsi_device *sdev,
 			&args);
 }
 
+static int ufshcd_clear_wlun_unit_attention(struct scsi_device *sdev)
+{
+	const unsigned char cdb[6] = {
+		REQUEST_SENSE, 0, 0, 0, UFS_SENSE_SIZE, 0,
+	};
+	struct scsi_sense_hdr sshdr = {};
+	const struct scsi_exec_args args = {
+		.sshdr = &sshdr,
+		.req_flags = BLK_MQ_REQ_PM,
+		.scmd_flags = SCMD_FAIL_IF_RECOVERING,
+	};
+	unsigned char *buf;
+	int ret;
+
+	buf = kzalloc(UFS_SENSE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	/*
+	 * This timeout limits the command request. It does not bound queue or
+	 * error-handler wall time and is not a system-PM watchdog guarantee.
+	 */
+	ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, buf,
+			       UFS_SENSE_SIZE, HZ, 0, &args);
+	kfree(buf);
+
+	if (ret > 0) {
+		if (scsi_sense_valid(&sshdr))
+			scsi_print_sense_hdr(sdev, NULL, &sshdr);
+		ret = -EIO;
+	}
+
+	return ret;
+}
+
 /**
  * ufshcd_set_dev_pwr_mode - sends START STOP UNIT command to set device
  *			     power mode
@@ -9708,6 +9756,7 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	struct scsi_sense_hdr sshdr;
 	struct scsi_device *sdp;
 	unsigned long flags;
+	unsigned int eh_noresume;
 	int ret;
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
@@ -9727,7 +9776,19 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	 * we are functional while we are here, skip host resume in error
 	 * handling context.
 	 */
+	eh_noresume = hba->host->eh_noresume;
 	hba->host->eh_noresume = 1;
+
+	if (READ_ONCE(hba->wlun_dev_clr_ua)) {
+		ret = ufshcd_clear_wlun_unit_attention(sdp);
+		if (ret) {
+			sdev_printk(KERN_WARNING, sdp,
+				    "REQUEST SENSE failed for device WLUN, error %d\n",
+				    ret);
+			goto out;
+		}
+		WRITE_ONCE(hba->wlun_dev_clr_ua, false);
+	}
 
 	/*
 	 * Current function would be generally called from the power management
@@ -9748,8 +9809,9 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 		hba->curr_dev_pwr_mode = pwr_mode;
 	}
 
+out:
 	scsi_device_put(sdp);
-	hba->host->eh_noresume = 0;
+	hba->host->eh_noresume = eh_noresume;
 	return ret;
 }
 

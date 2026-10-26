@@ -10,11 +10,43 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/unaligned.h>
+#include <linux/thermal.h>
+#include <linux/ktime.h>
+#include <linux/soc/mediatek/mtk_tb132fu_flash_battery.h>
+#include <linux/power_supply.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_thermal.h>
 
 #include <linux/power/bq27xxx_battery.h>
 
 static DEFINE_IDA(battery_id);
+
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+static int bq27xxx_camera_thermal_auth(struct thermal_zone_device *tz,
+ unsigned int slot, void *cookie)
+{
+ struct bq27xxx_device_info *di = cookie;
+ struct i2c_client *client = to_i2c_client(di->dev);
+ int ret = 0;
+
+ if (slot || di->chip != BQ27541 || strcmp(di->name, "bq27541-0") ||
+     client->addr != 0x55 || !client->adapter || client->adapter->nr != 8 ||
+     !di->bat || IS_ERR(di->bat) || di->bat->tzd != tz ||
+     thermal_zone_device_priv(tz) != di->bat || !thermal_get_temp_matches(tz, NULL) ||
+     di->bat->removing)
+  return -EXDEV;
+ mutex_lock(&di->lock);
+ if (di->removed)
+  ret = -ENODEV;
+ mutex_unlock(&di->lock);
+ return ret;
+}
+#endif
+
+
 
 static irqreturn_t bq27xxx_battery_irq_handler_thread(int irq, void *data)
 {
@@ -36,6 +68,30 @@ static int bq27xxx_battery_i2c_read(struct bq27xxx_device_info *di, u8 reg,
 
 	if (!client->adapter)
 		return -ENODEV;
+
+	/* TB132FU I2C8 currently returns 0xff as the upper byte of a
+	 * combined BQ27541 word read. Read two addressed bytes separately
+	 * as a bounded diagnostic; other devices keep the original path.
+	 */
+	if (!single && reg < 0xff && client->addr == 0x55 &&
+	    of_machine_is_compatible("lenovo,tb132fu") &&
+	    client->adapter->dev.of_node &&
+	    of_device_is_compatible(client->adapter->dev.of_node,
+				    "mediatek,mt6873-i2c")) {
+		u32 bus_id;
+		int lo, hi;
+
+		if (!of_property_read_u32(client->adapter->dev.of_node, "id",
+					  &bus_id) && bus_id == 8) {
+			lo = i2c_smbus_read_byte_data(client, reg);
+			if (lo < 0)
+				return lo;
+			hi = i2c_smbus_read_byte_data(client, reg + 1);
+			if (hi < 0)
+				return hi;
+			return lo | (hi << 8);
+		}
+	}
 
 	msg[0].addr = client->addr;
 	msg[0].flags = 0;
@@ -69,6 +125,145 @@ static int bq27xxx_battery_i2c_read(struct bq27xxx_device_info *di, u8 reg,
 
 	return ret;
 }
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MT6360_TORCH)
+static DEFINE_MUTEX(tb132fu_flash_battery_lock);
+static struct bq27xxx_device_info *tb132fu_flash_battery;
+
+static int tb132fu_flash_battery_auth(struct bq27xxx_device_info *di)
+{
+ struct device_node *node, *bus;
+ struct i2c_client *client;
+ u32 bus_id;
+ int ret = -EXDEV;
+
+ if (!di || di->chip != BQ27541 || strcmp(di->name, "bq27541-0") ||
+     di->bus.read != bq27xxx_battery_i2c_read || !di->bat || IS_ERR(di->bat) ||
+     power_supply_get_drvdata(di->bat) != di || di->bat->removing || di->removed)
+  return -ENODEV;
+ client = to_i2c_client(di->dev);
+ if (!of_machine_is_compatible("lenovo,tb132fu") ||
+     !of_machine_is_compatible("mediatek,MT6893") ||
+     client->addr != 0x55 || !client->adapter || client->adapter->nr != 8)
+  return -EXDEV;
+ node = of_find_node_by_path("/i2c8@11D04000/bq27xxx-battery@55");
+ bus = of_find_node_by_path("/i2c8@11D04000");
+ if (node && bus && client->dev.of_node == node &&
+     client->adapter->dev.of_node == bus && node->parent == bus &&
+     of_device_is_available(node) && of_device_is_available(bus) &&
+     of_device_is_compatible(node, "ti,bq27541") &&
+     of_device_is_compatible(bus, "mediatek,mt6873-i2c") &&
+     !of_property_read_u32(bus, "id", &bus_id) && bus_id == 8)
+  ret = 0;
+ of_node_put(bus);
+ of_node_put(node);
+ return ret;
+}
+
+/* Decode only a coherent fresh transaction. BQ27541 FLAGS has NO BAT_DET.
+ * OTC/OTD and SOC1/SOCF are real flags; acceptance limits belong to FLED.
+ */
+static int tb132fu_flash_battery_decode(struct tb132fu_flash_battery_sample *out,
+ int flags, int temp, int volt, int raw_current, int soc, int flags_after)
+{
+ if (flags != flags_after)
+  return -EAGAIN;
+ if (flags == 0xffff || flags < 0 || flags > 0xffff ||
+     temp < 2331 || temp > 3531 || volt < 2000 || volt > 6000 ||
+     raw_current < 0 || raw_current > 0xffff || soc < 0 || soc > 100)
+  return -ERANGE;
+ out->flags = flags;
+ out->temperature_mC = (temp - 2731) * 100;
+ out->voltage_uV = volt * 1000;
+ out->current_uA = (int)(s16)raw_current * 1000;
+ out->soc_percent = soc;
+ return 0;
+}
+
+int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out)
+{
+ struct bq27xxx_device_info *di;
+ int flags, temp, volt, raw_current, soc, after, ret;
+ const u64 budget_ns = 100 * NSEC_PER_MSEC;
+ const char *phase = "flags";
+
+ if (!out)
+  return -EINVAL;
+ memset(out, 0, sizeof(*out));
+ if (in_atomic() || irqs_disabled())
+  return -EWOULDBLOCK;
+ mutex_lock(&tb132fu_flash_battery_lock);
+ di = tb132fu_flash_battery;
+ if (!di) {
+  ret = -EPROBE_DEFER;
+  goto unlock;
+ }
+ mutex_lock(&di->lock);
+ ret = tb132fu_flash_battery_auth(di);
+ if (ret)
+  goto unlock_di;
+ out->started_ns = ktime_get_boottime_ns();
+ flags = di->bus.read(di, 0x0a, false);
+ if (flags < 0) { ret = flags; goto finished; }
+ phase = "temperature";
+ temp = di->bus.read(di, 0x06, false);
+ if (temp < 0) { ret = temp; goto finished; }
+ phase = "voltage";
+ volt = di->bus.read(di, 0x08, false);
+ if (volt < 0) { ret = volt; goto finished; }
+ phase = "current";
+ raw_current = di->bus.read(di, 0x14, false);
+ if (raw_current < 0) { ret = raw_current; goto finished; }
+ phase = "capacity";
+ soc = di->bus.read(di, 0x2c, false);
+ if (soc < 0) { ret = soc; goto finished; }
+ phase = "flags-after";
+ after = di->bus.read(di, 0x0a, false);
+ if (after < 0) { ret = after; goto finished; }
+ phase = "decode";
+ ret = tb132fu_flash_battery_decode(out, flags, temp, volt, raw_current, soc, after);
+finished:
+ out->finished_ns = ktime_get_boottime_ns();
+ if (!ret && (out->finished_ns < out->started_ns ||
+              out->finished_ns - out->started_ns > budget_ns))
+  { phase = "elapsed"; ret = -ETIMEDOUT; }
+ if (ret == -ETIMEDOUT)
+  dev_err_ratelimited(di->dev, "charge gauge timeout phase=%s elapsed_ns=%llu budget_ns=%llu\n",
+   phase, (unsigned long long)(out->finished_ns - out->started_ns),
+   (unsigned long long)budget_ns);
+unlock_di:
+ mutex_unlock(&di->lock);
+unlock:
+ mutex_unlock(&tb132fu_flash_battery_lock);
+ return ret;
+}
+
+static void tb132fu_flash_battery_withdraw(void *data)
+{
+ mutex_lock(&tb132fu_flash_battery_lock);
+ if (tb132fu_flash_battery == data)
+  tb132fu_flash_battery = NULL;
+ mutex_unlock(&tb132fu_flash_battery_lock);
+}
+
+static int tb132fu_flash_battery_publish(struct bq27xxx_device_info *di)
+{
+ int ret;
+
+ mutex_lock(&tb132fu_flash_battery_lock);
+ mutex_lock(&di->lock);
+ ret = tb132fu_flash_battery_auth(di);
+ mutex_unlock(&di->lock);
+ if (!ret && tb132fu_flash_battery)
+  ret = -EEXIST;
+ if (!ret)
+  ret = devm_add_action(di->dev, tb132fu_flash_battery_withdraw, di);
+ if (!ret)
+  tb132fu_flash_battery = di;
+ mutex_unlock(&tb132fu_flash_battery_lock);
+ return ret;
+}
+#endif
 
 static int bq27xxx_battery_i2c_write(struct bq27xxx_device_info *di, u8 reg,
 				     int value, bool single)
@@ -211,12 +406,37 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 		}
 	}
 
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+ if (of_machine_is_compatible("lenovo,tb132fu") && di->chip == BQ27541) {
+  ret = tb132fu_camera_thermal_provider_publish(TB132FU_CAMERA_THERMAL_BATTERY,
+   &client->dev, client->dev.of_node, di, bq27xxx_camera_thermal_auth);
+  if (ret)
+   dev_warn(&client->dev, "camera thermal provider unavailable: %d\n", ret);
+ }
+#endif
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MT6360_TORCH)
+ if (of_machine_is_compatible("lenovo,tb132fu") && di->chip == BQ27541) {
+  ret = tb132fu_flash_battery_publish(di);
+  if (ret)
+   dev_warn(&client->dev, "flash battery provider unavailable: %d\n", ret);
+ }
+#endif
+
 	return 0;
 }
 
 static void bq27xxx_battery_i2c_remove(struct i2c_client *client)
 {
 	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MT6360_TORCH)
+ tb132fu_flash_battery_withdraw(di);
+#endif
+
+	tb132fu_camera_thermal_provider_withdraw(&client->dev);
 
 	if (client->irq)
 		free_irq(client->irq, di);

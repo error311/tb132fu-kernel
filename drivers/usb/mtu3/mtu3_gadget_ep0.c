@@ -66,12 +66,16 @@ __acquires(mtu->lock)
 {
 	int ret;
 
+	if (!mtu3_io_ready(mtu))
+		return -ESHUTDOWN;
 	if (!mtu->gadget_driver || !mtu->async_callbacks)
 		return -EOPNOTSUPP;
 
 	spin_unlock(&mtu->lock);
 	ret = mtu->gadget_driver->setup(&mtu->g, setup);
 	spin_lock(&mtu->lock);
+	if (!mtu3_io_ready(mtu))
+		return -ESHUTDOWN;
 
 	dev_dbg(mtu->dev, "%s ret %d\n", __func__, ret);
 	return ret;
@@ -554,8 +558,11 @@ static void ep0_rx_state(struct mtu3 *mtu)
 	mtu3_writel(mbase, U3D_EP0CSR, csr);
 
 	/* give back the request if have received all data */
-	if (req)
+	if (req) {
 		ep0_req_giveback(mtu, req);
+		if (!mtu3_io_ready(mtu))
+			return;
+	}
 
 }
 
@@ -618,8 +625,11 @@ static void ep0_read_setup(struct mtu3 *mtu, struct usb_ctrlrequest *setup)
 
 	/* clean up any leftover transfers */
 	mreq = next_ep0_request(mtu);
-	if (mreq)
+	if (mreq) {
 		ep0_req_giveback(mtu, &mreq->request);
+		if (!mtu3_io_ready(mtu))
+			return;
+	}
 
 	if (le16_to_cpu(setup->wLength) == 0) {
 		;	/* no data stage, nothing to do */
@@ -643,6 +653,8 @@ __acquires(mtu->lock)
 	int handled = 0;
 
 	ep0_read_setup(mtu, &setup);
+	if (!mtu3_io_ready(mtu))
+		return 0;
 	trace_mtu3_handle_setup(&setup);
 
 	if ((setup.bRequestType & USB_TYPE_MASK) == USB_TYPE_STANDARD)
@@ -657,6 +669,8 @@ __acquires(mtu->lock)
 		goto finish;
 
 	handled = forward_to_driver(mtu, &setup);
+	if (!mtu3_io_ready(mtu))
+		return 0;
 	if (handled < 0) {
 stall:
 		dev_dbg(mtu->dev, "%s stall (%d)\n", __func__, handled);
@@ -677,6 +691,8 @@ finish:
 			/* already asked us to continue delayed status */
 			ep0_do_status_stage(mtu);
 			ep0_req_giveback(mtu, &mreq->request);
+		if (!mtu3_io_ready(mtu))
+			return 0;
 		} else {
 			/* do delayed STATUS stage till receive ep0_queue */
 			mtu->delayed_status = true;
@@ -686,8 +702,11 @@ finish:
 		ep0_do_status_stage(mtu);
 		/* complete zlp request directly */
 		mreq = next_ep0_request(mtu);
-		if (mreq && !mreq->request.length)
+		if (mreq && !mreq->request.length) {
 			ep0_req_giveback(mtu, &mreq->request);
+			if (!mtu3_io_ready(mtu))
+				return 0;
+		}
 	}
 
 	return 0;
@@ -747,8 +766,11 @@ irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu)
 			(csr & EP0_W1C_BITS) | EP0_DATAEND);
 
 		mreq = next_ep0_request(mtu);
-		if (mreq)
+		if (mreq) {
 			ep0_req_giveback(mtu, &mreq->request);
+			if (!mtu3_io_ready(mtu))
+				return IRQ_HANDLED;
+		}
 
 		mtu->ep0_state = MU3D_EP0_STATE_SETUP;
 		ret = IRQ_HANDLED;
@@ -794,6 +816,10 @@ static int mtu3_ep0_disable(struct usb_ep *ep)
 static int ep0_queue(struct mtu3_ep *mep, struct mtu3_request *mreq)
 {
 	struct mtu3 *mtu = mep->mtu;
+
+	if (mtu->bc12_busy || mtu->attachment_udc_stopping || mtu->attachment_quarantined ||
+	    !mtu3_attachment_ready(mtu->ssusb))
+		return -EBUSY;
 
 	mreq->mtu = mtu;
 	mreq->request.actual = 0;
@@ -877,6 +903,9 @@ static int mtu3_ep0_halt(struct usb_ep *ep, int value)
 	dev_dbg(mtu->dev, "%s\n", __func__);
 
 	spin_lock_irqsave(&mtu->lock, flags);
+	if (!mtu3_io_ready(mtu)) {
+		spin_unlock_irqrestore(&mtu->lock, flags); return -EBUSY;
+	}
 
 	if (!list_empty(&mep->req_list)) {
 		ret = -EBUSY;

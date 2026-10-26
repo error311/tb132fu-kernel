@@ -416,7 +416,7 @@ static void v4l2_m2m_device_run_work(struct work_struct *work)
  * 2] If the context is queued, then the context will be removed from
  *    the job_queue
  */
-static void v4l2_m2m_cancel_job(struct v4l2_m2m_ctx *m2m_ctx)
+void v4l2_m2m_cancel_job(struct v4l2_m2m_ctx *m2m_ctx)
 {
 	struct v4l2_m2m_dev *m2m_dev;
 	unsigned long flags;
@@ -443,6 +443,7 @@ static void v4l2_m2m_cancel_job(struct v4l2_m2m_ctx *m2m_ctx)
 		spin_unlock_irqrestore(&m2m_dev->job_spinlock, flags);
 	}
 }
+EXPORT_SYMBOL_GPL(v4l2_m2m_cancel_job);
 
 /*
  * Schedule the next job, called from v4l2_m2m_job_finish() or

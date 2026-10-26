@@ -128,7 +128,7 @@ static DECLARE_WORK(timerfd_work, timerfd_resume_work);
  */
 void timerfd_resume(void)
 {
-	schedule_work(&timerfd_work);
+	queue_work(system_freezable_wq, &timerfd_work);
 }
 
 static void __timerfd_remove_cancel(struct timerfd_ctx *ctx)

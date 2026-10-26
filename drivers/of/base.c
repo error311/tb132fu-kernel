@@ -16,6 +16,7 @@
 
 #define pr_fmt(fmt)	"OF: " fmt
 
+#include <linux/atomic.h>
 #include <linux/cleanup.h>
 #include <linux/console.h>
 #include <linux/ctype.h>
@@ -23,6 +24,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/of_property_epoch.h>
 #include <linux/of_graph.h>
 #include <linux/spinlock.h>
 #include <linux/slab.h>
@@ -55,6 +57,17 @@ DEFINE_MUTEX(of_mutex);
  * or parent members of struct device_node.
  */
 DEFINE_RAW_SPINLOCK(devtree_lock);
+
+/* Serialized by devtree_lock, including failed property operations. The
+ * fully ordered increments bracket every possible property-list mutation. */
+static atomic64_t of_properties_epoch = ATOMIC64_INIT(0);
+
+u64 of_property_epoch(void)
+{
+	return atomic64_read_acquire(&of_properties_epoch);
+}
+EXPORT_SYMBOL_GPL(of_property_epoch);
+
 
 bool of_node_name_eq(const struct device_node *np, const char *name)
 {
@@ -1596,6 +1609,7 @@ int __of_add_property(struct device_node *np, struct property *prop)
 	struct property **next;
 
 	raw_spin_lock_irqsave(&devtree_lock, flags);
+	atomic64_inc_return(&of_properties_epoch);
 
 	__of_remove_property_from_list(&np->deadprops, prop);
 
@@ -1612,6 +1626,7 @@ int __of_add_property(struct device_node *np, struct property *prop)
 	*next = prop;
 
 out_unlock:
+	atomic64_inc_return(&of_properties_epoch);
 	raw_spin_unlock_irqrestore(&devtree_lock, flags);
 	if (rc)
 		return rc;
@@ -1646,6 +1661,7 @@ int __of_remove_property(struct device_node *np, struct property *prop)
 	int rc = -ENODEV;
 
 	raw_spin_lock_irqsave(&devtree_lock, flags);
+	atomic64_inc_return(&of_properties_epoch);
 
 	if (__of_remove_property_from_list(&np->properties, prop)) {
 		/* Found the property, add it to deadprops list */
@@ -1654,6 +1670,7 @@ int __of_remove_property(struct device_node *np, struct property *prop)
 		rc = 0;
 	}
 
+	atomic64_inc_return(&of_properties_epoch);
 	raw_spin_unlock_irqrestore(&devtree_lock, flags);
 	if (rc)
 		return rc;
@@ -1697,6 +1714,7 @@ int __of_update_property(struct device_node *np, struct property *newprop,
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&devtree_lock, flags);
+	atomic64_inc_return(&of_properties_epoch);
 
 	__of_remove_property_from_list(&np->deadprops, newprop);
 
@@ -1718,6 +1736,7 @@ int __of_update_property(struct device_node *np, struct property *newprop,
 		*next = newprop;
 	}
 
+	atomic64_inc_return(&of_properties_epoch);
 	raw_spin_unlock_irqrestore(&devtree_lock, flags);
 
 	__of_update_property_sysfs(np, newprop, oldprop);

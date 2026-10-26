@@ -33,3 +33,8 @@ source "Documentation/Kconfig"
 
 # ANDROID: Set KCONFIG_EXT_PREFIX to decend into an external project.
 source "$(KCONFIG_EXT_PREFIX)Kconfig.ext"
+
+# TB132FU research: separately pinned, read-only r32p1 source owner.
+source "tb132fu-gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/Kconfig"
+
+source "tb132fu-device-modules/tb132fu-legacy/Kconfig"

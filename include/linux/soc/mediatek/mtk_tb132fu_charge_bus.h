@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#ifndef MTK_TB132FU_CHARGE_BUS_H
+#define MTK_TB132FU_CHARGE_BUS_H
+#include <linux/types.h>
+int tb132fu_charge_bus_begin(bool tcpc);
+void tb132fu_charge_bus_end(int result);
+int tb132fu_charge_bus_arm(u64 deadline_ns);
+int tb132fu_charge_bus_arm_session(u64 deadline_ns, u64 session);
+int tb132fu_charge_bus_renew_session(u64 session, u64 previous, u64 next);
+int tb132fu_charge_bus_test_begin(void);
+int tb132fu_charge_bus_test_begin_deadline(u64 deadline_ns);
+void tb132fu_charge_bus_test_cancel(void);
+int tb132fu_charge_bus_test_abort(void);
+void tb132fu_charge_bus_silence(void);
+int tb132fu_charge_bus_recovery(void);
+void tb132fu_charge_bus_release(bool clean);
+void tb132fu_charge_bus_fault(int error);
+u64 tb132fu_charge_bus_quarantine_since(void);
+bool tb132fu_charge_bus_test_aborted(void);
+bool tb132fu_charge_bus_auto_active(void);
+#endif

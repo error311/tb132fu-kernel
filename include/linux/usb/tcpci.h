@@ -209,6 +209,9 @@ struct tcpci;
  *		CONFIG_STANDARD_OUTPUT (0x18) bit0.
  */
 struct tcpci_data {
+	bool recheck_sink_unattached;
+	/* Optional board-authenticated connector; registration takes a reference. */
+	struct fwnode_handle *connector;
 	struct regmap *regmap;
 	unsigned char TX_BUF_BYTE_x_hidden:1;
 	unsigned char auto_discharge_disconnect:1;
@@ -216,7 +219,15 @@ struct tcpci_data {
 	unsigned char cable_comm_capable:1;
 	unsigned char set_orientation:1;
 
+	/* Owner must quiesce IRQ and defer port teardown outside callbacks. */
+	void (*io_error)(struct tcpci *tcpci, struct tcpci_data *data, int error);
 	int (*init)(struct tcpci *tcpci, struct tcpci_data *data);
+	/* Optional checked chip mask publication after every successful init. */
+	int (*init_alerts)(struct tcpci *tcpci, struct tcpci_data *data,
+			   unsigned int *mask);
+	/* Before summary W1C: >0 handled, 0 none, negative error. */
+	int (*handle_alerts)(struct tcpci *tcpci, struct tcpci_data *data,
+			     u16 status);
 	int (*set_vconn)(struct tcpci *tcpci, struct tcpci_data *data,
 			 bool enable);
 	int (*start_drp_toggling)(struct tcpci *tcpci, struct tcpci_data *data,

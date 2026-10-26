@@ -132,8 +132,12 @@ enum tcpm_transmit_type {
  *		after Discovery Identity on SOP.
  */
 struct tcpc_dev {
+	/* Opt-in fixed sink refresh after reset-wait; requires io_error. */
+	bool recheck_sink_unattached;
 	struct fwnode_handle *fwnode;
 
+	/* Optional fatal I/O notification; must not unregister synchronously. */
+	void (*io_error)(struct tcpc_dev *dev, int error);
 	int (*init)(struct tcpc_dev *dev);
 	int (*get_vbus)(struct tcpc_dev *dev);
 	int (*get_current_limit)(struct tcpc_dev *dev);

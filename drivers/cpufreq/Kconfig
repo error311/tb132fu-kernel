@@ -369,6 +369,42 @@ config ACPI_CPPC_CPUFREQ_FIE
 
 	  If in doubt, say N.
 
+config TB132FU_CAMERA_CPU_QOS_GUARD
+	bool "TB132FU diagnostic camera CPU maximum QoS guard"
+	depends on ARM64 && ARCH_MEDIATEK && OF
+	depends on MEDIATEK_CPU_DVFS=y && MTK_TB132FU_MCUPM_OWNER
+	default n
+	help
+	  Private diagnostic camera candidate only. Before mt-cpufreq policies
+	  start their governors, hold independently owned immutable maximum QoS
+	  requests for the qualified TB132FU CPU groups and OPP tables. There
+	  is no userspace cap override. Root reads /proc/tb132fu_cpu_qos_guard
+	  and must refuse camera admission unless all three requests are owned
+	  and the sticky error is zero. This does not replace thermal cutoffs.
+	  Say N for normal feature-parity kernels.
+
+config MTK_TB132FU_NATIVE_GUARDIAN
+	bool "TB132FU bounded native camera guardian"
+	depends on ARM64 && ARCH_MEDIATEK && OF
+	depends on TB132FU_CAMERA_CPU_QOS_GUARD=y
+	depends on THERMAL=y && MTK_SOC_THERMAL_LVTS=y
+	depends on MTK_TB132FU_LVTS_PROTECTION=y
+	depends on BATTERY_BQ27XXX_I2C=y && MEDIATEK_WATCHDOG=y
+	depends on MTK_CAMERA_ISP_RAW_SUPPORT=y && MTK_CAMERA_DIP_ISP6S=y
+	depends on MTK_CAMERA_RSC_ISP6S=y && MTK_TB132FU_MSS_NATIVE=y
+	depends on MTK_TB132FU_CCU_NATIVE=y && MTK_MDP=y
+	depends on MTK_CMDQ_MBOX_EXT=y && MTK_SMI=y
+	depends on MTK_TB132FU_DRM_V1_COHORT=y && MTK_IOMMU_V2=y && ION=y
+	default n
+	help
+	  Private bounded camera cohort using the existing independently owned
+	  CPU maximum requests, all nineteen fitted thermal providers, and an
+	  exclusively owned hardware reset counter. Authenticated runtime enable
+	  grants no hardware access; first owned producer admission validates
+	  these suppliers and starts one nonrenewable forty-five-second window.
+	  Failed or expired cohorts retain live DMA resources until whole-SoC
+	  reset. Normal unbounded camera lifetime remains unqualified.
+
 endif
 
 endmenu

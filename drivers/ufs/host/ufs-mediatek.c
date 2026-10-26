@@ -7,6 +7,7 @@
  */
 
 #include <linux/arm-smccc.h>
+#include <linux/atomic.h>
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
@@ -17,8 +18,11 @@
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/timekeeping.h>
+#include <linux/soc/mediatek/mtk_tb132fu_cpu_idle.h>
 
 #include <ufs/ufshcd.h>
 #include "ufshcd-pltfrm.h"
@@ -36,6 +40,127 @@ static int  ufs_mtk_config_mcq(struct ufs_hba *hba, bool irq);
 
 #define MAX_SUPP_MAC 64
 #define MCQ_QUEUE_OFFSET(c) ((((c) >> 16) & 0xFF) * 0x200)
+
+#define TB132FU_K52_REFCLK_HW_MODE		2
+#define TB132FU_K52_AXI_W_ULTRA_THR		0x220c
+#define TB132FU_K52_UFS_BASE			0x11270000
+#define TB132FU_K52_UFS_SIZE			0x2300
+
+/* Private system-PM qualification only; runtime PM stays forbidden. */
+static atomic64_t tb132fu_ufs_pm_trial_until = ATOMIC64_INIT(0);
+
+static bool ufs_mtk_tb132fu_pm_armed(void)
+{
+	return ktime_get_boottime_ns() <
+		atomic64_read(&tb132fu_ufs_pm_trial_until);
+}
+
+static bool ufs_mtk_tb132fu_pm_allowed(void)
+{
+	return ufs_mtk_tb132fu_pm_armed() ||
+		(tb132fu_system_policy_entry_allowed());
+}
+
+static int ufs_mtk_tb132fu_pm_trial_set(const char *value,
+				      const struct kernel_param *param)
+{
+	bool armed;
+	int ret = kstrtobool(value, &armed);
+
+	if (!ret)
+		atomic64_set(&tb132fu_ufs_pm_trial_until, armed ?
+			ktime_get_boottime_ns() + 60ULL * NSEC_PER_SEC : 0);
+	return ret;
+}
+
+static int ufs_mtk_tb132fu_pm_trial_get(char *value,
+				      const struct kernel_param *param)
+{
+	return scnprintf(value, PAGE_SIZE, "%u\n", ufs_mtk_tb132fu_pm_armed());
+}
+
+static const struct kernel_param_ops tb132fu_ufs_pm_trial_ops = {
+	.set = ufs_mtk_tb132fu_pm_trial_set,
+	.get = ufs_mtk_tb132fu_pm_trial_get,
+};
+module_param_cb(fitted_system_pm_trial, &tb132fu_ufs_pm_trial_ops, NULL, 0600);
+
+static bool ufs_mtk_is_tb132fu_k52(struct ufs_hba *hba)
+{
+	return of_machine_is_compatible("lenovo,tb132fu") &&
+		of_device_is_compatible(hba->dev->of_node,
+					"mediatek,mt8183-ufshci");
+}
+
+static bool ufs_mtk_tb132fu_needs_wlun_ua_clear(struct ufs_hba *hba)
+{
+	struct platform_device *pdev = to_platform_device(hba->dev);
+	struct device_node *canonical;
+	struct resource *res;
+	bool valid;
+
+	if (!ufs_mtk_is_tb132fu_k52(hba))
+		return false;
+
+	canonical = of_find_node_by_path("/ufshci@11270000");
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	valid = canonical && canonical == hba->dev->of_node &&
+		of_device_is_available(canonical) && res &&
+		res->start == TB132FU_K52_UFS_BASE &&
+		resource_size(res) == TB132FU_K52_UFS_SIZE;
+	of_node_put(canonical);
+
+	return valid;
+}
+
+static int ufs_mtk_tb132fu_validate(struct ufs_hba *hba)
+{
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	struct device_node *np = hba->dev->of_node;
+	static const char * const reset_names[] = {
+		"hci_rst", "unipro_rst", "crypto_rst",
+	};
+	const char *name;
+	u32 refclk_ctrl;
+	unsigned int i;
+
+	if (!ufs_mtk_is_tb132fu_k52(hba))
+		return 0;
+
+	if (of_property_read_u32(np, "mediatek,refclk_ctrl",
+				 &refclk_ctrl) ||
+	    refclk_ctrl != TB132FU_K52_REFCLK_HW_MODE ||
+	    of_find_property(np, "phys", NULL) || host->caps ||
+	    !of_property_read_bool(np, "vcc-fixed-regulator") ||
+	    !hba->vreg_info.vcc || !hba->vreg_info.vcc->enabled ||
+	    hba->vreg_info.vccq || hba->vreg_info.vccq2)
+		return dev_err_probe(hba->dev, -EINVAL,
+			"TB132FU_612_UFS_K52 invalid firmware profile\n");
+
+	if (of_property_count_strings(np, "reset-names") !=
+	    (int)ARRAY_SIZE(reset_names) ||
+	    of_count_phandle_with_args(np, "resets", "#reset-cells") !=
+	    (int)ARRAY_SIZE(reset_names))
+		return dev_err_probe(hba->dev, -EINVAL,
+			"TB132FU_612_UFS_K52 invalid reset contract\n");
+
+	for (i = 0; i < ARRAY_SIZE(reset_names); i++) {
+		if (of_property_read_string_index(np, "reset-names", i,
+						  &name) ||
+		    strcmp(name, reset_names[i]))
+			return dev_err_probe(hba->dev, -EINVAL,
+				"TB132FU_612_UFS_K52 reset name mismatch\n");
+	}
+
+	if (!host->hci_reset || !host->unipro_reset || !host->crypto_reset)
+		return dev_err_probe(hba->dev, -ENODEV,
+			"TB132FU_612_UFS_K52 reset provider unavailable\n");
+
+	dev_info(hba->dev,
+		 "TB132FU_612_UFS_K52 profile=active refclk_ctrl=%u resets=3 phy=none\n",
+		 refclk_ctrl);
+	return 0;
+}
 
 static const struct ufs_dev_quirk ufs_mtk_dev_fixups[] = {
 	{ .wmanufacturerid = UFS_ANY_VENDOR,
@@ -182,6 +307,9 @@ static void ufs_mtk_crypto_enable(struct ufs_hba *hba)
 	struct arm_smccc_res res;
 
 	ufs_mtk_crypto_ctrl(res, 1);
+	if (ufs_mtk_is_tb132fu_k52(hba))
+		dev_info(hba->dev, "TB132FU_612_UFS_CRYPTO ret=%#lx\n",
+			 res.a0);
 	if (res.a0) {
 		dev_info(hba->dev, "%s: crypto enable failed, err: %lu\n",
 			 __func__, res.a0);
@@ -211,43 +339,121 @@ static void ufs_mtk_host_reset(struct ufs_hba *hba)
 		ufs_mtk_mphy_ctrl(UFS_MPHY_RESTORE, res);
 }
 
-static void ufs_mtk_init_reset_control(struct ufs_hba *hba,
-				       struct reset_control **rc,
-				       char *str)
+static int ufs_mtk_tb132fu_host_reset(struct ufs_hba *hba)
 {
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	int cleanup_ret;
+	int ret;
+
+	ret = reset_control_assert(host->hci_reset);
+	if (ret)
+		goto release_all;
+	ret = reset_control_assert(host->crypto_reset);
+	if (ret)
+		goto release_all;
+	ret = reset_control_assert(host->unipro_reset);
+	if (ret)
+		goto release_all;
+
+	usleep_range(100, 110);
+
+	ret = reset_control_deassert(host->unipro_reset);
+	if (ret)
+		goto release_all;
+	ret = reset_control_deassert(host->crypto_reset);
+	if (ret)
+		goto release_all;
+	ret = reset_control_deassert(host->hci_reset);
+	if (ret)
+		goto release_all;
+
+	dev_info(hba->dev, "TB132FU_612_UFS_HOST_RESET complete\n");
+	return 0;
+release_all:
+	cleanup_ret = reset_control_deassert(host->unipro_reset);
+	if (cleanup_ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_HOST_RESET unipro release failed: %d\n",
+			cleanup_ret);
+	cleanup_ret = reset_control_deassert(host->crypto_reset);
+	if (cleanup_ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_HOST_RESET crypto release failed: %d\n",
+			cleanup_ret);
+	cleanup_ret = reset_control_deassert(host->hci_reset);
+	if (cleanup_ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_HOST_RESET hci release failed: %d\n",
+			cleanup_ret);
+	return ret;
+}
+
+static int ufs_mtk_init_reset_control(struct ufs_hba *hba,
+				      struct reset_control **rc,
+				      const char *str)
+{
+	int ret;
+
 	*rc = devm_reset_control_get(hba->dev, str);
 	if (IS_ERR(*rc)) {
+		ret = PTR_ERR(*rc);
 		dev_info(hba->dev, "Failed to get reset control %s: %ld\n",
 			 str, PTR_ERR(*rc));
 		*rc = NULL;
+		return ret;
 	}
+
+	return 0;
 }
 
-static void ufs_mtk_init_reset(struct ufs_hba *hba)
+static int ufs_mtk_init_reset(struct ufs_hba *hba)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	bool required = ufs_mtk_is_tb132fu_k52(hba);
+	int ret;
 
-	ufs_mtk_init_reset_control(hba, &host->hci_reset,
-				   "hci_rst");
-	ufs_mtk_init_reset_control(hba, &host->unipro_reset,
-				   "unipro_rst");
-	ufs_mtk_init_reset_control(hba, &host->crypto_reset,
-				   "crypto_rst");
-	ufs_mtk_init_reset_control(hba, &host->mphy_reset,
-				   "mphy_rst");
+	ret = ufs_mtk_init_reset_control(hba, &host->hci_reset, "hci_rst");
+	if (ret && required)
+		return dev_err_probe(hba->dev, ret,
+			"TB132FU_612_UFS_K52 hci reset unavailable\n");
+	ret = ufs_mtk_init_reset_control(hba, &host->unipro_reset,
+					 "unipro_rst");
+	if (ret && required)
+		return dev_err_probe(hba->dev, ret,
+			"TB132FU_612_UFS_K52 unipro reset unavailable\n");
+	ret = ufs_mtk_init_reset_control(hba, &host->crypto_reset,
+					 "crypto_rst");
+	if (ret && required)
+		return dev_err_probe(hba->dev, ret,
+			"TB132FU_612_UFS_K52 crypto reset unavailable\n");
+
+	if (!required)
+		ufs_mtk_init_reset_control(hba, &host->mphy_reset,
+					   "mphy_rst");
+
+	return 0;
 }
 
 static int ufs_mtk_hce_enable_notify(struct ufs_hba *hba,
 				     enum ufs_notify_change_status status)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	bool tb132fu_k52 = ufs_mtk_is_tb132fu_k52(hba);
+	int ret;
 
 	if (status == PRE_CHANGE) {
 		if (host->unipro_lpm) {
 			hba->vps->hba_enable_delay_us = 0;
 		} else {
 			hba->vps->hba_enable_delay_us = 600;
-			ufs_mtk_host_reset(hba);
+			if (tb132fu_k52) {
+				ret = ufs_mtk_tb132fu_host_reset(hba);
+				if (ret)
+					return dev_err_probe(hba->dev, ret,
+						"TB132FU_612_UFS_HOST_RESET failed\n");
+			} else {
+				ufs_mtk_host_reset(hba);
+			}
 		}
 
 		if (hba->caps & UFSHCD_CAP_CRYPTO)
@@ -264,9 +470,18 @@ static int ufs_mtk_hce_enable_notify(struct ufs_hba *hba,
 		 * Turn on CLK_CG early to bypass abnormal ERR_CHK signal
 		 * to prevent host hang issue
 		 */
-		ufshcd_writel(hba,
-			      ufshcd_readl(hba, REG_UFS_XOUFS_CTRL) | 0x80,
-			      REG_UFS_XOUFS_CTRL);
+		if (!tb132fu_k52)
+			ufshcd_writel(hba,
+				      ufshcd_readl(hba, REG_UFS_XOUFS_CTRL) |
+				      0x80,
+				      REG_UFS_XOUFS_CTRL);
+	} else if (status == POST_CHANGE && tb132fu_k52) {
+		/* Exact MT6893 post-HCE performance threshold from K52. */
+		ufshcd_writel(hba, 0x00400080,
+			      TB132FU_K52_AXI_W_ULTRA_THR);
+		dev_info(hba->dev,
+			 "TB132FU_612_UFS_HCE post_change ultra=%#x\n",
+			 0x00400080);
 	}
 
 	return 0;
@@ -310,15 +525,135 @@ static int ufs_mtk_bind_mphy(struct ufs_hba *hba)
 	return err;
 }
 
+static int ufs_mtk_tb132fu_ref_clk_notify(struct ufs_hba *hba, bool on,
+					  unsigned long *fw_status)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(MTK_SIP_UFS_CONTROL,
+		      UFS_MTK_SIP_REF_CLK_NOTIFICATION,
+		      on, 0, 0, 0, 0, 0, &res);
+	*fw_status = res.a0;
+	if (res.a0) {
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_REFCLK firmware notify on=%u failed: %#lx\n",
+			on, res.a0);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int ufs_mtk_tb132fu_ref_clk_request(struct ufs_hba *hba, bool on,
+					   u32 *last_value)
+{
+	ktime_t timeout, time_checked;
+	u32 expected = on ? REFCLK_REQUEST : REFCLK_RELEASE;
+	u32 value;
+
+	ufshcd_writel(hba, expected, REG_UFS_REFCLK_CTRL);
+	/* Complete the MMIO write before validating request and acknowledge. */
+	mb();
+	timeout = ktime_add_us(ktime_get(), REFCLK_REQ_TIMEOUT_US);
+	do {
+		time_checked = ktime_get();
+		value = ufshcd_readl(hba, REG_UFS_REFCLK_CTRL);
+		if ((value & REFCLK_REQUEST) == expected &&
+		    !!(value & REFCLK_ACK) == on) {
+			*last_value = value;
+			return 0;
+		}
+		usleep_range(100, 200);
+	} while (ktime_before(time_checked, timeout));
+
+	*last_value = value;
+	return -ETIMEDOUT;
+}
+
+/*
+ * Restore the K52 one-notification state machine without consulting the
+ * software state.  Failure paths use this helper because the failed MMIO or
+ * firmware operation may have left hardware ahead of host->ref_clk_enabled.
+ */
+static int ufs_mtk_tb132fu_restore_ref_clk(struct ufs_hba *hba, bool on)
+{
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	unsigned long fw_status = 0;
+	u32 value = 0;
+	int ret;
+
+	if (on) {
+		ret = ufs_mtk_tb132fu_ref_clk_notify(hba, true, &fw_status);
+		if (ret)
+			return ret;
+		ufshcd_delay_us(host->ref_clk_ungating_wait_us, 10);
+		ret = ufs_mtk_tb132fu_ref_clk_request(hba, true, &value);
+	} else {
+		ret = ufs_mtk_tb132fu_ref_clk_request(hba, false, &value);
+		if (!ret) {
+			ufshcd_delay_us(host->ref_clk_gating_wait_us, 10);
+			ret = ufs_mtk_tb132fu_ref_clk_notify(hba, false, &fw_status);
+		}
+	}
+
+	if (ret)
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_REFCLK rollback on=%u failed=%d fw=%#lx reg=%#x\n",
+			on, ret, fw_status, value);
+	return ret;
+}
+
 static int ufs_mtk_setup_ref_clk(struct ufs_hba *hba, bool on)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct arm_smccc_res res;
 	ktime_t timeout, time_checked;
-	u32 value;
+	u32 value = 0;
 
 	if (host->ref_clk_enabled == on)
 		return 0;
+
+	if (ufs_mtk_is_tb132fu_k52(hba)) {
+		unsigned long fw_status = 0;
+		int ret;
+		int rollback_ret;
+
+		/*
+		 * Lenovo K52 uses service 0x276 with only command and on/off;
+		 * every remaining argument is zero. It sends one notification,
+		 * before an ON request and after an acknowledged OFF release.
+		 */
+		if (on) {
+			ret = ufs_mtk_tb132fu_ref_clk_notify(hba, true, &fw_status);
+			if (ret)
+				goto tb132fu_rollback;
+			ufshcd_delay_us(host->ref_clk_ungating_wait_us, 10);
+			ret = ufs_mtk_tb132fu_ref_clk_request(hba, true, &value);
+		} else {
+			ret = ufs_mtk_tb132fu_ref_clk_request(hba, false, &value);
+			if (!ret) {
+				ufshcd_delay_us(host->ref_clk_gating_wait_us, 10);
+				ret = ufs_mtk_tb132fu_ref_clk_notify(hba, false, &fw_status);
+			}
+		}
+		if (ret)
+			goto tb132fu_rollback;
+
+		host->ref_clk_enabled = on;
+		dev_info(hba->dev,
+			 "TB132FU_612_UFS_REFCLK on=%u notify=%#lx reg=%#x\n",
+			 on, fw_status, value);
+		return 0;
+
+ tb132fu_rollback:
+		dev_err(hba->dev,
+			"TB132FU_612_UFS_REFCLK transition on=%u failed=%d fw=%#lx reg=%#x\n",
+			on, ret, fw_status, value);
+		rollback_ret = ufs_mtk_tb132fu_restore_ref_clk(hba, !on);
+		if (!rollback_ret)
+			host->ref_clk_enabled = !on;
+		return ret;
+	}
 
 	ufs_mtk_ref_clk_notify(on, PRE_CHANGE, res);
 
@@ -359,7 +694,8 @@ out:
 }
 
 static void ufs_mtk_setup_ref_clk_wait_us(struct ufs_hba *hba,
-					  u16 gating_us)
+					  u16 gating_us,
+					  u16 ungating_us)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 
@@ -370,7 +706,7 @@ static void ufs_mtk_setup_ref_clk_wait_us(struct ufs_hba *hba,
 		host->ref_clk_gating_wait_us = gating_us;
 	}
 
-	host->ref_clk_ungating_wait_us = REFCLK_DEFAULT_WAIT_US;
+	host->ref_clk_ungating_wait_us = ungating_us;
 }
 
 static void ufs_mtk_dbg_sel(struct ufs_hba *hba)
@@ -671,21 +1007,34 @@ static void ufs_mtk_scale_perf(struct ufs_hba *hba, bool scale_up)
 	ufs_mtk_boost_crypt(hba, scale_up);
 }
 
-static void ufs_mtk_pwr_ctrl(struct ufs_hba *hba, bool on)
+static int ufs_mtk_pwr_ctrl(struct ufs_hba *hba, bool on)
 {
 	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
+	int ret;
 
 	if (on) {
-		phy_power_on(host->mphy);
-		ufs_mtk_setup_ref_clk(hba, on);
+		ret = phy_power_on(host->mphy);
+		if (ret)
+			return ret;
+		ret = ufs_mtk_setup_ref_clk(hba, on);
+		if (ret) {
+			phy_power_off(host->mphy);
+			return ret;
+		}
 		if (!ufshcd_is_clkscaling_supported(hba))
 			ufs_mtk_scale_perf(hba, on);
 	} else {
 		if (!ufshcd_is_clkscaling_supported(hba))
 			ufs_mtk_scale_perf(hba, on);
-		ufs_mtk_setup_ref_clk(hba, on);
-		phy_power_off(host->mphy);
+		ret = ufs_mtk_setup_ref_clk(hba, on);
+		if (ret)
+			return ret;
+		ret = phy_power_off(host->mphy);
+		if (ret)
+			return ret;
 	}
+
+	return 0;
 }
 
 static void ufs_mtk_mcq_disable_irq(struct ufs_hba *hba)
@@ -769,11 +1118,12 @@ static int ufs_mtk_setup_clocks(struct ufs_hba *hba, bool on,
 		}
 
 		if (clk_pwr_off)
-			ufs_mtk_pwr_ctrl(hba, false);
+			ret = ufs_mtk_pwr_ctrl(hba, false);
 		ufs_mtk_mcq_disable_irq(hba);
 	} else if (on && status == POST_CHANGE) {
-		ufs_mtk_pwr_ctrl(hba, true);
-		ufs_mtk_mcq_enable_irq(hba);
+		ret = ufs_mtk_pwr_ctrl(hba, true);
+		if (!ret)
+			ufs_mtk_mcq_enable_irq(hba);
 	}
 
 	return ret;
@@ -966,6 +1316,8 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	struct device *dev = hba->dev;
 	struct ufs_mtk_host *host;
 	struct Scsi_Host *shost = hba->host;
+	bool tb132fu_k52;
+	int cleanup_err;
 	int err = 0;
 	struct arm_smccc_res res;
 
@@ -978,6 +1330,7 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 
 	host->hba = hba;
 	ufshcd_set_variant(hba, host);
+	tb132fu_k52 = ufs_mtk_is_tb132fu_k52(hba);
 
 	id = of_match_device(ufs_mtk_of_match, dev);
 	if (!id) {
@@ -994,40 +1347,67 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
-	ufs_mtk_init_reset(hba);
+	err = ufs_mtk_init_reset(hba);
+	if (err)
+		goto out_variant_clear;
+
+	err = ufs_mtk_tb132fu_validate(hba);
+	if (err)
+		goto out_variant_clear;
+
+	if (tb132fu_k52) {
+		/* K52 MT6893 keeps VCC on, including during sleep/Hibern8. */
+		hba->vreg_info.vcc->always_on = true;
+		hba->spm_lvl = UFS_PM_LVL_3;
+		/* Autonomous power transitions remain unqualified. */
+		host->caps |= UFS_MTK_CAP_DISABLE_AH8 |
+			      UFS_MTK_CAP_DISABLE_MCQ;
+		host->mcq_nr_intr = 0;
+		hba->caps &= ~(UFSHCD_CAP_RPM_AUTOSUSPEND |
+			       UFSHCD_CAP_CLK_GATING |
+			       UFSHCD_CAP_CRYPTO |
+			       UFSHCD_CAP_WB_EN |
+			       UFSHCD_CAP_CLK_SCALING |
+			       UFSHCD_CAP_HIBERN8_WITH_CLK_GATING);
+		hba->capabilities &= ~MASK_AUTO_HIBERN8_SUPPORT;
+		hba->ahit = 0;
+		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
+		dev_info(hba->dev,
+			 "TB132FU_612_UFS_DISCOVERY runtime_active_only=1 vcc_always_on=1 system_pm_level=3 crypto=0 ah8=0 mcq=0 wb=0 scaling=0\n");
+	} else {
+		/* Enable runtime autosuspend */
+		hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
+
+		/* Enable clock-gating */
+		hba->caps |= UFSHCD_CAP_CLK_GATING;
+
+		/* Enable inline encryption */
+		hba->caps |= UFSHCD_CAP_CRYPTO;
+
+		/* Enable WriteBooster */
+		hba->caps |= UFSHCD_CAP_WB_EN;
+
+		/* Enable clk scaling */
+		hba->caps |= UFSHCD_CAP_CLK_SCALING;
+
+		/* Set runtime pm delay to replace default */
+		shost->rpm_autosuspend_delay = MTK_RPM_AUTOSUSPEND_DELAY_MS;
+
+		hba->quirks |= UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL;
+		hba->quirks |= UFSHCD_QUIRK_MCQ_BROKEN_INTR;
+		hba->quirks |= UFSHCD_QUIRK_MCQ_BROKEN_RTC;
+		hba->vps->wb_flush_threshold = UFS_WB_BUF_REMAIN_PERCENT(80);
+
+		if (host->caps & UFS_MTK_CAP_DISABLE_AH8)
+			hba->caps |= UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
+
+		if (host->caps & UFS_MTK_CAP_DISABLE_MCQ)
+			hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
+	}
 
 	/* backup mphy setting if mphy can reset */
 	if (host->mphy_reset)
 		ufs_mtk_mphy_ctrl(UFS_MPHY_BACKUP, res);
-
-	/* Enable runtime autosuspend */
-	hba->caps |= UFSHCD_CAP_RPM_AUTOSUSPEND;
-
-	/* Enable clock-gating */
-	hba->caps |= UFSHCD_CAP_CLK_GATING;
-
-	/* Enable inline encryption */
-	hba->caps |= UFSHCD_CAP_CRYPTO;
-
-	/* Enable WriteBooster */
-	hba->caps |= UFSHCD_CAP_WB_EN;
-
-	/* Enable clk scaling*/
-	hba->caps |= UFSHCD_CAP_CLK_SCALING;
-
-	/* Set runtime pm delay to replace default */
-	shost->rpm_autosuspend_delay = MTK_RPM_AUTOSUSPEND_DELAY_MS;
-
-	hba->quirks |= UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL;
-	hba->quirks |= UFSHCD_QUIRK_MCQ_BROKEN_INTR;
-	hba->quirks |= UFSHCD_QUIRK_MCQ_BROKEN_RTC;
-	hba->vps->wb_flush_threshold = UFS_WB_BUF_REMAIN_PERCENT(80);
-
-	if (host->caps & UFS_MTK_CAP_DISABLE_AH8)
-		hba->caps |= UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
-
-	if (host->caps & UFS_MTK_CAP_DISABLE_MCQ)
-		hba->quirks |= UFSHCD_QUIRK_BROKEN_LSDBS_CAP;
 
 	ufs_mtk_init_clocks(hba);
 
@@ -1038,7 +1418,9 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 	 *
 	 * Enable phy clocks specifically here.
 	 */
-	ufs_mtk_mphy_power_on(hba, true);
+	err = ufs_mtk_mphy_power_on(hba, true);
+	if (err)
+		goto out_variant_clear;
 
 	if (ufs_mtk_is_rtff_mtcmos(hba)) {
 		/* First Restore here, to avoid backup unexpected value */
@@ -1048,7 +1430,19 @@ static int ufs_mtk_init(struct ufs_hba *hba)
 		ufs_mtk_mtcmos_ctrl(true, res);
 	}
 
-	ufs_mtk_setup_clocks(hba, true, POST_CHANGE);
+	err = ufs_mtk_setup_clocks(hba, true, POST_CHANGE);
+	if (err) {
+		if (tb132fu_k52) {
+			cleanup_err = ufs_mtk_tb132fu_restore_ref_clk(hba, false);
+			if (!cleanup_err)
+				host->ref_clk_enabled = false;
+			else
+				dev_err(hba->dev,
+					"TB132FU_612_UFS_REFCLK final cleanup failed: %d\n",
+					cleanup_err);
+		}
+		goto out_variant_clear;
+	}
 
 	host->ip_ver = ufshcd_readl(hba, REG_UFS_MTK_IP_VER);
 
@@ -1325,10 +1719,11 @@ static int ufs_mtk_link_set_lpm(struct ufs_hba *hba)
 {
 	int err;
 
-	/* Disable reset confirm feature by UniPro */
-	ufshcd_writel(hba,
-		      (ufshcd_readl(hba, REG_UFS_XOUFS_CTRL) & ~0x100),
-		      REG_UFS_XOUFS_CTRL);
+	/* The fitted K52 transaction has no newer reset-confirm write. */
+	if (!ufs_mtk_is_tb132fu_k52(hba))
+		ufshcd_writel(hba,
+			      (ufshcd_readl(hba, REG_UFS_XOUFS_CTRL) & ~0x100),
+			      REG_UFS_XOUFS_CTRL);
 
 	err = ufs_mtk_unipro_set_lpm(hba, true);
 	if (err) {
@@ -1365,6 +1760,10 @@ static void ufs_mtk_vsx_set_lpm(struct ufs_hba *hba, bool lpm)
 static void ufs_mtk_dev_vreg_set_lpm(struct ufs_hba *hba, bool lpm)
 {
 	bool skip_vccqx = false;
+
+	/* K52 has no SiP bit-7 VSX transaction in its accepted UFS path. */
+	if (ufs_mtk_is_tb132fu_k52(hba))
+		return;
 
 	/* Prevent entering LPM when device is still active */
 	if (lpm && ufshcd_is_ufs_dev_active(hba))
@@ -1419,6 +1818,30 @@ static int ufs_mtk_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	int err;
 	struct arm_smccc_res res;
 
+	if (ufs_mtk_is_tb132fu_k52(hba)) {
+		if (pm_op != UFS_SYSTEM_PM || hba->spm_lvl != UFS_PM_LVL_3 ||
+		    !hba->vreg_info.vcc->always_on)
+			return -EBUSY;
+		if (status == PRE_CHANGE) {
+			if (!ufs_mtk_tb132fu_pm_allowed())
+				return -EBUSY;
+			dev_info(hba->dev, "TB132FU_612_UFS_PM wl_pre=admitted\n");
+			return 0;
+		}
+		if (status != POST_CHANGE)
+			return -EINVAL;
+		if (hba->curr_dev_pwr_mode != UFS_SLEEP_PWR_MODE ||
+		    !ufshcd_is_link_hibern8(hba))
+			return -EBUSY;
+		err = ufs_mtk_link_set_lpm(hba);
+		dev_info(hba->dev,
+			 "TB132FU_612_UFS_PM wl_sleep_h8=%d vcc_on=%u\n",
+			 err, hba->vreg_info.vcc->enabled);
+		if (err)
+			goto fail;
+		return 0;
+	}
+
 	if (status == PRE_CHANGE) {
 		if (ufshcd_is_auto_hibern8_supported(hba))
 			ufs_mtk_auto_hibern8_disable(hba);
@@ -1445,7 +1868,8 @@ static int ufs_mtk_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	if (ufshcd_is_link_off(hba))
 		ufs_mtk_device_reset_ctrl(0, res);
 
-	ufs_mtk_sram_pwr_ctrl(false, res);
+	if (!ufs_mtk_is_tb132fu_k52(hba))
+		ufs_mtk_sram_pwr_ctrl(false, res);
 
 	return 0;
 fail:
@@ -1460,13 +1884,36 @@ fail:
 
 static int ufs_mtk_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	int err;
 	struct arm_smccc_res res;
+
+	if (ufs_mtk_is_tb132fu_k52(hba)) {
+		/* Inverse must run even if admission expired during suspend. */
+		if (ufshcd_is_link_hibern8(hba))
+			err = ufs_mtk_link_set_hpm(hba);
+		else if (ufshcd_is_link_active(hba) && !host->unipro_lpm)
+			err = 0;
+		else
+			err = -EIO;
+		dev_info(hba->dev, "TB132FU_612_UFS_PM wl_restore=%d link=%u\n",
+			 err, hba->uic_link_state);
+		if (err) {
+			int recovery = ufshcd_link_recovery(hba);
+
+			dev_err(hba->dev,
+				"TB132FU_612_UFS_PM wl_restore_failure=%d recovery=%d link=%u\n",
+				err, recovery, hba->uic_link_state);
+			return recovery ?: (ufshcd_is_link_active(hba) ? 0 : -EIO);
+		}
+		return 0;
+	}
 
 	if (hba->ufshcd_state != UFSHCD_STATE_OPERATIONAL)
 		ufs_mtk_dev_vreg_set_lpm(hba, false);
 
-	ufs_mtk_sram_pwr_ctrl(true, res);
+	if (!ufs_mtk_is_tb132fu_k52(hba))
+		ufs_mtk_sram_pwr_ctrl(true, res);
 
 	err = ufs_mtk_mphy_power_on(hba, true);
 	if (err)
@@ -1503,6 +1950,7 @@ static void ufs_mtk_dbg_register_dump(struct ufs_hba *hba)
 
 static int ufs_mtk_apply_dev_quirks(struct ufs_hba *hba)
 {
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct ufs_dev_info *dev_info = &hba->dev_info;
 	u16 mid = dev_info->wmanufacturerid;
 
@@ -1528,14 +1976,22 @@ static int ufs_mtk_apply_dev_quirks(struct ufs_hba *hba)
 	 * requirements.
 	 */
 	if (mid == UFS_VENDOR_SAMSUNG)
-		ufs_mtk_setup_ref_clk_wait_us(hba, 1);
+		ufs_mtk_setup_ref_clk_wait_us(hba, 1, 32);
 	else if (mid == UFS_VENDOR_SKHYNIX)
-		ufs_mtk_setup_ref_clk_wait_us(hba, 30);
+		ufs_mtk_setup_ref_clk_wait_us(hba, 30, 30);
 	else if (mid == UFS_VENDOR_TOSHIBA)
-		ufs_mtk_setup_ref_clk_wait_us(hba, 100);
+		ufs_mtk_setup_ref_clk_wait_us(hba, 100, 32);
 	else
 		ufs_mtk_setup_ref_clk_wait_us(hba,
+					      REFCLK_DEFAULT_WAIT_US,
 					      REFCLK_DEFAULT_WAIT_US);
+
+	if (ufs_mtk_is_tb132fu_k52(hba))
+		dev_info(hba->dev,
+			 "TB132FU_612_UFS_DEVICE mid=%#x model=%s gate_us=%u ungate_us=%u\n",
+			 mid, dev_info->model,
+			 host->ref_clk_gating_wait_us,
+			 host->ref_clk_ungating_wait_us);
 	return 0;
 }
 
@@ -1786,6 +2242,9 @@ static void ufs_mtk_config_scsi_dev(struct scsi_device *sdev)
 	struct ufs_hba *hba = shost_priv(sdev->host);
 
 	dev_dbg(hba->dev, "lu %llu scsi device configured", sdev->lun);
+	if (ufs_mtk_is_tb132fu_k52(hba))
+		dev_info(hba->dev, "TB132FU_612_UFS_LUN lun=%llu\n",
+			 sdev->lun);
 	if (sdev->lun == 2)
 		blk_queue_flag_set(QUEUE_FLAG_SAME_FORCE, sdev->request_queue);
 }
@@ -1820,6 +2279,7 @@ static const struct ufs_hba_variant_ops ufs_hba_mtk_vops = {
 	.mcq_config_resource = ufs_mtk_mcq_config_resource,
 	.config_esi          = ufs_mtk_config_esi,
 	.config_scsi_dev     = ufs_mtk_config_scsi_dev,
+	.needs_wlun_ua_clear = ufs_mtk_tb132fu_needs_wlun_ua_clear,
 };
 
 /**
@@ -1832,6 +2292,7 @@ static int ufs_mtk_probe(struct platform_device *pdev)
 {
 	int err;
 	struct device *dev = &pdev->dev;
+	struct ufs_hba *hba;
 	struct device_node *reset_node;
 	struct platform_device *reset_pdev;
 	struct device_link *link;
@@ -1863,6 +2324,14 @@ static int ufs_mtk_probe(struct platform_device *pdev)
 skip_reset:
 	/* perform generic probe */
 	err = ufshcd_pltfrm_init(pdev, &ufs_hba_mtk_vops);
+	if (!err) {
+		hba = platform_get_drvdata(pdev);
+		if (hba && ufs_mtk_is_tb132fu_k52(hba)) {
+			pm_runtime_forbid(dev);
+			dev_info(dev,
+				 "TB132FU_612_UFS_PM runtime_forbidden=1 system_suspend=trial_only\n");
+		}
+	}
 
 out:
 	if (err)
@@ -1887,8 +2356,20 @@ static void ufs_mtk_remove(struct platform_device *pdev)
 static int ufs_mtk_system_suspend(struct device *dev)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct arm_smccc_res res;
 	int ret;
+
+	if (ufs_mtk_is_tb132fu_k52(hba)) {
+		if (!ufs_mtk_tb132fu_pm_allowed() ||
+		    hba->curr_dev_pwr_mode != UFS_SLEEP_PWR_MODE ||
+		    !ufshcd_is_link_hibern8(hba))
+			return -EBUSY;
+		ret = ufshcd_system_suspend(dev);
+		dev_info(dev, "TB132FU_612_UFS_PM host_suspend=%d refclk_on=%u\n",
+			 ret, host->ref_clk_enabled);
+		return ret;
+	}
 
 	ret = ufshcd_system_suspend(dev);
 	if (ret)
@@ -1905,7 +2386,16 @@ static int ufs_mtk_system_suspend(struct device *dev)
 static int ufs_mtk_system_resume(struct device *dev)
 {
 	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_mtk_host *host = ufshcd_get_variant(hba);
 	struct arm_smccc_res res;
+
+	if (ufs_mtk_is_tb132fu_k52(hba)) {
+		int ret = ufshcd_system_resume(dev);
+
+		dev_info(dev, "TB132FU_612_UFS_PM host_resume=%d refclk_on=%u\n",
+			 ret, host->ref_clk_enabled);
+		return ret;
+	}
 
 	ufs_mtk_dev_vreg_set_lpm(hba, false);
 
@@ -1922,6 +2412,9 @@ static int ufs_mtk_runtime_suspend(struct device *dev)
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct arm_smccc_res res;
 	int ret = 0;
+
+	if (ufs_mtk_is_tb132fu_k52(hba))
+		return -EBUSY;
 
 	ret = ufshcd_runtime_suspend(dev);
 	if (ret)
@@ -1940,6 +2433,9 @@ static int ufs_mtk_runtime_resume(struct device *dev)
 	struct ufs_hba *hba = dev_get_drvdata(dev);
 	struct arm_smccc_res res;
 
+	if (ufs_mtk_is_tb132fu_k52(hba))
+		return 0;
+
 	if (ufs_mtk_is_rtff_mtcmos(hba))
 		ufs_mtk_mtcmos_ctrl(true, res);
 
@@ -1949,13 +2445,32 @@ static int ufs_mtk_runtime_resume(struct device *dev)
 }
 #endif
 
+static int ufs_mtk_system_prepare(struct device *dev)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+
+	if (ufs_mtk_is_tb132fu_k52(hba)) {
+		if (!ufs_mtk_tb132fu_pm_allowed() || hba->spm_lvl != UFS_PM_LVL_3)
+			return -EBUSY;
+		return __ufshcd_suspend_prepare(dev, false);
+	}
+	return ufshcd_suspend_prepare(dev);
+}
+
+static void ufs_mtk_system_complete(struct device *dev)
+{
+	ufshcd_resume_complete(dev);
+	if (ufs_mtk_is_tb132fu_k52(dev_get_drvdata(dev)))
+		atomic64_set(&tb132fu_ufs_pm_trial_until, 0);
+}
+
 static const struct dev_pm_ops ufs_mtk_pm_ops = {
 	SET_SYSTEM_SLEEP_PM_OPS(ufs_mtk_system_suspend,
 				ufs_mtk_system_resume)
 	SET_RUNTIME_PM_OPS(ufs_mtk_runtime_suspend,
 			   ufs_mtk_runtime_resume, NULL)
-	.prepare	 = ufshcd_suspend_prepare,
-	.complete	 = ufshcd_resume_complete,
+	.prepare	 = ufs_mtk_system_prepare,
+	.complete	 = ufs_mtk_system_complete,
 };
 
 static struct platform_driver ufs_mtk_pltform = {
