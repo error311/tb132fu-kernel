@@ -10319,9 +10319,18 @@ static int tb132fu_native_release(struct inode *inode, struct file *file)
 			found = session;
 			break;
 		}
-	if (!found || !tb132fu_native_users) {
+	/* A register VMA owns vm_file until its close callback completes. A
+	 * contradictory final release, or an already quarantined cohort, must
+	 * retain the session and every supplier before ISP_release can touch
+	 * registers or discard per-file state. Do not turn that fault into a
+	 * whole-device panic or continue an unproved hardware inverse.
+	 */
+	if (!found || !tb132fu_native_users || tb132fu_native_poisoned ||
+	    (tb132fu_native_users == 1 && atomic_read(&tb132fu_native_vmas))) {
 		tb132fu_native_poisoned = true;
 		__pm_stay_awake(isp_wake_lock);
+		dev_err(&tb132fu_isp_passive_owner->dev,
+			"native ISP release ownership/VMA fault; session and suppliers retained\n");
 		ret = -EUCLEAN;
 		goto out;
 	}
@@ -10333,9 +10342,6 @@ static int tb132fu_native_release(struct inode *inode, struct file *file)
 			ISP_StopSVHW(i);
 	ISP_release(inode, file);
 	if (!--tb132fu_native_users) {
-		/* vm_file also retains the file: release cannot precede its last VMA. */
-		if (atomic_read(&tb132fu_native_vmas))
-			panic("TB132FU ISP file released with live register VMA");
 		for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++)
 			disable_irq(isp_devs[i].irq);
 		flush_workqueue(isr_log_wq);
