@@ -30,7 +30,22 @@
 #include <linux/reset-controller.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
+#include <linux/rtc.h>
+#include <linux/random.h>
+#include <linux/pm_wakeup.h>
+#include <linux/suspend.h>
+#include <linux/soc/mediatek/mtk_tb132fu_cpu_idle.h>
+#include <linux/pstore_ram.h>
+#include <linux/timekeeping.h>
+#include <linux/of_platform.h>
+#include <linux/mtk_tb132fu_thermal_reset.h>
 #include <linux/interrupt.h>
+#include <linux/atomic.h>
+#include <linux/arm-smccc.h>
+#include <linux/psci.h>
+#include <uapi/linux/psci.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_reset.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_guard.h>
 
 #define WDT_MAX_TIMEOUT		31
 #define WDT_MIN_TIMEOUT		2
@@ -66,23 +81,62 @@
 
 #define MT7988_TOPRGU_SW_RST_NUM	24
 
+struct mtk_wdt_dev;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+static int camera_pm_validate_locked(struct mtk_wdt_dev *wdt);
+static int camera_pm_validate_owner_locked(struct mtk_wdt_dev *wdt);
+static int camera_pm_validate_hardware_locked(struct mtk_wdt_dev *wdt);
+static int camera_pm_release(void *data);
+#endif
+
 static bool nowayout = WATCHDOG_NOWAYOUT;
 static unsigned int timeout;
 
 struct mtk_wdt_dev {
 	struct watchdog_device wdt_dev;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	bool tb132fu_probe_complete;
+#endif
 	void __iomem *wdt_base;
-	spinlock_t lock; /* protects WDT_SWSYSRST reg */
+	spinlock_t lock; /* protects reset and owned request RMW */
+	atomic_t camera_reset_phase; /* zero: camera never owns reset hardware */
+	atomic64_t camera_reset_state; /* never-reused epoch plus native phase */
+	u64 camera_reset_generation; /* immutable within an epoch */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && \
+    IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+	u64 camera_pm_state, camera_pm_generation;
+	u32 camera_pm_mode, camera_pm_length, camera_pm_req, camera_pm_irq;
+	bool camera_pm_suspended, camera_pm_resumed;
+	bool camera_pm_quiescent, camera_pm_counter_armed;
+	u64 camera_pm_deadline_ns;
+	int camera_pm_error;
+#endif
 	struct reset_controller_dev rcdev;
 	bool disable_wdt_extrst;
 	bool reset_by_toprgu;
 	bool has_swsysrst_en;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+ bool camera_pm_phase_lifetime, camera_pm_return_attempted;
+ u64 camera_pm_entry_deadline_ns;
+ u64 camera_pm_episode,camera_pm_episode_returned,camera_pm_hard_stop_ns;
+ u64 camera_pm_episode_deadline_ns;
+ u32 camera_pm_phase_seconds;
+#endif
 };
 
 struct mtk_wdt_data {
 	int toprgu_sw_rst_num;
 	bool has_swsysrst_en;
 };
+
+static bool camera_pm_owned(struct mtk_wdt_dev *wdt)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+ return READ_ONCE(wdt->camera_pm_state) != 0;
+#else
+ return false;
+#endif
+}
 
 static const struct mtk_wdt_data mt2712_data = {
 	.toprgu_sw_rst_num = MT2712_TOPRGU_SW_RST_NUM,
@@ -156,6 +210,10 @@ static int toprgu_reset_update(struct reset_controller_dev *rcdev,
 		 container_of(rcdev, struct mtk_wdt_dev, rcdev);
 
 	spin_lock_irqsave(&data->lock, flags);
+	if ((atomic_read(&data->camera_reset_phase) || camera_pm_owned(data))) {
+		spin_unlock_irqrestore(&data->lock, flags);
+		return -EBUSY;
+	}
 
 	if (assert && data->has_swsysrst_en)
 		toprgu_reset_sw_en_unlocked(data, id, true);
@@ -212,7 +270,6 @@ static int toprgu_register_reset_controller(struct platform_device *pdev,
 	int ret;
 	struct mtk_wdt_dev *mtk_wdt = platform_get_drvdata(pdev);
 
-	spin_lock_init(&mtk_wdt->lock);
 
 	mtk_wdt->rcdev.owner = THIS_MODULE;
 	mtk_wdt->rcdev.nr_resets = rst_num;
@@ -225,7 +282,7 @@ static int toprgu_register_reset_controller(struct platform_device *pdev,
 	return ret;
 }
 
-static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
+static int mtk_wdt_restart_unlocked(struct watchdog_device *wdt_dev,
 			   unsigned long action, void *data)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
@@ -247,7 +304,7 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
 	return 0;
 }
 
-static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
+static int mtk_wdt_ping_unlocked(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
@@ -257,7 +314,7 @@ static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
 	return 0;
 }
 
-static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
+static int mtk_wdt_set_timeout_unlocked(struct watchdog_device *wdt_dev,
 				unsigned int timeout)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
@@ -280,10 +337,12 @@ static int mtk_wdt_set_timeout(struct watchdog_device *wdt_dev,
 			| WDT_LENGTH_KEY;
 	iowrite32(reg, wdt_base + WDT_LENGTH);
 
-	mtk_wdt_ping(wdt_dev);
+	mtk_wdt_ping_unlocked(wdt_dev);
 
 	return 0;
 }
+
+static int mtk_wdt_set_timeout(struct watchdog_device *, unsigned int);
 
 static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 {
@@ -298,7 +357,7 @@ static void mtk_wdt_init(struct watchdog_device *wdt_dev)
 	}
 }
 
-static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
+static int mtk_wdt_stop_unlocked(struct watchdog_device *wdt_dev)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
@@ -312,14 +371,14 @@ static int mtk_wdt_stop(struct watchdog_device *wdt_dev)
 	return 0;
 }
 
-static int mtk_wdt_start(struct watchdog_device *wdt_dev)
+static int mtk_wdt_start_unlocked(struct watchdog_device *wdt_dev)
 {
 	u32 reg;
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
 	void __iomem *wdt_base = mtk_wdt->wdt_base;
 	int ret;
 
-	ret = mtk_wdt_set_timeout(wdt_dev, wdt_dev->timeout);
+	ret = mtk_wdt_set_timeout_unlocked(wdt_dev, wdt_dev->timeout);
 	if (ret < 0)
 		return ret;
 
@@ -338,7 +397,7 @@ static int mtk_wdt_start(struct watchdog_device *wdt_dev)
 	return 0;
 }
 
-static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
+static int mtk_wdt_set_pretimeout_unlocked(struct watchdog_device *wdd,
 				  unsigned int timeout)
 {
 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdd);
@@ -358,7 +417,83 @@ static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd,
 	reg |= WDT_MODE_KEY;
 	iowrite32(reg, wdt_base + WDT_MODE);
 
-	return mtk_wdt_set_timeout(wdd, wdd->timeout);
+	return mtk_wdt_set_timeout_unlocked(wdd, wdd->timeout);
+}
+
+/* Claim serializes against every in-flight generic writer. Once claimed,
+ * no watchdog-core/userspace/PM/restart callback can reload or reconfigure.
+ * The native heartbeat below uses trylock and never waits for this lock.
+ */
+static int mtk_wdt_restart(struct watchdog_device *wdd, unsigned long action, void *data)
+{
+ struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  mtk_wdt_restart_unlocked(wdd, action, data);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+static int mtk_wdt_ping(struct watchdog_device *wdd)
+{
+ struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  mtk_wdt_ping_unlocked(wdd);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+static int mtk_wdt_set_timeout(struct watchdog_device *wdd, unsigned int timeout)
+{
+ struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  mtk_wdt_set_timeout_unlocked(wdd, timeout);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+static int mtk_wdt_stop(struct watchdog_device *wdd)
+{
+ struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  mtk_wdt_stop_unlocked(wdd);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+static int mtk_wdt_start(struct watchdog_device *wdd)
+{
+ struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  mtk_wdt_start_unlocked(wdd);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+static int mtk_wdt_set_pretimeout(struct watchdog_device *wdd, unsigned int timeout)
+{
+ struct mtk_wdt_dev *wdt = watchdog_get_drvdata(wdd);
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  mtk_wdt_set_pretimeout_unlocked(wdd, timeout);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
 }
 
 static irqreturn_t mtk_wdt_isr(int irq, void *arg)
@@ -395,6 +530,386 @@ static const struct watchdog_ops mtk_wdt_ops = {
 	.restart	= mtk_wdt_restart,
 };
 
+/* Inactive TB132FU-only phase: no probe/PM caller is installed.
+ * A reviewed board DT and calibrated LVTS/SSPM/protection ordering are required
+ * before adding any caller. The root compatible below is proposed, not present
+ * in the retained K52 DT. Never fall back to a generic MT6893 machine match.
+ */
+#define TB132FU_WDT_REQ_MODE		0x30
+#define TB132FU_WDT_REQ_MODE_KEY		0x33000000
+#define TB132FU_WDT_REQ_IRQ_EN		0x34
+#define TB132FU_WDT_REQ_IRQ_KEY		0x44000000
+#define TB132FU_WDT_REQ_DEBUG_EN		BIT(19)
+#define TB132FU_WDT_THERMAL_REQUESTS	(BIT(18) | BIT(0))
+#define TB132FU_WDT_REQ_STATE_MASK	GENMASK(23, 0)
+
+static int __maybe_unused
+mtk_wdt_tb132fu_thermal_handoff(struct platform_device *pdev)
+{
+	struct mtk_wdt_dev *wdt = platform_get_drvdata(pdev);
+	struct resource *res;
+	unsigned long flags;
+	u32 before, after, expected, mode, irq;
+	int ret = 0;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6893-wdt"))
+		return -ENODEV;
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || res->start != 0x10007000 || resource_size(res) != 0x1000)
+		return -EINVAL;
+	if (!wdt || !wdt->wdt_base)
+		return -EINVAL;
+
+	/* Same watchdog owner/lock; no independent thermal MMIO or syscon writer.
+	 * The final selected graph must establish that exclusivity before calling.
+	 */
+	spin_lock_irqsave(&wdt->lock, flags);
+	if (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	before = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	expected = before & ~TB132FU_WDT_REQ_DEBUG_EN;
+	writel(expected | TB132FU_WDT_REQ_MODE_KEY,
+		wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	after = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	if ((after ^ expected) & TB132FU_WDT_REQ_STATE_MASK) {
+		ret = -EIO;
+		goto out;
+	}
+
+	before = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	expected = before | TB132FU_WDT_THERMAL_REQUESTS;
+	writel(expected | TB132FU_WDT_REQ_MODE_KEY,
+		wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	after = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	if ((after ^ expected) & TB132FU_WDT_REQ_STATE_MASK) {
+		ret = -EIO;
+		goto out;
+	}
+
+	before = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+	expected = before & ~TB132FU_WDT_THERMAL_REQUESTS;
+	writel(expected | TB132FU_WDT_REQ_IRQ_KEY,
+		wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+	after = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+	if ((after ^ expected) & TB132FU_WDT_REQ_STATE_MASK) {
+		ret = -EIO;
+		goto out;
+	}
+
+	mode = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+	if ((mode & (TB132FU_WDT_REQ_DEBUG_EN | TB132FU_WDT_THERMAL_REQUESTS)) !=
+	    TB132FU_WDT_THERMAL_REQUESTS || (irq & TB132FU_WDT_THERMAL_REQUESTS))
+		ret = -EIO;
+out:
+	/* Never roll back by disabling a thermal reset request after an error. */
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return ret;
+}
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+#if !IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG) || \
+    !IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) || \
+    IS_ENABLED(CONFIG_DEVICE_MODULES_MEDIATEK_WATCHDOG) || defined(MODULE)
+#error "TB132FU protection requires the unique built-in core watchdog and LVTS"
+#endif
+
+static struct platform_driver mtk_wdt_driver;
+
+struct mtk_tb132fu_thermal_reset {
+	struct platform_device *supplier;
+	struct device *consumer;
+};
+
+static void tb132fu_reset_put_device(void *data)
+{
+	put_device(data);
+}
+
+/* Called with supplier device lock, including every later MMIO operation.
+ * A matching OF node is insufficient: drvdata is interpreted only after the
+ * exact owning driver is bound and its entire probe completed successfully.
+ */
+static int tb132fu_reset_owner_ready(struct platform_device *pdev)
+{
+	struct mtk_wdt_dev *wdt;
+
+	if (pdev->dev.driver != &mtk_wdt_driver.driver ||
+	    !device_is_bound(&pdev->dev))
+		return -EPROBE_DEFER;
+	wdt = platform_get_drvdata(pdev);
+	if (!wdt || !wdt->tb132fu_probe_complete || IS_ERR_OR_NULL(wdt->wdt_base))
+		return -EPROBE_DEFER;
+	return 0;
+}
+
+struct mtk_tb132fu_thermal_reset *
+devm_mtk_tb132fu_thermal_reset_get(struct device *consumer)
+{
+	struct mtk_tb132fu_thermal_reset *reset;
+	struct platform_device *pdev;
+	struct device_node *node;
+	struct device_link *link;
+	struct resource *res;
+	int ret;
+
+	if (!consumer || !of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_device_is_compatible(consumer->of_node, "mediatek,mt6893-lvts"))
+		return ERR_PTR(-ENODEV);
+	if (in_atomic() || in_interrupt() || irqs_disabled())
+		return ERR_PTR(-EWOULDBLOCK);
+	/* Proposed explicit board binding; never find a generic TOPRGU by name. */
+	node = of_parse_phandle(consumer->of_node, "lenovo,thermal-reset", 0);
+	if (!node)
+		return ERR_PTR(-EINVAL);
+	if (!of_device_is_compatible(node, "mediatek,mt6893-wdt")) {
+		of_node_put(node);
+		return ERR_PTR(-EINVAL);
+	}
+	pdev = of_find_device_by_node(node);
+	of_node_put(node);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+	if (&pdev->dev == consumer) {
+		ret = -EINVAL;
+		goto put;
+	}
+	device_lock(&pdev->dev);
+	ret = tb132fu_reset_owner_ready(pdev);
+	if (ret)
+		goto unlock;
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res || res->start != 0x10007000 || resource_size(res) != 0x1000) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	reset = devm_kzalloc(consumer, sizeof(*reset), GFP_KERNEL);
+	if (!reset) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	/* Managed link supplies unbind/PM ordering; a device ref alone would not
+	 * keep devm MMIO alive. No STATELESS link or caller-managed deletion.
+	 * Both drivers suppress userspace bind/unbind in this built-in-only mode.
+	 */
+	link = device_link_add(consumer, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+	reset->supplier = pdev;
+	reset->consumer = consumer;
+	device_unlock(&pdev->dev);
+	ret = devm_add_action_or_reset(consumer, tb132fu_reset_put_device, &pdev->dev);
+	if (ret)
+		return ERR_PTR(ret);
+	return reset;
+unlock:
+	device_unlock(&pdev->dev);
+put:
+	put_device(&pdev->dev);
+	return ERR_PTR(ret);
+}
+
+static int tb132fu_reset_operation(struct mtk_tb132fu_thermal_reset *reset,
+				 bool arm)
+{
+	struct platform_device *pdev;
+	struct mtk_wdt_dev *wdt;
+	unsigned long flags;
+	u32 mode, irq;
+	int ret;
+
+	if (IS_ERR_OR_NULL(reset))
+		return -EINVAL;
+	if (in_atomic() || in_interrupt() || irqs_disabled())
+		return -EWOULDBLOCK;
+	pdev = reset->supplier;
+	device_lock(&pdev->dev);
+	ret = tb132fu_reset_owner_ready(pdev);
+	if (ret)
+		goto out;
+	if (arm) {
+		ret = mtk_wdt_tb132fu_thermal_handoff(pdev);
+		goto out;
+	}
+	wdt = platform_get_drvdata(pdev);
+	spin_lock_irqsave(&wdt->lock, flags);
+	mode = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+	irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+	ret = ((mode & (TB132FU_WDT_REQ_DEBUG_EN | TB132FU_WDT_THERMAL_REQUESTS)) !=
+	       TB132FU_WDT_THERMAL_REQUESTS || (irq & TB132FU_WDT_THERMAL_REQUESTS)) ?
+	      -EIO : 0;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+	if (!ret && wdt->camera_pm_quiescent && wdt->camera_pm_state)
+		ret = camera_pm_validate_locked(wdt);
+#endif
+	spin_unlock_irqrestore(&wdt->lock, flags);
+out:
+	device_unlock(&pdev->dev);
+	return ret;
+}
+
+int mtk_tb132fu_thermal_reset_arm(struct mtk_tb132fu_thermal_reset *reset)
+{
+	return tb132fu_reset_operation(reset, true);
+}
+
+int mtk_tb132fu_thermal_reset_check(struct mtk_tb132fu_thermal_reset *reset)
+{
+	return tb132fu_reset_operation(reset, false);
+}
+#endif
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+#if !IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG) || !IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION) || defined(MODULE)
+#error "Native guardian requires retained unique built-in watchdog/LVTS protection"
+#endif
+static struct mtk_wdt_dev *camera_reset_supplier;
+
+/* The PM-only token retains its epoch across counterless reserve/release.
+ * Camera lifetime is owned by the native coordinator; it never owns or arms
+ * this watchdog. Keep the PM token and device layout independent of camera.
+ */
+#define CAMERA_RESET_PHASE_MASK 7ULL
+#define CAMERA_RESET_EPOCH_STEP 8ULL
+#define CAMERA_RESET_RESERVED_IDLE 4ULL
+
+static bool camera_reset_owner_ready(struct mtk_wdt_dev *wdt)
+{
+ return wdt && READ_ONCE(wdt->tb132fu_probe_complete) &&
+  device_is_bound(wdt->wdt_dev.parent) &&
+  wdt->wdt_dev.parent->driver == &mtk_wdt_driver.driver;
+}
+
+/* Caller holds provider lock. Never modify the independent LVTS routes. */
+static bool camera_reset_thermal_routes(struct mtk_wdt_dev *wdt)
+{
+ u32 req = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+ u32 irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+ return (req & (TB132FU_WDT_REQ_DEBUG_EN | TB132FU_WDT_THERMAL_REQUESTS)) ==
+  TB132FU_WDT_THERMAL_REQUESTS && !(irq & TB132FU_WDT_THERMAL_REQUESTS);
+}
+
+/* Read-only admission for the native camera coordinator. It owns its PID,
+ * generation, progress and native barriers; this supplier authenticates the
+ * fitted independent thermal request routes without claiming reset hardware.
+ */
+int mtk_tb132fu_camera_thermal_ready(void)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags;
+ int ret;
+ if (!camera_reset_owner_ready(wdt))
+  return -EPROBE_DEFER;
+ if (!spin_trylock_irqsave(&wdt->lock, flags))
+  return -EBUSY;
+ ret = wdt->camera_pm_error ?: (camera_pm_owned(wdt) ? -EBUSY : 0);
+ if (!ret && !camera_reset_thermal_routes(wdt))
+  ret = -EIO;
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+/* One identity check for early counter handoff and later publication. The
+ * probe-complete predicate belongs only to publication, not pre-core setup.
+ */
+static int camera_reset_fitted_device(struct platform_device *pdev,
+                                     struct mtk_wdt_dev *wdt)
+{
+ struct device_node *node;
+ struct resource *res;
+ bool same;
+ if (!wdt)
+  return -EINVAL;
+ node = of_find_node_by_path("/watchdog@10007000");
+ same = node && node == pdev->dev.of_node;
+ of_node_put(node);
+ if (!same || !of_device_is_available(pdev->dev.of_node) ||
+     !of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6893-wdt") ||
+     !of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6589-wdt") ||
+     of_device_get_match_data(&pdev->dev) ||
+     of_find_property(pdev->dev.of_node, "clocks", NULL) ||
+     of_find_property(pdev->dev.of_node, "power-domains", NULL) ||
+     of_find_property(pdev->dev.of_node, "interrupts", NULL))
+  return -EINVAL;
+ res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+ if (!res || res->start != 0x10007000 || resource_size(res) != 0x1000 ||
+     IS_ERR_OR_NULL(wdt->wdt_base))
+  return -EINVAL;
+ return 0;
+}
+
+/* Retire only the inherited AP software counter, before watchdog-core
+ * registration can publish a userspace owner or its boot heartbeat worker.
+ * Request routing is preserved byte-for-byte; LVTS keeps its normal separate
+ * protection handoff. Its later readiness is not an early-boot prerequisite.
+ */
+static int camera_reset_counterless_boot(struct platform_device *pdev)
+{
+ struct mtk_wdt_dev *wdt = platform_get_drvdata(pdev);
+ u32 before, after, req, irq;
+ int ret;
+ if (!of_machine_is_compatible("lenovo,tb132fu"))
+  return 0;
+ ret = camera_reset_fitted_device(pdev, wdt);
+ if (ret)
+  return ret;
+ if (wdt->wdt_dev.wd_data || watchdog_active(&wdt->wdt_dev) ||
+     test_bit(WDOG_NO_WAY_OUT, &wdt->wdt_dev.status))
+  return -EBUSY;
+ before = readl(wdt->wdt_base + WDT_MODE);
+ req = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
+ irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
+ if (before == U32_MAX || req == U32_MAX || irq == U32_MAX)
+  return -EIO;
+ before &= GENMASK(23, 0);
+ req &= TB132FU_WDT_REQ_STATE_MASK;
+ irq &= TB132FU_WDT_REQ_STATE_MASK;
+ if (before & WDT_MODE_EN) {
+  ret = mtk_wdt_stop_unlocked(&wdt->wdt_dev);
+  if (ret)
+   return ret;
+ }
+ after = readl(wdt->wdt_base + WDT_MODE) & GENMASK(23, 0);
+ if (after != (before & ~WDT_MODE_EN) ||
+     (readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE) & TB132FU_WDT_REQ_STATE_MASK) != req ||
+     (readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN) & TB132FU_WDT_REQ_STATE_MASK) != irq)
+  return -EIO;
+ dev_info(&pdev->dev, "TB132FU_COUNTERLESS_BOOT mode_before=0x%x mode_after=0x%x requests=0x%x irq=0x%x\n",
+          before, after, req, irq);
+ return 0;
+}
+
+static int camera_reset_publish(struct platform_device *pdev)
+{
+ struct mtk_wdt_dev *wdt = platform_get_drvdata(pdev);
+ int ret;
+ if (!of_machine_is_compatible("lenovo,tb132fu"))
+  return 0;
+ ret = camera_reset_fitted_device(pdev, wdt);
+ if (ret)
+  return ret;
+ if (!wdt->tb132fu_probe_complete)
+  return -EINVAL;
+ if (READ_ONCE(camera_reset_supplier))
+  return -EBUSY;
+ /* Unique built-in supplier, suppressed bind/unbind, no remove callback.
+  * Permanent ref and devm mapping remain until the full-SoC reset.
+  */
+ get_device(&pdev->dev);
+ smp_store_release(&camera_reset_supplier, wdt);
+ return 0;
+}
+#else
+static inline int camera_reset_publish(struct platform_device *pdev) { return 0; }
+static inline int camera_reset_counterless_boot(struct platform_device *pdev) { return 0; }
+#endif
+
 static int mtk_wdt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -406,6 +921,10 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 	if (!mtk_wdt)
 		return -ENOMEM;
 
+	/* Initialize once even for the no-reset-data fallback match. */
+	spin_lock_init(&mtk_wdt->lock);
+	atomic_set(&mtk_wdt->camera_reset_phase, 0);
+	atomic64_set(&mtk_wdt->camera_reset_state, 0);
 	platform_set_drvdata(pdev, mtk_wdt);
 
 	mtk_wdt->wdt_base = devm_platform_ioremap_resource(pdev, 0);
@@ -440,6 +959,17 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
 
+	err = camera_reset_counterless_boot(pdev);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+	if (err) {
+		/* Retain the first private-provider failure, while the native core
+		 * still adopts/feeds any inherited counter if stopping it failed.
+		 * Do not leave an unregistered boot counter to expire on error.
+		 */
+		mtk_wdt->camera_pm_error = err;
+		dev_err(dev, "TB132FU_COUNTERLESS_BOOT failed=%d; private PM/camera admission blocked\n", err);
+	}
+#endif
 	mtk_wdt_init(&mtk_wdt->wdt_dev);
 
 	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
@@ -465,30 +995,535 @@ static int mtk_wdt_probe(struct platform_device *pdev)
 
 	mtk_wdt->reset_by_toprgu =
 		of_property_read_bool(dev->of_node, "mediatek,reset-by-toprgu");
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	/* Last successful probe step, still under the supplier device lock. */
+	mtk_wdt->tb132fu_probe_complete = true;
+#endif
 
+	err = camera_reset_publish(pdev);
+	if (err) {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+		if (!mtk_wdt->camera_pm_error)
+			mtk_wdt->camera_pm_error = err;
+#endif
+		/* A refused private provider must not unregister the native core
+		 * and abandon an inherited counter after a failed handoff.
+		 */
+		dev_err(dev, "TB132FU private guardian unavailable: %d; native watchdog retained\n", err);
+	}
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && \
+    IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+/* The trial reserves a retired native owner. It never transfers that owner to
+ * watchdog-core, reloads its counter, or changes independent LVTS routing.
+ */
+#define CAMERA_RESET_PM_IDLE 6ULL
+static atomic64_t camera_pm_trial_until = ATOMIC64_INIT(0);
+/* Serialized by the sole published provider lock; immutable while PM owns it. */
+static int camera_pm_saved_reset_phase;
+static u64 camera_pm_saved_reset_generation;
+
+/* Read-only intent observation, never provider admission or reservation. */
+bool mtk_tb132fu_camera_pm_trial_requested(void)
+{
+ return ktime_get_boottime_ns() < atomic64_read(&camera_pm_trial_until);
+}
+
+#define CAMERA_PM_QUIET_SECONDS 10U
+/* This scope uses the already qualified reset-only counter ordering. A failed
+ * wake resets independently; IRQ/pretimeout logging on automatic expiry is NOT
+ * qualified. Returned software failures preserve bounded registers first. */
+static int camera_pm_rtc_admit(void)
+{
+ struct device_node *np;
+ struct rtc_device *rtc;
+ struct rtc_wkalrm alarm;
+ struct rtc_time now;
+ time64_t delta;
+ int ret = -ENODEV;
+ if (tb132fu_system_policy_cycle()) return tb132fu_system_policy_rtc_admit();
+ np = of_find_node_by_path("/pwrap@10026000/mt6359-pmic/mt6359_rtc");
+ if (!np) return ret;
+ rtc = rtc_class_open("rtc0");
+ if (IS_ERR_OR_NULL(rtc)) { ret = rtc ? PTR_ERR(rtc) : -ENODEV; goto node; }
+ if (!rtc->dev.parent || rtc->dev.parent->of_node != np ||
+     !of_device_is_compatible(np, "mediatek,mt6359-rtc") ||
+     !device_is_bound(rtc->dev.parent) || !device_may_wakeup(rtc->dev.parent))
+  goto close;
+ ret = rtc_read_alarm(rtc, &alarm);
+ if (!ret) ret = rtc_read_time(rtc, &now);
+ if (!ret) ret = rtc_valid_tm(&alarm.time);
+ if (!ret) ret = rtc_valid_tm(&now);
+ if (!ret) {
+  delta = rtc_tm_to_time64(&alarm.time) - rtc_tm_to_time64(&now);
+  /* Hardware alarm must precede10s reset and leave cold inverse headroom.
+   * RTC pending is synthetic core state, never a hardware wake predicate. */
+  if (!alarm.enabled || delta < 2 || delta > 6) ret = -EAGAIN;
+ }
+close: rtc_class_close(rtc);
+node: of_node_put(np); return ret;
+}
+
+static void camera_pm_fail_locked(struct mtk_wdt_dev *wdt, int error)
+{
+ /* Failure retains the real software reservation and first cause. It never
+  * arms a counter, changes physical reset ownership or resets the system. */
+ if (!wdt->camera_pm_error) wdt->camera_pm_error = error ?: -EIO;
+ pm_system_wakeup();
+}
+
+
+bool mtk_tb132fu_quiescent_pm_armed(void)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags; int ret;
+ if (!wdt || !READ_ONCE(wdt->camera_pm_quiescent) ||
+     !READ_ONCE(wdt->camera_pm_counter_armed)) return false;
+ if (!spin_trylock_irqsave(&wdt->lock, flags)) return false;
+ ret = camera_pm_validate_locked(wdt);
+ spin_unlock_irqrestore(&wdt->lock, flags); return !ret;
+}
+
+
+bool mtk_tb132fu_quiescent_pm_prepared(void)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags; int ret;
+ if (!wdt || !READ_ONCE(wdt->camera_pm_quiescent)) return false;
+ if (!spin_trylock_irqsave(&wdt->lock, flags)) return false;
+ ret = camera_pm_validate_locked(wdt);
+ spin_unlock_irqrestore(&wdt->lock, flags); return !ret;
+}
+
+int mtk_tb132fu_quiescent_pm_snapshot(u64 *state, u64 *generation, u64 *deadline)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags; int ret;
+ if (!state || !generation || !deadline) return -EINVAL;
+ if (!wdt || !READ_ONCE(wdt->camera_pm_quiescent)) return -ENODEV;
+ /* Brief MMIO validation only: no RTC, firmware call or coupled wait.
+  * Serialize concurrent CPU admission instead of making lock contention
+  * falsely abort the all-CPU transaction. */
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = camera_pm_validate_locked(wdt);
+ if (!ret) { *state = wdt->camera_pm_state; *generation = wdt->camera_pm_generation; *deadline = wdt->camera_pm_deadline_ns; }
+ spin_unlock_irqrestore(&wdt->lock, flags); return ret;
+}
+/* Only the state4 enter_s2idle callback may use this clock-free snapshot:
+ * native tick_freeze precedes that callback and tick_unfreeze follows it.
+ * It authenticates immutable private ownership only while ATF may transfer
+ * countdown hardware. Begin/drain/release retain the full timed HW validator. */
+int mtk_tb132fu_quiescent_pm_s2idle_snapshot(u64 *state, u64 *generation, u64 *deadline)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags; int ret;
+ if (!state || !generation || !deadline) return -EINVAL;
+ if (!wdt || !READ_ONCE(wdt->camera_pm_quiescent)) return -ENODEV;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = camera_pm_validate_owner_locked(wdt);
+ if (!ret) { *state = wdt->camera_pm_state; *generation = wdt->camera_pm_generation; *deadline = wdt->camera_pm_episode ? wdt->camera_pm_episode_deadline_ns : wdt->camera_pm_entry_deadline_ns; }
+ spin_unlock_irqrestore(&wdt->lock, flags); return ret;
+}
+
+int mtk_tb132fu_quiescent_pm_return(u64 state, u64 generation, bool complete_resume, u64 *deadline)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags; int ret;
+ if (!deadline || !wdt || !READ_ONCE(wdt->camera_pm_quiescent)) return -EINVAL;
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = camera_pm_validate_owner_locked(wdt);
+ if (!ret && (state != wdt->camera_pm_state || generation != wdt->camera_pm_generation)) ret = -ESTALE;
+ if (!ret && wdt->camera_pm_phase_lifetime && complete_resume) {
+  if (wdt->camera_pm_return_attempted) ret = -EALREADY;
+  if (!ret) ret = camera_pm_validate_hardware_locked(wdt);
+  if (!ret) {
+   /* Exact owner, all architectural resumes and native ticks were authenticated
+    * by the coordinator. Own this sole return arm before the first write. */
+   wdt->camera_pm_return_attempted = true;
+   wdt->camera_pm_deadline_ns = ktime_get_boottime_ns() + CAMERA_PM_QUIET_SECONDS * NSEC_PER_SEC;
+   /* Software post-resume budget; physical counter stays OFF. */
+  }
+ }
+ /* Failed/partial entry may retire only under its original deadline. */
+ if (!ret) ret = camera_pm_validate_locked(wdt);
+ if (!ret) *deadline = wdt->camera_pm_deadline_ns;
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
+}
+
+
+static int camera_pm_episode_arm_locked(struct mtk_wdt_dev *wdt, u64 hard_stop,
+ u64 *deadline)
+{
+ u64 now = ktime_get_boottime_ns(), seconds;
+ int ret = camera_pm_validate_owner_locked(wdt);
+ if (!ret) ret = camera_pm_validate_hardware_locked(wdt);
+ if (ret) return ret;
+ if (!hard_stop || now >= hard_stop) return -ETIME;
+ seconds = min_t(u64, CAMERA_PM_QUIET_SECONDS, (hard_stop - now) / NSEC_PER_SEC);
+ if (!seconds) return -ETIME;
+ /* Awake entry/return budget only; no independent asleep coverage claimed. */
+ wdt->camera_pm_phase_seconds = seconds;
+ wdt->camera_pm_deadline_ns = now + seconds * NSEC_PER_SEC;
+ *deadline = wdt->camera_pm_deadline_ns;
+ return 0;
+}
+
+int mtk_tb132fu_quiescent_pm_episode_bind(u64 state, u64 generation,
+ u64 episode, u64 hard_stop, u64 *deadline)
+{
+ struct mtk_wdt_dev *wdt=smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags; int ret;
+ if (!wdt || !deadline || !episode) return -EINVAL;
+ spin_lock_irqsave(&wdt->lock,flags);
+ ret=camera_pm_validate_locked(wdt);
+ if (!ret && (!wdt->camera_pm_quiescent || !wdt->camera_pm_phase_lifetime ||
+     state!=wdt->camera_pm_state || generation!=wdt->camera_pm_generation ||
+     wdt->camera_pm_episode || hard_stop<=wdt->camera_pm_deadline_ns)) ret=-ESTALE;
+ if (!ret) {
+  wdt->camera_pm_episode=episode;wdt->camera_pm_episode_returned=0;
+  wdt->camera_pm_hard_stop_ns=hard_stop;
+  wdt->camera_pm_episode_deadline_ns=wdt->camera_pm_deadline_ns;
+  *deadline=wdt->camera_pm_deadline_ns;
+ }
+ spin_unlock_irqrestore(&wdt->lock,flags);return ret;
+}
+int mtk_tb132fu_quiescent_pm_episode_return(u64 state,u64 generation,
+ u64 episode,u64 hard_stop,u64 *deadline)
+{
+ struct mtk_wdt_dev *wdt=smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags;int ret;
+ if (!wdt || !deadline || !episode) return -EINVAL;
+ spin_lock_irqsave(&wdt->lock,flags);
+ ret=camera_pm_validate_owner_locked(wdt);
+ if (!ret && (state!=wdt->camera_pm_state || generation!=wdt->camera_pm_generation ||
+     episode!=wdt->camera_pm_episode || hard_stop!=wdt->camera_pm_hard_stop_ns)) ret=-ESTALE;
+ if (!ret && wdt->camera_pm_episode_returned==episode) ret=-EALREADY;
+ if (!ret) ret=camera_pm_validate_hardware_locked(wdt);
+ if (!ret) {
+  /* Consume before MMIO; a failed readback never permits a replay. */
+  wdt->camera_pm_episode_returned=episode;
+  ret=camera_pm_episode_arm_locked(wdt,hard_stop,deadline);
+ }
+ spin_unlock_irqrestore(&wdt->lock,flags);return ret;
+}
+int mtk_tb132fu_quiescent_pm_episode_reenter(u64 state,u64 generation,
+ u64 previous,u64 episode,u64 hard_stop,u64 *deadline)
+{
+ struct mtk_wdt_dev *wdt=smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags;int ret;
+ if (!wdt || !deadline || !previous || episode<=previous) return -EINVAL;
+ spin_lock_irqsave(&wdt->lock,flags);
+ ret=camera_pm_validate_locked(wdt);
+ if (!ret && (state!=wdt->camera_pm_state || generation!=wdt->camera_pm_generation ||
+     previous!=wdt->camera_pm_episode || previous!=wdt->camera_pm_episode_returned ||
+     hard_stop!=wdt->camera_pm_hard_stop_ns)) ret=-ESTALE;
+ if (!ret) {
+  wdt->camera_pm_episode=episode;
+  ret=camera_pm_episode_arm_locked(wdt,hard_stop,deadline);
+  if (!ret) wdt->camera_pm_episode_deadline_ns=*deadline;
+ }
+ spin_unlock_irqrestore(&wdt->lock,flags);return ret;
+}
+
+void mtk_tb132fu_quiescent_pm_poison(int error)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ unsigned long flags;
+ if (!wdt || !READ_ONCE(wdt->camera_pm_quiescent)) return;
+ spin_lock_irqsave(&wdt->lock, flags);
+ camera_pm_fail_locked(wdt, error);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+}
+
+
+static int camera_pm_trial_set(const char *value, const struct kernel_param *kp)
+{
+	struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+	unsigned long flags;
+	bool armed;
+	int ret = kstrtobool(value, &armed);
+
+	if (ret)
+		return ret;
+	if (armed) return -EOPNOTSUPP;
+	if (!camera_reset_owner_ready(wdt))
+		return -EPROBE_DEFER;
+	if (!spin_trylock_irqsave(&wdt->lock, flags))
+		return -EBUSY;
+	if (armed && (wdt->camera_pm_state || wdt->camera_pm_error))
+		ret = -EBUSY;
+	else
+		atomic64_set(&camera_pm_trial_until, armed ?
+			ktime_get_boottime_ns() + 60ULL * NSEC_PER_SEC : 0);
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return ret;
+}
+
+static int camera_pm_trial_get(char *value, const struct kernel_param *kp)
+{
+	return scnprintf(value, PAGE_SIZE, "%u\n", ktime_get_boottime_ns() <
+		atomic64_read(&camera_pm_trial_until));
+}
+
+static const struct kernel_param_ops camera_pm_trial_ops = {
+	.set = camera_pm_trial_set, .get = camera_pm_trial_get,
+};
+module_param_cb(fitted_system_pm_trial, &camera_pm_trial_ops, NULL, 0600);
+
+/* Caller holds the provider lock. This half authenticates immutable private
+ * ownership only; it is safe while ATF temporarily transfers AP/PCM countdown
+ * hardware during admitted state4 CPU participation. */
+static int camera_pm_validate_owner_locked(struct mtk_wdt_dev *wdt)
+{
+ int phase = atomic_read(&wdt->camera_reset_phase);
+ if (wdt->camera_pm_error) return wdt->camera_pm_error;
+ if (!camera_reset_owner_ready(wdt) ||
+     smp_load_acquire(&camera_reset_supplier) != wdt ||
+     !wdt->camera_pm_quiescent || !wdt->camera_pm_state ||
+     wdt->camera_pm_counter_armed || !wdt->camera_pm_generation ||
+     wdt->camera_pm_generation != wdt->camera_pm_state ||
+     atomic64_read_acquire(&wdt->camera_reset_state) != wdt->camera_pm_state ||
+     phase != camera_pm_saved_reset_phase ||
+     READ_ONCE(wdt->camera_reset_generation) != camera_pm_saved_reset_generation ||
+     (phase != 0 && phase != 2) || !wdt->camera_pm_deadline_ns)
+  return -EUCLEAN;
+ return 0;
+}
+
+
+/* Awake coordinator only, before CPU entry and after every participant has
+ * drained. Validate AP reset-only hardware and the fitted SCPSYS request route
+ * without changing either register. Bit 1 is the K52 AP-to-SPM reset request;
+ * its IRQ route must remain disabled. */
+static int camera_pm_validate_hardware_locked(struct mtk_wdt_dev *wdt)
+{
+ /* Observe counter OFF; never stop a foreign standard watchdog. Thermal and
+  * electrical reset routes remain exactly as qualified before reservation. */
+ if ((wdt->camera_pm_mode & WDT_MODE_EN) ||
+     !camera_reset_thermal_routes(wdt) ||
+     (readl(wdt->wdt_base + WDT_MODE) & GENMASK(23, 0)) != wdt->camera_pm_mode ||
+     (readl(wdt->wdt_base + WDT_LENGTH) & GENMASK(15, 5)) != wdt->camera_pm_length ||
+     (readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE) & GENMASK(23, 0)) != wdt->camera_pm_req ||
+     (readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN) & GENMASK(23, 0)) != wdt->camera_pm_irq)
+  return -EIO;
+ return 0;
+}
+
+
+/* Awake callers alone may authenticate the absolute boottime deadline.
+ * During native s2idle the timekeeper is stopped; no software clock read
+ * can prove expiry there. The independently armed10s counter is not fed. */
+static int camera_pm_validate_locked(struct mtk_wdt_dev *wdt)
+{
+ int ret = camera_pm_validate_owner_locked(wdt);
+ if (!ret) ret = camera_pm_validate_hardware_locked(wdt);
+ if (!ret && wdt->camera_pm_quiescent &&
+     ktime_get_boottime_ns() >= wdt->camera_pm_deadline_ns) ret = -ETIME;
+ return ret;
+}
+
+/* Called with central guardian admission closed, its owner mutex held and
+ * its timer, sampler and retire work drained. A negative busy/expired result
+ * has not modified the provider; hardware/state uncertainty remains sticky.
+ */
+static int camera_pm_reserve(void *data)
+{
+ struct mtk_wdt_dev *wdt = data;
+ unsigned long flags;
+ u64 state, reserved;
+ int phase, ret;
+ if (!tb132fu_quiescent_pm_requested() || !tb132fu_system_pm_counterless())
+  return -EOPNOTSUPP;
+ ret = camera_pm_rtc_admit(); if (ret) return ret;
+ if (!spin_trylock_irqsave(&wdt->lock, flags)) return -EBUSY;
+ ret = -EBUSY;
+ if (wdt->camera_pm_state || wdt->camera_pm_error || watchdog_active(&wdt->wdt_dev) ||
+     ktime_get_boottime_ns() >= tb132fu_system_policy_cycle_deadline()) goto out;
+ state = atomic64_read_acquire(&wdt->camera_reset_state);
+ phase = atomic_read(&wdt->camera_reset_phase);
+ if (((state & CAMERA_RESET_PHASE_MASK) != 0 &&
+      (state & CAMERA_RESET_PHASE_MASK) != CAMERA_RESET_RESERVED_IDLE) ||
+     (!(state & CAMERA_RESET_PHASE_MASK) ? phase != 0 : phase != 2)) goto out;
+ if ((!phase && READ_ONCE(wdt->camera_reset_generation)) ||
+     (phase == 2 && !READ_ONCE(wdt->camera_reset_generation))) { ret=-EUCLEAN; goto out; }
+ if ((state & ~CAMERA_RESET_PHASE_MASK) > U64_MAX - CAMERA_RESET_EPOCH_STEP) {
+  ret = -EOVERFLOW; goto out;
+ }
+ wdt->camera_pm_mode = readl(wdt->wdt_base + WDT_MODE) & GENMASK(23, 0);
+ wdt->camera_pm_length = readl(wdt->wdt_base + WDT_LENGTH) & GENMASK(15, 5);
+ wdt->camera_pm_req = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE) & GENMASK(23, 0);
+ wdt->camera_pm_irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN) & GENMASK(23, 0);
+ ret = camera_pm_validate_hardware_locked(wdt); if (ret) goto out;
+ reserved = ((state & ~CAMERA_RESET_PHASE_MASK) + CAMERA_RESET_EPOCH_STEP) | CAMERA_RESET_PM_IDLE;
+ if (atomic64_cmpxchg(&wdt->camera_reset_state, state, reserved) != state) { ret = -EBUSY; goto out; }
+ /* This is a software owner token, not a claim that camera/reset hardware
+  * was ever armed or retired. Physical camera phase/generation are untouched. */
+ camera_pm_saved_reset_phase = phase;
+ camera_pm_saved_reset_generation = READ_ONCE(wdt->camera_reset_generation);
+ wdt->camera_pm_state = reserved; wdt->camera_pm_generation = reserved;
+ wdt->camera_pm_quiescent = true; wdt->camera_pm_counter_armed = false;
+ wdt->camera_pm_suspended = false; wdt->camera_pm_resumed = false;
+ wdt->camera_pm_phase_lifetime = true; wdt->camera_pm_return_attempted = false;
+ wdt->camera_pm_phase_seconds = CAMERA_PM_QUIET_SECONDS;
+ wdt->camera_pm_deadline_ns = ktime_get_boottime_ns() + CAMERA_PM_QUIET_SECONDS * NSEC_PER_SEC;
+ wdt->camera_pm_entry_deadline_ns = wdt->camera_pm_deadline_ns;
+ wdt->camera_pm_episode = 0; wdt->camera_pm_episode_returned = 0;
+ wdt->camera_pm_hard_stop_ns = 0; wdt->camera_pm_episode_deadline_ns = 0;
+ ret = camera_pm_validate_locked(wdt);
+ if (ret) camera_pm_fail_locked(wdt, ret);
+out:
+ spin_unlock_irqrestore(&wdt->lock, flags); return ret;
+}
+
+
+int mtk_tb132fu_quiescent_pm_prepare(void)
+{
+ struct mtk_wdt_dev *wdt = smp_load_acquire(&camera_reset_supplier);
+ int ret;
+ if (!tb132fu_quiescent_pm_requested()) return 0;
+ if (!camera_reset_owner_ready(wdt)) return -EPROBE_DEFER;
+ if (!tb132fu_camera_guard_enabled()) return -EBUSY;
+ ret = camera_pm_rtc_admit(); if (ret) return ret;
+ ret = tb132fu_camera_guard_pm_prepare(camera_pm_reserve, wdt);
+ if (ret) return ret;
+ /* Register the checked inverse before any DPM device can reject prepare.
+  * Thermal POST invokes it only after cold restoration and fresh health. */
+ return tb132fu_camera_guard_pm_complete(camera_pm_release, wdt);
+}
+
+static int camera_pm_release(void *data)
+{
+ struct mtk_wdt_dev *wdt = data;
+ unsigned long flags;
+ u64 state, idle;
+ int ret = tb132fu_system_s2idle_finish();
+ if (ret) return ret;
+ if (!spin_trylock_irqsave(&wdt->lock, flags)) return -EBUSY;
+ ret = camera_pm_validate_locked(wdt);
+ if (!ret && wdt->camera_pm_suspended && !wdt->camera_pm_resumed) ret = -EUCLEAN;
+ if (!ret) {
+  state = wdt->camera_pm_state;
+  /* Preserve true previous physical history. A fresh software-only owner
+   * returns to unclaimed phase0, never fabricated RESERVED_IDLE. */
+  idle = (state & ~CAMERA_RESET_PHASE_MASK) |
+   (camera_pm_saved_reset_phase ? CAMERA_RESET_RESERVED_IDLE : 0);
+  if (atomic64_cmpxchg(&wdt->camera_reset_state, state, idle) != state) ret = -EUCLEAN;
+  else {
+   wdt->camera_pm_state = 0; wdt->camera_pm_quiescent = false;
+   wdt->camera_pm_counter_armed = false; wdt->camera_pm_deadline_ns = 0;
+   wdt->camera_pm_entry_deadline_ns = 0; wdt->camera_pm_phase_lifetime = false;
+   wdt->camera_pm_return_attempted = false; wdt->camera_pm_episode = 0;
+   wdt->camera_pm_episode_returned = 0; wdt->camera_pm_hard_stop_ns = 0;
+   wdt->camera_pm_episode_deadline_ns = 0;
+   wdt->camera_pm_suspended = false; wdt->camera_pm_resumed = false;
+  }
+ }
+ if (ret) camera_pm_fail_locked(wdt, ret);
+ spin_unlock_irqrestore(&wdt->lock, flags); return ret;
+}
+
+
+static int mtk_wdt_camera_pm_prepare(struct device *dev)
+{
+	struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+
+	if (smp_load_acquire(&camera_reset_supplier) != wdt)
+		return 0;
+	if (!tb132fu_camera_guard_enabled())
+		return (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY : 0;
+	if (tb132fu_quiescent_pm_requested())
+		return mtk_tb132fu_quiescent_pm_prepared() ? 0 : -EBUSY;
+	if (ktime_get_boottime_ns() >= atomic64_read(&camera_pm_trial_until))
+		return -EBUSY;
+	return tb132fu_camera_guard_pm_prepare(camera_pm_reserve, wdt);
+}
+
+static int mtk_wdt_camera_pm_cycle(struct mtk_wdt_dev *wdt, bool resume)
+{
+	unsigned long flags;
+	int ret;
+
+	if (!spin_trylock_irqsave(&wdt->lock, flags))
+		return -EBUSY;
+	ret = camera_pm_validate_locked(wdt);
+	if (!ret && resume && !wdt->camera_pm_suspended)
+		ret = -EUCLEAN;
+	if (!ret) {
+		if (resume)
+			wdt->camera_pm_resumed = true;
+		else if (wdt->camera_pm_suspended)
+			ret = -EUCLEAN;
+		else
+			wdt->camera_pm_suspended = true;
+	}
+	if (ret)
+		wdt->camera_pm_error = ret;
+	spin_unlock_irqrestore(&wdt->lock, flags);
+	return ret;
+}
+
+static void mtk_wdt_camera_pm_complete(struct device *dev)
+{
+	struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+	int ret;
+
+	if (!READ_ONCE(wdt->camera_pm_state))
+		return;
+	/* Full quiescent inverse was registered before thermal freeze, including
+	 * aborts before this device reached DPM prepare/suspend. */
+	if (READ_ONCE(wdt->camera_pm_quiescent))
+		return;
+	ret = tb132fu_camera_guard_pm_complete(camera_pm_release, wdt);
+	if (ret) {
+		WRITE_ONCE(wdt->camera_pm_error, ret);
+		dev_err(dev, "TB132FU_WDT_PM inverse incomplete: %d; admission blocked\n", ret);
+	}
+}
+#else
+static int mtk_wdt_camera_pm_prepare(struct device *dev) { return 0; }
+static void mtk_wdt_camera_pm_complete(struct device *dev) { }
+#endif
+
 static int mtk_wdt_suspend(struct device *dev)
 {
-	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
-
-	if (watchdog_active(&mtk_wdt->wdt_dev))
-		mtk_wdt_stop(&mtk_wdt->wdt_dev);
-
-	return 0;
+ struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+ unsigned long flags;
+ int ret;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && \
+    IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+ if (READ_ONCE(wdt->camera_pm_state))
+  return mtk_wdt_camera_pm_cycle(wdt, false);
+#endif
+ spin_lock_irqsave(&wdt->lock, flags);
+ ret = (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) ? -EBUSY :
+  (watchdog_active(&wdt->wdt_dev) ? mtk_wdt_stop_unlocked(&wdt->wdt_dev) : 0);
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
 }
 
 static int mtk_wdt_resume(struct device *dev)
 {
-	struct mtk_wdt_dev *mtk_wdt = dev_get_drvdata(dev);
-
-	if (watchdog_active(&mtk_wdt->wdt_dev)) {
-		mtk_wdt_start(&mtk_wdt->wdt_dev);
-		mtk_wdt_ping(&mtk_wdt->wdt_dev);
-	}
-
-	return 0;
+ struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+ unsigned long flags;
+ int ret = 0;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && \
+    IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+ if (READ_ONCE(wdt->camera_pm_state))
+  return mtk_wdt_camera_pm_cycle(wdt, true);
+#endif
+ spin_lock_irqsave(&wdt->lock, flags);
+ if (atomic_read(&wdt->camera_reset_phase) || camera_pm_owned(wdt)) {
+  ret = -EBUSY;
+ } else if (watchdog_active(&wdt->wdt_dev)) {
+  ret = mtk_wdt_start_unlocked(&wdt->wdt_dev);
+  if (!ret)
+   ret = mtk_wdt_ping_unlocked(&wdt->wdt_dev);
+ }
+ spin_unlock_irqrestore(&wdt->lock, flags);
+ return ret;
 }
 
 static const struct of_device_id mtk_wdt_dt_ids[] = {
@@ -507,12 +1542,36 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, mtk_wdt_dt_ids);
 
-static DEFINE_SIMPLE_DEV_PM_OPS(mtk_wdt_pm_ops,
-				mtk_wdt_suspend, mtk_wdt_resume);
+static int mtk_wdt_unqualified_sleep(struct device *dev)
+{
+ struct mtk_wdt_dev *wdt = dev_get_drvdata(dev);
+ if (atomic_read(&wdt->camera_reset_phase))
+  return -EOPNOTSUPP;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && \
+    IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+ if (smp_load_acquire(&camera_reset_supplier) == wdt &&
+     tb132fu_camera_guard_enabled())
+  return -EOPNOTSUPP;
+#endif
+ return mtk_wdt_suspend(dev);
+}
+
+static const struct dev_pm_ops mtk_wdt_pm_ops = {
+#ifdef CONFIG_PM_SLEEP
+ .prepare = mtk_wdt_camera_pm_prepare,
+ .complete = mtk_wdt_camera_pm_complete,
+ .suspend = mtk_wdt_suspend, .resume = mtk_wdt_resume,
+ .freeze = mtk_wdt_unqualified_sleep, .thaw = mtk_wdt_resume,
+ .poweroff = mtk_wdt_unqualified_sleep, .restore = mtk_wdt_resume,
+#endif
+};
 
 static struct platform_driver mtk_wdt_driver = {
 	.probe		= mtk_wdt_probe,
 	.driver		= {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION) || IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+		.suppress_bind_attrs = true,
+#endif
 		.name		= DRV_NAME,
 		.pm		= pm_sleep_ptr(&mtk_wdt_pm_ops),
 		.of_match_table	= mtk_wdt_dt_ids,

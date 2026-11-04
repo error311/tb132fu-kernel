@@ -7,6 +7,7 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/clk-tb132fu.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/io.h>
@@ -192,7 +193,21 @@ static struct clk_hw *_of_fixed_clk_setup(struct device_node *node)
  */
 void __init of_fixed_clk_setup(struct device_node *node)
 {
+#if IS_BUILTIN(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN)
+	struct clk_hw *hw = _of_fixed_clk_setup(node);
+	int ret;
+
+	/* Only this genuine early owner records provenance; the removable
+	 * platform fallback below never does. Non-board/other roots are ignored.
+	 */
+	if (IS_ERR(hw))
+		return;
+	ret = clk_tb132fu_record_early_root(hw, node);
+	if (ret && ret != -ENOENT)
+		pr_err("TB132FU: early fixed-root provenance rejected (%d)\n", ret);
+#else
 	_of_fixed_clk_setup(node);
+#endif
 }
 CLK_OF_DECLARE(fixed_clk, "fixed-clock", of_fixed_clk_setup);
 

@@ -564,6 +564,40 @@ static inline void unlock_system_sleep(unsigned int flags) {}
 
 #endif /* !CONFIG_PM_SLEEP */
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION) && defined(CONFIG_PM_SLEEP_DEBUG)
+bool tb132fu_lvts_pm_test_allowed(void);
+#else
+static inline bool tb132fu_lvts_pm_test_allowed(void) { return false; }
+#endif
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG) && defined(CONFIG_PM_SLEEP_DEBUG)
+bool tb132fu_quiescent_pm_requested(void);
+int mtk_tb132fu_quiescent_pm_prepare(void);
+bool mtk_tb132fu_quiescent_pm_armed(void);
+bool mtk_tb132fu_quiescent_pm_prepared(void);
+bool tb132fu_system_pm_counterless(void);
+int mtk_tb132fu_quiescent_pm_snapshot(u64 *state, u64 *generation, u64 *deadline);
+int mtk_tb132fu_quiescent_pm_s2idle_snapshot(u64 *state, u64 *generation, u64 *deadline);
+int mtk_tb132fu_quiescent_pm_episode_bind(u64 state,u64 generation,u64 episode,u64 hard_stop,u64 *deadline);
+int mtk_tb132fu_quiescent_pm_episode_return(u64 state,u64 generation,u64 episode,u64 hard_stop,u64 *deadline);
+int mtk_tb132fu_quiescent_pm_episode_reenter(u64 state,u64 generation,u64 previous,u64 episode,u64 hard_stop,u64 *deadline);
+int mtk_tb132fu_quiescent_pm_return(u64 state, u64 generation, bool complete_resume, u64 *deadline);
+void mtk_tb132fu_quiescent_pm_poison(int error);
+#else
+static inline bool tb132fu_quiescent_pm_requested(void) { return false; }
+static inline int mtk_tb132fu_quiescent_pm_prepare(void) { return 0; }
+static inline bool mtk_tb132fu_quiescent_pm_armed(void) { return false; }
+static inline bool mtk_tb132fu_quiescent_pm_prepared(void) { return false; }
+static inline bool tb132fu_system_pm_counterless(void) { return false; }
+static inline int mtk_tb132fu_quiescent_pm_snapshot(u64 *state, u64 *generation, u64 *deadline) { return -EOPNOTSUPP; }
+static inline int mtk_tb132fu_quiescent_pm_s2idle_snapshot(u64 *state, u64 *generation, u64 *deadline) { return -EOPNOTSUPP; }
+static inline int mtk_tb132fu_quiescent_pm_episode_bind(u64 state,u64 generation,u64 episode,u64 hard_stop,u64 *deadline){return -EOPNOTSUPP;}
+static inline int mtk_tb132fu_quiescent_pm_episode_return(u64 state,u64 generation,u64 episode,u64 hard_stop,u64 *deadline){return -EOPNOTSUPP;}
+static inline int mtk_tb132fu_quiescent_pm_episode_reenter(u64 state,u64 generation,u64 previous,u64 episode,u64 hard_stop,u64 *deadline){return -EOPNOTSUPP;}
+static inline int mtk_tb132fu_quiescent_pm_return(u64 state,u64 generation,bool complete_resume,u64 *deadline){return -EOPNOTSUPP;}
+static inline void mtk_tb132fu_quiescent_pm_poison(int error) { }
+#endif
+
 #ifdef CONFIG_PM_SLEEP_DEBUG
 extern bool pm_print_times_enabled;
 extern bool pm_debug_messages_on;

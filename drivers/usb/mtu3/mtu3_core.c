@@ -14,11 +14,38 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeup.h>
+#include <linux/sched.h>
 
 #include "mtu3.h"
 #include "mtu3_dr.h"
 #include "mtu3_debug.h"
 #include "mtu3_trace.h"
+
+static bool mtu3_data_wake_fitted(struct ssusb_mtk *ssusb)
+{
+	struct device_node *node;
+	bool fitted;
+
+	node = of_find_node_by_path("/usb0@11201000");
+	fitted = node && node == ssusb->dev->of_node &&
+		of_device_is_compatible(node, "mediatek,mtu3") &&
+		ssusb->dr_mode == USB_DR_MODE_PERIPHERAL;
+	of_node_put(node);
+	return fitted;
+}
+
+/* Installed IRQ must be joined before its hardware or wake source is freed. */
+static void mtu3_data_wake_exit(struct mtu3 *mtu)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&mtu->lock, flags);
+	mtu->data_wake_dead = true;
+	mtu3_data_wake_set_locked(mtu, false);
+	spin_unlock_irqrestore(&mtu->lock, flags);
+	devm_free_irq(mtu->dev, mtu->irq, mtu);
+}
 
 static int ep_fifo_alloc(struct mtu3_ep *mep, u32 seg_size)
 {
@@ -173,6 +200,76 @@ static void mtu3_device_reset(struct mtu3 *mtu)
 	mtu3_clrbits(ibase, U3D_SSUSB_DEV_RST_CTRL, SSUSB_DEV_SW_RST);
 }
 
+static void mtu3_intr_disable(struct mtu3 *mtu);
+
+/* Only known sleepable mandatory-teardown callers use this terminal hold.
+ * Retain their device/UDC mutex, PM ownership, requests and private backing;
+ * other kernel services remain runnable. Never reset the entire tablet.
+ */
+void __noreturn mtu3_attachment_inaccessible(struct mtu3 *mtu, int error, const char *phase)
+{
+ unsigned long flags;
+ spin_lock_irqsave(&mtu->lock, flags);
+ mtu->attachment_quarantined = true;
+ mtu->attachment_dma_retired = false;
+ mtu->irq_sources_enabled = 0;
+ spin_unlock_irqrestore(&mtu->lock, flags);
+ __pm_stay_awake(mtu->ssusb->attachment_quarantine_ws);
+ disable_irq_nosync(mtu->irq);
+ dev_err(mtu->dev, "USB teardown quarantined phase=%s error=%d; caller and owned resources retained\n", phase, error);
+ for (;;) {
+  set_current_state(TASK_UNINTERRUPTIBLE);
+  schedule();
+ }
+}
+
+int mtu3_attachment_reset_retire(struct mtu3 *mtu)
+{
+ int i;
+ u32 before, asserted = 0, released = 0, tx, rx;
+ const char *phase = "reset_assert";
+ void __iomem *ibase = mtu->ippc_base;
+ if (mtu->attachment_quarantined)
+  return mtu->attachment_dma_retired ? 0 : -EIO;
+ mtu->attachment_quarantined = true;
+ mtu->attachment_dma_retired = false;
+ __pm_stay_awake(mtu->ssusb->attachment_quarantine_ws);
+ mtu3_intr_disable(mtu);
+ before = mtu3_readl(ibase, U3D_SSUSB_DEV_RST_CTRL);
+ mtu3_setbits(ibase, U3D_SSUSB_DEV_RST_CTRL, SSUSB_DEV_SW_RST);
+ asserted = mtu3_readl(ibase, U3D_SSUSB_DEV_RST_CTRL);
+ if (!(asserted & SSUSB_DEV_SW_RST)) goto fatal;
+ udelay(1);
+ phase = "reset_release";
+ mtu3_clrbits(ibase, U3D_SSUSB_DEV_RST_CTRL, SSUSB_DEV_SW_RST);
+ released = mtu3_readl(ibase, U3D_SSUSB_DEV_RST_CTRL);
+ if (released & SSUSB_DEV_SW_RST) goto fatal;
+ phase = "reset_qmu_active";
+ for (i = 1; i < mtu->num_eps; i++) {
+  tx = mtu3_readl(mtu->mac_base, USB_QMU_TQCSR(i));
+  rx = mtu3_readl(mtu->mac_base, USB_QMU_RQCSR(i));
+  if ((tx | rx) & QMU_Q_ACTIVE) goto fatal;
+ }
+ mtu->attachment_dma_retired = true;
+ return 0;
+fatal:
+ /* First inverse failure is sticky. Do not retry it after clients may
+  * have released their own buffers, or claim a later idle as restoration. */
+ dev_emerg(mtu->dev, "USB first terminal retirement failure phase=%s reset_before=%#x asserted=%#x released=%#x\n",
+           phase, before, asserted, released);
+ for (i = 1; i < mtu->num_eps; i++) {
+  tx = mtu3_readl(mtu->mac_base, USB_QMU_TQCSR(i));
+  rx = mtu3_readl(mtu->mac_base, USB_QMU_RQCSR(i));
+  if ((tx | rx) & QMU_Q_ACTIVE)
+   dev_emerg(mtu->dev, "USB unretired ep=%d tx_qcsr=%#x rx_qcsr=%#x\n", i, tx, rx);
+ }
+ /* DMA targets only driver-owned backing on this fitted route. Retain it
+  * and its rings/requests; client buffers may be retired independently.
+  */
+ __pm_stay_awake(mtu->ssusb->attachment_quarantine_ws);
+ return -EIO;
+}
+
 static void mtu3_intr_status_clear(struct mtu3 *mtu)
 {
 	void __iomem *mbase = mtu->mac_base;
@@ -192,6 +289,7 @@ static void mtu3_intr_status_clear(struct mtu3 *mtu)
 /* disable all interrupts */
 static void mtu3_intr_disable(struct mtu3 *mtu)
 {
+	mtu->irq_sources_enabled = 0;
 	/* Disable level 1 interrupts */
 	mtu3_writel(mtu->mac_base, U3D_LV1IECR, ~0x0);
 	/* Disable endpoint interrupts */
@@ -227,6 +325,7 @@ static void mtu3_intr_enable(struct mtu3 *mtu)
 
 	/* Enable speed change interrupt */
 	mtu3_writel(mbase, U3D_DEV_LINK_INTR_ENABLE, SSUSB_DEV_SPEED_CHG_INTR);
+	mtu->irq_sources_enabled = 1;
 }
 
 static void mtu3_set_speed(struct mtu3 *mtu, enum usb_device_speed speed)
@@ -350,8 +449,34 @@ void mtu3_dev_on_off(struct mtu3 *mtu, int is_on)
 		usb_speed_string(mtu->speed), is_on ? "+" : "-");
 }
 
+/*
+ * MT6893 boards without the controller VBUS pin use the MAC override.
+ * Preserve the K52/MT6893 6.6 register ordering, and restrict this private
+ * peripheral profile to boards that explicitly request the legacy binding.
+ * This signals VBUS to the device MAC; it does not enable a source regulator.
+ */
+void mtu3_set_force_vbus(struct mtu3 *mtu, bool on)
+{
+	u32 u2ctl;
+	u32 misc;
+
+	if (mtu->ssusb->dr_mode != USB_DR_MODE_PERIPHERAL ||
+	    !of_property_read_bool(mtu->dev->of_node, "mediatek,force-vbus"))
+		return;
+
+	u2ctl = mtu3_readl(mtu->ippc_base, SSUSB_U2_CTRL(0));
+	misc = mtu3_readl(mtu->mac_base, U3D_MISC_CTRL);
+	u2ctl &= ~SSUSB_U2_PORT_OTG_SEL;
+	if (on) misc |= VBUS_FRC_EN | VBUS_ON;
+	else misc &= ~(VBUS_FRC_EN | VBUS_ON);
+	mtu3_writel(mtu->ippc_base, SSUSB_U2_CTRL(0), u2ctl);
+	mtu3_writel(mtu->mac_base, U3D_MISC_CTRL, misc);
+}
+
 void mtu3_start(struct mtu3 *mtu)
 {
+	if (mtu->bc12_busy || mtu->attachment_udc_stopping || mtu->attachment_quarantined ||
+	    !mtu3_attachment_ready(mtu->ssusb)) return;
 	void __iomem *mbase = mtu->mac_base;
 
 	dev_dbg(mtu->dev, "%s devctl 0x%x\n", __func__,
@@ -359,6 +484,7 @@ void mtu3_start(struct mtu3 *mtu)
 
 	mtu3_dev_power_on(mtu);
 	mtu3_csr_init(mtu);
+	mtu3_set_force_vbus(mtu, mtu3_attachment_ready(mtu->ssusb));
 	mtu3_set_speed(mtu, mtu->speed);
 
 	/* Initialize the default interrupts */
@@ -393,11 +519,21 @@ static void mtu3_dev_suspend(struct mtu3 *mtu)
 
 static void mtu3_dev_resume(struct mtu3 *mtu)
 {
-	if (!mtu->is_active)
+	if (!mtu->is_active || !mtu3_io_ready(mtu))
 		return;
 
 	mtu3_dev_power_on(mtu);
 	mtu3_intr_enable(mtu);
+}
+
+/* mtu->lock held, clocks accessible and the current detach already retired.
+ * A rejected suspend can mask an active connection without a new detach. */
+void mtu3_attachment_rearm(struct mtu3 *mtu)
+{
+	if (!mtu->irq_sources_enabled && !mtu->bc12_busy &&
+	    !mtu->attachment_udc_stopping && !mtu->attachment_quarantined &&
+	    mtu3_attachment_ready(mtu->ssusb))
+		mtu3_dev_resume(mtu);
 }
 
 /* for non-ep0 */
@@ -661,9 +797,33 @@ static void mtu3_regs_init(struct mtu3 *mtu)
 	mtu3_writel(mbase, U3D_DEVICE_CONF, 0);
 	/* vbus detected by HW */
 	mtu3_clrbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
+	mtu3_set_force_vbus(mtu, mtu3_attachment_ready(mtu->ssusb));
 	/* use new QMU format when HW version >= 0x1003 */
 	if (mtu->gen2cp)
 		mtu3_writel(mbase, U3D_QFCR, ~0x0);
+}
+
+/* The attachment owner has retired DMA and synchronized the masked IRQ.
+ * Its unpublished context token excludes gadget producers while the native
+ * port/clock operation sleeps. Memory/rings remain allocated and unchanged.
+ */
+int mtu3_attachment_restore_hw(struct mtu3 *mtu)
+{
+	int ret;
+
+	lockdep_assert_held(&mtu->ssusb->bc12_gate);
+	lockdep_assert_held(&mtu->g.dev.mutex);
+	if (!mtu->ssusb->attachment_managed ||
+	    mtu->ssusb->dr_mode != USB_DR_MODE_PERIPHERAL ||
+	    mtu->ssusb->is_host || mtu->attachment_quarantined ||
+	    mtu->is_active || mtu->active_ep)
+		return -EBUSY;
+
+	ret = mtu3_device_enable(mtu);
+	if (ret)
+		return ret;
+	mtu3_regs_init(mtu);
+	return 0;
 }
 
 static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
@@ -673,6 +833,7 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	u32 maxpkt = 64;
 	u32 link;
 	u32 speed;
+	bool was_connected = mtu->connected;
 
 	link = mtu3_readl(mbase, U3D_DEV_LINK_INTR);
 	link &= mtu3_readl(mbase, U3D_DEV_LINK_INTR_ENABLE);
@@ -723,10 +884,16 @@ static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
 	mtu->connected = !!(udev_speed != USB_SPEED_UNKNOWN);
 
 	if (udev_speed == USB_SPEED_UNKNOWN) {
+		mtu3_data_wake_set_locked(mtu, false);
 		mtu3_gadget_disconnect(mtu);
-		pm_runtime_put(mtu->dev);
+		if (mtu->attachment_quarantined && !mtu->attachment_dma_retired)
+			return IRQ_HANDLED;
+		if (was_connected) pm_runtime_put(mtu->dev);
+		if (!mtu3_io_ready(mtu))
+			return IRQ_HANDLED;
 	} else {
-		pm_runtime_get(mtu->dev);
+		mtu3_data_wake_set_locked(mtu, true);
+		if (!was_connected) pm_runtime_get(mtu->dev);
 		mtu3_ep0_setup(mtu);
 	}
 
@@ -746,10 +913,15 @@ static irqreturn_t mtu3_u3_ltssm_isr(struct mtu3 *mtu)
 
 	if (ltssm & (HOT_RST_INTR | WARM_RST_INTR))
 		mtu3_gadget_reset(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 
 	if (ltssm & VBUS_FALL_INTR) {
+		mtu3_data_wake_set_locked(mtu, false);
 		mtu3_ss_func_set(mtu, false);
 		mtu3_gadget_reset(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 	}
 
 	if (ltssm & VBUS_RISE_INTR)
@@ -757,9 +929,13 @@ static irqreturn_t mtu3_u3_ltssm_isr(struct mtu3 *mtu)
 
 	if (ltssm & EXIT_U3_INTR)
 		mtu3_gadget_resume(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 
 	if (ltssm & ENTER_U3_INTR)
 		mtu3_gadget_suspend(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 
 	return IRQ_HANDLED;
 }
@@ -777,12 +953,18 @@ static irqreturn_t mtu3_u2_common_isr(struct mtu3 *mtu)
 
 	if (u2comm & SUSPEND_INTR)
 		mtu3_gadget_suspend(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 
 	if (u2comm & RESUME_INTR)
 		mtu3_gadget_resume(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 
 	if (u2comm & RESET_INTR)
 		mtu3_gadget_reset(mtu);
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 
 	return IRQ_HANDLED;
 }
@@ -794,26 +976,50 @@ static irqreturn_t mtu3_irq(int irq, void *data)
 	u32 level1;
 
 	spin_lock_irqsave(&mtu->lock, flags);
+	if (mtu->data_wake_dead || mtu->attachment_quarantined)
+		goto out;
 
+	/* A queued thread may run after suspend has removed the IP clocks. */
+	if (!mtu->irq_sources_enabled) {
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		return IRQ_HANDLED;
+	}
+	if (mtu->attachment_udc_stopping || mtu->attachment_quarantined || !mtu3_attachment_ready(mtu->ssusb)) {
+		/* Logical revocation precedes the sleeping retirement worker. Mask
+		 * the level source now; leave DMA and callbacks to that worker. */
+		mtu3_writel(mtu->mac_base, U3D_LV1IECR, ~0x0);
+		mtu->irq_sources_enabled = 0;
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		return IRQ_HANDLED;
+	}
 	/* U3D_LV1ISR is RU */
 	level1 = mtu3_readl(mtu->mac_base, U3D_LV1ISR);
 	level1 &= mtu3_readl(mtu->mac_base, U3D_LV1IER);
 
 	if (level1 & EP_CTRL_INTR)
 		mtu3_link_isr(mtu);
+	if (!mtu3_io_ready(mtu))
+		goto out;
 
 	if (level1 & MAC2_INTR)
 		mtu3_u2_common_isr(mtu);
+	if (!mtu3_io_ready(mtu))
+		goto out;
 
 	if (level1 & MAC3_INTR)
 		mtu3_u3_ltssm_isr(mtu);
+	if (!mtu3_io_ready(mtu))
+		goto out;
 
 	if (level1 & BMU_INTR)
 		mtu3_ep0_isr(mtu);
+	if (!mtu3_io_ready(mtu))
+		goto out;
 
 	if (level1 & QMU_INTR)
 		mtu3_qmu_isr(mtu);
 
+out:
 	spin_unlock_irqrestore(&mtu->lock, flags);
 
 	return IRQ_HANDLED;
@@ -889,6 +1095,10 @@ static int mtu3_hw_init(struct mtu3 *mtu)
 
 static void mtu3_hw_exit(struct mtu3 *mtu)
 {
+	if (mtu->attachment_quarantined && !mtu->attachment_dma_retired) {
+		dev_err(mtu->dev, "unretired USB DMA retained; hardware removal incomplete\n");
+		return;
+	}
 	mtu3_device_disable(mtu);
 	mtu3_mem_free(mtu);
 }
@@ -924,6 +1134,7 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 	struct device *dev = ssusb->dev;
 	struct platform_device *pdev = to_platform_device(dev);
 	struct mtu3 *mtu = NULL;
+	unsigned long flags;
 	int ret = -ENOMEM;
 
 	mtu = devm_kzalloc(dev, sizeof(struct mtu3), GFP_KERNEL);
@@ -954,6 +1165,7 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 	ssusb->mac_base	= mtu->mac_base;
 	ssusb->u3d = mtu;
 	mtu->ssusb = ssusb;
+	mtu->data_wake_enabled = mtu3_data_wake_fitted(ssusb);
 	mtu->max_speed = usb_get_maximum_speed(dev);
 
 	dev_dbg(dev, "mac_base=0x%p, ippc_base=0x%p\n",
@@ -979,7 +1191,9 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 	}
 
 	/* power down device IP for power saving by default */
+	spin_lock_irqsave(&mtu->lock, flags);
 	mtu3_stop(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
 
 	ret = mtu3_gadget_setup(mtu);
 	if (ret) {
@@ -994,7 +1208,7 @@ int ssusb_gadget_init(struct ssusb_mtk *ssusb)
 	return 0;
 
 gadget_err:
-	device_init_wakeup(dev, false);
+	mtu3_data_wake_exit(mtu);
 
 dma_mask_err:
 irq_err:
@@ -1010,7 +1224,7 @@ void ssusb_gadget_exit(struct ssusb_mtk *ssusb)
 	struct mtu3 *mtu = ssusb->u3d;
 
 	mtu3_gadget_cleanup(mtu);
-	device_init_wakeup(ssusb->dev, false);
+	mtu3_data_wake_exit(mtu);
 	mtu3_hw_exit(mtu);
 }
 
@@ -1033,14 +1247,25 @@ bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
+	unsigned long flags;
 
-	if (!mtu->gadget_driver)
-		return 0;
-
-	if (mtu->connected)
+	spin_lock_irqsave(&mtu->lock, flags);
+	if (mtu->attachment_quarantined) {
+		spin_unlock_irqrestore(&mtu->lock, flags);
 		return -EBUSY;
+	}
+	if (!mtu->gadget_driver) {
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		return 0;
+	}
+
+	if (mtu->connected) {
+		spin_unlock_irqrestore(&mtu->lock, flags);
+		return -EBUSY;
+	}
 
 	mtu3_dev_suspend(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
 	synchronize_irq(mtu->irq);
 
 	return 0;
@@ -1049,11 +1274,12 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
+	unsigned long flags;
 
-	if (!mtu->gadget_driver)
-		return 0;
-
-	mtu3_dev_resume(mtu);
+	spin_lock_irqsave(&mtu->lock, flags);
+	if (mtu->gadget_driver)
+		mtu3_dev_resume(mtu);
+	spin_unlock_irqrestore(&mtu->lock, flags);
 
 	return 0;
 }

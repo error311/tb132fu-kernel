@@ -23,6 +23,7 @@
 #include <linux/hrtimer.h>
 #include <linux/module.h>
 #include <linux/suspend.h>
+#include <linux/soc/mediatek/mtk_tb132fu_cpu_idle.h>
 #include <linux/tick.h>
 #include <linux/mmu_context.h>
 #include <linux/context_tracking.h>
@@ -143,6 +144,7 @@ static noinstr void enter_s2idle_proper(struct cpuidle_driver *drv,
 {
 	struct cpuidle_state *target_state = &drv->states[index];
 	ktime_t time_start, time_end;
+	u64 tb132fu_cookie;
 
 	instrumentation_begin();
 
@@ -160,6 +162,7 @@ static noinstr void enter_s2idle_proper(struct cpuidle_driver *drv,
 		/* Annotate away the indirect call */
 		instrumentation_begin();
 	}
+	tb132fu_cookie = tb132fu_system_s2idle_tick_cookie(dev->cpu, index);
 	target_state->enter_s2idle(dev, drv, index);
 	if (WARN_ON_ONCE(!irqs_disabled()))
 		raw_local_irq_disable();
@@ -168,6 +171,7 @@ static noinstr void enter_s2idle_proper(struct cpuidle_driver *drv,
 		ct_cpuidle_exit();
 	}
 	tick_unfreeze();
+	tb132fu_system_s2idle_tick_unfrozen(dev->cpu, index, tb132fu_cookie);
 	start_critical_timings();
 
 	time_end = ns_to_ktime(local_clock_noinstr());

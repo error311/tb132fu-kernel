@@ -144,7 +144,13 @@ static int ufs_bsg_request(struct bsg_job *job)
 
 	bsg_reply->reply_payload_rcv_len = 0;
 
-	ufshcd_rpm_get_sync(hba);
+	ret = ufshcd_rpm_get_sync(hba);
+	if (ret < 0)
+		goto out;
+	if (!ufshcd_is_user_access_allowed(hba)) {
+		ret = -EIO;
+		goto out;
+	}
 
 	msgcode = bsg_request->msgcode;
 	switch (msgcode) {

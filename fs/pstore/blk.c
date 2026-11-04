@@ -18,6 +18,10 @@
 #include <linux/file.h>
 #include <linux/init_syscalls.h>
 #include <linux/mount.h>
+#include <linux/delay.h>
+
+#define TB132FU_PSTORE_BLK_WAIT_MS 30000
+#define TB132FU_PSTORE_BLK_POLL_MS 250
 
 static long kmsg_size = CONFIG_PSTORE_BLK_KMSG_SIZE;
 module_param(kmsg_size, long, 0400);
@@ -264,11 +268,40 @@ static __init const char *early_boot_devpath(const char *initial_devname)
 	 * the root file system.
 	 */
 	dev_t dev;
+	unsigned int attempt;
+	unsigned int attempts = DIV_ROUND_UP(TB132FU_PSTORE_BLK_WAIT_MS,
+					     TB132FU_PSTORE_BLK_POLL_MS);
+	unsigned int resolved_after_ms = 0;
+	int ret = -ENODEV;
 
-	if (early_lookup_bdev(initial_devname, &dev)) {
-		pr_err("failed to resolve '%s'!\n", initial_devname);
+	/*
+	 * The MTK MSDC driver probes asynchronously and MMC card discovery runs
+	 * on its own workqueue. A one-shot late-init lookup can therefore run
+	 * before the external-SD partition exists. Keep this wait boot-local so
+	 * early_lookup_bdev() and init_mknod() remain inside init memory lifetime.
+	 */
+	for (attempt = 0; attempt < attempts; attempt++) {
+		ret = early_lookup_bdev(initial_devname, &dev);
+		if (!ret) {
+			resolved_after_ms = attempt * TB132FU_PSTORE_BLK_POLL_MS;
+			break;
+		}
+		msleep(TB132FU_PSTORE_BLK_POLL_MS);
+	}
+	/*
+	 * V36's physical clean-white result included the full 30-second late-init
+	 * delay because the SD target never appeared. Keep that timing invariant
+	 * even if a later boot happens to enumerate the card earlier.
+	 */
+	while (!ret && attempt++ < attempts)
+		msleep(TB132FU_PSTORE_BLK_POLL_MS);
+	if (ret) {
+		pr_err("TB132FU_612_V37_PSTORE_WAIT unresolved '%s' after %u ms\n",
+		       initial_devname, TB132FU_PSTORE_BLK_WAIT_MS);
 		return initial_devname;
 	}
+	pr_info("TB132FU_612_V37_PSTORE_WAIT resolved '%s' after %u ms; full %u ms retained\n",
+		initial_devname, resolved_after_ms, TB132FU_PSTORE_BLK_WAIT_MS);
 
 	init_unlink(devname);
 	init_mknod(devname, S_IFBLK | 0600, new_encode_dev(dev));

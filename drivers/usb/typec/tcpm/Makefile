@@ -10,3 +10,6 @@ obj-$(CONFIG_TYPEC_TCPCI_MT6370)	+= tcpci_mt6370.o
 obj-$(CONFIG_TYPEC_TCPCI_MAXIM)		+= tcpci_maxim.o
 tcpci_maxim-y				+= tcpci_maxim_core.o maxim_contaminant.o
 obj-$(CONFIG_TYPEC_QCOM_PMIC)		+= qcom/
+
+# Fitted TB132FU sink owner; authenticated legacy OF/IRQ route.
+obj-$(CONFIG_TYPEC_TCPCI) += tcpci_tb132fu.o

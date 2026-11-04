@@ -68,12 +68,20 @@ static int ee_usr_mask_get(void *data, u64 *val)
 static int ufs_debugfs_get_user_access(struct ufs_hba *hba)
 __acquires(&hba->host_sem)
 {
+	int ret;
+
 	down(&hba->host_sem);
 	if (!ufshcd_is_user_access_allowed(hba)) {
 		up(&hba->host_sem);
 		return -EBUSY;
 	}
-	ufshcd_rpm_get_sync(hba);
+	ret = ufshcd_rpm_get_sync(hba);
+
+	if (ret < 0 || !ufshcd_is_user_access_allowed(hba)) {
+		pm_runtime_put_noidle(&hba->ufs_device_wlun->sdev_gendev);
+		up(&hba->host_sem);
+		return ret < 0 ? ret : -EIO;
+	}
 	return 0;
 }
 

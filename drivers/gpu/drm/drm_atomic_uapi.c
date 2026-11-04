@@ -39,6 +39,7 @@
 #include <linux/uaccess.h>
 #include <linux/sync_file.h>
 #include <linux/file.h>
+#include <linux/ratelimit.h>
 
 #include "drm_crtc_internal.h"
 
@@ -1377,6 +1378,7 @@ int drm_mode_atomic_ioctl(struct drm_device *dev,
 	int ret = 0;
 	unsigned int i, j, num_fences;
 	bool async_flip = false;
+	const char *v79_stage = "object";
 
 	/* disallow for drivers not supporting atomic: */
 	if (!drm_core_check_feature(dev, DRIVER_ATOMIC))
@@ -1437,6 +1439,7 @@ retry:
 	for (i = 0; i < arg->count_objs; i++) {
 		uint32_t obj_id, count_props;
 		struct drm_mode_object *obj;
+		v79_stage = "object";
 
 		if (get_user(obj_id, objs_ptr + copied_objs)) {
 			ret = -EFAULT;
@@ -1494,9 +1497,12 @@ retry:
 				goto out;
 			}
 
+			v79_stage = "set_property";
 			ret = drm_atomic_set_property(state, file_priv, obj,
 						      prop, prop_value, async_flip);
 			if (ret) {
+				pr_info_ratelimited("tb132fu_v79_drm set_property ret=%d object=%u property=%u name=%s flags=0x%x\n",
+					ret, obj_id, prop_id, prop->name, arg->flags);
 				drm_mode_object_put(obj);
 				goto out;
 			}
@@ -1507,6 +1513,7 @@ retry:
 		drm_mode_object_put(obj);
 	}
 
+	v79_stage = "prepare_signaling";
 	ret = prepare_signaling(dev, state, arg, file_priv, &fence_state,
 				&num_fences);
 	if (ret)
@@ -1516,14 +1523,21 @@ retry:
 		set_async_flip(state);
 
 	if (arg->flags & DRM_MODE_ATOMIC_TEST_ONLY) {
+		v79_stage = "check_only";
 		ret = drm_atomic_check_only(state);
 	} else if (arg->flags & DRM_MODE_ATOMIC_NONBLOCK) {
+		v79_stage = "commit_nonblock";
 		ret = drm_atomic_nonblocking_commit(state);
 	} else {
+		v79_stage = "commit_block";
 		ret = drm_atomic_commit(state);
 	}
 
 out:
+	if (ret < 0 && ret != -EDEADLK)
+		pr_info_ratelimited("tb132fu_v79_drm atomic ret=%d stage=%s flags=0x%x objs=%u copied_objs=%u copied_props=%u\n",
+			ret, v79_stage, arg->flags, arg->count_objs,
+			copied_objs, copied_props);
 	complete_signaling(dev, state, fence_state, num_fences, !ret);
 
 	if (ret == -EDEADLK) {

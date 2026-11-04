@@ -342,6 +342,8 @@ struct ufs_pwr_mode_info {
  * @config_esi: called to config Event Specific Interrupt
  * @config_scsi_dev: called to configure SCSI device parameters
  * @freq_to_gear_speed: called to map clock frequency to the max supported gear speed
+ * @needs_wlun_ua_clear: reports that the device WLUN needs REQUEST SENSE
+ *	after every successful device initialization or reset
  */
 struct ufs_hba_variant_ops {
 	const char *name;
@@ -393,6 +395,7 @@ struct ufs_hba_variant_ops {
 	int	(*config_esi)(struct ufs_hba *hba);
 	void	(*config_scsi_dev)(struct scsi_device *sdev);
 	u32	(*freq_to_gear_speed)(struct ufs_hba *hba, unsigned long freq);
+	bool	(*needs_wlun_ua_clear)(struct ufs_hba *hba);
 };
 
 /* clock gating state  */
@@ -1004,6 +1007,7 @@ struct ufs_hba {
 	struct Scsi_Host *host;
 	struct device *dev;
 	struct scsi_device *ufs_device_wlun;
+	bool wlun_dev_clr_ua;
 
 #ifdef CONFIG_SCSI_UFS_HWMON
 	struct device *hwmon_device;
@@ -1165,7 +1169,23 @@ struct ufs_hba {
 	u64 dev_lvl_exception_id;
 
 	ANDROID_OEM_DATA(1);
+
+	/* Fitted managed link-idle trial. Appended to retain existing offsets.
+	 * Host clocks/refclk and fixed VCC stay on in this first runtime scope. */
+	bool tb132fu_rpm_link_idle;
+	bool tb132fu_rpm_entry_restored;
+	bool tb132fu_rpm_link_terminal;
+	bool tb132fu_rpm_recovery_in_progress;
+	int tb132fu_rpm_link_first_error;
 };
+
+void ufshcd_managed_link_quarantine(struct ufs_hba *hba, int error);
+
+static inline bool ufshcd_managed_link_failed(struct ufs_hba *hba)
+{
+	return hba->tb132fu_rpm_link_idle &&
+		READ_ONCE(hba->tb132fu_rpm_link_terminal);
+}
 
 /**
  * struct ufs_hw_queue - per hardware queue structure

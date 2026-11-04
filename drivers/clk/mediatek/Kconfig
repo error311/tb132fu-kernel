@@ -11,6 +11,15 @@ config COMMON_CLK_MEDIATEK
 	help
 	  MediaTek SoCs' clock support.
 
+config RESET_TB132FU_MT6893
+	bool "Lenovo TB132FU MT6893 child reset owner"
+	depends on ARM64 && ARCH_MEDIATEK && OF && MFD_SYSCON=y
+	depends on COMMON_CLK_MEDIATEK=y
+	help
+	  Builtin, board-scoped parent-syscon reset provider preserving the
+	  K52 UFS reset phandle and IDs. Requires a separately reviewed
+	  static board DT compatible migration; defaults off.
+
 config COMMON_CLK_MEDIATEK_FHCTL
 	bool "clock driver for MediaTek FHCTL hardware control"
 	select COMMON_CLK_MEDIATEK
@@ -1028,5 +1037,7 @@ config COMMON_CLK_MT8516_AUDSYS
 	depends on COMMON_CLK_MT8516
 	help
 	  This driver supports MediaTek MT8516 audsys clocks.
+
+source "drivers/clk/mediatek/tb132fu-mt6893/Kconfig"
 
 endmenu

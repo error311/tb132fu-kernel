@@ -18,8 +18,10 @@ static inline struct ufs_hba_priv *to_hba_priv(struct ufs_hba *hba)
 
 static inline bool ufshcd_is_user_access_allowed(struct ufs_hba *hba)
 {
-	return !hba->shutting_down;
+	return !hba->shutting_down &&
+		!READ_ONCE(hba->tb132fu_rpm_link_terminal);
 }
+
 
 void ufshcd_schedule_eh_work(struct ufs_hba *hba);
 

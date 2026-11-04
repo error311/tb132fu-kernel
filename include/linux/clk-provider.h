@@ -33,6 +33,11 @@
 /* duty cycle call may be forwarded to the parent clock */
 #define CLK_DUTY_CYCLE_PARENT	BIT(13)
 #define CLK_DONT_HOLD_STATE	BIT(14) /* Don't hold state */
+/* Hardware status needs an operation-owned bus/power lifetime. A debug
+ * clk_summary walk owns neither; report unknown without invoking is_enabled.
+ * Registration, unused-clock handling and operational status are unchanged.
+ */
+#define CLK_SKIP_DEBUG_STATUS	BIT(15)
 
 struct clk;
 struct clk_hw;

@@ -59,6 +59,17 @@ static inline struct tcpci *tcpc_to_tcpci(struct tcpc_dev *tcpc)
 	return container_of(tcpc, struct tcpci, tcpc);
 }
 
+static void tcpci_io_error(struct tcpc_dev *tcpc, int error)
+{
+ struct tcpci *tcpci = tcpc_to_tcpci(tcpc);
+
+ /* Poison/quiesce first: a failed bus must not delay IRQ shutdown. */
+ if (tcpci->data->io_error)
+  tcpci->data->io_error(tcpci, tcpci->data, error);
+ regmap_write(tcpci->regmap, TCPC_ALERT_MASK, 0);
+ regmap_write(tcpci->regmap, TCPC_ALERT_MASK + 1, 0);
+}
+
 static int tcpci_read16(struct tcpci *tcpci, unsigned int reg, u16 *val)
 {
 	return regmap_raw_read(tcpci->regmap, reg, val, sizeof(u16));
@@ -703,6 +714,11 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 			return ret;
 	}
 
+	if (tcpci->data->init_alerts) {
+		ret = tcpci->data->init_alerts(tcpci, tcpci->data, &reg);
+		if (ret < 0)
+			return ret;
+	}
 	tcpci->alert_mask = reg;
 
 	return 0;
@@ -713,25 +729,45 @@ irqreturn_t tcpci_irq(struct tcpci *tcpci)
 	u16 status;
 	int ret;
 	int irq_ret;
+	unsigned int passes = 0;
 	unsigned int raw;
 
-	tcpci_read16(tcpci, TCPC_ALERT, &status);
-	irq_ret = status & tcpci->alert_mask;
+	ret = tcpci_read16(tcpci, TCPC_ALERT, &status);
+	if (ret < 0)
+		goto fault;
+	irq_ret = 0;
 
 process_status:
+	irq_ret |= status & tcpci->alert_mask;
+	if (++passes > 32) {
+		ret = -ELOOP;
+		goto fault;
+	}
+	/* Chip cascades must be handled before their standard summary ACK. */
+	if (tcpci->data->handle_alerts) {
+		ret = tcpci->data->handle_alerts(tcpci, tcpci->data, status);
+		if (ret < 0)
+			goto fault;
+		irq_ret |= ret > 0;
+	}
 	/*
 	 * Clear alert status for everything except RX_STATUS, which shouldn't
 	 * be cleared until we have successfully retrieved message.
 	 */
-	if (status & ~TCPC_ALERT_RX_STATUS)
-		tcpci_write16(tcpci, TCPC_ALERT,
+	if (status & ~TCPC_ALERT_RX_STATUS) {
+		ret = tcpci_write16(tcpci, TCPC_ALERT,
 			      status & ~TCPC_ALERT_RX_STATUS);
+		if (ret < 0)
+			goto fault;
+	}
 
 	if (status & TCPC_ALERT_CC_STATUS)
 		tcpm_cc_change(tcpci->port);
 
 	if (status & TCPC_ALERT_POWER_STATUS) {
-		regmap_read(tcpci->regmap, TCPC_POWER_STATUS_MASK, &raw);
+		ret = regmap_read(tcpci->regmap, TCPC_POWER_STATUS_MASK, &raw);
+		if (ret < 0)
+			goto fault;
 		/*
 		 * If power status mask has been reset, then the TCPC
 		 * has reset.
@@ -747,7 +783,9 @@ process_status:
 		unsigned int cnt, payload_cnt;
 		u16 header;
 
-		regmap_read(tcpci->regmap, TCPC_RX_BYTE_CNT, &cnt);
+		ret = regmap_read(tcpci->regmap, TCPC_RX_BYTE_CNT, &cnt);
+		if (ret < 0)
+			goto fault;
 		/*
 		 * 'cnt' corresponds to READABLE_BYTE_COUNT in section 4.4.14
 		 * of the TCPCI spec [Rev 2.0 Ver 1.0 October 2017] and is
@@ -759,25 +797,34 @@ process_status:
 		else
 			payload_cnt = 0;
 
-		tcpci_read16(tcpci, TCPC_RX_HDR, &header);
+		ret = tcpci_read16(tcpci, TCPC_RX_HDR, &header);
+		if (ret < 0)
+			goto fault;
 		msg.header = cpu_to_le16(header);
 
 		if (WARN_ON(payload_cnt > sizeof(msg.payload)))
 			payload_cnt = sizeof(msg.payload);
 
-		if (payload_cnt > 0)
-			regmap_raw_read(tcpci->regmap, TCPC_RX_DATA,
+		if (payload_cnt > 0) {
+			ret = regmap_raw_read(tcpci->regmap, TCPC_RX_DATA,
 					&msg.payload, payload_cnt);
+			if (ret < 0)
+				goto fault;
+		}
 
 		/* Read complete, clear RX status alert bit */
-		tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
+		ret = tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
+		if (ret < 0)
+			goto fault;
 
 		tcpm_pd_receive(tcpci->port, &msg, TCPC_TX_SOP);
 	}
 
 	if (tcpci->data->vbus_vsafe0v && (status & TCPC_ALERT_EXTENDED_STATUS)) {
 		ret = regmap_read(tcpci->regmap, TCPC_EXTENDED_STATUS, &raw);
-		if (!ret && (raw & TCPC_EXTENDED_STATUS_VSAFE0V))
+		if (ret < 0)
+			goto fault;
+		if (raw & TCPC_EXTENDED_STATUS_VSAFE0V)
 			tcpm_vbus_change(tcpci->port);
 	}
 
@@ -791,12 +838,17 @@ process_status:
 	else if (status & TCPC_ALERT_TX_FAILED)
 		tcpm_pd_transmit_complete(tcpci->port, TCPC_TX_FAILED);
 
-	tcpci_read16(tcpci, TCPC_ALERT, &status);
+	ret = tcpci_read16(tcpci, TCPC_ALERT, &status);
+	if (ret < 0)
+		goto fault;
 
 	if (status & tcpci->alert_mask)
 		goto process_status;
 
 	return IRQ_RETVAL(irq_ret);
+fault:
+	tcpci_io_error(&tcpci->tcpc, ret);
+	return IRQ_HANDLED;
 }
 EXPORT_SYMBOL_GPL(tcpci_irq);
 
@@ -818,7 +870,10 @@ static int tcpci_parse_config(struct tcpci *tcpci)
 {
 	tcpci->controls_vbus = true; /* XXX */
 
-	tcpci->tcpc.fwnode = device_get_named_child_node(tcpci->dev,
+	if (tcpci->data->connector)
+		tcpci->tcpc.fwnode = fwnode_handle_get(tcpci->data->connector);
+	else
+		tcpci->tcpc.fwnode = device_get_named_child_node(tcpci->dev,
 							 "connector");
 	if (!tcpci->tcpc.fwnode) {
 		dev_err(tcpci->dev, "Can't find connector node.\n");
@@ -841,6 +896,9 @@ struct tcpci *tcpci_register_port(struct device *dev, struct tcpci_data *data)
 	tcpci->data = data;
 	tcpci->regmap = data->regmap;
 
+	if (data->io_error)
+		tcpci->tcpc.io_error = tcpci_io_error;
+	tcpci->tcpc.recheck_sink_unattached = data->recheck_sink_unattached;
 	tcpci->tcpc.init = tcpci_init;
 	tcpci->tcpc.get_vbus = tcpci_get_vbus;
 	tcpci->tcpc.set_vbus = tcpci_set_vbus;

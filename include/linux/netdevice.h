@@ -4756,6 +4756,10 @@ void netdev_features_change(struct net_device *dev);
 void dev_load(struct net *net, const char *name);
 struct rtnl_link_stats64 *dev_get_stats(struct net_device *dev,
 					struct rtnl_link_stats64 *storage);
+#if defined(CONFIG_RPS) && defined(CONFIG_SYSFS)
+int tb132fu_netdev_set_rps_mask(struct net_device *dev, unsigned int rxq,
+				unsigned long cpus);
+#endif
 void netdev_stats_to_stats64(struct rtnl_link_stats64 *stats64,
 			     const struct net_device_stats *netdev_stats);
 void dev_fetch_sw_netstats(struct rtnl_link_stats64 *s,

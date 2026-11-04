@@ -7,6 +7,9 @@
  */
 
 #include <linux/clk.h>
+#include <linux/clk-tb132fu.h>
+#include <linux/preempt.h>
+#include <linux/irqflags.h>
 #include <linux/clk-provider.h>
 #include <linux/clk/clk-conf.h>
 #include <linux/module.h>
@@ -79,6 +82,10 @@ struct clk_core {
 	bool			rpm_enabled;
 	bool			need_sync;
 	bool			boot_enabled;
+#if IS_BUILTIN(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN)
+	u8			tb132fu_early_root_id;
+	bool			tb132fu_root_permanent;
+#endif
 	unsigned int		enable_count;
 	unsigned int		prepare_count;
 	unsigned int		protect_count;
@@ -237,6 +244,16 @@ static void clk_prepare_unlock(void)
 		return;
 	prepare_owner = NULL;
 	mutex_unlock(&prepare_lock);
+}
+
+/* Builtin-only sleepable current-task CCF prepare-lock admission. */
+int clk_tb132fu_require_prepare_context(void)
+{
+	if (READ_ONCE(prepare_owner) != current ||
+	    READ_ONCE(prepare_refcnt) <= 0 ||
+	    in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	return 0;
 }
 
 static unsigned long clk_enable_lock(void)
@@ -3373,6 +3390,23 @@ static struct hlist_head *orphan_list[] = {
 	NULL,
 };
 
+static bool clk_debug_hw_status_allowed(struct clk_core *core)
+{
+	/* Match the parent queries made by clk_core_is_enabled(). The prepare
+	 * lock protects this topology, but does not acquire a peripheral's
+	 * bus, rail or operation reservation for a diagnostic status read.
+	 */
+	while (core) {
+		if (core->flags & CLK_SKIP_DEBUG_STATUS)
+			return false;
+		if (!core->ops->is_enabled ||
+		    !(core->flags & CLK_OPS_PARENT_ENABLE))
+			break;
+		core = core->parent;
+	}
+	return true;
+}
+
 static void clk_summary_show_one(struct seq_file *s, struct clk_core *c,
 				 int level)
 {
@@ -3395,7 +3429,9 @@ static void clk_summary_show_one(struct seq_file *s, struct clk_core *c,
 
 	seq_printf(s, " %-6d", clk_core_get_scaled_duty_cycle(c, 100000));
 
-	if (c->ops->is_enabled)
+	if (!clk_debug_hw_status_allowed(c))
+		seq_printf(s, " %5c ", '?');
+	else if (c->ops->is_enabled)
 		seq_printf(s, " %5c ", clk_core_is_enabled(c) ? 'Y' : 'N');
 	else if (!c->ops->enable)
 		seq_printf(s, " %5c ", 'Y');
@@ -4632,6 +4668,13 @@ void clk_unregister(struct clk *clk)
 
 	clk_prepare_lock();
 
+#if IS_BUILTIN(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN)
+	/* Debugfs removal above is unchanged. Guard actual core/hw teardown. */
+	if (clk->core->tb132fu_root_permanent)
+		panic("TB132FU: refusing unregister of committed early root %s",
+				clk->core->name);
+#endif
+
 	ops = clk->core->ops;
 	if (ops == &clk_nodrv_ops) {
 		pr_err("%s: unregistered clock: %s\n", __func__,
@@ -4677,6 +4720,202 @@ void clk_unregister(struct clk *clk)
 	free_clk(clk);
 }
 EXPORT_SYMBOL_GPL(clk_unregister);
+
+#if IS_BUILTIN(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN)
+static const struct {
+	const char *path;
+	const char *name;
+	unsigned long rate;
+} tb132fu_early_roots[CLK_TB132FU_ROOT_COUNT] = {
+	{ "/clocks/clk_null", "clk_null", 0 },
+	{ "/clocks/clk32k", "clk32k", 32000 },
+	{ "/clocks/clk26m", "clk26m", 26000000 },
+	{ "/clocks/clk12m", "clk12m", 12000000 },
+	{ "/clocks/clk13m", "clk13m", 13000000 },
+	{ "/clocks/ulposc", "ulposc", 260000000 },
+};
+
+/* Called with prepare_lock; exact real fixed-rate implementation, no callback. */
+static bool tb132fu_fixed_root_matches(struct clk_core *core, unsigned int id)
+{
+	struct clk_fixed_rate *fixed;
+
+	lockdep_assert_held(&prepare_lock);
+	if (!core || id >= CLK_TB132FU_ROOT_COUNT ||
+	    core->ops != &clk_fixed_rate_ops || !core->hw ||
+	    core->hw->core != core || core->dev || core->parent ||
+	    core->num_parents || core->orphan ||
+	    strcmp(core->name, tb132fu_early_roots[id].name) ||
+	    clk_core_lookup(core->name) != core)
+		return false;
+	/* ops identity is checked before accessing the genuine factory object. */
+	fixed = container_of(core->hw, struct clk_fixed_rate, hw);
+	return fixed->fixed_rate == tb132fu_early_roots[id].rate &&
+		core->rate == tb132fu_early_roots[id].rate;
+}
+
+/* Only genuine early fixed-clock setup calls this __init-only, unexported API.
+ * Recording provenance does not arm permanence; failed later OF/defaults or
+ * pre-commit startup remains subject to the original owner's normal lifetime.
+ */
+int __init clk_tb132fu_record_early_root(struct clk_hw *hw,
+		struct device_node *node)
+{
+	unsigned int id;
+	u32 cells, rate;
+	int ret = -EINVAL;
+
+	if (!node || !of_machine_is_compatible("lenovo,tb132fu"))
+		return -ENOENT;
+	for (id = 0; id < CLK_TB132FU_ROOT_COUNT; id++) {
+		struct device_node *expected;
+		bool match;
+
+		/* full_name can be only the flattened node component, not a path. */
+		expected = of_find_node_by_path(tb132fu_early_roots[id].path);
+		match = expected == node;
+		of_node_put(expected);
+		if (match)
+			break;
+	}
+	if (id == CLK_TB132FU_ROOT_COUNT)
+		return -ENOENT;
+	if (IS_ERR_OR_NULL(hw) || of_node_check_flag(node, OF_DYNAMIC) ||
+	    !of_device_is_available(node) ||
+	    !of_device_is_compatible(node, "fixed-clock") ||
+	    of_property_read_u32(node, "#clock-cells", &cells) || cells ||
+	    of_property_read_u32(node, "clock-frequency", &rate) ||
+	    rate != tb132fu_early_roots[id].rate)
+		return -EINVAL;
+	clk_prepare_lock();
+	if (tb132fu_fixed_root_matches(hw->core, id) &&
+	    hw->core->hw == hw && !hw->core->tb132fu_early_root_id &&
+	    !hw->core->tb132fu_root_permanent) {
+		hw->core->tb132fu_early_root_id = id + 1;
+		ret = 0;
+	}
+	clk_prepare_unlock();
+	return ret;
+}
+
+/* All-or-none irreversible root commitment. No callbacks or allocations.
+ * Caller must proceed directly to its armed permanent clock cohort and must
+ * never take an ordinary error/cleanup path after this function succeeds.
+ */
+int clk_tb132fu_arm_early_roots(const struct clk_tb132fu_entry *entries,
+		unsigned int count)
+{
+	unsigned int i, j;
+	int ret = -ENODEV;
+
+	if (!entries || count != CLK_TB132FU_ROOT_COUNT)
+		return -EINVAL;
+	if (in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	clk_prepare_lock();
+	for (i = 0; i < count; i++) {
+		struct clk_core *core;
+
+		if (IS_ERR_OR_NULL(entries[i].clk) || !entries[i].name ||
+		    strcmp(entries[i].name, tb132fu_early_roots[i].name))
+			goto out;
+		core = entries[i].clk->core;
+		if (!tb132fu_fixed_root_matches(core, i) ||
+		    core->tb132fu_early_root_id != i + 1 ||
+		    core->tb132fu_root_permanent)
+			goto out;
+		for (j = 0; j < i; j++)
+			if (entries[j].clk->core == core)
+				goto out;
+	}
+	/* Every validation precedes the first irreversible assignment. */
+	for (i = 0; i < count; i++)
+		entries[i].clk->core->tb132fu_root_permanent = true;
+	ret = 0;
+out:
+	clk_prepare_unlock();
+	return ret;
+}
+#endif
+
+#if IS_BUILTIN(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN)
+/* Deliberately inside CCF: no raw core/hw pointer or lock escapes this call.
+ * Do not use clk_core_get_parent_by_index here: it can invoke firmware/clkdev
+ * providers and populate caches. This board's real factories use name-only
+ * legacy parent maps, resolved against the supplied, counted handle set.
+ */
+int clk_tb132fu_mt6893_inspect_graph(const struct clk_tb132fu_entry *entries,
+		unsigned int count)
+{
+	unsigned int i, j, k;
+	int ret = -EINVAL;
+
+	if (!entries || count != CLK_TB132FU_INSPECT_COUNT)
+		return -EINVAL;
+	if (in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	clk_prepare_lock();
+	for (i = 0; i < count; i++) {
+		struct clk_core *core;
+
+		if (IS_ERR_OR_NULL(entries[i].clk) || !entries[i].name ||
+		    !*entries[i].name)
+			goto out;
+		core = entries[i].clk->core;
+		/* Test nodrv before touching hw: unregister may have freed hw. */
+		if (!core || core->ops == &clk_nodrv_ops || !core->hw ||
+		    core->hw->core != core || strcmp(core->name, entries[i].name) ||
+		    clk_core_lookup(entries[i].name) != core)
+			goto out;
+		for (j = 0; j < i; j++)
+			if (entries[j].clk->core == core ||
+			    !strcmp(entries[j].name, entries[i].name))
+				goto out;
+	}
+	ret = -ENODEV;
+	for (i = 0; i < count; i++) {
+		struct clk_core *core = entries[i].clk->core;
+		bool current_declared = false;
+
+		if (core->orphan)
+			goto out;
+		if (i < CLK_TB132FU_ROOT_COUNT) {
+			if (!core->tb132fu_root_permanent ||
+			    core->tb132fu_early_root_id != i + 1)
+				goto out;
+			if (core->num_parents || core->parent)
+				goto out;
+			continue;
+		}
+		if (!core->num_parents || !core->parents || !core->parent)
+			goto out;
+		for (j = 0; j < core->num_parents; j++) {
+			const struct clk_parent_map *map = &core->parents[j];
+			struct clk_core *parent = NULL;
+
+			if (!map->name || !*map->name || map->hw || map->fw_name ||
+			    map->index != -1)
+				goto out;
+			for (k = 0; k < count; k++)
+				if (!strcmp(map->name, entries[k].name)) {
+					parent = entries[k].clk->core;
+					break;
+				}
+			if (!parent || parent == core ||
+			    (map->core && map->core != parent))
+				goto out;
+			if (core->parent == parent)
+				current_declared = true;
+		}
+		if (!current_declared)
+			goto out;
+	}
+	ret = 0;
+out:
+	clk_prepare_unlock();
+	return ret;
+}
+#endif
 
 /**
  * clk_hw_unregister - unregister a currently registered clk_hw

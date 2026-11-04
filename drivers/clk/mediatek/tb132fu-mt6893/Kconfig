@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config TB132FU_MT6893_CLOCK_BUILTIN
+	bool "TB132FU MT6893 private builtin clock providers (research)"
+	depends on ARM64 && ARCH_MEDIATEK && OF
+	depends on COMMON_CLK_MEDIATEK = y && MFD_SYSCON = y
+	depends on COMMON_CLK_MT6893 = n
+	select APERTURE_HELPERS
+	default n
+	help
+	  Build the real MT6893 topckgen, APMIXEDSYS and infracfg_ao clock
+	  providers with private namespaced donor helper implementations.
+	  This does not select or replace the incompatible core MediaTek
+	  helper API or register a reset controller. The original MT6893
+	  provider must remain disabled to avoid duplicate DT/clock ownership.
+	  Source-routing research only: allocation/unwind, supplier lifetime,
+	  complete DT and physical clock/reset behavior need qualification.

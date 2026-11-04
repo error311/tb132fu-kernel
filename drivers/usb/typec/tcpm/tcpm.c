@@ -1,3 +1,4 @@
+#include <linux/usb/tb132fu_charge_pd.h>
 // SPDX-License-Identifier: GPL-2.0+
 /*
  * Copyright 2015-2017 Google, Inc
@@ -14,6 +15,7 @@
 #include <linux/kthread.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/proc_fs.h>
 #include <linux/property.h>
@@ -368,6 +370,7 @@ struct tcpm_port {
 	bool attached;
 	bool connected;
 	bool registered;
+	bool io_failed;
 	bool pd_supported;
 	enum typec_port_type port_type;
 
@@ -406,6 +409,10 @@ struct tcpm_port {
 
 	spinlock_t pd_event_lock;
 	u32 pd_events;
+	u64 fitted_epoch;
+	bool fitted_enabled;
+	u64 source_generation; /* pd_event_lock; invalidates classification */
+	u64 fitted_boundary, fitted_caps_generation;
 
 	struct kthread_work event_work;
 	struct hrtimer state_machine_timer;
@@ -586,6 +593,10 @@ struct tcpm_port {
 	int logbuffer_tail;
 	u8 *logbuffer[LOG_BUFFER_ENTRIES];
 #endif
+	/* Fitted charging policy history; append to preserve prior private offsets.
+	 * Protected by port.lock and retained across ordinary protocol/PM resets.
+	 */
+	u64 fitted_physical_detach;
 };
 
 struct pd_rx_event {
@@ -888,11 +899,11 @@ static void tcpm_debugfs_exit(const struct tcpm_port *port) { }
 
 #endif
 
-static void tcpm_set_cc(struct tcpm_port *port, enum typec_cc_status cc)
+static int tcpm_set_cc(struct tcpm_port *port, enum typec_cc_status cc)
 {
 	tcpm_log(port, "cc:=%d", cc);
 	port->cc_req = cc;
-	port->tcpc->set_cc(port->tcpc, cc);
+	return port->tcpc->set_cc(port->tcpc, cc);
 }
 
 static int tcpm_enable_auto_vbus_discharge(struct tcpm_port *port, bool enable)
@@ -1137,12 +1148,73 @@ static u32 tcpm_get_current_limit(struct tcpm_port *port)
 	return limit;
 }
 
+/* USB follows debounced Type-C sink attachment, not PD contract readiness.
+ * These states preserve the attached sink data path; reset/recovery, CC debounce
+ * and role swaps are deliberately absent. Charging snapshots remain SNK_READY.
+ */
+static bool tcpm_tb132fu_sink_role(struct tcpm_port *port)
+{
+ return (port->port_type == TYPEC_PORT_SNK || port->port_type == TYPEC_PORT_DRP) &&
+        port->pwr_role == TYPEC_SINK;
+}
+
+static bool tcpm_tb132fu_usb_safe_sink_state(enum tcpm_state state)
+{
+ switch (state) {
+ case SNK_ATTACHED:
+ case SNK_STARTUP:
+ case SNK_DISCOVERY:
+ case SNK_WAIT_CAPABILITIES:
+ case SNK_WAIT_CAPABILITIES_TIMEOUT:
+ case SNK_NEGOTIATE_CAPABILITIES:
+ case SNK_NEGOTIATE_PPS_CAPABILITIES:
+ case SNK_TRANSITION_SINK:
+ case SNK_TRANSITION_SINK_VBUS:
+ case SNK_READY:
+ case SOFT_RESET:
+ case SNK_SOFT_RESET:
+ case SOFT_RESET_SEND:
+  return true;
+ default:
+  return false;
+ }
+}
+
+static bool tcpm_tb132fu_usb_safe_sink(struct tcpm_port *port)
+{
+ /* AMS_START is only safe when the actual selected destination is safe. */
+ return tcpm_tb132fu_usb_safe_sink_state(port->state == AMS_START ?
+                                       port->upcoming_state : port->state);
+}
+
+/* Authenticated fitted sink only; all publications hold the TCPM state mutex. */
+static void tcpm_tb132fu_publish(struct tcpm_port *port, bool boundary)
+{
+ u64 generation;
+ bool attached;
+ if (!port->fitted_epoch) return;
+ lockdep_assert_held(&port->lock);
+ spin_lock(&port->pd_event_lock); generation = port->source_generation;
+ attached = !port->pd_events && !boundary && port->fitted_enabled && port->registered && !port->io_failed &&
+            tcpm_tb132fu_sink_role(port) && port->data_role == TYPEC_DEVICE &&
+            port->attached && port->vbus_present && !port->vbus_source &&
+            (port->cc1 != TYPEC_CC_OPEN || port->cc2 != TYPEC_CC_OPEN) &&
+            tcpm_tb132fu_usb_safe_sink(port);
+ tb132fu_usb_attachment_publish(port->fitted_epoch, generation, attached, boundary);
+ spin_unlock(&port->pd_event_lock);
+}
+
 static int tcpm_set_current_limit(struct tcpm_port *port, u32 max_ma, u32 mv)
 {
 	int ret = -EOPNOTSUPP;
 
 	tcpm_log(port, "Setting voltage/current limit %u mV %u mA", mv, max_ma);
 
+	if (port->supply_voltage != mv || port->current_limit != max_ma) {
+		spin_lock(&port->pd_event_lock);
+		port->source_generation++;
+		spin_unlock(&port->pd_event_lock);
+	}
 	port->supply_voltage = mv;
 	port->current_limit = max_ma;
 	power_supply_changed(port->psy);
@@ -1349,6 +1421,8 @@ static int tcpm_pd_send_sink_caps(struct tcpm_port *port)
 
 static void mod_tcpm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
+	if (!READ_ONCE(port->registered) || READ_ONCE(port->io_failed))
+		return;
 	if (delay_ms) {
 		hrtimer_start(&port->state_machine_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
 	} else {
@@ -1359,6 +1433,8 @@ static void mod_tcpm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 
 static void mod_vdm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
+	if (!READ_ONCE(port->registered) || READ_ONCE(port->io_failed))
+		return;
 	if (delay_ms) {
 		hrtimer_start(&port->vdm_state_machine_timer, ms_to_ktime(delay_ms),
 			      HRTIMER_MODE_REL);
@@ -1370,6 +1446,8 @@ static void mod_vdm_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 
 static void mod_enable_frs_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
+	if (!READ_ONCE(port->registered) || READ_ONCE(port->io_failed))
+		return;
 	if (delay_ms) {
 		hrtimer_start(&port->enable_frs_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
 	} else {
@@ -1380,6 +1458,8 @@ static void mod_enable_frs_delayed_work(struct tcpm_port *port, unsigned int del
 
 static void mod_send_discover_delayed_work(struct tcpm_port *port, unsigned int delay_ms)
 {
+	if (!READ_ONCE(port->registered) || READ_ONCE(port->io_failed))
+		return;
 	if (delay_ms) {
 		hrtimer_start(&port->send_discover_timer, ms_to_ktime(delay_ms), HRTIMER_MODE_REL);
 	} else {
@@ -3173,6 +3253,7 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		for (i = 0; i < cnt; i++)
 			port->source_caps[i] = le32_to_cpu(msg->payload[i]);
 
+		port->fitted_caps_generation++;
 		port->nr_source_caps = cnt;
 
 		tcpm_log_source_caps(port);
@@ -4498,9 +4579,20 @@ static void tcpm_set_partner_usb_comm_capable(struct tcpm_port *port, bool capab
 		port->tcpc->set_partner_usb_comm_capable(port->tcpc, capable);
 }
 
-static void tcpm_reset_port(struct tcpm_port *port)
+static int tcpm_reset_port(struct tcpm_port *port)
 {
-	tcpm_enable_auto_vbus_discharge(port, false);
+	int ret, first_error = 0;
+
+#define RESET_STEP(call) do { \
+	ret = port->io_failed ? 0 : (call); \
+	if (ret < 0 && !first_error) { \
+		first_error = ret; \
+		if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true); \
+		if (port->tcpc->io_error) \
+			port->tcpc->io_error(port->tcpc, ret); \
+	} \
+} while (0)
+	RESET_STEP(tcpm_enable_auto_vbus_discharge(port, false));
 	port->in_ams = false;
 	port->ams = NONE_AMS;
 	port->vdm_sm_running = false;
@@ -4509,7 +4601,8 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->attached = false;
 	port->pd_capable = false;
 	port->pps_data.supported = false;
-	tcpm_set_partner_usb_comm_capable(port, false);
+	if (!port->io_failed)
+		tcpm_set_partner_usb_comm_capable(port, false);
 
 	/*
 	 * First Rx ID should be 0; set this to a sentinel of -1 so that
@@ -4518,22 +4611,41 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->rx_msgid = -1;
 	port->rx_msgid_prime = -1;
 
-	port->tcpc->set_pd_rx(port->tcpc, false);
-	tcpm_init_vbus(port);	/* also disables charging */
-	tcpm_init_vconn(port);
-	tcpm_set_current_limit(port, 0, 0);
-	tcpm_set_polarity(port, TYPEC_POLARITY_CC1);
-	tcpm_mux_set(port, TYPEC_STATE_SAFE, USB_ROLE_NONE,
-		     TYPEC_ORIENTATION_NONE);
-	tcpm_set_attached_state(port, false);
+	RESET_STEP(port->tcpc->set_pd_rx(port->tcpc, false));
+	RESET_STEP(tcpm_init_vbus(port));	/* also disables charging */
+	RESET_STEP(tcpm_init_vconn(port));
+	if (port->io_failed) {
+		port->supply_voltage = 0;
+		port->current_limit = 0;
+		ret = 0;
+	} else {
+		ret = tcpm_set_current_limit(port, 0, 0);
+	}
+	if (port->tcpc->set_current_limit && ret < 0 && !first_error) {
+		first_error = ret;
+		if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true);
+		if (port->tcpc->io_error)
+			port->tcpc->io_error(port->tcpc, ret);
+	}
+	RESET_STEP(tcpm_set_polarity(port, TYPEC_POLARITY_CC1));
+	RESET_STEP(tcpm_mux_set(port, TYPEC_STATE_SAFE, USB_ROLE_NONE,
+		     TYPEC_ORIENTATION_NONE));
+	RESET_STEP(tcpm_set_attached_state(port, false));
 	port->try_src_count = 0;
 	port->try_snk_count = 0;
 	port->usb_type = POWER_SUPPLY_USB_TYPE_C;
+	if (port->io_failed) {
+		/* Retained psy must not advertise a stopped owner as charging. */
+		port->vbus_source = false;
+		port->vbus_charge = false;
+		port->supply_voltage = 0;
+		port->current_limit = 0;
+	}
 	power_supply_changed(port->psy);
 	port->nr_sink_caps = 0;
 	port->sink_cap_done = false;
 	if (port->tcpc->enable_frs)
-		port->tcpc->enable_frs(port->tcpc, false);
+		RESET_STEP(port->tcpc->enable_frs(port->tcpc, false));
 
 	usb_power_delivery_unregister_capabilities(port->partner_sink_caps);
 	port->partner_sink_caps = NULL;
@@ -4541,10 +4653,13 @@ static void tcpm_reset_port(struct tcpm_port *port)
 	port->partner_source_caps = NULL;
 	usb_power_delivery_unregister(port->partner_pd);
 	port->partner_pd = NULL;
+#undef RESET_STEP
+	return first_error;
 }
 
 static void tcpm_detach(struct tcpm_port *port)
 {
+	tcpm_tb132fu_publish(port, true);
 	if (tcpm_port_is_disconnected(port))
 		port->hard_reset_count = 0;
 
@@ -5009,7 +5124,19 @@ static void run_state_machine(struct tcpm_port *port)
 			tcpm_set_state(port, TOGGLING, 0);
 			break;
 		}
-		tcpm_set_cc(port, TYPEC_CC_RD);
+		ret = tcpm_set_cc(port, TYPEC_CC_RD);
+		/* A fixed sink may have received Rp/VBUS during reset-wait. */
+		if (port->tcpc->recheck_sink_unattached && port->tcpc->io_error &&
+		    port->port_type == TYPEC_PORT_SNK) {
+			if (ret < 0) {
+				WRITE_ONCE(port->io_failed, true);
+				port->tcpc->io_error(port->tcpc, ret);
+			} else if (READ_ONCE(port->registered) && !port->io_failed) {
+				/* Queue real reads through the existing checked event consumer. */
+				tcpm_vbus_change(port);
+				tcpm_cc_change(port);
+			}
+		}
 		if (port->port_type == TYPEC_PORT_DRP)
 			tcpm_set_state(port, SRC_UNATTACHED, PD_T_DRP_SRC);
 		break;
@@ -5839,6 +5966,10 @@ static void tcpm_state_machine_work(struct kthread_work *work)
 	enum tcpm_state prev_state;
 
 	mutex_lock(&port->lock);
+	if (!port->registered || port->io_failed) {
+		mutex_unlock(&port->lock);
+		return;
+	}
 	port->state_machine_running = true;
 
 	if (port->queued_message && tcpm_send_queued_message(port))
@@ -5861,13 +5992,26 @@ static void tcpm_state_machine_work(struct kthread_work *work)
 	do {
 		prev_state = port->state;
 		run_state_machine(port);
+		tcpm_tb132fu_publish(port, false);
 		if (port->queued_message)
 			tcpm_send_queued_message(port);
 	} while (port->state != prev_state && !port->delayed_state);
 
 done:
+	tcpm_tb132fu_publish(port, false);
 	port->state_machine_running = false;
 	mutex_unlock(&port->lock);
+}
+
+static void tcpm_tb132fu_record_physical_detach(struct tcpm_port *port,
+ enum typec_cc_status cc1, enum typec_cc_status cc2)
+{
+ /* Called with actual read-back CC before overwriting the previous state.
+  * Ordinary contract/reset/PM invalidations must not lift a learned PC cap.
+  */
+ if (port->fitted_epoch && cc1 == TYPEC_CC_OPEN && cc2 == TYPEC_CC_OPEN &&
+     (port->cc1 != TYPEC_CC_OPEN || port->cc2 != TYPEC_CC_OPEN))
+  port->fitted_physical_detach++;
 }
 
 static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
@@ -5878,6 +6022,9 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
 
 	old_cc1 = port->cc1;
 	old_cc2 = port->cc2;
+	tcpm_tb132fu_record_physical_detach(port, cc1, cc2);
+	if (cc1 == TYPEC_CC_OPEN && cc2 == TYPEC_CC_OPEN)
+		tcpm_tb132fu_publish(port, true);
 	port->cc1 = cc1;
 	port->cc2 = cc2;
 
@@ -6359,6 +6506,10 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 	u32 events;
 
 	mutex_lock(&port->lock);
+	if (!port->registered || port->io_failed) {
+		mutex_unlock(&port->lock);
+		return;
+	}
 
 	spin_lock(&port->pd_event_lock);
 	while (port->pd_events) {
@@ -6368,12 +6519,21 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 		if (events & TCPM_RESET_EVENT)
 			_tcpm_pd_hard_reset(port);
 		if (events & TCPM_VBUS_EVENT) {
-			bool vbus;
+			int vbus;
 
 			vbus = port->tcpc->get_vbus(port->tcpc);
+			if (vbus < 0) {
+				if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true);
+				if (port->tcpc->io_error)
+					port->tcpc->io_error(port->tcpc, vbus);
+				spin_lock(&port->pd_event_lock);
+				continue;
+			}
 			if (vbus) {
 				_tcpm_pd_vbus_on(port);
 			} else {
+				/* Latch boundary before latest attach can overwrite it. */
+				tcpm_tb132fu_publish(port, true);
 				_tcpm_pd_vbus_off(port);
 				/*
 				 * When TCPC does not support detecting vsafe0v voltage level,
@@ -6388,8 +6548,15 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 		if (events & TCPM_CC_EVENT) {
 			enum typec_cc_status cc1, cc2;
 
-			if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0)
+			int ret = port->tcpc->get_cc(port->tcpc, &cc1, &cc2);
+
+			if (ret < 0) {
+				if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true);
+				if (port->tcpc->io_error)
+					port->tcpc->io_error(port->tcpc, ret);
+			} else {
 				_tcpm_cc_change(port, cc1, cc2);
+			}
 		}
 		if (events & TCPM_FRS_EVENT) {
 			if (port->state == SNK_READY) {
@@ -6429,16 +6596,21 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 			tcpm_set_state(port, ERROR_RECOVERY, 0);
 		}
 
+		tcpm_tb132fu_publish(port, false);
 		spin_lock(&port->pd_event_lock);
 	}
 	spin_unlock(&port->pd_event_lock);
+	tcpm_tb132fu_publish(port, false);
 	mutex_unlock(&port->lock);
 }
 
 void tcpm_cc_change(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	port->source_generation++;
+	port->fitted_boundary++;
 	port->pd_events |= TCPM_CC_EVENT;
+	tb132fu_usb_attachment_revoke(port->fitted_epoch, false);
 	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
 }
@@ -6447,7 +6619,10 @@ EXPORT_SYMBOL_GPL(tcpm_cc_change);
 void tcpm_vbus_change(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	port->source_generation++;
+	port->fitted_boundary++;
 	port->pd_events |= TCPM_VBUS_EVENT;
+	tb132fu_usb_attachment_revoke(port->fitted_epoch, false);
 	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
 }
@@ -6456,7 +6631,10 @@ EXPORT_SYMBOL_GPL(tcpm_vbus_change);
 void tcpm_pd_hard_reset(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	port->source_generation++;
+	port->fitted_boundary++;
 	port->pd_events = TCPM_RESET_EVENT;
+	tb132fu_usb_attachment_revoke(port->fitted_epoch, false);
 	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
 }
@@ -6499,6 +6677,7 @@ void tcpm_port_error_recovery(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
 	port->pd_events |= TCPM_PORT_ERROR;
+	tb132fu_usb_attachment_revoke(port->fitted_epoch, true);
 	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
 }
@@ -6924,20 +7103,27 @@ swap_unlock:
 	return ret;
 }
 
-static void tcpm_init(struct tcpm_port *port)
+static int tcpm_init(struct tcpm_port *port)
 {
 	enum typec_cc_status cc1, cc2;
+	int ret;
 
-	port->tcpc->init(port->tcpc);
-
-	tcpm_reset_port(port);
+	ret = port->tcpc->init(port->tcpc);
+	if (ret < 0)
+		return ret;
+	ret = tcpm_reset_port(port);
+	if (ret < 0)
+		return ret;
 
 	/*
 	 * XXX
 	 * Should possibly wait for VBUS to settle if it was enabled locally
 	 * since tcpm_reset_port() will disable VBUS.
 	 */
-	port->vbus_present = port->tcpc->get_vbus(port->tcpc);
+	ret = port->tcpc->get_vbus(port->tcpc);
+	if (ret < 0)
+		return ret;
+	port->vbus_present = !!ret;
 	if (port->vbus_present)
 		port->vbus_never_low = true;
 
@@ -6961,14 +7147,17 @@ static void tcpm_init(struct tcpm_port *port)
 
 	tcpm_set_state(port, tcpm_default_state(port), 0);
 
-	if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0)
-		_tcpm_cc_change(port, cc1, cc2);
+	ret = port->tcpc->get_cc(port->tcpc, &cc1, &cc2);
+	if (ret < 0)
+		return ret;
+	_tcpm_cc_change(port, cc1, cc2);
 
 	/*
 	 * Some adapters need a clean slate at startup, and won't recover
 	 * otherwise. So do not try to be fancy and force a clean disconnect.
 	 */
 	tcpm_set_state(port, PORT_RESET, 0);
+	return 0;
 }
 
 static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
@@ -7112,9 +7301,15 @@ static const struct typec_operations tcpm_ops = {
 
 void tcpm_tcpc_reset(struct tcpm_port *port)
 {
+	int ret;
 	mutex_lock(&port->lock);
 	/* XXX: Maintain PD connection if possible? */
-	tcpm_init(port);
+	ret = tcpm_init(port);
+	if (ret < 0) {
+		if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true);
+		if (port->tcpc->io_error)
+			port->tcpc->io_error(port->tcpc, ret);
+	}
 	mutex_unlock(&port->lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_tcpc_reset);
@@ -7708,7 +7903,7 @@ static enum hrtimer_restart state_machine_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, state_machine_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->state_machine);
 	return HRTIMER_NORESTART;
 }
@@ -7717,7 +7912,7 @@ static enum hrtimer_restart vdm_state_machine_timer_handler(struct hrtimer *time
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, vdm_state_machine_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->vdm_state_machine);
 	return HRTIMER_NORESTART;
 }
@@ -7726,7 +7921,7 @@ static enum hrtimer_restart enable_frs_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, enable_frs_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->enable_frs);
 	return HRTIMER_NORESTART;
 }
@@ -7735,7 +7930,7 @@ static enum hrtimer_restart send_discover_timer_handler(struct hrtimer *timer)
 {
 	struct tcpm_port *port = container_of(timer, struct tcpm_port, send_discover_timer);
 
-	if (port->registered)
+	if (READ_ONCE(port->registered))
 		kthread_queue_work(port->wq, &port->send_discover_work);
 	return HRTIMER_NORESTART;
 }
@@ -7848,8 +8043,15 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
 	port->registered = true;
 
 	mutex_lock(&port->lock);
-	tcpm_init(port);
+	err = tcpm_init(port);
 	mutex_unlock(&port->lock);
+	if (err < 0) {
+		if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true);
+		if (port->tcpc->io_error)
+			port->tcpc->io_error(port->tcpc, err);
+		tcpm_unregister_port(port);
+		return ERR_PTR(err);
+	}
 
 	tcpm_log(port, "%s: registered", dev_name(dev));
 	return port;
@@ -7869,7 +8071,16 @@ void tcpm_unregister_port(struct tcpm_port *port)
 {
 	int i;
 
-	port->registered = false;
+	/* Serialize the stop publication with state/event work and rearming. */
+	mutex_lock(&port->lock);
+	WRITE_ONCE(port->registered, false);
+	tcpm_tb132fu_publish(port, true);
+	mutex_unlock(&port->lock);
+	/* Join callbacks before destroying the worker they may enqueue onto. */
+	hrtimer_cancel(&port->send_discover_timer);
+	hrtimer_cancel(&port->enable_frs_timer);
+	hrtimer_cancel(&port->vdm_state_machine_timer);
+	hrtimer_cancel(&port->state_machine_timer);
 	kthread_destroy_worker(port->wq);
 
 	hrtimer_cancel(&port->send_discover_timer);
@@ -7892,3 +8103,182 @@ EXPORT_SYMBOL_GPL(tcpm_unregister_port);
 MODULE_AUTHOR("Guenter Roeck <groeck@chromium.org>");
 MODULE_DESCRIPTION("USB Type-C Port Manager");
 MODULE_LICENSE("GPL");
+
+/* Selected fitted sink/no-PD owner only. Read real CC/VBUS under the same
+ * state mutex, reject pending events and any source change during those reads.
+ * Advertisement is a ceiling, never proof of applied charger current. */
+int tcpm_tb132fu_sink_snapshot(struct tcpm_port *port, struct tb132fu_sink_snapshot *out)
+{
+ enum typec_cc_status cc1, cc2;
+ u64 gen;
+ int ret = -ENOLINK, vbus;
+ if (!port || !out) return -EINVAL;
+ memset(out, 0, sizeof(*out));
+ mutex_lock(&port->lock);
+ if (!port->registered || port->io_failed ||
+     !tcpm_tb132fu_sink_role(port) || port->state != SNK_READY ||
+     !port->attached || !port->vbus_present || !port->vbus_charge ||
+     port->pwr_role != TYPEC_SINK || port->supply_voltage != 5000 ||
+     port->current_limit < 500) goto done;
+ spin_lock(&port->pd_event_lock);
+ gen = port->source_generation;
+ ret = port->pd_events ? -EAGAIN : 0;
+ spin_unlock(&port->pd_event_lock);
+ if (ret) goto done;
+ ret = port->tcpc->get_cc(port->tcpc, &cc1, &cc2);
+ if (ret) goto done;
+ vbus = port->tcpc->get_vbus(port->tcpc);
+ if (vbus < 0) { ret = vbus; goto done; }
+ if (!vbus || cc1 != port->cc1 || cc2 != port->cc2) { ret = -ESTALE; goto done; }
+ spin_lock(&port->pd_event_lock);
+ if (port->pd_events || gen != port->source_generation) ret = -ESTALE;
+ else { out->generation = gen; out->current_mA = port->current_limit; }
+ spin_unlock(&port->pd_event_lock);
+done:
+ mutex_unlock(&port->lock); return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_tb132fu_sink_snapshot);
+
+int tcpm_tb132fu_attachment_owner(struct tcpm_port *port, u64 epoch, bool enabled)
+{
+ struct device_node *node;
+ int ret = 0;
+ if (!port || !epoch) return -EINVAL;
+ node = of_find_node_by_path("/i2c5@11F00000/usb_type_c@4e");
+ ret = node && port->dev->of_node == node &&
+       of_machine_is_compatible("lenovo,tb132fu") &&
+       of_machine_is_compatible("mediatek,MT6893") ? 0 : -EXDEV;
+ of_node_put(node);
+ if (ret) return ret;
+ mutex_lock(&port->lock);
+ /* Ownership follows the physical controller across its actual power role.
+  * Only gadget/PPS observations below require the current role to be SINK. */
+ if ((port->port_type != TYPEC_PORT_SNK && port->port_type != TYPEC_PORT_DRP) ||
+     (port->fitted_epoch && port->fitted_epoch != epoch)) ret = -EXDEV;
+ else {
+  spin_lock(&port->pd_event_lock);
+  port->fitted_epoch = epoch; port->fitted_enabled = enabled;
+  spin_unlock(&port->pd_event_lock);
+  tcpm_tb132fu_publish(port, !enabled);
+ }
+ mutex_unlock(&port->lock); return ret;
+}
+EXPORT_SYMBOL_GPL(tcpm_tb132fu_attachment_owner);
+
+/* Private fitted bridge: one combined PPS transaction, not three independent
+ * supply setters. A voltage change advances source_generation; physical source
+ * boundaries and capability replacement remain forbidden during this request. */
+static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot *out)
+{
+ enum typec_cc_status cc1, cc2;
+ u64 gen, boundary;
+ unsigned int i;
+ int ret, vbus;
+ lockdep_assert_held(&port->lock);
+ memset(out, 0, sizeof(*out));
+ if (!port->registered || port->io_failed || !port->fitted_epoch || !port->fitted_enabled ||
+     !tcpm_tb132fu_sink_role(port) || port->state != SNK_READY || !port->attached ||
+     !port->vbus_present || !port->vbus_charge || port->vbus_source ||
+     port->pwr_role != TYPEC_SINK || port->data_role != TYPEC_DEVICE)
+  return -ENOLINK;
+ spin_lock(&port->pd_event_lock);
+ gen = port->source_generation; boundary = port->fitted_boundary;
+ ret = port->pd_events ? -EAGAIN : 0;
+ spin_unlock(&port->pd_event_lock);
+ if (ret) return ret;
+ ret = port->tcpc->get_cc(port->tcpc, &cc1, &cc2);
+ if (ret) return ret;
+ vbus = port->tcpc->get_vbus(port->tcpc);
+ if (vbus < 0) return vbus;
+ if (!vbus || cc1 != port->cc1 || cc2 != port->cc2) return -ESTALE;
+ spin_lock(&port->pd_event_lock);
+ ret = port->pd_events || gen != port->source_generation || boundary != port->fitted_boundary ? -ESTALE : 0;
+ spin_unlock(&port->pd_event_lock);
+ if (ret) return ret;
+ out->source.owner_epoch = port->fitted_epoch;
+ out->source.generation = gen;
+ out->source.current_mA = port->current_limit;
+ out->boundary = boundary;
+ out->caps_generation = port->fitted_caps_generation;
+ out->voltage_mV = port->supply_voltage;
+ out->current_mA = port->current_limit;
+ out->pd = port->explicit_contract;
+ out->pps_active = port->pps_data.active;
+ out->physical_detach = port->fitted_physical_detach;
+ for (i = 1; i < port->nr_source_caps; i++) {
+  u32 pdo = port->source_caps[i];
+  if (pdo_type(pdo) != PDO_TYPE_APDO || pdo_apdo_type(pdo) != APDO_TYPE_PPS ||
+      pdo_pps_apdo_min_voltage(pdo) > 5000 || pdo_pps_apdo_max_voltage(pdo) < 11000 ||
+      pdo_pps_apdo_max_current(pdo) < 2000) continue;
+  if (!out->pps_supported || pdo_pps_apdo_max_current(pdo) > out->max_mA) {
+   out->pps_supported = true;
+   out->min_mV = pdo_pps_apdo_min_voltage(pdo);
+   out->max_mV = min(pdo_pps_apdo_max_voltage(pdo), 11000U);
+   out->max_mA = min(pdo_pps_apdo_max_current(pdo), 3000U);
+  }
+ }
+ return 0;
+}
+int tcpm_tb132fu_pps_snapshot(struct tcpm_port *port, struct tb132fu_pps_snapshot *out)
+{
+ int ret;
+ if (!port || !out) return -EINVAL;
+ mutex_lock(&port->lock); ret = fitted_pps_locked(port, out); mutex_unlock(&port->lock);
+ return ret;
+}
+int tcpm_tb132fu_pps_request(struct tcpm_port *port,
+ const struct tb132fu_pps_snapshot *expected, bool enable, u32 mv, u32 ma,
+ struct tb132fu_pps_snapshot *out)
+{
+ struct tb132fu_pps_snapshot before;
+ int ret;
+ if (!port || !expected || !out) return -EINVAL;
+ memset(out, 0, sizeof(*out));
+ mutex_lock(&port->swap_lock);
+ mutex_lock(&port->lock);
+ ret = fitted_pps_locked(port, &before);
+ if (ret) goto unlock;
+ if (before.source.owner_epoch != expected->source.owner_epoch ||
+     before.source.generation != expected->source.generation ||
+     before.physical_detach != expected->physical_detach ||
+     before.boundary != expected->boundary || before.caps_generation != expected->caps_generation) {
+  ret = -ESTALE; goto unlock;
+ }
+ if (enable && (!before.pd || !before.pps_supported || mv < before.min_mV ||
+     mv > before.max_mV || !ma || ma > before.max_mA || mv % 20 || ma % 50 || mv * ma < 2500000)) {
+  ret = -EINVAL; goto unlock;
+ }
+ if (!enable && !before.pps_active) {
+  ret = before.voltage_mV == 5000 ? 0 : -ERANGE;
+  if (!ret) *out = before;
+  goto unlock;
+ }
+ port->upcoming_state = enable ? SNK_NEGOTIATE_PPS_CAPABILITIES : SNK_NEGOTIATE_CAPABILITIES;
+ ret = tcpm_ams_start(port, POWER_NEGOTIATION);
+ if (ret) { port->upcoming_state = INVALID_STATE; goto unlock; }
+ reinit_completion(&port->pps_complete);
+ port->pps_status = 0; port->pps_pending = true;
+ if (enable) { port->pps_data.req_out_volt = mv; port->pps_data.req_op_curr = ma; }
+ mutex_unlock(&port->lock);
+ /* Shorter than the six-second policy health lease; a timeout never grants
+  * charging or falls through into an unverified five-volt fallback. */
+ if (!wait_for_completion_timeout(&port->pps_complete, msecs_to_jiffies(2000))) ret = -ETIMEDOUT;
+ else ret = port->pps_status;
+ mutex_lock(&port->lock);
+ if (ret) {
+  port->pps_pending = false;
+  tcpm_set_state(port, ERROR_RECOVERY, 0);
+  goto unlock;
+ }
+ ret = fitted_pps_locked(port, out);
+ if (!ret && (out->source.owner_epoch != before.source.owner_epoch ||
+     out->physical_detach != before.physical_detach ||
+     out->boundary != before.boundary || out->caps_generation != before.caps_generation)) ret = -ESTALE;
+ if (!ret && ((enable && (!out->pps_active || out->voltage_mV != mv || out->current_mA != ma)) ||
+              (!enable && (out->pps_active || out->voltage_mV != 5000)))) ret = -EIO;
+ if (ret) memset(out, 0, sizeof(*out));
+unlock:
+ mutex_unlock(&port->lock);
+ mutex_unlock(&port->swap_lock);
+ return ret;
+}

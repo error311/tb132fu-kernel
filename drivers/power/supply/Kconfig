@@ -1018,4 +1018,22 @@ config FUEL_GAUGE_MM8013
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
 
+config TB132FU_SC8551
+ bool "TB132FU primary-owned fitted SC8551 backend"
+ depends on I2C && OF && GPIOLIB
+ depends on DEVICE_MODULES_MFD_MT6360
+ help
+   Checked hardware backend for the fitted Lenovo standalone charge pump.
+   Primary charging owns policy and health; watchdog inverse is qualified
+   physically before production pump enable is admitted.
+
+config TB132FU_CTN730
+ bool "TB132FU fitted NXP pen charger"
+ depends on I2C && OF && GPIOLIB
+ depends on DEVICE_MODULES_DRM_MEDIATEK = y && DRM_MEDIATEK_V2 = y
+ depends on I2C_HID_OF = y
+ help
+   Native pen charging, fitted firmware protocol and existing Android events.
+   The builtin accessory owner arbitrates the shared MCU/pen boost pin.
+
 endif # POWER_SUPPLY

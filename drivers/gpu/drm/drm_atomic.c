@@ -27,6 +27,7 @@
  */
 
 
+#include <linux/atomic.h>
 #include <linux/sync_file.h>
 
 #include <drm/drm_atomic.h>
@@ -50,6 +51,14 @@
 ANDROID_KABI_DECLONLY(dma_buf);
 ANDROID_KABI_DECLONLY(dma_buf_attachment);
 ANDROID_KABI_DECLONLY(iosys_map);
+
+/* V83: report only the first few rejected atomic checks on this private boot. */
+static atomic_t tb132fu_v83_reject_count = ATOMIC_INIT(0);
+
+static bool tb132fu_v83_trace_reject(void)
+{
+	return atomic_inc_return(&tb132fu_v83_reject_count) <= 12;
+}
 
 void __drm_crtc_commit_free(struct kref *kref)
 {
@@ -1431,6 +1440,20 @@ int drm_atomic_check_only(struct drm_atomic_state *state)
 	for_each_oldnew_plane_in_state(state, plane, old_plane_state, new_plane_state, i) {
 		ret = drm_atomic_plane_check(old_plane_state, new_plane_state);
 		if (ret) {
+			if (tb132fu_v83_trace_reject())
+				pr_info("tb132fu_v83_atomic phase=plane_core ret=%d plane=%u old_crtc=%u new_crtc=%u fb=%u fmt=%#x modifier=%#llx src=%u,%u,%u,%u dst=%d,%d,%u,%u clips=%u\n",
+					ret, plane->base.id,
+					old_plane_state->crtc ? old_plane_state->crtc->base.id : 0,
+					new_plane_state->crtc ? new_plane_state->crtc->base.id : 0,
+					new_plane_state->fb ? new_plane_state->fb->base.id : 0,
+					new_plane_state->fb ? new_plane_state->fb->format->format : 0,
+					new_plane_state->fb ?
+						(unsigned long long)new_plane_state->fb->modifier : 0,
+					new_plane_state->src_x, new_plane_state->src_y,
+					new_plane_state->src_w, new_plane_state->src_h,
+					new_plane_state->crtc_x, new_plane_state->crtc_y,
+					new_plane_state->crtc_w, new_plane_state->crtc_h,
+					drm_plane_get_damage_clips_count(new_plane_state));
 			drm_dbg_atomic(dev, "[PLANE:%d:%s] atomic core check failed\n",
 				       plane->base.id, plane->name);
 			return ret;
@@ -1440,6 +1463,12 @@ int drm_atomic_check_only(struct drm_atomic_state *state)
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state, new_crtc_state, i) {
 		ret = drm_atomic_crtc_check(old_crtc_state, new_crtc_state);
 		if (ret) {
+			if (tb132fu_v83_trace_reject())
+				pr_info("tb132fu_v83_atomic phase=crtc_core ret=%d crtc=%u old_active=%d new_active=%d enable=%d mode_blob=%u event=%d\n",
+					ret, crtc->base.id, old_crtc_state->active,
+					new_crtc_state->active, new_crtc_state->enable,
+					new_crtc_state->mode_blob ? new_crtc_state->mode_blob->base.id : 0,
+					!!new_crtc_state->event);
 			drm_dbg_atomic(dev, "[CRTC:%d:%s] atomic core check failed\n",
 				       crtc->base.id, crtc->name);
 			return ret;
@@ -1449,6 +1478,11 @@ int drm_atomic_check_only(struct drm_atomic_state *state)
 	for_each_new_connector_in_state(state, conn, conn_state, i) {
 		ret = drm_atomic_connector_check(conn, conn_state);
 		if (ret) {
+			if (tb132fu_v83_trace_reject())
+				pr_info("tb132fu_v83_atomic phase=connector_core ret=%d connector=%u crtc=%u writeback=%d\n",
+					ret, conn->base.id,
+					conn_state->crtc ? conn_state->crtc->base.id : 0,
+					!!conn_state->writeback_job);
 			drm_dbg_atomic(dev, "[CONNECTOR:%d:%s] atomic core check failed\n",
 				       conn->base.id, conn->name);
 			return ret;
@@ -1459,6 +1493,8 @@ int drm_atomic_check_only(struct drm_atomic_state *state)
 		ret = config->funcs->atomic_check(state->dev, state);
 
 		if (ret) {
+			if (tb132fu_v83_trace_reject())
+				pr_info("tb132fu_v83_atomic phase=driver_check ret=%d\n", ret);
 			drm_dbg_atomic(dev, "atomic driver check for %p failed: %d\n",
 				       state, ret);
 			return ret;
@@ -1468,6 +1504,9 @@ int drm_atomic_check_only(struct drm_atomic_state *state)
 	if (!state->allow_modeset) {
 		for_each_new_crtc_in_state(state, crtc, new_crtc_state, i) {
 			if (drm_atomic_crtc_needs_modeset(new_crtc_state)) {
+				if (tb132fu_v83_trace_reject())
+					pr_info("tb132fu_v83_atomic phase=modeset_forbidden ret=-22 crtc=%u\n",
+						crtc->base.id);
 				drm_dbg_atomic(dev, "[CRTC:%d:%s] requires full modeset\n",
 					       crtc->base.id, crtc->name);
 				return -EINVAL;

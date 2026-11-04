@@ -24,6 +24,7 @@
 #include <linux/memremap.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/of_iommu.h>
 #include <linux/pci.h>
 #include <linux/pci-p2pdma.h>
@@ -587,7 +588,10 @@ static int iova_reserve_iommu_regions(struct device *dev,
 
 		lo = iova_pfn(iovad, region->start);
 		hi = iova_pfn(iovad, region->start + region->length - 1);
-		reserve_iova(iovad, lo, hi);
+		if (!reserve_iova(iovad, lo, hi)) {
+			ret = -ENOMEM;
+			break;
+		}
 
 		if (region->type == IOMMU_RESV_MSI)
 			ret = cookie_init_hw_msi_region(cookie, region->start,
@@ -2139,6 +2143,16 @@ void iommu_setup_dma_ops(struct device *dev)
 
 	return;
 out_err:
+	/* Permanent first-panel lane: never reuse partially initialized DMA state. */
+	if (IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)) {
+		struct device_node *provider = of_parse_phandle(dev->of_node, "iommus", 0);
+		bool held_native = of_device_is_compatible(provider,
+			"lenovo,tb132fu-k52-mm0-first-panel");
+
+		of_node_put(provider);
+		if (held_native)
+			panic("TB132FU native DMA setup failed for %s", dev_name(dev));
+	}
 	pr_warn("Failed to set up IOMMU for device %s; retaining platform DMA ops\n",
 		dev_name(dev));
 	dev->dma_iommu = false;

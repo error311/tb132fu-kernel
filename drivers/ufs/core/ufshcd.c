@@ -2656,6 +2656,9 @@ int ufshcd_send_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 {
 	int ret;
 
+	if (ufshcd_managed_link_failed(hba))
+		return -EIO;
+
 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_UIC_CMD)
 		return 0;
 
@@ -3091,8 +3094,19 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	}
 
 	hba->req_abort_count = 0;
+	if (ufshcd_managed_link_failed(hba)) {
+		set_host_byte(cmd, DID_ERROR);
+		scsi_done(cmd);
+		goto out;
+	}
 
 	ufshcd_hold(hba);
+	if (ufshcd_managed_link_failed(hba)) {
+		ufshcd_release(hba);
+		set_host_byte(cmd, DID_ERROR);
+		scsi_done(cmd);
+		goto out;
+	}
 
 	lrbp = &hba->lrb[tag];
 	lrbp->cmd = cmd;
@@ -3407,6 +3421,8 @@ static int ufshcd_exec_dev_cmd(struct ufs_hba *hba,
 
 	/* Protects use of hba->reserved_slot. */
 	lockdep_assert_held(&hba->dev_cmd.lock);
+	if (ufshcd_managed_link_failed(hba))
+		return -EIO;
 
 	err = ufshcd_compose_dev_cmd(hba, lrbp, cmd_type, tag);
 	if (unlikely(err))
@@ -4365,6 +4381,59 @@ EXPORT_SYMBOL_GPL(ufshcd_dme_get_attr);
  *
  * Return: 0 on success, non-zero value on failure.
  */
+void ufshcd_managed_link_quarantine(struct ufs_hba *hba, int error)
+{
+	unsigned long flags;
+
+	if (!hba->tb132fu_rpm_link_idle)
+		return;
+	cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, error ?: -EIO);
+	spin_lock_irqsave(hba->host->host_lock, flags);
+	if (hba->tb132fu_rpm_link_terminal) {
+		spin_unlock_irqrestore(hba->host->host_lock, flags);
+		return;
+	}
+	WRITE_ONCE(hba->tb132fu_rpm_link_terminal, true);
+	hba->ufshcd_state = UFSHCD_STATE_ERROR;
+	spin_unlock_irqrestore(hba->host->host_lock, flags);
+	/* The PM caller has not reopened its consumers. Preserve all backing,
+	 * prevent new submissions and keep the always-on host accessible. */
+	ufshcd_scsi_block_requests(hba);
+	dev_err(hba->dev,
+		"TB132FU_612_UFS_LINK_IDLE terminal=%d first=%d link=%u device=%u; requests quarantined, host retained\n",
+		error, hba->tb132fu_rpm_link_first_error,
+		hba->uic_link_state, hba->curr_dev_pwr_mode);
+}
+
+EXPORT_SYMBOL_GPL(ufshcd_managed_link_quarantine);
+
+static int ufshcd_managed_link_recovery_result(struct ufs_hba *hba,
+		unsigned int command, int first_error, int recovery)
+{
+	if (!hba->tb132fu_rpm_link_idle)
+		return recovery;
+	if (recovery) {
+		ufshcd_managed_link_quarantine(hba, recovery);
+		return recovery < 0 ? recovery : -EIO;
+	}
+	if (command != UIC_CMD_DME_HIBER_ENTER &&
+	    command != UIC_CMD_DME_HIBER_EXIT)
+		return recovery;
+	cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, first_error ?: -EIO);
+	if (recovery || !ufshcd_is_link_active(hba) ||
+	    hba->curr_dev_pwr_mode != UFS_ACTIVE_PWR_MODE) {
+		ufshcd_managed_link_quarantine(hba, recovery ?: -EIO);
+		return recovery ?: -EIO;
+	}
+	if (command == UIC_CMD_DME_HIBER_ENTER) {
+		/* Reset/recovery restores ACTIVE, not the requested H8 state.
+		 * The caller must abort idle instead of publishing false H8. */
+		WRITE_ONCE(hba->tb132fu_rpm_entry_restored, true);
+		return first_error < 0 ? first_error : -EIO;
+	}
+	return 0; /* EXIT's requested ACTIVE state was genuinely restored. */
+}
+
 static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 {
 	DECLARE_COMPLETION_ONSTACK(uic_async_done);
@@ -4374,6 +4443,13 @@ static int ufshcd_uic_pwr_ctrl(struct ufs_hba *hba, struct uic_command *cmd)
 	bool reenable_intr = false;
 
 	mutex_lock(&hba->uic_cmd_mutex);
+	if (ufshcd_managed_link_failed(hba)) {
+		ret = -EIO;
+		goto terminal_unlock;
+	}
+	if (hba->tb132fu_rpm_link_idle &&
+	    cmd->command == UIC_CMD_DME_HIBER_ENTER)
+		WRITE_ONCE(hba->tb132fu_rpm_entry_restored, false);
 	ufshcd_add_delay_before_dme_cmd(hba);
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
@@ -4442,6 +4518,7 @@ out:
 	}
 out_unlock:
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+terminal_unlock:
 	mutex_unlock(&hba->uic_cmd_mutex);
 
 	/*
@@ -4449,8 +4526,22 @@ out_unlock:
 	 * it becomes stuck and cannot be recovered through the error handler.
 	 * To fix this, use link recovery instead of the error handler.
 	 */
-	if (ret && hba->pm_op_in_progress)
-		ret = ufshcd_link_recovery(hba);
+	if (ret && hba->pm_op_in_progress && !ufshcd_managed_link_failed(hba)) {
+		int first_error = ret;
+		int recovery;
+		bool managed = hba->tb132fu_rpm_link_idle;
+
+		if (managed)
+			cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, first_error);
+		recovery = ufshcd_link_recovery(hba);
+		/* Initialization inside the existing recovery can issue another
+		 * power UIC. Propagate its first failure to that owner, without
+		 * recursive recovery or prematurely quarantining its inverse. */
+		if (managed && recovery == -EINPROGRESS)
+			return first_error;
+		ret = ufshcd_managed_link_recovery_result(hba, cmd->command,
+				first_error, recovery);
+	}
 
 	return ret;
 }
@@ -4465,6 +4556,9 @@ out_unlock:
 int ufshcd_send_bsg_uic_cmd(struct ufs_hba *hba, struct uic_command *uic_cmd)
 {
 	int ret;
+
+	if (ufshcd_managed_link_failed(hba))
+		return -EIO;
 
 	if (hba->quirks & UFSHCD_QUIRK_BROKEN_UIC_CMD)
 		return 0;
@@ -4531,21 +4625,46 @@ int ufshcd_link_recovery(struct ufs_hba *hba)
 {
 	int ret;
 	unsigned long flags;
+	bool managed = hba->tb132fu_rpm_link_idle;
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
+	if (managed) {
+		/* All callers, including SCSI EH, share this ownership. A
+		 * terminal link must never be reopened by a later reset caller. */
+		if (hba->tb132fu_rpm_link_terminal) {
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
+			return -EIO;
+		}
+		if (hba->tb132fu_rpm_recovery_in_progress) {
+			spin_unlock_irqrestore(hba->host->host_lock, flags);
+			return -EINPROGRESS;
+		}
+		WRITE_ONCE(hba->tb132fu_rpm_recovery_in_progress, true);
+	}
 	hba->ufshcd_state = UFSHCD_STATE_RESET;
 	ufshcd_set_eh_in_progress(hba);
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
-	/* Reset the attached device */
+	/* This is the native bounded controller/device recovery, not an AP
+	 * reboot. It retains the existing request backing until restoration. */
 	ufshcd_device_reset(hba);
-
 	ret = ufshcd_host_reset_and_restore(hba);
+	if (managed && (ret || ufshcd_managed_link_failed(hba) ||
+			!ufshcd_is_link_active(hba) ||
+			!ufshcd_is_ufs_dev_active(hba))) {
+		ret = ret < 0 ? ret : -EIO;
+		/* Publish terminal state before releasing recovery ownership. */
+		ufshcd_managed_link_quarantine(hba, ret);
+	}
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
-	if (ret)
+	if (ret || ufshcd_managed_link_failed(hba)) {
 		hba->ufshcd_state = UFSHCD_STATE_ERROR;
+		ret = ret < 0 ? ret : -EIO;
+	}
 	ufshcd_clear_eh_in_progress(hba);
+	if (managed)
+		WRITE_ONCE(hba->tb132fu_rpm_recovery_in_progress, false);
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
 	if (ret)
@@ -4973,6 +5092,7 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
 	int retry_outer = 3;
 	int retry_inner;
+	int ret;
 
 start:
 	if (ufshcd_is_hba_active(hba))
@@ -4982,7 +5102,9 @@ start:
 	/* UniPro link is disabled at this point */
 	ufshcd_set_link_off(hba);
 
-	ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+	if (ret)
+		return ret;
 
 	/* start controller initialization sequence */
 	ufshcd_hba_start(hba);
@@ -5019,7 +5141,9 @@ start:
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	if (ret)
+		return ret;
 
 	return 0;
 }
@@ -5030,7 +5154,9 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 
 	if (hba->quirks & UFSHCI_QUIRK_BROKEN_HCE) {
 		ufshcd_set_link_off(hba);
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (ret)
+			return ret;
 
 		/* enable UIC related interrupts */
 		ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
@@ -5046,7 +5172,9 @@ int ufshcd_hba_enable(struct ufs_hba *hba)
 			return ret;
 		}
 
-		ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		ret = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+		if (ret)
+			return ret;
 	} else {
 		ret = ufshcd_hba_execute_hce(hba);
 	}
@@ -6560,9 +6688,23 @@ static void ufshcd_clk_scaling_suspend(struct ufs_hba *hba, bool suspend)
 	}
 }
 
-static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
+static int ufshcd_err_handling_prepare(struct ufs_hba *hba)
 {
-	ufshcd_rpm_get_sync(hba);
+	int ret = ufshcd_rpm_get_sync(hba);
+
+	if (hba->tb132fu_rpm_link_idle &&
+	    (ret < 0 || ufshcd_managed_link_failed(hba) ||
+	     pm_runtime_status_suspended(&hba->ufs_device_wlun->sdev_gendev) ||
+	     hba->is_sys_suspended)) {
+		/* The PM get may itself fail the parent clock inverse. Never
+		 * enable IRQ or touch controller MMIO after that failure.
+		 * Balance only the acquired PM reference, without another PM
+		 * transition, release, request completion or recovery replay. */
+		ret = ret < 0 ? ret : -EIO;
+		ufshcd_managed_link_quarantine(hba, ret);
+		pm_runtime_put_noidle(&hba->ufs_device_wlun->sdev_gendev);
+		return ret;
+	}
 	if (pm_runtime_status_suspended(&hba->ufs_device_wlun->sdev_gendev) ||
 	    hba->is_sys_suspended) {
 		enum ufs_pm_op pm_op;
@@ -6593,6 +6735,7 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 	/* Wait for ongoing ufshcd_queuecommand() calls to finish. */
 	blk_mq_wait_quiesce_done(&hba->host->tag_set);
 	cancel_work_sync(&hba->eeh_work);
+	return 0;
 }
 
 static void ufshcd_err_handling_unprepare(struct ufs_hba *hba)
@@ -6606,7 +6749,8 @@ static void ufshcd_err_handling_unprepare(struct ufs_hba *hba)
 
 static inline bool ufshcd_err_handling_should_stop(struct ufs_hba *hba)
 {
-	return (!hba->is_powered || hba->shutting_down ||
+	return (ufshcd_managed_link_failed(hba) ||
+		!hba->is_powered || hba->shutting_down ||
 		!hba->ufs_device_wlun ||
 		hba->ufshcd_state == UFSHCD_STATE_ERROR ||
 		(!(hba->saved_err || hba->saved_uic_err || hba->force_reset ||
@@ -6746,7 +6890,10 @@ static void ufshcd_err_handler(struct work_struct *work)
 	}
 	spin_unlock_irqrestore(hba->host->host_lock, flags);
 
-	ufshcd_err_handling_prepare(hba);
+	if (ufshcd_err_handling_prepare(hba)) {
+		up(&hba->host_sem);
+		return;
+	}
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
 	ufshcd_set_eh_in_progress(hba);
@@ -7253,6 +7400,9 @@ static int __ufshcd_issue_tm_cmd(struct ufs_hba *hba,
 	struct request *req;
 	unsigned long flags;
 	int task_tag, err;
+
+	if (ufshcd_managed_link_failed(hba))
+		return -EIO;
 
 	/*
 	 * blk_mq_alloc_request() is used here only to get a free tag.
@@ -9097,6 +9247,10 @@ static int ufshcd_device_init(struct ufs_hba *hba, bool init_dev_params)
 		}
 	}
 
+	if (hba->vops && hba->vops->needs_wlun_ua_clear &&
+	    hba->vops->needs_wlun_ua_clear(hba))
+		WRITE_ONCE(hba->wlun_dev_clr_ua, true);
+
 	return 0;
 }
 
@@ -9428,6 +9582,64 @@ static int ufshcd_init_hba_vreg(struct ufs_hba *hba)
 	return ufshcd_get_vreg(hba->dev, info->vdd_hba);
 }
 
+/* Fitted runtime host gating uses the native PM topology, not the software
+ * clock-gating worker (whose void hold path cannot propagate an inverse error).
+ * Preserve every prepared clock on a failed ON; never leave stale enabled bits
+ * or admit requests to an unproved inverse. Host/WLUN PM orders all consumers. */
+static int ufshcd_managed_setup_clocks(struct ufs_hba *hba, bool on)
+{
+	struct ufs_clk_info *clki;
+	int ret, inverse;
+
+	if (ufshcd_managed_link_failed(hba))
+		return -EIO;
+	ret = ufshcd_vops_setup_clocks(hba, on, PRE_CHANGE);
+	if (ret) {
+		cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, ret);
+		if (on)
+			ufshcd_managed_link_quarantine(hba, ret);
+		return ret;
+	}
+
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (IS_ERR_OR_NULL(clki->clk))
+			continue;
+		if (ufshcd_is_link_active(hba) && clki->keep_link_active)
+			continue;
+		if (on && !clki->enabled) {
+			ret = clk_prepare_enable(clki->clk);
+			if (ret) {
+				/* Keep the successfully restored subset prepared. The
+				 * host IRQ is still disabled and backing stays retained. */
+				ufshcd_managed_link_quarantine(hba, ret);
+				return ret;
+			}
+		} else if (!on && clki->enabled) {
+			clk_disable_unprepare(clki->clk);
+		}
+		clki->enabled = on;
+	}
+
+	ret = ufshcd_vops_setup_clocks(hba, on, POST_CHANGE);
+	if (ret) {
+		cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, ret);
+		if (on) {
+			ufshcd_managed_link_quarantine(hba, ret);
+			return ret;
+		}
+		/* A failed OFF is not a suspended host. Restore clocks and
+		 * refclk before the native caller reopens its IRQ and children.
+		 * The ON branch cannot recurse; a failed inverse quarantines. */
+		inverse = ufshcd_managed_setup_clocks(hba, true);
+		if (inverse)
+			ufshcd_managed_link_quarantine(hba, inverse);
+		return ret;
+	}
+	if (!ufshcd_is_clkscaling_supported(hba))
+		ufshcd_pm_qos_update(hba, on);
+	return 0;
+}
+
 static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 {
 	int ret = 0;
@@ -9436,6 +9648,8 @@ static int ufshcd_setup_clocks(struct ufs_hba *hba, bool on)
 	ktime_t start = ktime_get();
 	bool clk_state_changed = false;
 
+	if (hba->tb132fu_rpm_link_idle && !list_empty(head))
+		return ufshcd_managed_setup_clocks(hba, on);
 	if (list_empty(head))
 		goto out;
 
@@ -9693,6 +9907,41 @@ static int ufshcd_execute_start_stop(struct scsi_device *sdev,
 			&args);
 }
 
+static int ufshcd_clear_wlun_unit_attention(struct scsi_device *sdev)
+{
+	const unsigned char cdb[6] = {
+		REQUEST_SENSE, 0, 0, 0, UFS_SENSE_SIZE, 0,
+	};
+	struct scsi_sense_hdr sshdr = {};
+	const struct scsi_exec_args args = {
+		.sshdr = &sshdr,
+		.req_flags = BLK_MQ_REQ_PM,
+		.scmd_flags = SCMD_FAIL_IF_RECOVERING,
+	};
+	unsigned char *buf;
+	int ret;
+
+	buf = kzalloc(UFS_SENSE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+
+	/*
+	 * This timeout limits the command request. It does not bound queue or
+	 * error-handler wall time and is not a system-PM watchdog guarantee.
+	 */
+	ret = scsi_execute_cmd(sdev, cdb, REQ_OP_DRV_IN, buf,
+			       UFS_SENSE_SIZE, HZ, 0, &args);
+	kfree(buf);
+
+	if (ret > 0) {
+		if (scsi_sense_valid(&sshdr))
+			scsi_print_sense_hdr(sdev, NULL, &sshdr);
+		ret = -EIO;
+	}
+
+	return ret;
+}
+
 /**
  * ufshcd_set_dev_pwr_mode - sends START STOP UNIT command to set device
  *			     power mode
@@ -9708,6 +9957,7 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	struct scsi_sense_hdr sshdr;
 	struct scsi_device *sdp;
 	unsigned long flags;
+	unsigned int eh_noresume;
 	int ret;
 
 	spin_lock_irqsave(hba->host->host_lock, flags);
@@ -9727,7 +9977,19 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 	 * we are functional while we are here, skip host resume in error
 	 * handling context.
 	 */
+	eh_noresume = hba->host->eh_noresume;
 	hba->host->eh_noresume = 1;
+
+	if (READ_ONCE(hba->wlun_dev_clr_ua)) {
+		ret = ufshcd_clear_wlun_unit_attention(sdp);
+		if (ret) {
+			sdev_printk(KERN_WARNING, sdp,
+				    "REQUEST SENSE failed for device WLUN, error %d\n",
+				    ret);
+			goto out;
+		}
+		WRITE_ONCE(hba->wlun_dev_clr_ua, false);
+	}
 
 	/*
 	 * Current function would be generally called from the power management
@@ -9748,8 +10010,9 @@ static int ufshcd_set_dev_pwr_mode(struct ufs_hba *hba,
 		hba->curr_dev_pwr_mode = pwr_mode;
 	}
 
+out:
 	scsi_device_put(sdp);
-	hba->host->eh_noresume = 0;
+	hba->host->eh_noresume = eh_noresume;
 	return ret;
 }
 
@@ -10018,6 +10281,20 @@ static int __ufshcd_wl_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 	 */
 	check_for_bkops = !ufshcd_is_ufs_dev_deepsleep(hba);
 	ret = ufshcd_link_state_transition(hba, req_link_state, check_for_bkops);
+	if (ret && hba->tb132fu_rpm_link_idle) {
+		if (ufshcd_managed_link_failed(hba) ||
+		    hba->ufshcd_state == UFSHCD_STATE_ERROR) {
+			ufshcd_managed_link_quarantine(hba, ret);
+			goto enable_scaling;
+		}
+		if (READ_ONCE(hba->tb132fu_rpm_entry_restored) &&
+		    ufshcd_is_link_active(hba) && ufshcd_is_ufs_dev_active(hba)) {
+			/* One direct recovery already proved the ACTIVE inverse.
+			 * Do not schedule another reset or send redundant SSU. */
+			ret = -EBUSY;
+			goto enable_scaling;
+		}
+	}
 	if (ret && pm_op != UFS_SHUTDOWN_PM) {
 		/*
 		 * If return err in suspend flow, IO will hang.
@@ -10166,9 +10443,15 @@ static int __ufshcd_wl_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 set_old_link_state:
 	ufshcd_link_state_transition(hba, old_link_state, 0);
 vendor_suspend:
+	if (pm_op == UFS_RUNTIME_PM && hba->tb132fu_rpm_link_idle) {
+		ufshcd_managed_link_quarantine(hba, ret ?: -EIO);
+		goto out;
+	}
 	ufshcd_vops_suspend(hba, pm_op, PRE_CHANGE);
 	ufshcd_vops_suspend(hba, pm_op, POST_CHANGE);
 out:
+	if (ret && pm_op == UFS_RUNTIME_PM && hba->tb132fu_rpm_link_idle)
+		ufshcd_managed_link_quarantine(hba, ret);
 	if (ret)
 		ufshcd_update_evt_hist(hba, UFS_EVT_WL_RES_ERR, (u32)ret);
 	hba->clk_gating.is_suspended = false;
@@ -10298,7 +10581,8 @@ static int ufshcd_suspend(struct ufs_hba *hba)
 	ufshcd_disable_irq(hba);
 	ret = ufshcd_setup_clocks(hba, false);
 	if (ret) {
-		ufshcd_enable_irq(hba);
+		if (!ufshcd_managed_link_failed(hba))
+			ufshcd_enable_irq(hba);
 		return ret;
 	}
 	if (ufshcd_is_clkgating_allowed(hba)) {
@@ -10469,13 +10753,20 @@ static void ufshcd_wl_shutdown(struct device *dev)
 {
 	struct scsi_device *sdev = to_scsi_device(dev);
 	struct ufs_hba *hba = shost_priv(sdev->host);
+	int ret;
 
 	down(&hba->host_sem);
 	hba->shutting_down = true;
 	up(&hba->host_sem);
 
 	/* Turn on everything while shutting down */
-	ufshcd_rpm_get_sync(hba);
+	ret = ufshcd_rpm_get_sync(hba);
+	if (hba->tb132fu_rpm_link_idle &&
+	    (ret < 0 || ufshcd_managed_link_failed(hba))) {
+		ufshcd_managed_link_quarantine(hba, ret < 0 ? ret : -EIO);
+		pm_runtime_put_noidle(&hba->ufs_device_wlun->sdev_gendev);
+		return;
+	}
 	scsi_device_quiesce(sdev);
 	shost_for_each_device(sdev, hba->host) {
 		if (sdev == hba->ufs_device_wlun)
@@ -10487,7 +10778,11 @@ static void ufshcd_wl_shutdown(struct device *dev)
 #if IS_ENABLED(CONFIG_MTK_UFS_DEBUG_BUILD)
 	ufshcd_wait_for_doorbell_clr(hba,  3 * USEC_PER_SEC);
 #endif
-	__ufshcd_wl_suspend(hba, UFS_SHUTDOWN_PM);
+	ret = __ufshcd_wl_suspend(hba, UFS_SHUTDOWN_PM);
+	if (ret && hba->tb132fu_rpm_link_idle) {
+		cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, ret);
+		return; /* Retain truthful powered state after failed retirement. */
+	}
 
 	/*
 	 * Next, turn off the UFS controller and the UFS regulators. Disable
@@ -10995,13 +11290,17 @@ static int ufshcd_wl_poweroff(struct device *dev)
 static int ufshcd_wl_probe(struct device *dev)
 {
 	struct scsi_device *sdev = to_scsi_device(dev);
+	struct ufs_hba *hba = shost_priv(sdev->host);
 
 	if (!is_device_wlun(sdev))
 		return -ENODEV;
 
 	blk_pm_runtime_init(sdev->request_queue, dev);
 	pm_runtime_set_autosuspend_delay(dev, 0);
-	pm_runtime_allow(dev);
+	if (hba->tb132fu_rpm_link_idle)
+		pm_runtime_forbid(dev);
+	else
+		pm_runtime_allow(dev);
 
 	return  0;
 }

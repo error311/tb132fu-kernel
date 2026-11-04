@@ -241,6 +241,10 @@ struct otg_switch_mtk {
  * @uwk_vers: the version of the wakeup glue layer
  */
 struct ssusb_mtk {
+	struct work_struct attachment_work;
+	bool attachment_managed, attachment_paused, attachment_stopping;
+	u64 attachment_retired;
+	struct mutex bc12_gate; /* serializes finite detector transaction with PM */
 	struct device *dev;
 	struct mtu3 *u3d;
 	void __iomem *mac_base;
@@ -265,6 +269,9 @@ struct ssusb_mtk {
 	struct regmap *uwk;
 	u32 uwk_reg_base;
 	u32 uwk_vers;
+	struct wakeup_source *attachment_quarantine_ws;
+	/* Hardware context belongs to this retired attachment, under attachment_lock. */
+	u64 attachment_initialized;
 };
 
 /**
@@ -302,6 +309,17 @@ struct mtu3_request {
 	int epnum;
 };
 
+/* Extend only allocated fitted data requests. The embedded EP0 request and
+ * every pre-existing owner/member offset keep their original layout.
+ */
+struct mtu3_dma_request {
+	struct mtu3_request base;
+	void *buffer;
+	dma_addr_t dma;
+	size_t size;
+	unsigned int payload_len;
+};
+
 static inline struct ssusb_mtk *dev_to_ssusb(struct device *dev)
 {
 	return dev_get_drvdata(dev);
@@ -321,12 +339,21 @@ static inline struct ssusb_mtk *dev_to_ssusb(struct device *dev)
  * @u3_capable: is capable of supporting USB3
  */
 struct mtu3 {
+	bool attachment_udc_stopping;
+	bool attachment_quarantined, attachment_dma_retired;
+	bool bc12_busy; /* mtu->lock; excludes new USB data while pins borrowed */
 	spinlock_t lock;
 	struct ssusb_mtk *ssusb;
 	struct device *dev;
 	void __iomem *mac_base;
 	void __iomem *ippc_base;
 	int irq;
+
+	/* Fitted TB132FU peripheral: all mutable wake ownership uses lock. */
+	bool data_wake_enabled;
+	bool data_wake_owned;
+	bool data_wake_stopping;
+	bool data_wake_dead;
 
 	struct mtu3_fifo_info tx_fifo;
 	struct mtu3_fifo_info rx_fifo;
@@ -349,6 +376,7 @@ struct mtu3 {
 	enum usb_device_speed speed;
 
 	unsigned is_active:1;
+	unsigned irq_sources_enabled:1; /* mtu->lock; false before IP power-down */
 	unsigned may_wakeup:1;
 	unsigned is_self_powered:1;
 	unsigned test_mode:1;
@@ -380,6 +408,18 @@ static inline struct mtu3_request *to_mtu3_request(struct usb_request *req)
 static inline struct mtu3_ep *to_mtu3_ep(struct usb_ep *ep)
 {
 	return ep ? container_of(ep, struct mtu3_ep, ep) : NULL;
+}
+
+static inline struct mtu3_dma_request *to_mtu3_dma_request(struct mtu3_request *r)
+{
+	return container_of(r, struct mtu3_dma_request, base);
+}
+
+static inline dma_addr_t mtu3_request_payload_dma(struct mtu3_request *r)
+{
+	if (r->mep->epnum && r->mep->mtu->ssusb->attachment_managed)
+		return to_mtu3_dma_request(r)->dma;
+	return r->request.dma;
 }
 
 static inline struct mtu3_request *next_request(struct mtu3_ep *mep)
@@ -426,7 +466,9 @@ void mtu3_deconfig_ep(struct mtu3 *mtu, struct mtu3_ep *mep);
 void mtu3_ep_stall_set(struct mtu3_ep *mep, bool set);
 void mtu3_start(struct mtu3 *mtu);
 void mtu3_stop(struct mtu3 *mtu);
+void mtu3_attachment_rearm(struct mtu3 *mtu);
 void mtu3_dev_on_off(struct mtu3 *mtu, int is_on);
+void mtu3_data_wake_set_locked(struct mtu3 *mtu, bool connected);
 
 int mtu3_gadget_setup(struct mtu3 *mtu);
 void mtu3_gadget_cleanup(struct mtu3 *mtu);
@@ -434,8 +476,23 @@ void mtu3_gadget_reset(struct mtu3 *mtu);
 void mtu3_gadget_suspend(struct mtu3 *mtu);
 void mtu3_gadget_resume(struct mtu3 *mtu);
 void mtu3_gadget_disconnect(struct mtu3 *mtu);
+int mtu3_attachment_detach(struct mtu3 *mtu);
+int mtu3_attachment_quiesce(struct mtu3 *mtu, bool udc);
+void __noreturn mtu3_attachment_inaccessible(struct mtu3 *mtu, int error, const char *phase);
+bool mtu3_attachment_ready(struct ssusb_mtk *ssusb);
+bool mtu3_attachment_link_ready(struct ssusb_mtk *ssusb);
+void mtu3_set_force_vbus(struct mtu3 *mtu, bool on);
+int mtu3_attachment_reset_retire(struct mtu3 *mtu);
+int mtu3_attachment_restore_hw(struct mtu3 *mtu);
 
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
 extern const struct usb_ep_ops mtu3_ep0_ops;
+
+/* Recheck after any giveback: its callback may revoke this transaction. */
+static inline bool mtu3_io_ready(struct mtu3 *mtu)
+{
+	return !mtu->attachment_quarantined && !mtu->attachment_udc_stopping &&
+	       !mtu->bc12_busy && mtu3_attachment_ready(mtu->ssusb);
+}
 
 #endif

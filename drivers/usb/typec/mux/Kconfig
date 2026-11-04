@@ -77,3 +77,12 @@ config TYPEC_MUX_WCD939X_USBSS
 	  If compiled as a module, the module will be named wcd939x-usbss.
 
 endmenu
+
+config TYPEC_TB132FU_DP
+ bool "Lenovo TB132FU fitted DisplayPort mux and source"
+ depends on I2C=y && TYPEC=y && OF
+ depends on MTK_TB132FU_DRM_V1_COHORT
+ select TYPEC_DP_ALTMODE
+ help
+   Native Type-C mux/switch for the fitted MT6893 Lenovo board. Use the
+   authenticated DP display profile and fixed 5V source provider together.

@@ -193,6 +193,9 @@ void mtu3_qmu_resume(struct mtu3_ep *mep)
 	int epnum = mep->epnum;
 	u32 offset;
 
+	if (!mtu3_io_ready(mep->mtu))
+		return;
+
 	offset = mep->is_in ? USB_QMU_TQCSR(epnum) : USB_QMU_RQCSR(epnum);
 
 	mtu3_writel(mbase, offset, QMU_Q_RESUME);
@@ -252,8 +255,8 @@ static int mtu3_prepare_tx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	u32 ext_addr;
 
 	gpd->dw0_info = 0;	/* SW own it */
-	gpd->buffer = cpu_to_le32(lower_32_bits(req->dma));
-	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(req->dma));
+	gpd->buffer = cpu_to_le32(lower_32_bits(mtu3_request_payload_dma(mreq)));
+	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(mtu3_request_payload_dma(mreq)));
 	gpd->dw3_info = cpu_to_le32(GPD_DATA_LEN(mtu, req->length));
 
 	/* get the next GPD */
@@ -295,8 +298,8 @@ static int mtu3_prepare_rx_gpd(struct mtu3_ep *mep, struct mtu3_request *mreq)
 	u32 ext_addr;
 
 	gpd->dw0_info = 0;	/* SW own it */
-	gpd->buffer = cpu_to_le32(lower_32_bits(req->dma));
-	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(req->dma));
+	gpd->buffer = cpu_to_le32(lower_32_bits(mtu3_request_payload_dma(mreq)));
+	ext_addr = GPD_EXT_BUF(mtu, upper_32_bits(mtu3_request_payload_dma(mreq)));
 	gpd->dw0_info = cpu_to_le32(GPD_RX_BUF_LEN(mtu, req->length));
 
 	/* get the next GPD */
@@ -334,6 +337,9 @@ int mtu3_qmu_start(struct mtu3_ep *mep)
 	void __iomem *mbase = mtu->mac_base;
 	struct mtu3_gpd_ring *ring = &mep->gpd_ring;
 	u8 epnum = mep->epnum;
+
+	if (!mtu3_io_ready(mtu))
+		return -ESHUTDOWN;
 
 	if (mep->is_in) {
 		/* set QMU start address */
@@ -409,6 +415,9 @@ void mtu3_qmu_stop(struct mtu3_ep *mep)
 void mtu3_qmu_flush(struct mtu3_ep *mep)
 {
 
+	if (mep->mtu->attachment_quarantined && !mep->mtu->attachment_dma_retired)
+		return;
+
 	dev_dbg(mep->mtu->dev, "%s flush QMU %s\n", __func__,
 		((mep->is_in) ? "TX" : "RX"));
 
@@ -432,6 +441,9 @@ static void qmu_tx_zlp_error_handler(struct mtu3 *mtu, u8 epnum)
 	dma_addr_t cur_gpd_dma;
 	u32 txcsr = 0;
 	int ret;
+
+	if (!mtu3_io_ready(mtu))
+		return;
 
 	mreq = next_request(mep);
 	if (mreq && mreq->request.length != 0)
@@ -478,6 +490,9 @@ static void qmu_error_rx(struct mtu3 *mtu, u8 epnum)
 	struct qmu_gpd *gpd_current = NULL;
 	struct mtu3_request *mreq;
 	dma_addr_t cur_gpd_dma;
+
+	if (!mtu3_io_ready(mtu))
+		return;
 
 	cur_gpd_dma = read_rxq_cur_addr(mtu->mac_base, epnum);
 	gpd_current = gpd_dma_to_virt(ring, cur_gpd_dma);
@@ -536,6 +551,8 @@ static void qmu_done_tx(struct mtu3 *mtu, u8 epnum)
 		request->actual = GPD_DATA_LEN(mtu, le32_to_cpu(gpd->dw3_info));
 		trace_mtu3_complete_gpd(mep, gpd);
 		mtu3_req_complete(mep, request, 0);
+		if (!mtu3_io_ready(mtu))
+			return;
 
 		gpd = advance_deq_gpd(ring);
 	}
@@ -575,6 +592,8 @@ static void qmu_done_rx(struct mtu3 *mtu, u8 epnum)
 		req->actual = GPD_DATA_LEN(mtu, le32_to_cpu(gpd->dw3_info));
 		trace_mtu3_complete_gpd(mep, gpd);
 		mtu3_req_complete(mep, req, 0);
+		if (!mtu3_io_ready(mtu))
+			return;
 
 		gpd = advance_deq_gpd(ring);
 	}
@@ -590,8 +609,12 @@ static void qmu_done_isr(struct mtu3 *mtu, u32 done_status)
 	for (i = 1; i < mtu->num_eps; i++) {
 		if (done_status & QMU_RX_DONE_INT(i))
 			qmu_done_rx(mtu, i);
+		if (!mtu3_io_ready(mtu))
+			return;
 		if (done_status & QMU_TX_DONE_INT(i))
 			qmu_done_tx(mtu, i);
+		if (!mtu3_io_ready(mtu))
+			return;
 	}
 }
 
@@ -600,6 +623,9 @@ static void qmu_exception_isr(struct mtu3 *mtu, u32 qmu_status)
 	void __iomem *mbase = mtu->mac_base;
 	u32 errval;
 	int i;
+
+	if (!mtu3_io_ready(mtu))
+		return;
 
 	if ((qmu_status & RXQ_CSERR_INT) || (qmu_status & RXQ_LENERR_INT)) {
 		errval = mtu3_readl(mbase, U3D_RQERRIR0);
@@ -645,6 +671,9 @@ irqreturn_t mtu3_qmu_isr(struct mtu3 *mtu)
 	u32 qmu_status;
 	u32 qmu_done_status;
 
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
+
 	/* U3D_QISAR1 is read update */
 	qmu_status = mtu3_readl(mbase, U3D_QISAR1);
 	qmu_status &= mtu3_readl(mbase, U3D_QIER1);
@@ -660,6 +689,8 @@ irqreturn_t mtu3_qmu_isr(struct mtu3 *mtu)
 	if (qmu_done_status)
 		qmu_done_isr(mtu, qmu_done_status);
 
+	if (!mtu3_io_ready(mtu))
+		return IRQ_HANDLED;
 	if (qmu_status)
 		qmu_exception_isr(mtu, qmu_status);
 

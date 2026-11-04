@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_TB132FU_VENC_CPU_CONTROL
+	bool "Private authenticated TB132FU VCU CPU-query control"
+	depends on MTK_TB132FU_K52_VENC_COHORT
+	depends on MTK_TB132FU_MSS_NATIVE && CRYPTO_SHA256
+	default n
+	help
+	  Reuses the qualified private ISP arm for exact installed daemon/C2
+	  CPU discovery. Produces no mmap/power/DMA/GCE hardware lease.

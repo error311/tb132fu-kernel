@@ -179,6 +179,22 @@ int psci_set_osi_mode(bool enable)
 	return psci_to_linux_errno(err);
 }
 
+/* CPU_SUSPEND has defined refusals. Do not collapse an unknown/internal
+ * firmware result into INVALID_PARAMS: private idle retirement distinguishes
+ * a rejected operation from an unqualified provider failure. Other PSCI
+ * operation mappings retain their existing contract. */
+static __always_inline int psci_cpu_suspend_to_linux_errno(int error)
+{
+ switch (error) {
+ case PSCI_RET_SUCCESS: return 0;
+ case PSCI_RET_NOT_SUPPORTED: return -EOPNOTSUPP;
+ case PSCI_RET_INVALID_PARAMS:
+ case PSCI_RET_INVALID_ADDRESS: return -EINVAL;
+ case PSCI_RET_DENIED: return -EPERM;
+ default: return -EIO;
+ }
+}
+
 static __always_inline int
 __psci_cpu_suspend(u32 fn, u32 state, unsigned long entry_point)
 {
@@ -190,7 +206,7 @@ __psci_cpu_suspend(u32 fn, u32 state, unsigned long entry_point)
 		return -EPERM;
 
 	err = invoke_psci_fn(fn, state, entry_point, 0);
-	return psci_to_linux_errno(err);
+	return psci_cpu_suspend_to_linux_errno(err);
 }
 
 static __always_inline int

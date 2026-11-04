@@ -11,8 +11,11 @@
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
+#include <linux/usb/tb132fu_bc12.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/reset.h>
 
 #include "mtu3.h"
@@ -324,6 +327,13 @@ out:
 	return 0;
 }
 
+#include "mtu3-tb132fu-bc12.inc"
+
+static void attachment_wake_unregister(void *ws)
+{
+	wakeup_source_unregister(ws);
+}
+
 static int mtu3_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
@@ -342,6 +352,27 @@ static int mtu3_probe(struct platform_device *pdev)
 		return -ENOTSUPP;
 	}
 
+	mutex_init(&ssusb->bc12_gate);
+	INIT_WORK(&ssusb->attachment_work, attachment_worker);
+	{
+	 struct device_node *fitted = of_find_node_by_path("/usb0@11201000");
+	 ssusb->attachment_managed = fitted && fitted == node &&
+	  of_machine_is_compatible("lenovo,tb132fu") &&
+	  of_machine_is_compatible("mediatek,MT6893") &&
+	  of_property_read_bool(node, "mediatek,force-vbus");
+	 of_node_put(fitted);
+	}
+ if (ssusb->attachment_managed) {
+  if (IS_ENABLED(CONFIG_OF_DYNAMIC) || IS_ENABLED(CONFIG_OF_OVERLAY) || IS_ENABLED(MODULE))
+   return -EOPNOTSUPP;
+  ssusb->attachment_quarantine_ws = wakeup_source_create("tb132fu-usb-quarantine");
+  if (!ssusb->attachment_quarantine_ws) return -ENOMEM;
+  /* Private safety hold participates in kernel wakeup counting. Its owner
+   * is this guard, rather than an additional Android device-statistics node. */
+  wakeup_source_add(ssusb->attachment_quarantine_ws);
+  ret = devm_add_action_or_reset(dev, attachment_wake_unregister, ssusb->attachment_quarantine_ws);
+  if (ret) return ret;
+ }
 	platform_set_drvdata(pdev, ssusb);
 	ssusb->dev = dev;
 
@@ -358,7 +389,9 @@ static int mtu3_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	pm_runtime_get_sync(dev);
 
-	device_init_wakeup(dev, true);
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		goto comm_init_err;
 
 	ret = ssusb_rscs_init(ssusb);
 	if (ret)
@@ -430,6 +463,11 @@ static int mtu3_probe(struct platform_device *pdev)
 		goto comm_exit;
 	}
 
+	if (ssusb->attachment_managed &&
+	    (ssusb->dr_mode != USB_DR_MODE_PERIPHERAL || ssusb->is_host)) {
+	 ret = -EXDEV; goto gadget_exit;
+	}
+	attachment_register(ssusb);
 	device_enable_async_suspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
@@ -444,6 +482,7 @@ gadget_exit:
 comm_exit:
 	ssusb_rscs_exit(ssusb);
 comm_init_err:
+	device_init_wakeup(dev, false);
 	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);
 	ssusb_debugfs_remove_root(ssusb);
@@ -454,8 +493,28 @@ comm_init_err:
 static void mtu3_remove(struct platform_device *pdev)
 {
 	struct ssusb_mtk *ssusb = platform_get_drvdata(pdev);
+	int pm_ret;
 
-	pm_runtime_get_sync(&pdev->dev);
+	attachment_unregister(ssusb);
+	pm_ret = pm_runtime_get_sync(&pdev->dev);
+	if (pm_ret < 0 && ssusb->attachment_managed)
+		mtu3_attachment_inaccessible(ssusb->u3d, pm_ret, "remove_pm");
+	if (ssusb->attachment_managed) {
+		unsigned long flags;
+		struct mtu3 *m = ssusb->u3d;
+		/* Driver core owns parent device_lock. The worker never needs it;
+		 * publication is stopped/joined before taking lifetime locks. */
+		mutex_lock(&ssusb->bc12_gate);
+		device_lock(&m->g.dev);
+		spin_lock_irqsave(&m->lock, flags);
+		if (mtu3_attachment_quiesce(m, true) && !m->attachment_dma_retired) {
+			spin_unlock_irqrestore(&m->lock, flags);
+			mtu3_attachment_inaccessible(m, -EIO, "remove_dma");
+		}
+		spin_unlock_irqrestore(&m->lock, flags);
+		device_unlock(&m->g.dev);
+		mutex_unlock(&ssusb->bc12_gate);
+	}
 
 	switch (ssusb->dr_mode) {
 	case USB_DR_MODE_PERIPHERAL:
@@ -481,6 +540,7 @@ static void mtu3_remove(struct platform_device *pdev)
 		break;
 	}
 
+	device_init_wakeup(&pdev->dev, false);
 	ssusb_rscs_exit(ssusb);
 	ssusb_debugfs_remove_root(ssusb);
 	pm_runtime_disable(&pdev->dev);
@@ -510,7 +570,7 @@ static int resume_ip_and_ports(struct ssusb_mtk *ssusb, pm_message_t msg)
 	return 0;
 }
 
-static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
+static int __mtu3_suspend_common(struct device *dev, pm_message_t msg)
 {
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
 	int ret = 0;
@@ -554,7 +614,7 @@ err:
 	return ret;
 }
 
-static int mtu3_resume_common(struct device *dev, pm_message_t msg)
+static int __mtu3_resume_common(struct device *dev, pm_message_t msg)
 {
 	struct ssusb_mtk *ssusb = dev_get_drvdata(dev);
 	int ret;
@@ -576,6 +636,57 @@ phy_err:
 	clk_bulk_disable_unprepare(BULK_CLKS_CNT, ssusb->clks);
 clks_err:
 	return ret;
+}
+
+/* System and runtime PM cannot revoke clocks/PHY during a detector lease. */
+static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
+{
+ struct ssusb_mtk *s = dev_get_drvdata(dev);
+ unsigned long flags;
+ int ret;
+ if (s->u3d && (s->u3d->attachment_quarantined || s->u3d->bc12_busy))
+  return -EBUSY;
+ if (!mutex_trylock(&s->bc12_gate)) return -EBUSY;
+ /* A detector may have completed a failed inverse while we acquired the gate. */
+ if (s->u3d && (s->u3d->attachment_quarantined || s->u3d->bc12_busy)) {
+  mutex_unlock(&s->bc12_gate);
+  return -EBUSY;
+ }
+ spin_lock_irqsave(&attachment_lock, flags);
+ s->attachment_paused = true;
+ spin_unlock_irqrestore(&attachment_lock, flags);
+ ret = __mtu3_suspend_common(dev, msg);
+ if (!ret) {
+  spin_lock_irqsave(&attachment_lock, flags);
+  s->attachment_initialized = 0;
+  spin_unlock_irqrestore(&attachment_lock, flags);
+ }
+ if (ret) {
+  spin_lock_irqsave(&attachment_lock, flags); s->attachment_paused = false;
+  if (s->attachment_managed && !s->attachment_stopping) schedule_work(&s->attachment_work);
+  spin_unlock_irqrestore(&attachment_lock, flags);
+ }
+ mutex_unlock(&s->bc12_gate); return ret;
+}
+static int mtu3_resume_common(struct device *dev, pm_message_t msg)
+{
+ struct ssusb_mtk *s = dev_get_drvdata(dev);
+ unsigned long flags;
+ int ret;
+ if (s->u3d && s->u3d->attachment_quarantined) return -ESHUTDOWN;
+ mutex_lock(&s->bc12_gate);
+ spin_lock_irqsave(&attachment_lock, flags); s->attachment_paused = false;
+ spin_unlock_irqrestore(&attachment_lock, flags);
+ ret = __mtu3_resume_common(dev, msg);
+ if (!ret) {
+  spin_lock_irqsave(&attachment_lock, flags);
+  if (s->attachment_managed && !s->attachment_stopping) schedule_work(&s->attachment_work);
+  spin_unlock_irqrestore(&attachment_lock, flags);
+ } else {
+  spin_lock_irqsave(&attachment_lock, flags); s->attachment_paused = true;
+  spin_unlock_irqrestore(&attachment_lock, flags);
+ }
+ mutex_unlock(&s->bc12_gate); return ret;
 }
 
 static int __maybe_unused mtu3_suspend(struct device *dev)
@@ -626,6 +737,7 @@ static struct platform_driver mtu3_driver = {
 		.name = MTU3_DRIVER_NAME,
 		.pm = DEV_PM_OPS,
 		.of_match_table = mtu3_of_match,
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(mtu3_driver);

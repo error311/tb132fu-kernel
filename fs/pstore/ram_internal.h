@@ -87,6 +87,8 @@ void persistent_ram_zap(struct persistent_ram_zone *prz);
 
 int persistent_ram_write(struct persistent_ram_zone *prz, const void *s,
 			 unsigned int count);
+bool persistent_ram_try_write(struct persistent_ram_zone *prz, const void *s,
+			     unsigned int count);
 int persistent_ram_write_user(struct persistent_ram_zone *prz,
 			      const void __user *s, unsigned int count);
 
@@ -96,3 +98,19 @@ void *persistent_ram_old(struct persistent_ram_zone *prz);
 void persistent_ram_free_old(struct persistent_ram_zone *prz);
 ssize_t persistent_ram_ecc_string(struct persistent_ram_zone *prz,
 	char *str, size_t len);
+
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Internal diagnostic API; not exported to modules or userspace. */
+struct tb132fu_live_console_header {
+	u32 signature;
+	u32 start;
+	u32 size;
+	u32 capacity;
+};
+
+/* Caller owns zone lifetime and excludes console writes and pstore erase. */
+int persistent_ram_tb132fu_copy_console(struct persistent_ram_zone *prz,
+		void *destination, size_t capacity,
+		struct tb132fu_live_console_header *header);
+
+int persistent_ram_tb132fu_copy_ring(struct persistent_ram_zone *prz, void *dst, size_t capacity, size_t *copied);

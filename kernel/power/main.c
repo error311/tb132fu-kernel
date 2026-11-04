@@ -17,6 +17,7 @@
 #include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/pm_runtime.h>
+#include <linux/of.h>
 
 #include "power.h"
 
@@ -266,6 +267,21 @@ static const char * const pm_tests[__TEST_AFTER_LAST] = {
 	[TEST_DEVICES] = "devices",
 	[TEST_FREEZER] = "freezer",
 };
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+/* The system PM mutex is held throughout the device callbacks; pm_test_store
+ * uses the same mutex. Do not cache a test-level permission across attempts. */
+bool tb132fu_lvts_pm_test_allowed(void)
+{
+ if (!mutex_is_locked(&system_transition_mutex)) return false;
+ if (tb132fu_quiescent_pm_requested() &&
+     READ_ONCE(pm_suspend_target_state) == PM_SUSPEND_TO_IDLE)
+  return mtk_tb132fu_quiescent_pm_prepared();
+ return READ_ONCE(pm_suspend_target_state) == PM_SUSPEND_MEM &&
+        (READ_ONCE(pm_test_level) == TEST_DEVICES ||
+         READ_ONCE(pm_test_level) == TEST_PLATFORM);
+}
+#endif
 
 static ssize_t pm_test_show(struct kobject *kobj, struct kobj_attribute *attr,
 				char *buf)
@@ -971,6 +987,17 @@ static int __init pm_init(void)
 	hibernate_image_size_init();
 	hibernate_reserved_size_init();
 	pm_states_init();
+#if defined(CONFIG_PM_SLEEP) && IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* The fitted private port has returned through synchronous device PM,
+	 * while asynchronous attempts still have an unresolved callback stall.
+	 * Keep normal dependency ordering and all suspend/error checks; select
+	 * serial callbacks before publishing the ordinary pm_async control.
+	 */
+	if (of_machine_is_compatible("lenovo,tb132fu")) {
+		pm_async_enabled = 0;
+		pr_info("TB132FU_612_PM: serial device callbacks selected\n");
+	}
+#endif
 	power_kobj = kobject_create_and_add("power", NULL);
 	if (!power_kobj)
 		return -ENOMEM;
