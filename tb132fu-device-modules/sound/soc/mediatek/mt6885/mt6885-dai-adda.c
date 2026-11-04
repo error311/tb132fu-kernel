@@ -325,6 +325,7 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
 	struct mt6885_afe_private *afe_priv = afe->platform_priv;
+	int ret = 0;
 	int mtkaif_dmic = afe_priv->mtkaif_dmic;
 
 	dev_info(afe->dev, "%s(), name %s, event 0x%x, mtkaif_dmic %d\n",
@@ -332,7 +333,8 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		mt6885_afe_gpio_request(afe, true, MT6885_DAI_ADDA, 1);
+		ret = mt6885_afe_gpio_request(afe, true, MT6885_DAI_ADDA, 1);
+		if (ret) return ret;
 
 		/* update setting to dmic */
 		if (mtkaif_dmic) {
@@ -350,7 +352,7 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 	case SND_SOC_DAPM_POST_PMD:
 		/* should delayed 1/fs(smallest is 8k) = 125us before afe off */
 		udelay(125);
-		mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA, 1);
+		ret = mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA, 1);
 
 		/* reset dmic */
 		afe_priv->mtkaif_dmic = 0;
@@ -359,7 +361,7 @@ static int mtk_adda_ul_event(struct snd_soc_dapm_widget *w,
 		break;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int mtk_adda_ch34_ul_event(struct snd_soc_dapm_widget *w,
@@ -369,6 +371,7 @@ static int mtk_adda_ch34_ul_event(struct snd_soc_dapm_widget *w,
 	struct snd_soc_component *cmpnt = snd_soc_dapm_to_component(w->dapm);
 	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(cmpnt);
 	struct mt6885_afe_private *afe_priv = afe->platform_priv;
+	int ret = 0;
 	int mtkaif_dmic = afe_priv->mtkaif_dmic_ch34;
 	int mtkaif_adda6_only = afe_priv->mtkaif_adda6_only;
 
@@ -378,7 +381,8 @@ static int mtk_adda_ch34_ul_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		mt6885_afe_gpio_request(afe, true, MT6885_DAI_ADDA_CH34, 1);
+		ret = mt6885_afe_gpio_request(afe, true, MT6885_DAI_ADDA_CH34, 1);
+		if (ret) return ret;
 
 		/* update setting to dmic */
 		if (mtkaif_dmic) {
@@ -408,7 +412,7 @@ static int mtk_adda_ch34_ul_event(struct snd_soc_dapm_widget *w,
 	case SND_SOC_DAPM_POST_PMD:
 		/* should delayed 1/fs(smallest is 8k) = 125us before afe off */
 		udelay(125);
-		mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA_CH34, 1);
+		ret = mt6885_afe_gpio_request(afe, false, MT6885_DAI_ADDA_CH34, 1);
 
 		/* reset dmic */
 		afe_priv->mtkaif_dmic_ch34 = 0;
@@ -423,7 +427,7 @@ static int mtk_adda_ch34_ul_event(struct snd_soc_dapm_widget *w,
 		break;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int mtk_adda_pad_top_event(struct snd_soc_dapm_widget *w,

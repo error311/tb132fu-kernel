@@ -13,16 +13,15 @@
 GED_TOP = $(DEVICE_MODULES_PATH)/drivers/gpu/mediatek/ged
 MTK_TOP = $(DEVICE_MODULES_PATH)/drivers/misc/mediatek/
 GPU_TOP = $(DEVICE_MODULES_PATH)/drivers/gpu/mediatek/
+ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/gpu/mediatek/mt-plat/
 VIDEOX_TOP = $(DEVICE_MODULES_PATH)/drivers/misc/mediatek/video/$(MTK_PLATFORM)/videox
-
-ccflags-y += \
-        -Wno-unused-variable \
-        -Wno-unused-function
 
 # ccflags-y += -DMTK_CPUFREQ
 # ccflags-y += -DGED_KPI_DEBUG
 # ccflags-y += -DGED_DEBUG_LOG
+ifeq ($(CONFIG_MTK_GPUFREQ_V2),y)
 ccflags-y += -DMTK_GPUFREQ_V2
+endif
 ccflags-y += -DMTK_GED_KPI
 ccflags-y += -DMET_USER_EVENT_SUPPORT -DMTK_GPU_DVFS
 ccflags-y += -DGED_DVFS_DEBUG_BUF
@@ -122,7 +121,7 @@ endif
 
 ged-$(CONFIG_SYNC_FILE) += src/ged_sync.o
 
-# obj-$(CONFIG_MTK_GPU_SUPPORT) += ged.o
+obj-$(CONFIG_MTK_GPU_SUPPORT) += ged.o
 
 # mtk_ged_mt6991-y := src/platform/ged_mt6991.o
 

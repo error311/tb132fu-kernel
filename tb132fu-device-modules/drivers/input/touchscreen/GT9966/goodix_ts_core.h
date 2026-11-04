@@ -512,6 +512,8 @@ struct goodix_ts_core {
 	atomic_t suspended;
 	/* when this flag is true, driver should not clean the sync flag */
 	bool tools_ctrl_sync;
+	bool display_notifier_registered;
+	bool power_fault;
 
 	struct notifier_block ts_notifier;
 	struct goodix_ts_esd ts_esd;
@@ -520,6 +522,20 @@ struct goodix_ts_core {
 
 #if IS_ENABLED(CONFIG_FB) || IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
 	struct notifier_block fb_notifier;
+#endif
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	atomic_t drm_doze_active;
+	struct notifier_block drm_doze_notifier;
+	bool drm_doze_registered;
+	/* Pen commands share ownership with display suspend/resume. */
+	struct mutex pen_mode_lock;
+	struct work_struct pen_mode_work;
+	struct notifier_block pen_dock_notifier;
+	bool pen_user_enabled, pen_dock_registered, pen_sysfs_registered;
+	bool pen_retired, pen_applied_valid, pen_applied;
+	unsigned long pen_dock_state;
+	int pen_mode_error, pen_mode_first_error;
+	u64 pen_mode_commands;
 #endif
 };
 

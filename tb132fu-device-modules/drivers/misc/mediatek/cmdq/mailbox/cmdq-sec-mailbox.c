@@ -183,7 +183,7 @@ struct cmdq_sec {
 	struct cmdq_sec_shared_mem	*shared_mem;
 	struct cmdq_sec_context		*context;
 	struct iwcCmdqCancelTask_t	cancel;
-#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+#if !defined(CMDQ_SKIP_BY_CMDQ_BUILT) && IS_ENABLED(CONFIG_MMPROFILE)
 	struct cmdq_mmp_event		mmp;
 #endif
 	struct mutex mbox_mutex;
@@ -1700,7 +1700,7 @@ static int cmdq_sec_mbox_send_data(struct mbox_chan *chan, void *data)
 		(struct cmdq_sec_data *)pkt->sec_data;
 	struct cmdq_sec_thread *thread =
 		(struct cmdq_sec_thread *)chan->con_priv;
-#ifndef CMDQ_SKIP_BY_CMDQ_BUILT
+#if !defined(CMDQ_SKIP_BY_CMDQ_BUILT) && IS_ENABLED(CONFIG_MMPROFILE)
 	struct cmdq_sec *cmdq =
 		container_of(thread->chan->mbox, struct cmdq_sec, mbox);
 #endif
@@ -2106,6 +2106,90 @@ static struct platform_driver cmdq_sec_drv = {
 
 static struct cmdq_sec_context *g_context[CMDQ_HW_MAX];
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static s32 cmdq_sec_prealloc_mem(void)
+{
+	struct cmdq_sec_context *pending[CMDQ_HW_MAX] = {};
+	struct cmdq_sec_context *context;
+	u32 gce_ena_sec[CMDQ_HW_MAX], gce_core_num, i;
+	struct device_node *np;
+	s32 err, retry_cnt = 0, total_retry_cnt = 5;
+	const char *mod = "CMDQ";
+
+	np = of_find_node_by_name(NULL, CMDQ_CONFIG_NODE_NAME);
+	if (!np)
+		return -EINVAL;
+	err = of_property_read_u32(np, "gce-core-num", &gce_core_num);
+	if (err)
+		goto out_node;
+	if (!gce_core_num || gce_core_num > ARRAY_SIZE(gce_ena_sec) ||
+	    gce_core_num > ARRAY_SIZE(g_context)) {
+		err = -EINVAL;
+		goto out_node;
+	}
+	err = of_property_read_u32_array(np, "sec-cmdq-enable",
+		gce_ena_sec, gce_core_num);
+	if (err)
+		goto out_node;
+	of_node_put(np);
+
+	for (i = 0; i < ARRAY_SIZE(g_context); i++)
+		if (g_context[i])
+			return -EALREADY;
+	for (i = 0; i < gce_core_num; i++) {
+		cmdq_msg("%s i:%u alloc:%u", __func__, i, gce_ena_sec[i]);
+		if (!gce_ena_sec[i]) {
+			cmdq_msg("%s hwid:%d skip prealloc mem", __func__, i);
+			continue;
+		}
+		do {
+			context = kzalloc(sizeof(*context), GFP_ATOMIC);
+			if (context)
+				break;
+			cmdq_err("cmdq->context kzalloc failed, retry cnt:%d", retry_cnt);
+		} while (++retry_cnt < total_retry_cnt);
+		if (!context) {
+			err = -ENOMEM;
+			cmdq_util_aee_ex(CMDQ_AEE_EXCEPTION, mod,
+				"%s cmdq->context kzalloc failed", __func__);
+			goto out_pending;
+		}
+		err = cmdq_sec_mtee_allocate_wsm(
+			&context->mtee_iwc_msg, sizeof(struct iwcCmdqMessage_t),
+			&context->mtee_iwc_ex1, sizeof(struct iwcCmdqMessageEx_t),
+			&context->mtee_iwc_ex2, sizeof(struct iwcCmdqMessageEx2_t));
+		if (err) {
+			/* The real allocator already frees its failed partial buffers. */
+			kfree(context);
+			cmdq_util_aee_ex(CMDQ_AEE_EXCEPTION, mod,
+				"%s allocate wsm failed", __func__);
+			goto out_pending;
+		}
+		pending[i] = context;
+	}
+	/* No secure driver/session exists yet; commit only complete private buffers. */
+	for (i = 0; i < ARRAY_SIZE(g_context); i++)
+		g_context[i] = pending[i];
+	return 0;
+
+out_pending:
+	for (i = 0; i < ARRAY_SIZE(pending); i++) {
+		context = pending[i];
+		if (!context)
+			continue;
+		/* allocate_wsm is kzalloc-only; no KREE shared-memory registration here. */
+		kfree(context->mtee_iwc_ex2);
+		kfree(context->mtee_iwc_ex1);
+		kfree(context->mtee_iwc_msg);
+		kfree(context);
+	}
+	return err;
+out_node:
+	of_node_put(np);
+	return err;
+}
+
+#else
 static s32 cmdq_sec_prealloc_mem(void)
 {
 	struct cmdq_sec_context *context = NULL;
@@ -2173,6 +2257,7 @@ static s32 cmdq_sec_prealloc_mem(void)
 
 	return 0;
 }
+#endif
 #endif
 
 #if defined(CMDQ_GP_SUPPORT) || defined(CMDQ_SECURE_MTEE_SUPPORT)
@@ -2264,6 +2349,36 @@ static void cmdq_sec_trigger_late_init(void)
 #endif
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#if !defined(CMDQ_SECURE_SUPPORT) || !defined(CMDQ_SECURE_MTEE_SUPPORT)
+#error "TB132FU coordinated CMDQ initialization requires the genuine secure MTEE path"
+#endif
+
+int __init cmdq_sec_initial_init(void)
+{
+	static bool attempted;
+	int ret;
+
+	if (THIS_MODULE || cmdq_sec_drv.driver.groups || cmdq_sec_drv.driver.mod_name)
+		return -EINVAL;
+	/* Unexported seam, called once by the selected synchronous driver initcall. */
+	if (!cmdq_util_initial_published())
+		return -EINVAL;
+	if (attempted)
+		return -EALREADY;
+	attempted = true;
+	ret = cmdq_sec_prealloc_mem();
+	if (ret) {
+		cmdq_err("cmdq_sec_prealloc_mem failed:%d", ret);
+		return ret;
+	}
+	ret = platform_driver_register(&cmdq_sec_drv);
+	if (ret)
+		cmdq_err("secure registration failed:%d; published contexts retained", ret);
+	return ret;
+}
+
+#else
 static int __init cmdq_sec_init(void)
 {
 	s32 err;
@@ -2281,4 +2396,5 @@ static int __init cmdq_sec_init(void)
 }
 
 arch_initcall(cmdq_sec_init);
+#endif
 MODULE_LICENSE("GPL v2");

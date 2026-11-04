@@ -4,12 +4,16 @@
  */
 
 #include <linux/interrupt.h>
+#include <linux/soc/mediatek/mtk-tb132fu-mcupm-owner.h>
 #include <linux/platform_device.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/sched/clock.h>
 #include <linux/soc/mediatek/mtk-mbox.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk-mcupm-smem-stage.h>
+#endif
 #include <linux/of.h>
 
 #define CREATE_TRACE_POINTS
@@ -365,6 +369,9 @@ int mtk_mbox_set_base_reg(struct mtk_mbox_device *mbdev, unsigned int mbox,
 		return MBOX_PARA_ERR;
 
 	minfo = &(mbdev->info_table[mbox]);
+	/* An optional init register must never turn into a NULL MMIO write. */
+	if (!minfo->init_base_reg)
+		return MBOX_CONFIG_ERR;
 	writel(addr, minfo->init_base_reg);
 
 
@@ -417,6 +424,11 @@ int mtk_mbox_cb_register(struct mtk_mbox_device *mbdev, unsigned int pin_offset,
 
 	if (!mbdev)
 		return MBOX_PLT_ERR;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Board MCUPM callbacks belong exclusively to checked IPI registration. */
+	if (mbdev == &mcupm_mboxdev)
+		return -EBUSY;
+#endif
 
 	pin_recv = &(mbdev->pin_recv_table[pin_offset]);
 	pin_recv->mbox_pin_cb = mbox_pin_cb;
@@ -515,6 +527,7 @@ static irqreturn_t mtk_mbox_isr(int irq, void *dev_id)
 	struct mtk_mbox_info *minfo = (struct mtk_mbox_info *)dev_id;
 	struct mtk_mbox_device *mbdev = minfo->mbdev;
 	struct mtk_ipi_msg_hd *ipihead;
+	mbox_ipi_cb_t notify_cb, timeout_cb;
 	unsigned long flags;
 	const uint64_t timeout_time = 5 * 1000 * 1000;
 	uint64_t start_time = 0, end_time = 0, pre_cb_time = 0, post_cb_time = 0, cbtimediff = 0;
@@ -675,8 +688,9 @@ skip:
 		/*recv irq trigger*/
 		if (((0x1 << pin_recv->pin_index) & irq_status) > 0x0) {
 			/*notify task*/
-			if (mbdev->ipi_cb) {
-				mbdev->ipi_cb(pin_recv, mbdev->ipi_priv);
+			notify_cb = smp_load_acquire(&mbdev->ipi_cb);
+			if (notify_cb) {
+				notify_cb(pin_recv, READ_ONCE(mbdev->ipi_priv));
 				pin_recv->recv_record.notify_count++;
 			}
 		}
@@ -695,8 +709,9 @@ skip:
 			if (pin_recv->mbox != mbox)
 				continue;
 			if (((0x1 << pin_recv->pin_index) & irq_status) > 0x0) {
-				if (mbdev->ipi_timeout_cb)
-					mbdev->ipi_timeout_cb(pin_recv, mbdev->ipi_priv);
+				timeout_cb = smp_load_acquire(&mbdev->ipi_timeout_cb);
+				if (timeout_cb)
+					timeout_cb(pin_recv, READ_ONCE(mbdev->ipi_priv));
 
 				pr_notice("[MBOX Error] ipi_id=%d, noitfy_count=%d\n",
 					pin_recv->chan_id, pin_recv->recv_record.notify_count);
@@ -719,6 +734,10 @@ int mtk_smem_init(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 	char name[32];
 	int ret;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (mbdev == &mcupm_mboxdev)
+		return -EBUSY;
+#endif
 	minfo = &(mbdev->info_table[mbox]);
 
 	minfo->base = base;
@@ -753,67 +772,323 @@ smem_fail:
 }
 EXPORT_SYMBOL_GPL(mtk_smem_init);
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Private builtin cross-object interface; never exported as a module API. */
+struct mtk_mcupm_smem_stage {
+	struct device *dev;
+	struct mtk_mbox_device *mbdev;
+	unsigned int bank;
+	int irq;
+	struct mutex lock;
+	bool resident;
+	bool enable_called;
+};
+
+static int mcupm_stage_geometry(struct mtk_mbox_device *mbdev)
+{
+	static const unsigned int send_words[5] = { 4, 4, 9, 3, 3 };
+	static const unsigned int recv_words[5] = { 1, 4, 1, 1, 1 };
+	unsigned int i;
+
+	if (mbdev != &mcupm_mboxdev ||
+	    mbdev->count != 5 || mbdev->send_count != 5 || mbdev->recv_count != 5 ||
+	    !mbdev->info_table || !mbdev->pin_send_table || !mbdev->pin_recv_table ||
+	    mbdev->pre_cb || mbdev->post_cb || mbdev->prdata ||
+	    mbdev->memcpy_to_tiny || mbdev->memcpy_from_tiny)
+		return -EINVAL;
+	for (i = 0; i < 5; i++) {
+		struct mtk_mbox_info *info = &mbdev->info_table[i];
+		struct mtk_mbox_pin_send *s = &mbdev->pin_send_table[i];
+		struct mtk_mbox_pin_recv *r = &mbdev->pin_recv_table[i];
+
+		if (info->id != i || info->slot != 40 || info->opt != MBOX_OPT_SMEM ||
+		    info->is64d || s->mbox != i || r->mbox != i ||
+		    s->chan_id != i || r->chan_id != i ||
+		    s->pin_index != i || r->pin_index != i ||
+		    s->offset != 0 || r->offset != 20 ||
+		    s->msg_size != send_words[i] || r->msg_size != recv_words[i] ||
+		    s->send_opt != 1 || r->recv_opt != (i == 0 || i == 2) ||
+		    r->cb_ctx_opt != MBOX_CB_IN_ISR ||
+		    r->buf_full_opt != MBOX_BUF_FULL_ASSERT)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+static void mcupm_stage_clear(void *data)
+{
+	struct mtk_mcupm_smem_stage *stage = data;
+	struct mtk_mbox_info *info = &stage->mbdev->info_table[stage->bank];
+
+	/* Runs after the never-enabled IRQ has been freed/synchronized. */
+	info->enable = false;
+	info->mbdev = NULL;
+	info->base = NULL;
+	info->set_irq_reg = NULL;
+	info->clr_irq_reg = NULL;
+	info->send_status_reg = NULL;
+	info->recv_status_reg = NULL;
+	info->irq_num = -1;
+}
+
+static void mcupm_stage_release_guard(void *data)
+{
+	struct mtk_mcupm_smem_stage *stage = data;
+
+	/* Added after IRQ devres: refusal occurs BEFORE free_irq or mappings.
+	 * Successful channel publication has no qualified unregister/drain.
+	 */
+	if (READ_ONCE(stage->resident) || READ_ONCE(stage->mbdev->ipi_cb) ||
+	    READ_ONCE(stage->mbdev->ipi_timeout_cb) || READ_ONCE(stage->mbdev->ipi_priv))
+		panic("MCUPM: refusing release of a resident channel IRQ");
+}
+
+struct mtk_mcupm_smem_stage *mtk_mcupm_smem_stage_acquire(
+		struct platform_device *pdev, struct mtk_mbox_device *mbdev,
+		unsigned int bank, void __iomem *base, void __iomem *set,
+		void __iomem *clr, void __iomem *send, void __iomem *recv)
+{
+	struct mtk_mcupm_smem_stage *stage;
+	struct mtk_mbox_info *info;
+	struct device *dev;
+	void *group;
+	char name[16];
+	int irq, ret;
+
+	if (!pdev || bank >= 5 || !pdev->dev.of_node ||
+	    !of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,mcupm") ||
+	    of_node_check_flag(pdev->dev.of_node, OF_DYNAMIC) ||
+	    !of_device_is_available(pdev->dev.of_node) ||
+	    !of_property_read_bool(pdev->dev.of_node, "lenovo,static-mcupm-first-test") ||
+	    IS_ERR_OR_NULL(base) || IS_ERR_OR_NULL(set) || IS_ERR_OR_NULL(clr) ||
+	    IS_ERR_OR_NULL(send) || IS_ERR_OR_NULL(recv))
+		return ERR_PTR(-EINVAL);
+	ret = mcupm_stage_geometry(mbdev);
+	if (ret)
+		return ERR_PTR(ret);
+	info = &mbdev->info_table[bank];
+	if (info->mbdev || info->init_base_reg || READ_ONCE(mbdev->ipi_cb) ||
+	    READ_ONCE(mbdev->ipi_timeout_cb) || READ_ONCE(mbdev->ipi_priv))
+		return ERR_PTR(-EBUSY);
+	dev = &pdev->dev;
+	snprintf(name, sizeof(name), "mbox%u", bank);
+	irq = platform_get_irq_byname(pdev, name);
+	if (irq < 0)
+		return ERR_PTR(irq);
+	group = devres_open_group(dev, NULL, GFP_KERNEL);
+	if (!group)
+		return ERR_PTR(-ENOMEM);
+	stage = devm_kzalloc(dev, sizeof(*stage), GFP_KERNEL);
+	if (!stage) {
+		ret = -ENOMEM;
+		goto fail;
+	}
+	stage->dev = dev;
+	stage->mbdev = mbdev;
+	stage->bank = bank;
+	stage->irq = irq;
+	mutex_init(&stage->lock);
+	info->base = base;
+	info->set_irq_reg = set;
+	info->clr_irq_reg = clr;
+	info->send_status_reg = send;
+	info->recv_status_reg = recv;
+	info->mbdev = mbdev;
+	info->irq_num = irq;
+	info->enable = true;
+	spin_lock_init(&info->mbox_lock);
+	ret = devm_add_action_or_reset(dev, mcupm_stage_clear, stage);
+	if (ret)
+		goto fail;
+	ret = devm_request_irq(dev, irq, mtk_mbox_isr,
+			IRQF_TRIGGER_NONE | IRQF_NO_AUTOEN, mbdev->name, info);
+	if (ret)
+		goto fail;
+	ret = devm_add_action_or_reset(dev, mcupm_stage_release_guard, stage);
+	if (ret)
+		goto fail;
+	devres_remove_group(dev, group);
+	return stage;
+fail:
+	devres_release_group(dev, group);
+	return ERR_PTR(ret);
+}
+
+int mtk_mcupm_smem_stage_snapshot_locked(struct mtk_mcupm_smem_stage *stage,
+		struct mtk_ipi_device *ipi, unsigned int bank, void __iomem *base,
+		void __iomem **shared, bool resident)
+{
+	struct mtk_mbox_info *info;
+	int ret;
+
+	if (IS_ERR_OR_NULL(stage) || !ipi || bank >= 5 || !shared)
+		return -EINVAL;
+	lockdep_assert_held(&ipi->mutex_ipi_reg);
+	if (!mutex_trylock(&stage->lock))
+		return -EBUSY;
+	ret = mcupm_stage_geometry(stage->mbdev);
+	if (ret)
+		goto out;
+	info = &stage->mbdev->info_table[bank];
+	if (stage->mbdev != ipi->mbdev || stage->bank != bank ||
+	    stage->resident != resident || stage->enable_called != resident ||
+	    !info->enable || info->irq_num != stage->irq ||
+	    info->mbdev != stage->mbdev || info->base != base || !base ||
+	    info->set_irq_reg != shared[0] || info->clr_irq_reg != shared[1] ||
+	    info->send_status_reg != shared[2] || info->recv_status_reg != shared[3])
+		ret = -ENODEV;
+	/* Pending firmware IRQ bits belong to the permanent ISR; never ACK or
+	 * clear them for system sleep. This retained owner powers nothing off. */
+out:
+	mutex_unlock(&stage->lock);
+	return ret;
+}
+
+int mtk_mcupm_smem_stage_enable_locked(struct mtk_mcupm_smem_stage *stage,
+		struct mtk_ipi_device *ipidev, unsigned int channel)
+{
+	struct mtk_mbox_info *info;
+	int ret = 0;
+
+	if (IS_ERR_OR_NULL(stage) || !ipidev || channel >= 5 ||
+	    stage->bank != channel || stage->mbdev != ipidev->mbdev)
+		return -EINVAL;
+	lockdep_assert_held(&ipidev->mutex_ipi_reg);
+	mutex_lock(&stage->lock);
+	if (stage->resident || stage->enable_called ||
+	    (ipidev->mcupm_resident_channels & BIT(channel))) {
+		ret = -EBUSY;
+		goto out;
+	}
+	ret = mcupm_stage_geometry(stage->mbdev);
+	if (ret)
+		goto out;
+	info = &stage->mbdev->info_table[channel];
+	if (info->mbdev != stage->mbdev || info->irq_num != stage->irq ||
+	    !info->enable || IS_ERR_OR_NULL(info->base) ||
+	    IS_ERR_OR_NULL(info->set_irq_reg) || IS_ERR_OR_NULL(info->clr_irq_reg) ||
+	    IS_ERR_OR_NULL(info->send_status_reg) || IS_ERR_OR_NULL(info->recv_status_reg)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* No fallible work after permanent registration latch. Real enable_irq
+	 * has a void API. Its return is not firmware readiness or an IRQ test.
+	 */
+	ipidev->mcupm_resident_channels |= BIT(channel);
+	WRITE_ONCE(stage->resident, true);
+	/* Publish real registered host-side buffers before an immediate IRQ. */
+	smp_wmb();
+	enable_irq(stage->irq);
+	stage->enable_called = true;
+out:
+	mutex_unlock(&stage->lock);
+	return ret;
+}
+#endif
+
 /*
  * mtk_mbox_probe , porbe and initial mbox
  *
  */
-int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
-		unsigned int mbox)
+static void mtk_mbox_managed_disable(void *data)
+{
+	struct mtk_mbox_info *minfo = data;
+
+	/* Registered before IRQ devres: IRQ is freed/synchronized first,
+	 * while the earlier register mappings are still live.
+	 */
+	minfo->enable = false;
+	minfo->mbdev = NULL;
+}
+
+static int mtk_mbox_probe_internal(struct platform_device *pdev,
+		struct mtk_mbox_device *mbdev, unsigned int mbox, bool managed)
 {
 	struct mtk_mbox_info *minfo;
 	char name[32];
-	int ret;
-	struct device *dev = &pdev->dev;
+	int ret = MBOX_CONFIG_ERR;
+	struct device *dev;
 	struct resource *res;
 	unsigned int m_attri = 0xFFFFFFFF;
 	unsigned long mbox_flag = IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE;
-	minfo = &(mbdev->info_table[mbox]);
+	if (!pdev || !mbdev || !mbdev->info_table || mbox >= mbdev->count)
+		return -EINVAL;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (mbdev == &mcupm_mboxdev)
+		return -EBUSY;
+#endif
+	dev = &pdev->dev;
+	minfo = &mbdev->info_table[mbox];
+	/* SSPM's static table already sets enable=1 before any probe. mbdev
+	 * is its initially NULL runtime owner, not that configuration flag.
+	 * The managed API is called under SSPM's single-probe claim.
+	 */
+	if (managed && minfo->mbdev)
+		return -EBUSY;
 
 	if (pdev) {
 		snprintf(name, sizeof(name), "mbox%d_base", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+		if (!res)
+			return -EINVAL;
 		minfo->base = devm_ioremap_resource(dev, res);
 
-		if (IS_ERR((void const *) minfo->base))
-			pr_err("MBOX %d can't remap base\n", mbox);
+		if (IS_ERR(minfo->base))
+			return PTR_ERR(minfo->base);
 
 		minfo->slot = (unsigned int)resource_size(res)/MBOX_SLOT_SIZE;
 
-		/*init reg*/
+		/* TB132FU SSPM has no mboxN_init resources, as in K52. A present
+		 * resource that fails mapping is still an error.
+		 */
 		snprintf(name, sizeof(name), "mbox%d_init", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-		minfo->init_base_reg = devm_ioremap_resource(dev, res);
-		if (IS_ERR((void const *) minfo->init_base_reg))
-			pr_err("MBOX %d can't find init reg\n", mbox);
+		minfo->init_base_reg = NULL;
+		if (res) {
+			minfo->init_base_reg = devm_ioremap_resource(dev, res);
+			if (IS_ERR(minfo->init_base_reg))
+				return PTR_ERR(minfo->init_base_reg);
+		}
 		/*set irq reg*/
 		snprintf(name, sizeof(name), "mbox%d_set", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+		if (!res)
+			return -EINVAL;
 		minfo->set_irq_reg = devm_ioremap_resource(dev, res);
 		if (IS_ERR((void const *) minfo->set_irq_reg)) {
+			ret = PTR_ERR(minfo->set_irq_reg);
 			pr_err("MBOX %d can't find set reg\n", mbox);
 			goto mtk_mbox_probe_fail;
 		}
 		/*clear reg*/
 		snprintf(name, sizeof(name), "mbox%d_clr", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+		if (!res)
+			return -EINVAL;
 		minfo->clr_irq_reg = devm_ioremap_resource(dev, res);
 		if (IS_ERR((void const *) minfo->clr_irq_reg)) {
+			ret = PTR_ERR(minfo->clr_irq_reg);
 			pr_err("MBOX %d can't find clr reg\n", mbox);
 			goto mtk_mbox_probe_fail;
 		}
 		/*send status reg*/
 		snprintf(name, sizeof(name), "mbox%d_send", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-		minfo->send_status_reg = devm_ioremap_resource(dev, res);
+		minfo->send_status_reg = res ? devm_ioremap_resource(dev, res) : NULL;
 		if (IS_ERR((void const *) minfo->send_status_reg)) {
+			if (managed)
+				return PTR_ERR(minfo->send_status_reg);
 			pr_notice("MBOX %d can't find send status reg\n", mbox);
 			minfo->send_status_reg = NULL;
 		}
 		/*recv status reg*/
 		snprintf(name, sizeof(name), "mbox%d_recv", mbox);
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
-		minfo->recv_status_reg = devm_ioremap_resource(dev, res);
+		minfo->recv_status_reg = res ? devm_ioremap_resource(dev, res) : NULL;
 		if (IS_ERR((void const *) minfo->recv_status_reg)) {
+			if (managed)
+				return PTR_ERR(minfo->recv_status_reg);
 			pr_notice("MBOX %d can't find recv status reg\n", mbox);
 			minfo->recv_status_reg = NULL;
 		}
@@ -821,6 +1096,7 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		snprintf(name, sizeof(name), "mbox%d", mbox);
 		minfo->irq_num = platform_get_irq_byname(pdev, name);
 		if (minfo->irq_num < 0) {
+			ret = minfo->irq_num;
 			pr_err("MBOX %d can't find IRQ\n", mbox);
 			goto mtk_mbox_probe_fail;
 		}
@@ -834,13 +1110,26 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 			pr_notice("MBOX %d mbox-attri: 0x%lx\n", mbox, mbox_flag);
 		}
 
+		if (managed) {
+			ret = devm_add_action_or_reset(dev, mtk_mbox_managed_disable, minfo);
+			if (ret)
+				return ret;
+		}
 		minfo->enable = true;
 		minfo->id = mbox;
 		minfo->mbdev = mbdev;
 		spin_lock_init(&minfo->mbox_lock);
 
-		ret = request_irq(minfo->irq_num, mtk_mbox_isr,
-				mbox_flag, mbdev->name, (void *) minfo);
+		/* SSPM's managed variant releases/synchronizes this IRQ before
+		 * its earlier devm register mappings on initial-probe failure.
+		 * Other existing clients retain their manual IRQ ownership.
+		 */
+		if (managed)
+			ret = devm_request_irq(dev, minfo->irq_num, mtk_mbox_isr,
+				mbox_flag, mbdev->name, minfo);
+		else
+			ret = request_irq(minfo->irq_num, mtk_mbox_isr,
+				mbox_flag, mbdev->name, minfo);
 		if (ret) {
 			pr_err("MBOX %d request irq Failed\n", mbox);
 			goto mtk_mbox_probe_fail;
@@ -850,8 +1139,22 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 	return MBOX_DONE;
 
 mtk_mbox_probe_fail:
-	return MBOX_CONFIG_ERR;
+	return managed ? ret : MBOX_CONFIG_ERR;
 }
+
+int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
+		unsigned int mbox)
+{
+	return mtk_mbox_probe_internal(pdev, mbdev, mbox, false);
+}
+
+int mtk_mbox_probe_managed(struct platform_device *pdev,
+		struct mtk_mbox_device *mbdev, unsigned int mbox)
+{
+	return mtk_mbox_probe_internal(pdev, mbdev, mbox, true);
+}
+EXPORT_SYMBOL_GPL(mtk_mbox_probe_managed);
+
 EXPORT_SYMBOL_GPL(mtk_mbox_probe);
 
 void mtk_mbox_clr_index_record(struct mtk_mbox_device *mbdev, unsigned int mbox)

@@ -3,6 +3,7 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#include <drm/drm_blend.h>
 #include <drm/drm_gem.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
@@ -250,6 +251,14 @@ static struct mtk_plane_state *drm_set_dal_plane_state(struct drm_crtc *crtc,
 	plane_state = to_mtk_plane_state(plane->state);
 	pending = &plane_state->pending;
 	memset(pending, 0, sizeof(struct mtk_plane_pending_state));
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* DAL takes over a live HWC plane and requests its own half-opacity.
+	 * Retire that owner's private AEN selection before programming the overlay.
+	 */
+	plane_state->tb132fu_legacy_alpha_disabled = false;
+	plane_state->tb132fu_resolve_legacy_blend = false;
+	plane_state->base.pixel_blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
+#endif
 
 	plane_state->pending.addr = dal_pa;
 	plane_state->pending.pitch = ctxt->fb_width * DAL_BPP;
@@ -555,7 +564,6 @@ int DAL_Printf(const char *fmt, ...)
 #endif
 
 	DAL_UNLOCK();
-err_DAL_Print:
 	return 0;
 }
 EXPORT_SYMBOL(DAL_Printf);
@@ -571,11 +579,18 @@ void mtk_drm_assert_fb_init(struct drm_device *dev, u32 width, u32 height)
 	u32 size = width * height * DAL_BPP;
 
 	mtk_gem = mtk_drm_gem_create(dev, size, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (IS_ERR(mtk_gem)) {
+		DDPINFO("alloc buffer fail: %ld\n", PTR_ERR(mtk_gem));
+		return;
+	}
+#else
 	if (IS_ERR(mtk_gem)) {
 		DDPINFO("alloc buffer fail\n");
 		drm_gem_object_release(&mtk_gem->base);
 		return;
 	}
+#endif
 	//Avoid kmemleak to scan
 	kmemleak_ignore(mtk_gem);
 

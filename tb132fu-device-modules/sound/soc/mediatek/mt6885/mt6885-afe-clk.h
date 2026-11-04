@@ -286,7 +286,9 @@ struct mtk_base_afe;
 
 int mt6885_init_clock(struct mtk_base_afe *afe);
 int mt6885_afe_enable_clock(struct mtk_base_afe *afe);
-void mt6885_afe_disable_clock(struct mtk_base_afe *afe);
+int mt6885_afe_disable_clock(struct mtk_base_afe *afe);
+int mt6885_afe_domain_power_off(struct mtk_base_afe *afe);
+ssize_t mt6885_afe_domain_status(struct mtk_base_afe *afe, char *buf);
 
 int mt6885_afe_dram_request(struct device *dev);
 int mt6885_afe_dram_release(struct device *dev);

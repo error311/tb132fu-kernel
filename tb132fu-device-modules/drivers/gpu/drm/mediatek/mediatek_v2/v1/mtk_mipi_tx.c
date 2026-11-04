@@ -3157,7 +3157,7 @@ unsigned int _dsi_get_pcw_khz(unsigned long data_rate_khz,
 	 * PCW bit 0~7 = (pcw*256*256 - floor(pcw)*256*256)*256
 	 */
 	if (data_rate_khz == (data_rate_khz / 1000 * 1000)) {
-		pr_info("[%s]Error: this function only used for khz, used _dsi_get_pcw!!\n");
+		pr_info("[%s]Error: this function only used for khz, used _dsi_get_pcw!!\n", __func__);
 		return _dsi_get_pcw(data_rate_khz / 1000, pcw_ratio);
 	}
 
@@ -6664,12 +6664,23 @@ static unsigned long mtk_mipi_tx_pll_recalc_rate(struct clk_hw *hw,
 	return mipi_tx->data_rate;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* The cohort admits only mt6885_mipitx_data: never mutate published ops. */
+static const struct clk_ops mtk_mipi_tx_pll_ops = {
+	.prepare = mtk_mipi_tx_pll_prepare_mt6885,
+	.unprepare = mtk_mipi_tx_pll_unprepare_mt6885,
+	.round_rate = mtk_mipi_tx_pll_round_rate,
+	.set_rate = mtk_mipi_tx_pll_set_rate,
+	.recalc_rate = mtk_mipi_tx_pll_recalc_rate,
+};
+#else
 static struct clk_ops mtk_mipi_tx_pll_ops = {
 	.unprepare = mtk_mipi_tx_pll_unprepare,
 	.round_rate = mtk_mipi_tx_pll_round_rate,
 	.set_rate = mtk_mipi_tx_pll_set_rate,
 	.recalc_rate = mtk_mipi_tx_pll_recalc_rate,
 };
+#endif
 
 static int mtk_mipi_tx_power_on_signal(struct phy *phy)
 {
@@ -7218,6 +7229,7 @@ static const struct phy_ops mtk_mipi_tx_ops = {
 	.owner = THIS_MODULE,
 };
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 static struct notifier_block nb;
 static int mipi_tx_genpd_event_notifier(struct notifier_block *nb,
 			  unsigned long event, void *data)
@@ -7239,6 +7251,11 @@ static int mipi_tx_genpd_event_notifier(struct notifier_block *nb,
 	return 0;
 }
 
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static const struct mtk_mipitx_data mt6885_mipitx_data;
+#endif
 
 static int mtk_mipi_tx_probe(struct platform_device *pdev)
 {
@@ -7258,11 +7275,33 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	int ret;
 	unsigned int i, disp_offset[2] = {0};
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Immutable provider personality, not firmware or panel readiness. */
+	if (of_device_get_match_data(dev) != &mt6885_mipitx_data) {
+		dev_err(dev, "TB132FU V1 requires the MT6885/MT6893 D-PHY owner\n");
+		return -ENODEV;
+	}
+	/* Retained K52 MIPI nodes have no GENPD contract. Reject a new one. */
+	if (of_find_property(dev->of_node, "power-domains", NULL) ||
+	    dev->pm_domain) {
+		dev_err(dev, "TB132FU MIPI requires the reviewed no-domain owner\n");
+		return -EOPNOTSUPP;
+	}
+	if (disp_helper_get_stage() != DISP_HELPER_STAGE_NORMAL) {
+		dev_err(dev, "TB132FU MIPI requires normal helper stage\n");
+		return -EOPNOTSUPP;
+	}
+#endif
+
 	DDPINFO("%s+\n", __func__);
 
 	mipi_tx = devm_kzalloc(dev, sizeof(*mipi_tx), GFP_KERNEL);
 	if (!mipi_tx)
 		return -ENOMEM;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* CCF and PHY callbacks may observe this instance after registration. */
+	mipi_tx->dev = dev;
+#endif
 	mipi_tx->driver_data =
 		(struct mtk_mipitx_data *)of_device_get_match_data(&pdev->dev);
 
@@ -7277,7 +7316,14 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 	mipi_tx->regs_pa = mem->start;
 
 	mipi_tx->cmdq_base = cmdq_register_device(dev);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (!mipi_tx->cmdq_base) {
+		dev_err(dev, "TB132FU MIPI requires CMDQ base allocation\n");
+		return -ENOMEM;
+	}
+#endif
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
 		ref_clk = devm_clk_get(dev, NULL);
 		if (IS_ERR(ref_clk)) {
@@ -7295,6 +7341,24 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 		}
 	}
 
+#else
+{
+		ref_clk = devm_clk_get(dev, NULL);
+		if (IS_ERR(ref_clk)) {
+			ret = PTR_ERR(ref_clk);
+			dev_err(dev, "Failed to get reference clock: %d\n", ret);
+			return ret;
+		}
+		ref_clk_name = __clk_get_name(ref_clk);
+
+		ret = of_property_read_string(dev->of_node, "clock-output-names",
+					      &clk_init.name);
+		if (ret < 0) {
+			dev_err(dev, "Failed to read clock-output-names: %d\n", ret);
+			return ret;
+		}
+}
+#endif
 	/* get mt6989 dispsys1 dsi0/dsi1 register offset from dts */
 	ret = of_property_read_u32_array(dev->of_node, "dispsys-sel-offset", disp_offset, 2);
 	if (ret == 0) {
@@ -7305,9 +7369,12 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 		}
 	}
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	mtk_mipi_tx_pll_ops.prepare = mipi_tx->driver_data->pll_prepare;
 	mtk_mipi_tx_pll_ops.unprepare = mipi_tx->driver_data->pll_unprepare;
+#endif
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	if (disp_helper_get_stage() ==
 						DISP_HELPER_STAGE_NORMAL) {
 		mipi_tx->pll_hw.init = &clk_init;
@@ -7318,6 +7385,17 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 			return ret;
 		}
 	}
+#else
+{
+		mipi_tx->pll_hw.init = &clk_init;
+		mipi_tx->pll = devm_clk_register(dev, &mipi_tx->pll_hw);
+		if (IS_ERR(mipi_tx->pll)) {
+			ret = PTR_ERR(mipi_tx->pll);
+			dev_err(dev, "Failed to register PLL: %d\n", ret);
+			return ret;
+		}
+}
+#endif
 
 	phy = devm_phy_create(dev, NULL, &mtk_mipi_tx_ops);
 	if (IS_ERR(phy)) {
@@ -7333,16 +7411,20 @@ static int mtk_mipi_tx_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	mipi_tx->dev = dev;
+#endif
 
 #ifdef MTK_FILL_MIPI_IMPEDANCE
 	mipi_tx->driver_data->backup_mipitx_impedance(mipi_tx);
 #endif
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	nb.notifier_call = mipi_tx_genpd_event_notifier;
 	ret = dev_pm_genpd_add_notifier(dev, &nb);
 	if (ret)
 		DDPMSG("mipi_tx_genpd_event_notifier register fail!\n");
+#endif
 
 	DDPINFO("%s-\n", __func__);
 
@@ -8789,6 +8871,11 @@ static const struct mtk_mipitx_data mt6858_mipitx_data = {
 };
 
 static const struct of_device_id mtk_mipi_tx_match[] = {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	{.compatible = "mediatek,mt6885-mipi-tx", .data = &mt6885_mipitx_data},
+	{.compatible = "mediatek,mt6893-mipi-tx", .data = &mt6885_mipitx_data},
+	{},
+#else
 	{.compatible = "mediatek,mt2701-mipi-tx", .data = &mt2701_mipitx_data},
 	{.compatible = "mediatek,mt6779-mipi-tx", .data = &mt6779_mipitx_data},
 	{.compatible = "mediatek,mt6761-mipi-tx", .data = &mt6761_mipitx_data},
@@ -8848,6 +8935,8 @@ static const struct of_device_id mtk_mipi_tx_match[] = {
 	{.compatible = "mediatek,mt6858-mipi-tx-cphy",
 		.data = &mt6858_mipitx_cphy_data},
 	{},
+#endif
+
 };
 
 struct platform_driver mtk_mipi_tx_driver = {

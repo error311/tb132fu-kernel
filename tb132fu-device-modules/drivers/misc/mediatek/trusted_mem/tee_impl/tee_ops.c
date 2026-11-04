@@ -163,16 +163,19 @@ static int tee_session_close_single_session_unlocked(void)
 
 int tee_session_open(void **tee_data, void *dev_desc)
 {
+	int ret;
+
 	UNUSED(tee_data);
 	UNUSED(dev_desc);
 
 	TEE_SESSION_LOCK();
 
-	if (tee_session_open_single_session_unlocked() == TMEM_OK)
+	ret = tee_session_open_single_session_unlocked();
+	if (ret == TMEM_OK)
 		sess_ref_cnt++;
 
 	TEE_SESSION_UNLOCK();
-	return TMEM_OK;
+	return ret;
 }
 
 int tee_session_close(void *tee_data, void *dev_desc)

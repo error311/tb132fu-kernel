@@ -26,7 +26,12 @@ enum SEMAPHORE_FLAG {
 extern struct sspm_regs sspmreg;
 extern int sspm_plt_ackdata;
 
-extern int sspm_plt_init(void);
+struct plt_ipi_data_s;
+/* Sleepable, owner-ready PLATFORM user commands only. */
+int sspm_plt_command(const struct plt_ipi_data_s *request, int *ack);
+
+struct sspm_boot_memory;
+extern int sspm_plt_init(const struct sspm_boot_memory *view);
 
 /* @group_id: the group want to swap in tcm and run. */
 extern void memcpy_to_sspm(void __iomem *trg, const void *src, int size);

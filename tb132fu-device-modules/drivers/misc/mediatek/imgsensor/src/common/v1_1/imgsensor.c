@@ -12,6 +12,9 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/types.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include "../../../../../../../include/linux/soc/mediatek/mtk_tb132fu_camera_frontend.h"
 
 #ifdef CONFIG_OF
 /* device tree */
@@ -62,6 +65,62 @@ static DEFINE_MUTEX(gimgsensor_open_mutex);
 
 struct IMGSENSOR gimgsensor;
 MUINT32 last_id;
+
+struct tb132fu_sensor_file {
+	struct pid *owner;
+};
+/* A separate strong reference survives a failed file release. All access is
+ * serialized by the native lifetime lock, then gimgsensor_open_mutex.
+ */
+static struct pid *tb132fu_sensor_owner;
+static int tb132fu_sensor_fault;
+
+static bool tb132fu_sensor_active(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < IMGSENSOR_SENSOR_IDX_MAX_NUM; i++)
+		if (gimgsensor.sensor[i].inst.state == IMGSENSOR_STATE_OPEN)
+			return true;
+	return false;
+}
+
+static bool tb132fu_sensor_uncertain(int error)
+{
+	return error == -EIO || error == -ETIMEDOUT ||
+		error == -EREMOTEIO || error == -EUCLEAN ||
+		error == ERROR_SENSOR_CONNECT_FAIL ||
+		error == ERROR_SENSOR_POWER_ON_FAIL;
+}
+
+static void tb132fu_sensor_fail(int error)
+{
+	if (!tb132fu_sensor_fault)
+		tb132fu_sensor_fault = error < 0 ? error : -EIO;
+	tb132fu_camera_sensor_fail(error);
+}
+
+static int tb132fu_sensor_admit(void)
+{
+	if (!tb132fu_camera_frontend_managed())
+		return 0;
+	if (!tb132fu_camera_sensor_owned())
+		return -EACCES;
+	return tb132fu_sensor_fault;
+}
+
+static void tb132fu_sensor_result(int error)
+{
+	if (tb132fu_camera_frontend_managed() &&
+	    tb132fu_camera_sensor_owned() && tb132fu_sensor_uncertain(error))
+		tb132fu_sensor_fail(error);
+}
+
+static int tb132fu_sensor_power_error(int error)
+{
+	/* Legacy hardware helpers use -1 rather than a Linux transport errno. */
+	return error == IMGSENSOR_RETURN_ERROR ? -EIO : error;
+}
 
 /******************************************************************************
  * Profiling
@@ -166,6 +225,12 @@ MINT32 imgsensor_sensor_open(struct IMGSENSOR_SENSOR *psensor)
 	struct i2c_client *pi2c_client = NULL;
 #endif
 
+	if (tb132fu_sensor_admit())
+		return tb132fu_sensor_admit();
+
+	if (tb132fu_camera_frontend_managed() && tb132fu_camera_sensor_id_only())
+		return -EOPNOTSUPP;
+
 	IMGSENSOR_FUNCTION_ENTRY();
 
 	if (psensor_func && psensor_func->SensorOpen && psensor_inst) {
@@ -179,6 +244,10 @@ MINT32 imgsensor_sensor_open(struct IMGSENSOR_SENSOR *psensor)
 
 		if (ret != IMGSENSOR_RETURN_SUCCESS) {
 			PK_PR_ERR("[%s]", __func__);
+			if (tb132fu_camera_frontend_managed()) {
+				ret = tb132fu_sensor_power_error(ret);
+				tb132fu_sensor_fail(ret);
+			}
 			return ret;
 		}
 
@@ -204,10 +273,20 @@ MINT32 imgsensor_sensor_open(struct IMGSENSOR_SENSOR *psensor)
 #endif
 
 		if (ret != ERROR_NONE) {
-			imgsensor_hw_dump(&pimgsensor->hw);
-			imgsensor_hw_power(&pimgsensor->hw,
-				psensor,
-				IMGSENSOR_HW_POWER_STATUS_OFF);
+			if (tb132fu_camera_frontend_managed()) {
+				/* Sensor initialization is uncertain: retain the real power
+				 * reference and owner, with no forced rollback here.
+				 */
+				tb132fu_sensor_fail(ret);
+			} else {
+				int off_ret;
+
+				imgsensor_hw_dump(&pimgsensor->hw);
+				off_ret = imgsensor_hw_power(&pimgsensor->hw, psensor,
+						IMGSENSOR_HW_POWER_STATUS_OFF);
+				if (off_ret != IMGSENSOR_RETURN_SUCCESS)
+					PK_PR_ERR("SensorOpen rollback power failed: %d", off_ret);
+			}
 			PK_PR_ERR("SensorOpen fail");
 		} else {
 			psensor_inst->state = IMGSENSOR_STATE_OPEN;
@@ -239,6 +318,7 @@ MINT32 imgsensor_sensor_open(struct IMGSENSOR_SENSOR *psensor)
 
 	IMGSENSOR_FUNCTION_EXIT();
 
+	tb132fu_sensor_result((MINT32)ret);
 	return ret;
 }
 
@@ -327,6 +407,19 @@ imgsensor_sensor_feature_control(
 	struct IMGSENSOR_SENSOR_INST  *psensor_inst = &psensor->inst;
 	struct SENSOR_FUNCTION_STRUCT *psensor_func =  psensor->pfunc;
 
+	if (tb132fu_sensor_admit())
+		return (MUINT32)tb132fu_sensor_admit();
+
+	if (tb132fu_camera_frontend_managed() && tb132fu_camera_sensor_id_only()) {
+		int ready;
+
+		if (FeatureId != SENSOR_FEATURE_CHECK_SENSOR_ID)
+			return (MUINT32)-EOPNOTSUPP;
+		ready = tb132fu_camera_sensor_power_ready(psensor_inst->sensor_idx);
+		if (ready)
+			return (MUINT32)ready;
+	}
+
 	IMGSENSOR_FUNCTION_ENTRY();
 
 	if (psensor_func &&
@@ -367,6 +460,7 @@ imgsensor_sensor_feature_control(
 
 	IMGSENSOR_FUNCTION_EXIT();
 
+	tb132fu_sensor_result((MINT32)ret);
 	return ret;
 }
 
@@ -385,6 +479,12 @@ imgsensor_sensor_control(
 
 	MSDK_SENSOR_EXPOSURE_WINDOW_STRUCT image_window;
 	MSDK_SENSOR_CONFIG_STRUCT sensor_config_data;
+
+	if (tb132fu_sensor_admit())
+		return (MUINT32)tb132fu_sensor_admit();
+
+	if (tb132fu_camera_frontend_managed() && tb132fu_camera_sensor_id_only())
+		return -EOPNOTSUPP;
 
 	IMGSENSOR_FUNCTION_ENTRY();
 
@@ -428,6 +528,7 @@ imgsensor_sensor_control(
 
 	IMGSENSOR_FUNCTION_EXIT();
 
+	tb132fu_sensor_result((MINT32)ret);
 	return ret;
 }
 
@@ -441,6 +542,12 @@ MINT32 imgsensor_sensor_close(struct IMGSENSOR_SENSOR *psensor)
 	struct IMGSENSOR *pimgsensor = &gimgsensor;
 	struct IMGSENSOR_SENSOR_INST  *psensor_inst = &psensor->inst;
 	struct SENSOR_FUNCTION_STRUCT *psensor_func =  psensor->pfunc;
+
+	if (tb132fu_sensor_admit())
+		return tb132fu_sensor_admit();
+
+	if (tb132fu_camera_frontend_managed() && tb132fu_camera_sensor_id_only())
+		return -EOPNOTSUPP;
 
 	IMGSENSOR_FUNCTION_ENTRY();
 
@@ -472,12 +579,23 @@ MINT32 imgsensor_sensor_close(struct IMGSENSOR_SENSOR *psensor)
 		if (ret != ERROR_NONE) {
 			PK_PR_ERR("[%s]", __func__);
 		} else {
-			imgsensor_hw_power(&pimgsensor->hw,
-				psensor,
-				IMGSENSOR_HW_POWER_STATUS_OFF);
-
-			psensor_inst->state = IMGSENSOR_STATE_CLOSE;
+			if (tb132fu_camera_frontend_managed()) {
+				ret = tb132fu_camera_sensor_poweroff();
+				if (ret) {
+					tb132fu_sensor_fail(ret);
+					goto close_unlock;
+				}
+			}
+			ret = imgsensor_hw_power(&pimgsensor->hw, psensor,
+						IMGSENSOR_HW_POWER_STATUS_OFF);
+			if (ret == IMGSENSOR_RETURN_SUCCESS)
+				psensor_inst->state = IMGSENSOR_STATE_CLOSE;
+			else if (tb132fu_camera_frontend_managed()) {
+				ret = tb132fu_sensor_power_error(ret);
+				tb132fu_sensor_fail(ret);
+			}
 		}
+close_unlock:
 
 		imgsensor_mutex_unlock(psensor_inst);
 
@@ -486,6 +604,106 @@ MINT32 imgsensor_sensor_close(struct IMGSENSOR_SENSOR *psensor)
 
 	IMGSENSOR_FUNCTION_EXIT();
 
+	tb132fu_sensor_result((MINT32)ret);
+	return ret;
+}
+
+/* Caller holds native lifetime lock and its exact owned-task marker. */
+static int tb132fu_imgsensor_quiesce_locked(struct pid *owner, bool poweroff)
+{
+	struct IMGSENSOR_SENSOR *sensor;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&gimgsensor_open_mutex);
+	if (!owner || !tb132fu_camera_sensor_owned())
+		return -EACCES;
+	if (tb132fu_sensor_fault)
+		return tb132fu_sensor_fault;
+	if (tb132fu_sensor_owner && tb132fu_sensor_owner != owner)
+		return -EACCES;
+	if (tb132fu_sensor_active() && tb132fu_sensor_owner != owner) {
+		tb132fu_sensor_fail(-EUCLEAN);
+		return -EUCLEAN;
+	}
+	if (tb132fu_camera_sensor_id_only() && tb132fu_sensor_active()) {
+		tb132fu_sensor_fail(-EUCLEAN);
+		return -EUCLEAN;
+	}
+	/* Admit every active instance before the first stop/power operation. */
+	for (i = 0; i < IMGSENSOR_SENSOR_IDX_MAX_NUM; i++) {
+		sensor = &gimgsensor.sensor[i];
+		if (sensor->inst.state != IMGSENSOR_STATE_OPEN)
+			continue;
+		if (!sensor->inst.psensor_list || !sensor->pfunc ||
+		    !sensor->pfunc->SensorClose ||
+		    !sensor->pfunc->SensorFeatureControl ||
+		    !((i == IMGSENSOR_SENSOR_IDX_MAIN &&
+		       sensor->inst.psensor_list->id == 0x00000d42 &&
+		       !strcmp(sensor->inst.psensor_list->name,
+			       SENSOR_DRVNAME_OV13B10_MIPI_RAW)) ||
+		      (i == IMGSENSOR_SENSOR_IDX_SUB &&
+		       sensor->inst.psensor_list->id == 0x000008a3 &&
+		       !strcmp(sensor->inst.psensor_list->name,
+			       SENSOR_DRVNAME_GC08A3_MIPI_RAW)))) {
+			tb132fu_sensor_fail(-EUCLEAN);
+			return -EUCLEAN;
+		}
+	}
+	for (i = 0; i < IMGSENSOR_SENSOR_IDX_MAX_NUM; i++) {
+		unsigned long long parameter = 0;
+		MUINT32 length = sizeof(parameter);
+
+		sensor = &gimgsensor.sensor[i];
+		if (sensor->inst.state != IMGSENSOR_STATE_OPEN)
+			continue;
+		ret = (MINT32)imgsensor_sensor_feature_control(sensor,
+					SENSOR_FEATURE_SET_STREAMING_SUSPEND,
+					(MUINT8 *)&parameter, &length);
+		if (ret) {
+			/* Close already retains power/state on failed stop or power
+			 * release. Never continue teardown after uncertain hardware.
+			 */
+			tb132fu_sensor_fail(ret);
+			return ret;
+		}
+#ifdef SENINF_N3D_SUPPORT
+		set_sensor_streaming_state(i, 0);
+#endif
+	}
+	if (poweroff) {
+		/* Every OPEN sensor acknowledged stop before the first rail release. */
+		for (i = 0; i < IMGSENSOR_SENSOR_IDX_MAX_NUM; i++) {
+			sensor = &gimgsensor.sensor[i];
+			if (sensor->inst.state != IMGSENSOR_STATE_OPEN)
+				continue;
+			ret = imgsensor_sensor_close(sensor);
+			if (ret) {
+				tb132fu_sensor_fail(ret);
+				return ret;
+			}
+		}
+		if (tb132fu_sensor_active()) {
+			tb132fu_sensor_fail(-EUCLEAN);
+			return -EUCLEAN;
+		}
+		put_pid(tb132fu_sensor_owner);
+		tb132fu_sensor_owner = NULL;
+	}
+	return 0; /* Control acknowledgements only; receiver drain is separate. */
+}
+
+int tb132fu_imgsensor_quiesce(struct pid *owner, bool poweroff)
+{
+	int ret;
+
+	if (!tb132fu_camera_frontend_managed())
+		return -EOPNOTSUPP;
+	if (!tb132fu_camera_sensor_owned())
+		return -EACCES;
+	mutex_lock(&gimgsensor_open_mutex);
+	ret = tb132fu_imgsensor_quiesce_locked(owner, poweroff);
+	mutex_unlock(&gimgsensor_open_mutex);
 	return ret;
 }
 
@@ -525,38 +743,69 @@ static void imgsensor_init_sensor_list(void)
 static inline int imgsensor_check_is_alive(struct IMGSENSOR_SENSOR *psensor)
 {
 	MINT32 ret = ERROR_NONE;
-	UINT32 err = 0;
+	int err = 0;
 	MUINT32 sensorID = 0;
 	MUINT32 retLen = sizeof(MUINT32);
 	struct IMGSENSOR *pimgsensor = &gimgsensor;
 	struct IMGSENSOR_SENSOR_INST *psensor_inst = &psensor->inst;
+	bool managed = tb132fu_camera_frontend_managed();
 
+	if (tb132fu_sensor_admit())
+		return tb132fu_sensor_admit();
 	IMGSENSOR_PROFILE_INIT(&psensor_inst->profile_time);
-	ret = imgsensor_hw_power(&pimgsensor->hw,
-			psensor,
-			IMGSENSOR_HW_POWER_STATUS_ON);
+	ret = imgsensor_hw_power(&pimgsensor->hw, psensor,
+				IMGSENSOR_HW_POWER_STATUS_ON);
+	if (ret != IMGSENSOR_RETURN_SUCCESS) {
+		if (!managed)
+			return ERROR_SENSOR_CONNECT_FAIL;
+		ret = tb132fu_sensor_power_error(ret);
+		tb132fu_sensor_fail(ret);
+		return ret;
+	}
 
-	if (ret != IMGSENSOR_RETURN_SUCCESS)
-		return ERROR_SENSOR_CONNECT_FAIL;
-
-	imgsensor_sensor_feature_control(psensor,
-					 SENSOR_FEATURE_CHECK_SENSOR_ID,
-					 (MUINT8 *) &sensorID, &retLen);
-
-	/* not implement this feature ID */
+	ret = (MINT32)imgsensor_sensor_feature_control(psensor,
+				SENSOR_FEATURE_CHECK_SENSOR_ID,
+				(MUINT8 *)&sensorID, &retLen);
+	if (managed && ret) {
+		/* Power ON already completed. A failed lease/readiness or transport
+		 * check retains it; do not turn this into a retryable ID mismatch.
+		 */
+		tb132fu_sensor_fail(ret);
+		return ret;
+	}
+	if (managed && tb132fu_sensor_fault)
+		return tb132fu_sensor_fault;
+	/* CHECK_SENSOR_ID never opens/starts a sensor. A mismatched candidate
+	 * may be powered off and the next fitted candidate tried only after
+	 * the owned receiver/idle proof and a successful physical power OFF.
+	 */
 	if (sensorID == 0 || sensorID == 0xFFFFFFFF) {
 		PK_DBG("Fail to get sensor ID %x\n", sensorID);
 		err = ERROR_SENSOR_CONNECT_FAIL;
 	} else {
 		PK_DBG("Sensor found ID = 0x%x\n", sensorID);
+		if (managed)
+			dev_info(&pimgsensor->hw.common.pplatform_device->dev,
+				 "owned sensor ID idx=%u id=%#x driver=%.31s\n",
+				 psensor_inst->sensor_idx, sensorID,
+				 psensor_inst->psensor_list->name);
 		err = ERROR_NONE;
 	}
-
-	imgsensor_hw_power(&pimgsensor->hw,
-			psensor,
-			IMGSENSOR_HW_POWER_STATUS_OFF);
+	if (managed) {
+		ret = tb132fu_camera_sensor_poweroff();
+		if (ret) {
+			tb132fu_sensor_fail(ret);
+			return ret;
+		}
+	}
+	ret = imgsensor_hw_power(&pimgsensor->hw, psensor,
+				IMGSENSOR_HW_POWER_STATUS_OFF);
+	if (managed && ret != IMGSENSOR_RETURN_SUCCESS) {
+		ret = tb132fu_sensor_power_error(ret);
+		tb132fu_sensor_fail(ret);
+		return ret;
+	}
 	IMGSENSOR_PROFILE(&psensor_inst->profile_time, "CheckIsAlive");
-
 	return err ? -EIO : err;
 }
 
@@ -567,10 +816,15 @@ int imgsensor_set_driver(struct IMGSENSOR_SENSOR *psensor)
 {
 	int ret = -EIO;
 	unsigned int i = 0;
+	unsigned int preferred = MAX_NUM_OF_SUPPORT_SENSOR;
+	unsigned int list_idx;
+	int probe_ret;
 	struct IMGSENSOR             *pimgsensor   = &gimgsensor;
 	struct IMGSENSOR_HW          *phw          = &pimgsensor->hw;
 	struct IMGSENSOR_SENSOR_INST *psensor_inst = &psensor->inst;
 
+	if (tb132fu_sensor_admit())
+		return tb132fu_sensor_admit();
 	imgsensor_mutex_init(psensor_inst);
 
 	imgsensor_i2c_init(&psensor_inst->i2c_cfg,
@@ -578,21 +832,56 @@ int imgsensor_set_driver(struct IMGSENSOR_SENSOR *psensor)
 
 	imgsensor_i2c_filter_msg(&psensor_inst->i2c_cfg, true);
 
+	/* Prefer the fitted slot's candidate; retain every active BOM fallback. */
+	if (tb132fu_camera_frontend_managed()) {
+		const char *preferred_name = NULL;
+
+		if (psensor_inst->sensor_idx == IMGSENSOR_SENSOR_IDX_SUB)
+			preferred_name = SENSOR_DRVNAME_GC08A3_MIPI_RAW;
+		else if (psensor_inst->sensor_idx == IMGSENSOR_SENSOR_IDX_MAIN)
+			preferred_name = SENSOR_DRVNAME_OV13B10_MIPI_RAW;
+
+		if (preferred_name) {
+			for (i = 0; i < MAX_NUM_OF_SUPPORT_SENSOR &&
+			     pimgsensor->psensor_list[i]; i++) {
+				if (!strcmp(pimgsensor->psensor_list[i]->name,
+					    preferred_name)) {
+					preferred = i;
+					break;
+				}
+			}
+		}
+		i = 0;
+	}
+
 	while (i < MAX_NUM_OF_SUPPORT_SENSOR && pimgsensor->psensor_list[i]) {
-		PK_DBG("[%s]:[Load Sensor Init][%s]\n", __func__, psensor_inst->psensor_list->name);
-		if (pimgsensor->psensor_list[i]->init) {
-			pimgsensor->psensor_list[i]->init(&psensor->pfunc);
+		list_idx = i;
+		if (preferred < MAX_NUM_OF_SUPPORT_SENSOR) {
+			if (!i)
+				list_idx = preferred;
+			else if (i <= preferred)
+				list_idx = i - 1;
+		}
+
+		PK_DBG("[%s]:[Load Sensor Init][%s]\n", __func__, pimgsensor->psensor_list[list_idx]->name);
+		if (pimgsensor->psensor_list[list_idx]->init) {
+			pimgsensor->psensor_list[list_idx]->init(&psensor->pfunc);
 
 			if (psensor->pfunc) {
 				/* get sensor name */
 				psensor_inst->psensor_list
-					= pimgsensor->psensor_list[i];
+					= pimgsensor->psensor_list[list_idx];
 #ifdef IMGSENSOR_LEGACY_COMPAT
 				psensor_inst->status.arch
 					= psensor->pfunc->arch;
 #endif
 
-				if (!imgsensor_check_is_alive(psensor)) {
+				probe_ret = imgsensor_check_is_alive(psensor);
+				if (tb132fu_camera_frontend_managed() && tb132fu_sensor_fault) {
+					ret = probe_ret ? probe_ret : tb132fu_sensor_fault;
+					break;
+				}
+				if (!probe_ret) {
 					PK_DBG(
 					"[%s] :[%d][%s]\n",
 					__func__,
@@ -960,6 +1249,11 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 		return -EFAULT;
 	}
 
+	if (tb132fu_camera_frontend_managed() && tb132fu_camera_sensor_id_only() &&
+	    (pFeatureCtrl->FeatureId != SENSOR_FEATURE_SET_DRIVER ||
+	     pFeatureCtrl->InvokeCamera > IMGSENSOR_SENSOR_IDX_SUB))
+		return -EOPNOTSUPP;
+
 	psensor = imgsensor_sensor_get_inst(pFeatureCtrl->InvokeCamera);
 	if (psensor == NULL) {
 		PK_PR_ERR("NULL psensor.\n");
@@ -973,6 +1267,11 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 		PK_PR_ERR(" ioctl copy from user failed\n");
 		return -EFAULT;
 	}
+
+	if (tb132fu_camera_frontend_managed() && tb132fu_camera_sensor_id_only() &&
+	    (FeatureParaLen != sizeof(MUINT32) + 32 * sizeof(MUINT8) ||
+	     !pFeatureCtrl->pFeatureParaLen || !pFeatureCtrl->pFeaturePara))
+		return -EINVAL;
 
 	/* data size exam */
 	if (FeatureParaLen > IMGSENSOR_FEATURE_PARA_LEN_MAX) {
@@ -1093,18 +1392,22 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 		}
 
 		psensor->inst.sensor_idx = pFeatureCtrl->InvokeCamera;
-		if (imgsensor_set_driver(psensor) != -EIO) {
+		ret = imgsensor_set_driver(psensor);
+		if ((!tb132fu_camera_frontend_managed() && ret != -EIO) || !ret) {
 			psensor_list->id = psensor->inst.psensor_list->id;
 			memcpy(psensor_list->name,
 			       psensor->inst.psensor_list->name,
 			       32);
 		}
-
+		if (!tb132fu_camera_frontend_managed())
+			ret = 0;
 		break;
 	}
 
 	case SENSOR_FEATURE_CHECK_IS_ALIVE:
-		imgsensor_check_is_alive(psensor);
+		ret = imgsensor_check_is_alive(psensor);
+		if (!tb132fu_camera_frontend_managed())
+			ret = 0;
 		break;
 
 	case SENSOR_FEATURE_SET_SENSOR_SYNC:
@@ -1122,17 +1425,21 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 
 		FeatureParaLen = 2;
 
-		imgsensor_sensor_feature_control(
+		ret = imgsensor_sensor_feature_control(
 			psensor,
 			SENSOR_FEATURE_SET_ESHUTTER,
 			(unsigned char *)&pSensorSyncInfo->u2SensorNewExpTime,
 			(unsigned int *)&FeatureParaLen);
 
-		imgsensor_sensor_feature_control(
+		if (tb132fu_camera_frontend_managed() && ret)
+			break;
+		ret = imgsensor_sensor_feature_control(
 			psensor,
 			SENSOR_FEATURE_SET_GAIN,
 			(unsigned char *)&pSensorSyncInfo->u2SensorNewGain,
 			(unsigned int *) &FeatureParaLen);
+		if (!tb132fu_camera_frontend_managed())
+			ret = 0;
 		break;
 	case SENSOR_FEATURE_GET_OFFSET_TO_START_OF_EXPOSURE:
 	case SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO:
@@ -1266,14 +1573,13 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 			struct SENSOR_WINSIZE_INFO_STRUCT *pCrop = NULL;
 			unsigned long long *pFeaturePara_64 =
 				(unsigned long long *)pFeaturePara;
-			usr_ptr =
-				(void *)(uintptr_t) (*(pFeaturePara_64 + 1));
-
 			if (FeatureParaLen < 2 * sizeof(unsigned long long)) {
 				PK_DBG("FeatureParaLen is too small %d\n", FeatureParaLen);
 				kfree(pFeaturePara);
 				return -EINVAL;
 			}
+			usr_ptr =
+				(void *)(uintptr_t) (*(pFeaturePara_64 + 1));
 
 			pCrop = kmalloc(
 				sizeof(struct SENSOR_WINSIZE_INFO_STRUCT),
@@ -1298,6 +1604,7 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 				sizeof(struct SENSOR_WINSIZE_INFO_STRUCT))) {
 
 				PK_DBG("[CAMERA_HW]ERROR: copy_to_user fail\n");
+				ret = -EFAULT;
 			}
 			kfree(pCrop);
 			*(pFeaturePara_64 + 1) = (uintptr_t) usr_ptr;
@@ -1968,14 +2275,16 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 					pFeatureCtrl->FeatureId,
 					(unsigned char *)pFeaturePara,
 					(unsigned int *)&FeatureParaLen);
-		set_sensor_streaming_state((int)psensor->inst.sensor_idx, 0);
+		if (ret == ERROR_NONE)
+			set_sensor_streaming_state((int)psensor->inst.sensor_idx, 0);
 		break;
 	case SENSOR_FEATURE_SET_STREAMING_RESUME:
 		ret = imgsensor_sensor_feature_control(psensor,
 					pFeatureCtrl->FeatureId,
 					(unsigned char *)pFeaturePara,
 					(unsigned int *)&FeatureParaLen);
-		set_sensor_streaming_state((int)psensor->inst.sensor_idx, 1);
+		if (ret == ERROR_NONE)
+			set_sensor_streaming_state((int)psensor->inst.sensor_idx, 1);
 		break;
 #endif
 	default:
@@ -1989,6 +2298,11 @@ static inline int adopt_CAMERA_HW_FeatureControl(void *pBuf)
 			*((int32_t *) pFeaturePara));
 #endif
 		break;
+	}
+
+	if (tb132fu_camera_frontend_managed() && ret) {
+		kfree(pFeaturePara);
+		return ret;
 	}
 
 	if (FeatureParaLen != 0 &&
@@ -2142,7 +2456,7 @@ static int compat_put_acdk_sensor_control_struct(
 }
 
 
-static long imgsensor_compat_ioctl(
+static long imgsensor_compat_ioctl_legacy(
 		struct file *a_pstFile,
 		unsigned int a_u4Command, unsigned long a_u4Param)
 {
@@ -2163,9 +2477,9 @@ static long imgsensor_compat_ioctl(
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
 
-				if (compat_get_acdk_sensor_featurecontrol_struct(a_u4Param,
-								&data32, &data) != 0) {
-					i4RetValue = 1;
+				i4RetValue = compat_get_acdk_sensor_featurecontrol_struct(a_u4Param,
+								&data32, &data);
+				if (i4RetValue != 0) {
 					PK_DBG("compat_get_acdk_sensor_featurecontrol_struct\n");
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
@@ -2175,14 +2489,14 @@ static long imgsensor_compat_ioctl(
 					i4RetValue = -EFAULT;
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
-				if (adopt_CAMERA_HW_FeatureControl(pBuff) != 0) {
-					i4RetValue = 1;
+				i4RetValue = adopt_CAMERA_HW_FeatureControl(pBuff);
+				if (i4RetValue != 0) {
 					PK_DBG("adopt_CAMERA_HW_FeatureControl failed\n");
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
-				if (compat_put_acdk_sensor_featurecontrol_struct(a_u4Param,
-								&data32, &data) != 0) {
-					i4RetValue = 1;
+				i4RetValue = compat_put_acdk_sensor_featurecontrol_struct(a_u4Param,
+								&data32, &data);
+				if (i4RetValue != 0) {
 					PK_DBG("compat_put_acdk_sensor_featurecontrol_struct\n");
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
@@ -2211,9 +2525,9 @@ static long imgsensor_compat_ioctl(
 					i4RetValue = 1;
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
-				if (adopt_CAMERA_HW_Control(pBuff) != 0) {
+				i4RetValue = adopt_CAMERA_HW_Control(pBuff);
+				if (i4RetValue != 0) {
 					PK_DBG("adopt_CAMERA_HW_Control fail\n");
-					i4RetValue = 1;
 					goto CAMERA_HW_Ioctl_EXIT;
 				}
 				if (compat_put_acdk_sensor_control_struct(a_u4Param,
@@ -2285,7 +2599,7 @@ CAMERA_HW_Ioctl_EXIT:
 /******************************************************************************
  * imgsensor_ioctl
  ******************************************************************************/
-static long imgsensor_ioctl(
+static long imgsensor_ioctl_legacy(
 		struct file *a_pstFile,
 		unsigned int a_u4Command, unsigned long a_u4Param)
 {
@@ -2335,6 +2649,9 @@ static long imgsensor_ioctl(
 		break;
 	}
 
+	if (tb132fu_camera_frontend_managed() && i4RetValue)
+		goto CAMERA_HW_Ioctl_EXIT;
+
 	if ((_IOC_READ & _IOC_DIR(a_u4Command)) &&
 	    copy_to_user((void __user *)a_u4Param, pBuff,
 			_IOC_SIZE(a_u4Command))) {
@@ -2352,12 +2669,466 @@ CAMERA_HW_Ioctl_EXIT:
 	return i4RetValue;
 }
 
+/* The fitted HAL asks static sensor metadata before SENINF open completes
+ * during reopen. Snapshot the command packet once, and admit only callbacks
+ * whose fitted implementations use sensor tables rather than hardware.
+ * This grants no sensor Open/start, I2C, receiver or register access.
+ */
+struct tb132fu_sensor_metadata {
+	bool info;
+	union {
+		struct IMAGESENSOR_GETINFO_STRUCT info;
+		struct ACDK_SENSOR_FEATURECONTROL_STRUCT feature;
+	} data;
+};
+
+static int tb132fu_imgsensor_copy_metadata(unsigned int command,
+		unsigned long arg, bool compat, struct tb132fu_sensor_metadata *meta)
+{
+	memset(meta, 0, sizeof(*meta));
+#if IS_ENABLED(CONFIG_COMPAT)
+	if (compat) {
+		if (command == COMPAT_KDIMGSENSORIOC_X_GETINFO2) {
+			struct COMPAT_IMAGESENSOR_GETINFO_STRUCT data32;
+			int ret = compat_get_imagesensor_getinfo_struct(arg, &data32,
+								 &meta->data.info);
+			if (ret)
+				return ret;
+			meta->info = true;
+		} else if (command == COMPAT_KDIMGSENSORIOC_X_FEATURECONCTROL) {
+			struct COMPAT_ACDK_SENSOR_FEATURECONTROL_STRUCT data32;
+			int ret = compat_get_acdk_sensor_featurecontrol_struct(arg,
+							 &data32, &meta->data.feature);
+			if (ret)
+				return ret;
+		} else {
+			return -EACCES;
+		}
+	} else
+#endif
+	if (command == KDIMGSENSORIOC_X_GETINFO2) {
+		if (copy_from_user(&meta->data.info, (void __user *)arg,
+				   sizeof(meta->data.info)))
+			return -EFAULT;
+		meta->info = true;
+	} else if (command == KDIMGSENSORIOC_X_FEATURECONCTROL) {
+		if (copy_from_user(&meta->data.feature, (void __user *)arg,
+				   sizeof(meta->data.feature)))
+			return -EFAULT;
+	} else {
+		return -EACCES;
+	}
+	if (meta->info) {
+		if (meta->data.info.SensorId > IMGSENSOR_SENSOR_IDX_SUB ||
+		    !meta->data.info.pInfo || !meta->data.info.pSensorResolution)
+			return -EINVAL;
+	} else {
+		struct ACDK_SENSOR_FEATURECONTROL_STRUCT *feature = &meta->data.feature;
+
+		if (feature->InvokeCamera > IMGSENSOR_SENSOR_IDX_SUB ||
+		    (feature->FeatureId != SENSOR_FEATURE_GET_CROP_INFO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_GAIN_RANGE_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_BASE_GAIN_ISO_AND_STEP &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_MIN_SHUTTER_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_PERIOD_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_ANA_GAIN_TABLE))
+			return -EACCES;
+		if (!feature->pFeaturePara || !feature->pFeatureParaLen)
+			return -EINVAL;
+	}
+	return 0;
+}
+
+static bool tb132fu_imgsensor_metadata_fitted(unsigned int idx, bool crop)
+{
+	struct IMGSENSOR_SENSOR *sensor = imgsensor_sensor_get_inst(idx);
+
+	/* Preserve the existing crop-only closed-sensor contract. GETINFO2,
+	 * gain-range and base-gain ISO/step use tables even while the same owned
+	 * sensor is powering on.
+	 */
+	if ((crop && tb132fu_sensor_active()) || !sensor ||
+	    !sensor->inst.psensor_list || !sensor->pfunc ||
+	    !sensor->pfunc->SensorFeatureControl || !sensor->pfunc->SensorGetInfo ||
+	    !sensor->pfunc->SensorGetResolution)
+		return false;
+#if defined(CONFIG_MTK_CAM_SECURE_I2C)
+	if (gimgsensor.imgsensor_sec_flag)
+		return false;
+#endif
+	if (idx == IMGSENSOR_SENSOR_IDX_MAIN)
+		return sensor->inst.psensor_list->init == OV13B10_MIPI_RAW_SensorInit;
+	return idx == IMGSENSOR_SENSOR_IDX_SUB &&
+		sensor->inst.psensor_list->init == GC08A3_MIPI_RAW_SensorInit;
+}
+
+static int tb132fu_imgsensor_static_feature(
+		struct ACDK_SENSOR_FEATURECONTROL_STRUCT *feature)
+{
+	struct IMGSENSOR_SENSOR *sensor;
+	struct SENSOR_WINSIZE_INFO_STRUCT crop;
+	u32 scalar = 0;
+	u32 gain_size = 0;
+	void *gain_table = NULL;
+	void __user *gain_user = NULL;
+	unsigned long long *data;
+	unsigned int length, capacity;
+	void __user *crop_out = NULL;
+	int ret;
+
+	/* Only this copied packet selects the callback. Never reread its ID or
+	 * dispatch the unrestricted legacy feature-control switch here.
+	 */
+	if (feature->FeatureId != SENSOR_FEATURE_GET_CROP_INFO &&
+	    feature->FeatureId != SENSOR_FEATURE_GET_GAIN_RANGE_BY_SCENARIO &&
+	    feature->FeatureId != SENSOR_FEATURE_GET_BASE_GAIN_ISO_AND_STEP &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_MIN_SHUTTER_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_PERIOD_BY_SCENARIO &&
+		     feature->FeatureId != SENSOR_FEATURE_GET_ANA_GAIN_TABLE)
+		return -EACCES;
+	if (!feature->pFeaturePara || !feature->pFeatureParaLen)
+		return -EINVAL;
+	if (copy_from_user(&length, feature->pFeatureParaLen, sizeof(length)))
+		return -EFAULT;
+	capacity = length;
+	if (length > IMGSENSOR_FEATURE_PARA_LEN_MAX ||
+	    length < 2 * sizeof(*data) ||
+	    ((feature->FeatureId == SENSOR_FEATURE_GET_GAIN_RANGE_BY_SCENARIO ||
+	      feature->FeatureId == SENSOR_FEATURE_GET_BASE_GAIN_ISO_AND_STEP ||
+	      feature->FeatureId == SENSOR_FEATURE_GET_MIN_SHUTTER_BY_SCENARIO ||
+	      feature->FeatureId == SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO ||
+	      feature->FeatureId == SENSOR_FEATURE_GET_PERIOD_BY_SCENARIO) &&
+	     length != 3 * sizeof(*data)) ||
+	    (feature->FeatureId == SENSOR_FEATURE_GET_ANA_GAIN_TABLE &&
+	     length != 2 * sizeof(*data)))
+		return -EINVAL;
+	data = kmalloc(length, GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+	if (copy_from_user(data, feature->pFeaturePara, length)) {
+		ret = -EFAULT;
+		goto out;
+	}
+	if (feature->FeatureId == SENSOR_FEATURE_GET_CROP_INFO) {
+		crop_out = (void __user *)(uintptr_t)data[1];
+		if (!crop_out) {
+			ret = -EINVAL;
+			goto out;
+		}
+		memset(&crop, 0, sizeof(crop));
+		data[1] = (uintptr_t)&crop;
+	}
+	if (feature->FeatureId == SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO ||
+	    feature->FeatureId == SENSOR_FEATURE_GET_PERIOD_BY_SCENARIO) {
+		/* K52 returns these u32 values inline in data[1]; the fitted HAL
+		 * initializes that slot to zero. Only the sensor callback sees a
+		 * pointer, redirected to this owned scalar rather than user memory.
+		 */
+		data[1] = (uintptr_t)&scalar;
+	} else if (feature->FeatureId == SENSOR_FEATURE_GET_ANA_GAIN_TABLE) {
+		/* The K52 ABI discovers the table when size == 0 OR pointer ==
+		 * NULL. Both fitted callbacks use their pure default no-op case.
+		 * For a real table request reproduce K52's bounded, zeroed bounce
+		 * buffer, never forwarding the user's pointer to the callback.
+		 */
+		if (data[0] > U32_MAX) {
+			ret = -EINVAL;
+			goto out;
+		}
+		gain_size = (u32)data[0];
+		gain_user = (void __user *)(uintptr_t)data[1];
+		if (gain_size && gain_user) {
+			if (gain_size > 4096) {
+				ret = -EINVAL;
+				goto out;
+			}
+			gain_table = kzalloc(gain_size, GFP_KERNEL);
+			if (!gain_table) {
+				ret = -ENOMEM;
+				goto out;
+			}
+		}
+		data[1] = (uintptr_t)gain_table;
+	}
+
+	sensor = imgsensor_sensor_get_inst(feature->InvokeCamera);
+	ret = (MINT32)imgsensor_sensor_feature_control(sensor, feature->FeatureId,
+						    (MUINT8 *)data, &length);
+	if (ret)
+		goto out;
+	if (length > capacity) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
+	if (crop_out) {
+		data[1] = (uintptr_t)crop_out;
+		if (copy_to_user(crop_out, &crop, sizeof(crop))) {
+			ret = -EFAULT;
+			goto out;
+		}
+	}
+	if (feature->FeatureId == SENSOR_FEATURE_GET_PIXEL_CLOCK_FREQ_BY_SCENARIO ||
+	    feature->FeatureId == SENSOR_FEATURE_GET_PERIOD_BY_SCENARIO)
+		data[1] = scalar;
+
+	if (feature->FeatureId == SENSOR_FEATURE_GET_ANA_GAIN_TABLE) {
+		data[1] = (uintptr_t)gain_user;
+		if (gain_table && copy_to_user(gain_user, gain_table, gain_size)) {
+			ret = -EFAULT;
+			goto out;
+		}
+	}
+
+	if (copy_to_user(feature->pFeaturePara, data, length) ||
+	    copy_to_user(feature->pFeatureParaLen, &length, sizeof(length)))
+		ret = -EFAULT;
+out:
+	kfree(gain_table);
+	kfree(data);
+	return ret;
+}
+
+static int tb132fu_imgsensor_static_metadata(unsigned long arg, bool compat,
+		struct tb132fu_sensor_metadata *meta)
+{
+	unsigned int idx = meta->info ? meta->data.info.SensorId :
+		meta->data.feature.InvokeCamera;
+	bool crop = !meta->info &&
+		meta->data.feature.FeatureId == SENSOR_FEATURE_GET_CROP_INFO;
+	int ret;
+
+	lockdep_assert_held(&gimgsensor_open_mutex);
+	if (!tb132fu_camera_sensor_owned() ||
+	    !tb132fu_imgsensor_metadata_fitted(idx, crop))
+		return -EACCES;
+	ret = meta->info ? adopt_CAMERA_HW_GetInfo2(&meta->data.info) :
+		tb132fu_imgsensor_static_feature(&meta->data.feature);
+	if (ret)
+		return ret;
+#if IS_ENABLED(CONFIG_COMPAT)
+	if (compat) {
+		/* Copy back only the snapshotted packet, with the exact ABI pointer
+		 * conversions. No second user read can select another callback.
+		 */
+		if (meta->info) {
+			struct COMPAT_IMAGESENSOR_GETINFO_STRUCT data32 = { };
+
+			data32.pInfo = ptr_to_compat(meta->data.info.pInfo);
+			data32.pSensorResolution = ptr_to_compat(meta->data.info.pSensorResolution);
+			return compat_put_imagesensor_getinfo_struct(arg, &data32,
+								 &meta->data.info);
+		} else {
+			struct COMPAT_ACDK_SENSOR_FEATURECONTROL_STRUCT data32 = { };
+
+			data32.InvokeCamera = meta->data.feature.InvokeCamera;
+			data32.FeatureId = meta->data.feature.FeatureId;
+			data32.pFeaturePara = ptr_to_compat(meta->data.feature.pFeaturePara);
+			data32.pFeatureParaLen = ptr_to_compat(meta->data.feature.pFeatureParaLen);
+			return copy_to_user(compat_ptr(arg), &data32, sizeof(data32)) ? -EFAULT : 0;
+		}
+	}
+#endif
+	return copy_to_user((void __user *)arg, meta->info ? (void *)&meta->data.info :
+		(void *)&meta->data.feature, meta->info ? sizeof(meta->data.info) :
+		sizeof(meta->data.feature)) ? -EFAULT : 0;
+}
+
+static int tb132fu_imgsensor_copy_close(unsigned int command, unsigned long arg,
+		bool compat, struct ACDK_SENSOR_FEATURECONTROL_STRUCT *feature)
+{
+	if (compat) {
+#if IS_ENABLED(CONFIG_COMPAT)
+		struct COMPAT_ACDK_SENSOR_FEATURECONTROL_STRUCT data32;
+		int ret;
+
+		if (command != COMPAT_KDIMGSENSORIOC_X_FEATURECONCTROL)
+			return -ENOENT;
+		ret = compat_get_acdk_sensor_featurecontrol_struct(arg, &data32, feature);
+		if (ret)
+			return ret;
+#else
+		return -ENOENT;
+#endif
+	} else {
+		if (command != KDIMGSENSORIOC_X_FEATURECONCTROL)
+			return -ENOENT;
+		if (copy_from_user(feature, (void __user *)arg, sizeof(*feature)))
+			return -EFAULT;
+	}
+	if (feature->FeatureId != SENSOR_FEATURE_CLOSE)
+		return -ENOENT;
+	return feature->InvokeCamera <= IMGSENSOR_SENSOR_IDX_SUB ? 0 : -EINVAL;
+}
+
+static int tb132fu_imgsensor_sealed_close(unsigned long arg, bool compat,
+		const struct ACDK_SENSOR_FEATURECONTROL_STRUCT *feature)
+{
+	struct IMGSENSOR_SENSOR *sensor;
+	int ret;
+
+	lockdep_assert_held(&gimgsensor_open_mutex);
+	if (feature->FeatureId != SENSOR_FEATURE_CLOSE ||
+	    feature->InvokeCamera > IMGSENSOR_SENSOR_IDX_SUB ||
+	    !tb132fu_camera_sensor_owned() ||
+	    !tb132fu_imgsensor_metadata_fitted(feature->InvokeCamera, false))
+		return -EACCES;
+	sensor = imgsensor_sensor_get_inst(feature->InvokeCamera);
+	if (!sensor || !sensor->pfunc || !sensor->pfunc->SensorClose)
+		return -EOPNOTSUPP;
+	if (sensor->inst.state == IMGSENSOR_STATE_CLOSE)
+		return tb132fu_camera_sensor_power_idle(feature->InvokeCamera) ? 0 : -EUCLEAN;
+	if (sensor->inst.state != IMGSENSOR_STATE_OPEN)
+		return -EUCLEAN;
+	/* CLOSE consumes no user payload. Select and execute it from the sealed
+	 * header, never by reentering the legacy dispatcher on the user pointer.
+	 * The fitted callback checks stream-off I2C/readback before rail release.
+	 */
+	ret = imgsensor_sensor_close(sensor);
+	if (ret)
+		return ret;
+#if IS_ENABLED(CONFIG_COMPAT)
+	if (compat) {
+		struct COMPAT_ACDK_SENSOR_FEATURECONTROL_STRUCT data32 = {
+			.InvokeCamera = feature->InvokeCamera,
+			.FeatureId = feature->FeatureId,
+			.pFeaturePara = ptr_to_compat(feature->pFeaturePara),
+			.pFeatureParaLen = ptr_to_compat(feature->pFeatureParaLen),
+		};
+
+		return copy_to_user(compat_ptr(arg), &data32, sizeof(data32)) ? -EFAULT : 0;
+	}
+#endif
+	return copy_to_user((void __user *)arg, feature, sizeof(*feature)) ? -EFAULT : 0;
+}
+
+static long tb132fu_imgsensor_ioctl(struct file *file, unsigned int command,
+		unsigned long arg, bool compat)
+{
+	struct tb132fu_sensor_file *context = file->private_data;
+	struct tb132fu_sensor_metadata meta;
+	struct ACDK_SENSOR_FEATURECONTROL_STRUCT close;
+	bool metadata_only = false;
+	bool stop_only = false;
+	long ret;
+
+	if (!context || !context->owner || context->owner != task_tgid(current))
+		return -EACCES;
+	if (tb132fu_camera_sensor_id_only()) {
+#if IS_ENABLED(CONFIG_COMPAT)
+		if (compat) {
+			if (command != COMPAT_KDIMGSENSORIOC_X_FEATURECONCTROL)
+				return -EOPNOTSUPP;
+		} else
+#endif
+		if (command != KDIMGSENSORIOC_X_FEATURECONCTROL)
+			return -EOPNOTSUPP;
+	}
+	if (!tb132fu_camera_sensor_id_only()) {
+		ret = tb132fu_imgsensor_copy_close(command, arg, compat, &close);
+		if (ret && ret != -ENOENT)
+			return ret;
+		stop_only = !ret;
+	}
+	ret = stop_only ? tb132fu_camera_sensor_stop_lock(context->owner) :
+		tb132fu_camera_sensor_lock(context->owner, true);
+	if (ret == -EACCES && !stop_only && !tb132fu_camera_sensor_id_only()) {
+		ret = tb132fu_imgsensor_copy_metadata(command, arg, compat, &meta);
+		if (ret)
+			return ret;
+		ret = tb132fu_camera_sensor_lock(context->owner, false);
+		metadata_only = !ret;
+	}
+	if (ret)
+		return ret;
+	mutex_lock(&gimgsensor_open_mutex);
+	if (tb132fu_sensor_fault) {
+		ret = tb132fu_sensor_fault;
+		goto out;
+	}
+	if (atomic_read(&gimgsensor.imgsensor_open_cnt) <= 0) {
+		ret = -EUCLEAN;
+		tb132fu_sensor_fail(ret);
+		goto out;
+	}
+	if (tb132fu_sensor_owner && tb132fu_sensor_owner != context->owner) {
+		ret = -EACCES;
+		goto out;
+	}
+	if (stop_only && tb132fu_sensor_owner != context->owner) {
+		ret = -EACCES;
+		goto out;
+	}
+	if (!tb132fu_sensor_owner) {
+		if (tb132fu_sensor_active()) {
+			ret = -EUCLEAN;
+			tb132fu_sensor_fail(ret);
+			goto out;
+		}
+		/* Pin before any legacy command can reach sensor power or I2C. */
+		tb132fu_sensor_owner = get_pid(context->owner);
+	}
+	if (stop_only) {
+		ret = tb132fu_imgsensor_sealed_close(arg, compat, &close);
+	} else if (metadata_only) {
+		ret = tb132fu_imgsensor_static_metadata(arg, compat, &meta);
+	} else {
+#if IS_ENABLED(CONFIG_COMPAT)
+		if (compat)
+			ret = imgsensor_compat_ioctl_legacy(file, command, arg);
+		else
+#endif
+			ret = imgsensor_ioctl_legacy(file, command, arg);
+	}
+	tb132fu_sensor_result(ret);
+out:
+	mutex_unlock(&gimgsensor_open_mutex);
+	tb132fu_camera_sensor_unlock();
+	return ret;
+}
+
+static long imgsensor_ioctl(struct file *file, unsigned int command,
+		unsigned long arg)
+{
+	if (tb132fu_camera_frontend_managed())
+		return tb132fu_imgsensor_ioctl(file, command, arg, false);
+	return imgsensor_ioctl_legacy(file, command, arg);
+}
+
+#if IS_ENABLED(CONFIG_COMPAT)
+static long imgsensor_compat_ioctl(struct file *file, unsigned int command,
+		unsigned long arg)
+{
+	if (tb132fu_camera_frontend_managed())
+		return tb132fu_imgsensor_ioctl(file, command, arg, true);
+	return imgsensor_compat_ioctl_legacy(file, command, arg);
+}
+#endif
+
 static int imgsensor_open(struct inode *a_pstInode, struct file *a_pstFile)
 {
 	struct IMGSENSOR *pimgsensor = &gimgsensor;
+	struct tb132fu_sensor_file *context = NULL;
 
+	if (tb132fu_camera_frontend_managed()) {
+		context = kzalloc(sizeof(*context), GFP_KERNEL);
+		if (!context)
+			return -ENOMEM;
+		context->owner = get_pid(task_tgid(current));
+	}
+	/* Metadata-only open never acquires native_lock under this mutex. */
 	mutex_lock(&gimgsensor_open_mutex);
-
+	if (atomic_read(&pimgsensor->imgsensor_open_cnt) == INT_MAX) {
+		mutex_unlock(&gimgsensor_open_mutex);
+		if (context) {
+			put_pid(context->owner);
+			kfree(context);
+		}
+		return -EMFILE;
+	}
+	if (context)
+		a_pstFile->private_data = context;
 	atomic_inc(&pimgsensor->imgsensor_open_cnt);
 	PK_DBG("%s %d\n", __func__,
 		atomic_read(&pimgsensor->imgsensor_open_cnt));
@@ -2376,9 +3147,79 @@ static void imgsensor_release_secure_flag(void)
 }
 #endif
 
+static int tb132fu_imgsensor_release(struct file *file)
+{
+	struct tb132fu_sensor_file *context = file->private_data;
+	int ret;
+
+	if (!context || !context->owner)
+		return -EACCES;
+	ret = tb132fu_camera_sensor_lock(context->owner, false);
+	if (ret)
+		goto free_file;
+	mutex_lock(&gimgsensor_open_mutex);
+	if (tb132fu_sensor_fault) {
+		ret = tb132fu_sensor_fault;
+		goto out;
+	}
+	if (atomic_read(&gimgsensor.imgsensor_open_cnt) <= 0) {
+		ret = -EUCLEAN;
+		tb132fu_sensor_fail(ret);
+		goto out;
+	}
+	if (atomic_read(&gimgsensor.imgsensor_open_cnt) == 1) {
+		/* Last FD stops only the retained owner. Refuse foreign/unknown
+		 * activity rather than dropping shared hardware references.
+		 */
+		ret = tb132fu_imgsensor_quiesce_locked(context->owner, true);
+		if (ret) {
+			tb132fu_sensor_fail(ret);
+			goto out;
+		}
+		ret = tb132fu_camera_sensor_poweroff();
+		if (ret) {
+			if (!tb132fu_sensor_owner)
+				tb132fu_sensor_owner = get_pid(context->owner);
+			tb132fu_sensor_fail(ret);
+			goto out;
+		}
+		ret = imgsensor_hw_release_all(&gimgsensor.hw);
+		if (ret != IMGSENSOR_RETURN_SUCCESS) {
+			ret = tb132fu_sensor_power_error(ret);
+			/* CLOSE completed, but lower reference retirement failed.
+			 * Keep a strong owner after the private file reference dies.
+			 */
+			if (!tb132fu_sensor_owner)
+				tb132fu_sensor_owner = get_pid(context->owner);
+			tb132fu_sensor_fail(ret);
+			goto out;
+		}
+#ifdef CONFIG_MTK_CAM_SECURE_I2C
+		imgsensor_release_secure_flag();
+		imgsensor_ca_release();
+#endif
+	}
+	atomic_dec(&gimgsensor.imgsensor_open_cnt);
+	ret = 0;
+out:
+	mutex_unlock(&gimgsensor_open_mutex);
+	tb132fu_camera_sensor_unlock();
+free_file:
+	/* The dying file cannot retain private_data. The independent global
+	 * PID, open count and real hardware references survive uncertain close.
+	 */
+	file->private_data = NULL;
+	put_pid(context->owner);
+	kfree(context);
+	return ret;
+}
+
 static int imgsensor_release(struct inode *a_pstInode, struct file *a_pstFile)
 {
 	struct IMGSENSOR *pimgsensor = &gimgsensor;
+
+	if (tb132fu_camera_frontend_managed())
+		return tb132fu_imgsensor_release(a_pstFile);
 
 	mutex_lock(&gimgsensor_open_mutex);
 
@@ -2415,66 +3256,84 @@ static int imgsensor_probe(struct platform_device *pplatform_device)
 	struct IMGSENSOR *pimgsensor = &gimgsensor;
 	struct IMGSENSOR_HW *phw = &pimgsensor->hw;
 	struct device *pdevice;
+	int ret;
 
-	/* Get the platform id */
+	if (!pplatform_device->dev.of_node)
+		return -ENODEV;
 	phw->g_platform_id = GET_PLATFORM_ID("mediatek,seninf_top");
+	phw->common.pplatform_device = pplatform_device;
 	PK_DBG("get imgsensor platform id: %x\n", phw->g_platform_id);
 
-	/* Register char driver */
-	if (alloc_chrdev_region(&pimgsensor->dev_no, 0, 1,
-			IMGSENSOR_DEV_NAME)) {
-		PK_DBG("[CAMERA SENSOR] Allocate device no failed\n");
-		return -EAGAIN;
-	}
-
-	/* Allocate driver */
-	pimgsensor->pcdev = cdev_alloc();
-	if (pimgsensor->pcdev == NULL) {
-		unregister_chrdev_region(pimgsensor->dev_no, 1);
-		PK_DBG("[CAMERA SENSOR] Allocate mem for kobject failed\n");
-		return -ENOMEM;
-	}
-
-	/* Attatch file operation. */
-	cdev_init(pimgsensor->pcdev, &gimgsensor_file_operations);
-	pimgsensor->pcdev->owner = THIS_MODULE;
-
-	/* Add to system */
-	if (cdev_add(pimgsensor->pcdev, pimgsensor->dev_no, 1)) {
-		PK_DBG("Attatch file operation failed\n");
-		unregister_chrdev_region(pimgsensor->dev_no, 1);
-		return -EAGAIN;
-	}
-
-	pimgsensor->pclass = class_create("sensordrv");
-	if (IS_ERR(pimgsensor->pclass)) {
-		int ret = PTR_ERR(pimgsensor->pclass);
-
-		PK_DBG("Unable to create class, err = %d\n", ret);
+	/* Backend acquisition must finish before any sensor fops are published.
+	 * Failed init may retain acquired handles; do not run power/release_all
+	 * as speculative cleanup of an incomplete backend roster.
+	 */
+	ret = imgsensor_hw_init(phw);
+	if (ret != IMGSENSOR_RETURN_SUCCESS) {
+		ret = tb132fu_sensor_power_error(ret);
+		dev_err(&pplatform_device->dev, "sensor backend init failed: %d\n", ret);
 		return ret;
 	}
-
-	pdevice = device_create(pimgsensor->pclass, NULL,
-			pimgsensor->dev_no, NULL, IMGSENSOR_DEV_NAME);
-	pdevice->of_node =
-		of_find_compatible_node(NULL, NULL, "mediatek,imgsensor");
-	if (!pdevice->of_node) {
-		PK_DBG("Get cust camera node failed!\n");
-		return -ENODEV;
-	}
-
-	phw->common.pplatform_device = pplatform_device;
-
-	imgsensor_hw_init(phw);
-	imgsensor_i2c_create();
-	imgsensor_proc_init();
 	imgsensor_init_sensor_list();
 
+	ret = alloc_chrdev_region(&pimgsensor->dev_no, 0, 1,
+				 IMGSENSOR_DEV_NAME);
+	if (ret)
+		return ret;
+	pimgsensor->pcdev = cdev_alloc();
+	if (!pimgsensor->pcdev) {
+		ret = -ENOMEM;
+		goto unregister_number;
+	}
+	/* Keep cdev_alloc's dynamic kobject destructor; cdev_init would replace
+	 * it with the destructor for a caller-allocated embedded cdev.
+	 */
+	pimgsensor->pcdev->ops = &gimgsensor_file_operations;
+	pimgsensor->pcdev->owner = THIS_MODULE;
+	pimgsensor->pclass = class_create("sensordrv");
+	if (IS_ERR(pimgsensor->pclass)) {
+		ret = PTR_ERR(pimgsensor->pclass);
+		pimgsensor->pclass = NULL;
+		goto put_cdev;
+	}
+	pdevice = device_create(pimgsensor->pclass, &pplatform_device->dev,
+			       pimgsensor->dev_no, NULL, IMGSENSOR_DEV_NAME);
+	if (IS_ERR(pdevice)) {
+		ret = PTR_ERR(pdevice);
+		goto destroy_class;
+	}
+	/* Borrow the bound parent's node. device_create holds that parent alive;
+	 * no unrelated compatible lookup or unbalanced extra OF reference.
+	 */
+	pdevice->of_node = pplatform_device->dev.of_node;
+	ret = imgsensor_i2c_create();
+	if (ret != IMGSENSOR_RETURN_SUCCESS) {
+		ret = tb132fu_sensor_power_error(ret);
+		goto destroy_device;
+	}
+	/* The final fops publication follows complete backend/list setup. */
+	ret = cdev_add(pimgsensor->pcdev, pimgsensor->dev_no, 1);
+	if (ret)
+		goto delete_i2c;
+	imgsensor_proc_init();
 #ifdef IMGSENSOR_OC_ENABLE
 	imgsensor_oc_init();
 #endif
-
 	return 0;
+
+delete_i2c:
+	imgsensor_i2c_delete();
+destroy_device:
+	device_destroy(pimgsensor->pclass, pimgsensor->dev_no);
+destroy_class:
+	class_destroy(pimgsensor->pclass);
+	pimgsensor->pclass = NULL;
+put_cdev:
+	kobject_put(&pimgsensor->pcdev->kobj);
+	pimgsensor->pcdev = NULL;
+unregister_number:
+	unregister_chrdev_region(pimgsensor->dev_no, 1);
+	return ret;
 }
 
 static void imgsensor_remove(struct platform_device *pplatform_device)
@@ -2562,4 +3421,3 @@ module_exit(imgsensor_exit);
 MODULE_DESCRIPTION("image sensor driver");
 MODULE_AUTHOR("Mediatek");
 MODULE_LICENSE("GPL v2");
-

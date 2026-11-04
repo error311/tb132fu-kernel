@@ -203,6 +203,45 @@ static int brl_reset_after(struct goodix_ts_core *cd)
 	return 0;
 }
 
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* K52: AVDD184/reset20, no IOVDD/EVT GPIO. Same 3/15/4/100ms sequence. */
+static int brl_tb132fu_power(struct goodix_ts_core *cd, bool on)
+{
+	int ret = 0, cleanup;
+	int avdd = cd->board_data.avdd_gpio;
+	int reset = cd->board_data.reset_gpio;
+
+	if (on) {
+		usleep_range(3000, 3100);
+		ret = gpio_direction_output(avdd, 1);
+		if (ret)
+			goto off;
+		usleep_range(15000, 15100);
+		ret = gpio_direction_output(reset, 1);
+		if (ret)
+			goto off;
+		usleep_range(4000, 4100);
+		ret = brl_dev_confirm(cd);
+		if (ret)
+			goto off;
+		ret = brl_reset_after(cd);
+		if (ret)
+			goto off;
+		msleep(GOODIX_NORMAL_RESET_DELAY_MS);
+		return 0;
+	}
+off:
+	cleanup = gpio_direction_output(reset, 0);
+	if (!ret)
+		ret = cleanup;
+	cleanup = gpio_direction_output(avdd, 0);
+	if (!ret)
+		ret = cleanup;
+	return ret;
+}
+#endif
+
 static int brl_power_on(struct goodix_ts_core *cd, bool on)
 {
 	int ret = 0;
@@ -211,6 +250,9 @@ static int brl_power_on(struct goodix_ts_core *cd, bool on)
 	int avdd_evt_gpio = cd->board_data.avdd_evt_gpio;
 	int reset_gpio = cd->board_data.reset_gpio;
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	return brl_tb132fu_power(cd, on);
+#endif
 	if (on) {
 		if (iovdd_gpio > 0) {
 			gpio_direction_output(iovdd_gpio, 1);
@@ -281,18 +323,27 @@ int brl_resume(struct goodix_ts_core *cd)
 #define GOODIX_GESTURE_CMD		0xA6
 int brl_gesture(struct goodix_ts_core *cd, int gesture_type)
 {
-	struct goodix_ts_cmd cmd;
+	struct goodix_ts_cmd cmd = { 0 };
+	int ret;
 
-	if (cd->bus->ic_type == IC_TYPE_BERLIN_A)
+	/* The authenticated TB132FU SPI route retains K52 firmware: its
+	 * doze-gesture command is 0x12 even though the transport is Berlin-B.
+	 * Keep modern command selection for every other compiled/device route.
+	 */
+	if ((IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) &&
+	     of_machine_is_compatible("lenovo,tb132fu") &&
+	     of_machine_is_compatible("mediatek,MT6893")) ||
+	    cd->bus->ic_type == IC_TYPE_BERLIN_A)
 		cmd.cmd = GOODIX_GESTURE_CMD_BA;
 	else
 		cmd.cmd = GOODIX_GESTURE_CMD;
 	cmd.len = 5;
 	cmd.data[0] = gesture_type;
-	if (cd->hw_ops->send_cmd(cd, &cmd))
-		ts_err("failed send gesture cmd");
+	ret = cd->hw_ops->send_cmd(cd, &cmd);
+	if (ret)
+		ts_err("failed send gesture cmd: %d", ret);
 
-	return 0;
+	return ret;
 }
 
 static int brl_reset(struct goodix_ts_core *cd, int delay)
@@ -480,6 +531,9 @@ static int send_cfg_cmd(struct goodix_ts_core *cd,
 
 static int brl_send_config(struct goodix_ts_core *cd, u8 *cfg, int len)
 {
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	return -EOPNOTSUPP;
+#else
 	int ret;
 	u8 *tmp_buf;
 	struct goodix_ts_cmd cfg_cmd;
@@ -545,6 +599,7 @@ exit:
 
 	kfree(tmp_buf);
 	return ret;
+#endif
 }
 
 /*
@@ -651,8 +706,12 @@ static int brl_read_version(struct goodix_ts_core *cd,
 			continue;
 		}
 
-		if (!checksum_cmp(buf, sizeof(buf), CHECKSUM_MODE_U8_LE))
+		if (!checksum_cmp(buf, sizeof(buf), CHECKSUM_MODE_U8_LE) &&
+		    (!IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) ||
+		     !is_risk_data(buf, sizeof(buf))))
 			break;
+		if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+			ret = -GOODIX_ECHECKSUM;
 
 		ts_info("invalid fw version: checksum error!");
 		ts_info("fw version:%*ph", (int)sizeof(buf), buf);
@@ -877,6 +936,35 @@ static void print_ic_info(struct goodix_ic_info *ic_info)
 		misc->esd_addr);
 }
 
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* Validate variable wire layout before the donor conversion dereferences it. */
+static int brl_tb132fu_ic_info_bounds(const u8 *data, size_t length)
+{
+	static const unsigned int max_counts[] = {
+		MAX_SCAN_RATE_NUM, MAX_SCAN_FREQ_NUM, MAX_SCAN_FREQ_NUM,
+		MAX_SCAN_FREQ_NUM, MAX_FREQ_NUM_STYLUS,
+	};
+	size_t pos = 2 + sizeof(struct goodix_ic_info_version) +
+		     sizeof(struct goodix_ic_info_feature) + 4;
+	unsigned int i, count;
+
+	if (length < pos + 5 + sizeof(struct goodix_ic_info_misc) + 2 ||
+	    length >= GOODIX_IC_INFO_MAX_LEN)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(max_counts); i++) {
+		if (pos >= length - 2)
+			return -EINVAL;
+		count = data[pos++];
+		if (count > max_counts[i] || count * 2 > length - 2 - pos)
+			return -EINVAL;
+		pos += count * 2;
+	}
+	return sizeof(struct goodix_ic_info_misc) <= length - 2 - pos ?
+		0 : -EINVAL;
+}
+#endif
+
 static int brl_get_ic_info(struct goodix_ts_core *cd,
 	struct goodix_ic_info *ic_info)
 {
@@ -900,7 +988,8 @@ static int brl_get_ic_info(struct goodix_ts_core *cd,
 			continue;
 		}
 		length = le16_to_cpu(length);
-		if (length >= GOODIX_IC_INFO_MAX_LEN) {
+		if (length >= GOODIX_IC_INFO_MAX_LEN ||
+		    (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) && length < 2)) {
 			ts_info("invalid ic info length %d, retry %d",
 				length, i);
 			continue;
@@ -931,12 +1020,21 @@ static int brl_get_ic_info(struct goodix_ts_core *cd,
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	ret = brl_tb132fu_ic_info_bounds(afe_data, length);
+	if (ret)
+		return ret;
+#endif
 	ret = convert_ic_info(ic_info, afe_data);
 	if (ret) {
 		ts_err("convert ic info encounter error");
 		return ret;
 	}
 
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) &&
+	    (ic_info->misc.touch_data_head_len != 8 ||
+	     ic_info->misc.point_struct_len != 8))
+		return -EINVAL;
 	print_ic_info(ic_info);
 
 	/* check some key info */
@@ -990,6 +1088,21 @@ static int brl_esd_check(struct goodix_ts_core *cd)
 #define POINT_TYPE_STYLUS_HOVER		0x01
 #define POINT_TYPE_STYLUS			0x03
 
+static void goodix_tb132fu_native_to_input(unsigned int *x, unsigned int *y)
+{
+	unsigned int raw_x;
+
+	if (!IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		return;
+
+	/* K52's Lenovo mapping: native 2560x1536 -> input 1536x2560.
+	 * Raw bounds are checked before dispatch; do not rescale either axis.
+	 */
+	raw_x = *x;
+	*x = 1535U - *y;
+	*y = raw_x;
+}
+
 static void goodix_parse_finger(struct goodix_touch_data *touch_data,
 				u8 *buf, int touch_num)
 {
@@ -1011,6 +1124,8 @@ static void goodix_parse_finger(struct goodix_touch_data *touch_data,
 		touch_data->coords[id].status = TS_TOUCH;
 		touch_data->coords[id].x = x;
 		touch_data->coords[id].y = y;
+		goodix_tb132fu_native_to_input(&touch_data->coords[id].x,
+					     &touch_data->coords[id].y);
 		touch_data->coords[id].w = w;
 		coor_data += BYTES_PER_POINT;
 	}
@@ -1037,6 +1152,8 @@ static void goodix_parse_pen(struct goodix_pen_data *pen_data,
 		ts_debug(" the touch id is = %d", id);
 		pen_data->coords.x = le16_to_cpup((__le16 *)(coor_data + 2));
 		pen_data->coords.y = le16_to_cpup((__le16 *)(coor_data + 4));
+		goodix_tb132fu_native_to_input(&pen_data->coords.x,
+					     &pen_data->coords.y);
 		pen_data->coords.p = le16_to_cpup((__le16 *)(coor_data + 6));
 		x_angle = le16_to_cpup((__le16 *)(coor_data + 8));
 		y_angle = le16_to_cpup((__le16 *)(coor_data + 10));
@@ -1073,6 +1190,10 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
 
 	/* clean event buffer */
 	memset(ts_event, 0, sizeof(*ts_event));
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) &&
+	    pre_buf_len != IRQ_EVENT_HEAD_LEN + BYTES_PER_POINT * 2 +
+			    COOR_DATA_CHECKSUM_SIZE)
+		return -EINVAL;
 	/* copy pre-data to buffer */
 	memcpy(buffer, pre_buf, pre_buf_len);
 
@@ -1101,6 +1222,12 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
 		point_type = buffer[IRQ_EVENT_HEAD_LEN] & 0x0F;
 		if (point_type == POINT_TYPE_STYLUS ||
 				point_type == POINT_TYPE_STYLUS_HOVER) {
+			if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) &&
+			    (touch_num > 2 ||
+			     le16_to_cpup((__le16 *)(&buffer[IRQ_EVENT_HEAD_LEN + 2])) >= cd->board_data.panel_max_y ||
+			     le16_to_cpup((__le16 *)(&buffer[IRQ_EVENT_HEAD_LEN + 4])) >= cd->board_data.panel_max_x ||
+			     le16_to_cpup((__le16 *)(&buffer[IRQ_EVENT_HEAD_LEN + 6])) > cd->board_data.panel_max_p))
+				return -EINVAL;
 			ret = checksum_cmp(&buffer[IRQ_EVENT_HEAD_LEN],
 					BYTES_PER_POINT * 2 + 2,
 					CHECKSUM_MODE_U8_LE);
@@ -1111,6 +1238,21 @@ static int goodix_touch_handler(struct goodix_ts_core *cd,
 				return -EINVAL;
 			}
 		} else {
+			if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)) {
+				unsigned long ids = 0;
+				unsigned int i, id;
+				u8 *point;
+
+				for (i = 0; i < touch_num; i++) {
+					point = &buffer[IRQ_EVENT_HEAD_LEN + i * BYTES_PER_POINT];
+					id = point[0] >> 4;
+					if (id >= GOODIX_MAX_TOUCH || (ids & BIT(id)) ||
+					    le16_to_cpup((__le16 *)(point + 2)) >= cd->board_data.panel_max_y ||
+					    le16_to_cpup((__le16 *)(point + 4)) >= cd->board_data.panel_max_x)
+						return -EINVAL;
+					ids |= BIT(id);
+				}
+			}
 			ret = checksum_cmp(&buffer[IRQ_EVENT_HEAD_LEN],
 					touch_num * BYTES_PER_POINT + 2,
 					CHECKSUM_MODE_U8_LE);
@@ -1169,6 +1311,8 @@ static int brl_event_handler(struct goodix_ts_core *cd,
 	u8 event_status;
 	int ret;
 
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		memset(ts_event, 0, sizeof(*ts_event));
 	pre_read_len = IRQ_EVENT_HEAD_LEN +
 		BYTES_PER_POINT * 2 + COOR_DATA_CHECKSUM_SIZE;
 	ret = hw_ops->read(cd, misc->touch_data_addr,

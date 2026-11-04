@@ -89,10 +89,6 @@ struct scp_logger_ctrl_msg {
 static unsigned int scp_A_logger_inited;
 static unsigned int scp_A_logger_wakeup_ap;
 
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-static unsigned int scp_A_logger_enable;
-#endif
-
 static struct log_ctrl_s *SCP_A_log_ctl;
 static struct buffer_info_s *SCP_A_buf_info;
 /*static struct timer_list scp_log_timer;*/
@@ -101,13 +97,7 @@ static DEFINE_SPINLOCK(scp_A_log_buf_spinlock);
 static struct scp_work_struct scp_logger_notify_work[SCP_CORE_TOTAL];
 
 /*scp last log info*/
-#define LOGGER_BUF_ENLARGE  2048
-#ifdef LOGGER_BUF_ENLARGE
-#define LAST_LOG_BUF_SIZE   (4095 + LOGGER_BUF_ENLARGE)
-#else
-#define LAST_LOG_BUF_SIZE   4095
-#endif
-
+#define LAST_LOG_BUF_SIZE  4095
 static struct SCP_LOG_INFO last_log_info;
 
 static char *scp_A_last_log;
@@ -169,7 +159,7 @@ static size_t scp_A_get_last_log(size_t b_len)
 	}
 	/*cofirm last log information is less than tcm size*/
 	if (last_log_info.scp_log_end_addr > scpreg.total_tcmsize) {
-		pr_usrdebug("[SCP] %s: last_log_info.scp_log_end_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP] %s: last_log_info.scp_log_end_addr %x is over tcm_size %x\n",
 			__func__, last_log_info.scp_log_end_addr, scpreg.total_tcmsize);
 		goto exit;
 	}
@@ -229,7 +219,6 @@ exit:
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
 ssize_t scp_A_log_read(char __user *data, size_t len)
 {
 	unsigned int w_pos, r_pos, datalen;
@@ -260,7 +249,7 @@ ssize_t scp_A_log_read(char __user *data, size_t len)
 	r_pos_debug = r_pos;
 	log_ctl_debug = SCP_A_log_ctl->buff_ofs;
 	if (r_pos >= DRAM_BUF_LEN) {
-		pr_usrdebug("[SCP] %s(): r_pos >= DRAM_BUF_LEN,%x,%x\n",
+		pr_notice("[SCP] %s(): r_pos >= DRAM_BUF_LEN,%x,%x\n",
 			__func__, r_pos_debug, log_ctl_debug);
 		datalen = 0;
 		goto error;
@@ -337,9 +326,6 @@ static unsigned int scp_A_log_if_poll(struct file *file, poll_table *wait)
 
 	return ret;
 }
-#endif
-
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
 /*
  * ipi send to enable scp logger flag
  */
@@ -349,7 +335,6 @@ static unsigned int scp_A_log_enable_set(unsigned int enable)
 	unsigned int retrytimes;
 	struct scp_logger_ctrl_msg msg;
 
-	scp_A_logger_enable = enable;
 	if (scp_A_logger_inited) {
 		/*
 		 *send ipi to invoke scp logger
@@ -501,25 +486,10 @@ DEVICE_ATTR_RW(scp_A_logger_wakeup_AP);
 static ssize_t scp_A_get_last_log_show(struct device *kobj,
 		struct device_attribute *attr, char *buf)
 {
-	ssize_t size;
-	uint32_t max = last_log_info.scp_log_buf_maxlen;
-
-	pr_notice("%s: max=%x, PAGE_SIZE=%lx\n",__func__, max, PAGE_SIZE);
-	scp_A_get_last_log(max);
-	if (max > PAGE_SIZE) {
-		if (scp_A_last_log) {
-			memcpy(buf, &scp_A_last_log[max - PAGE_SIZE], PAGE_SIZE - 1);
-			buf[PAGE_SIZE - 1] = '\0';
-			size = PAGE_SIZE - 1;
-		} else {
-			size = 0;
-		}
-		return size;
-	} else {
-		return sprintf(buf, "scp_log_buf_maxlen=%u, log=%s\n",
-		last_log_info.scp_log_buf_maxlen,
-		scp_A_last_log ? scp_A_last_log : "");
-	}
+	scp_A_get_last_log(last_log_info.scp_log_buf_maxlen);
+	return sprintf(buf, "scp_log_buf_maxlen=%u, log=%s\n",
+			last_log_info.scp_log_buf_maxlen,
+			scp_A_last_log ? scp_A_last_log : "");
 }
 
 DEVICE_ATTR_RO(scp_A_get_last_log);
@@ -623,7 +593,7 @@ static ssize_t log_filter_store(struct device *dev,
 	}
 }
 DEVICE_ATTR_WO(log_filter);
-#endif
+
 
 /*
  * IPI for logger init
@@ -643,20 +613,20 @@ static int scp_logger_init_handler(struct SCP_LOG_INFO *log_info)
 	last_log_info.scp_log_buf_maxlen = log_info->scp_log_buf_maxlen;
 	/*cofirm last log information is less than tcm size*/
 	if (last_log_info.scp_log_dram_addr > scpreg.total_tcmsize)
-		pr_usrdebug("[SCP]last_log_info.scp_log_dram_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP]last_log_info.scp_log_dram_addr %x is over tcm_size %x\n",
 			last_log_info.scp_log_dram_addr, scpreg.total_tcmsize);
 	if (last_log_info.scp_log_buf_addr > scpreg.total_tcmsize)
-		pr_usrdebug("[SCP]last_log_info.scp_log_buf_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP]last_log_info.scp_log_buf_addr %x is over tcm_size %x\n",
 			last_log_info.scp_log_buf_addr, scpreg.total_tcmsize);
 	if (last_log_info.scp_log_start_addr > scpreg.total_tcmsize)
-		pr_usrdebug("[SCP]last_log_info.scp_log_start_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP]last_log_info.scp_log_start_addr %x is over tcm_size %x\n",
 			last_log_info.scp_log_start_addr, scpreg.total_tcmsize);
 	if (last_log_info.scp_log_end_addr > scpreg.total_tcmsize)
-		pr_usrdebug("[SCP]last_log_info.scp_log_end_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP]last_log_info.scp_log_end_addr %x is over tcm_size %x\n",
 			last_log_info.scp_log_end_addr, scpreg.total_tcmsize);
 	if (last_log_info.scp_log_buf_addr + last_log_info.scp_log_buf_maxlen >
 		scpreg.total_tcmsize)
-		pr_usrdebug("[SCP] end of last_log_info.scp_last_log_buf %x is over tcm_size %x\n",
+		pr_notice("[SCP] end of last_log_info.scp_last_log_buf %x is over tcm_size %x\n",
 			last_log_info.scp_log_buf_addr + last_log_info.scp_log_buf_maxlen,
 				scpreg.total_tcmsize);
 
@@ -747,13 +717,6 @@ static void scp_logger_notify_ws(struct work_struct *ws)
 		SCP_A_log_ctl->enable = 1;
 		pr_notice("[SCP]logger initial fail, ipi ret=%d\n", ret);
 	}
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
-	if (scp_A_logger_enable) {
-		ret = scp_A_log_enable_set(scp_A_logger_enable);
-		scp_A_log_wakeup_set(scp_A_logger_enable);
-	}
-#endif
-	pr_notice("[SCP]logger re-enable ret=%d\n", ret);
 
 }
 
@@ -779,7 +742,7 @@ static struct notifier_block scp_logger_notify = {
  *****************************************************************************/
 int scp_logger_init(phys_addr_t start, phys_addr_t limit)
 {
-	int last_ofs;
+	int last_ofs, ret;
 
 	/*init wait queue*/
 	init_waitqueue_head(&scp_A_logwait);
@@ -827,11 +790,15 @@ int scp_logger_init(phys_addr_t start, phys_addr_t limit)
 		/* Allocate one more byte for the NULL character. */
 		scp_A_last_log = vmalloc(last_log_info.scp_log_buf_maxlen + 1);
 	}
+	if (!scp_A_last_log)
+		goto error;
 
 	/* register logger ctrl IPI */
-	mtk_ipi_register(&scp_ipidev, IPI_IN_LOGGER_CTRL,
+	ret = mtk_ipi_register(&scp_ipidev, IPI_IN_LOGGER_CTRL,
 			(void *)scp_logger_ctrl_handler, NULL,
 			&msg_scp_logger_ctrl);
+	if (ret != IPI_ACTION_DONE)
+		goto error;
 
 	scp_A_register_notify(&scp_logger_notify);
 	scp_A_logger_inited = 1;
@@ -840,6 +807,8 @@ int scp_logger_init(phys_addr_t start, phys_addr_t limit)
 
 error:
 	scp_A_logger_inited = 0;
+	vfree(scp_A_last_log);
+	scp_A_last_log = NULL;
 	SCP_A_log_ctl = NULL;
 	SCP_A_buf_info = NULL;
 	return -1;
@@ -849,20 +818,26 @@ void scp_logger_uninit(void)
 {
 	char *tmp = scp_A_last_log;
 
+	if (scp_A_logger_inited) {
+		scp_A_unregister_notify(&scp_logger_notify);
+		mtk_ipi_unregister(&scp_ipidev, IPI_IN_LOGGER_CTRL);
+		cancel_work_sync(&scp_logger_notify_work[SCP_A_ID].work);
+	}
 	scp_A_logger_inited = 0;
 	scp_A_last_log = NULL;
+	SCP_A_log_ctl = NULL;
+	SCP_A_buf_info = NULL;
 	if (tmp)
 		vfree(tmp);
 }
 
-#if IS_ENABLED(CONFIG_MTK_TINYSYS_SCP_DEBUG_SUPPORT)
 const struct file_operations scp_A_log_file_ops = {
 	.owner = THIS_MODULE,
 	.read = scp_A_log_if_read,
 	.open = scp_A_log_if_open,
 	.poll = scp_A_log_if_poll,
 };
-#endif
+
 
 /*
  * move scp last log from sram to dram
@@ -905,17 +880,17 @@ void scp_crash_log_move_to_buf(enum scp_core_id scp_id)
 
 	/*cofirm last log information is less than tcm size*/
 	if (last_log_info.scp_log_buf_addr > scpreg.total_tcmsize) {
-		pr_usrdebug("[SCP] %s: last_log_info.scp_log_buf_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP] %s: last_log_info.scp_log_buf_addr %x is over tcm_size %x\n",
 			__func__, last_log_info.scp_log_buf_addr, scpreg.total_tcmsize);
 		goto exit;
 	}
 	if (last_log_info.scp_log_start_addr > scpreg.total_tcmsize) {
-		pr_usrdebug("[SCP] %s: last_log_info.scp_log_start_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP] %s: last_log_info.scp_log_start_addr %x is over tcm_size %x\n",
 			__func__, last_log_info.scp_log_start_addr, scpreg.total_tcmsize);
 		goto exit;
 	}
 	if (last_log_info.scp_log_end_addr > scpreg.total_tcmsize) {
-		pr_usrdebug("[SCP] %s: last_log_info.scp_log_end_addr %x is over tcm_size %x\n",
+		pr_notice("[SCP] %s: last_log_info.scp_log_end_addr %x is over tcm_size %x\n",
 			__func__, last_log_info.scp_log_end_addr, scpreg.total_tcmsize);
 		goto exit;
 	}
@@ -966,7 +941,7 @@ void scp_crash_log_move_to_buf(enum scp_core_id scp_id)
 	/* read log from scp buffer */
 	ret = 0;
 	if (scp_last_logger) {
-		ret += snprintf(scp_last_logger, strlen(crash_message),"%s",
+		ret += snprintf(scp_last_logger, strlen(crash_message),
 			crash_message);
 		ret--;
 		while ((log_start_idx != log_end_idx) &&
@@ -1000,9 +975,8 @@ void scp_crash_log_move_to_buf(enum scp_core_id scp_id)
 		    SCP_A_log_ctl->buff_ofs + w_pos;
 		/* check write address don't over logger reserve memory */
 		if (dram_logger_buf > dram_logger_limit) {
-			pr_debug("[SCP] %s: dram_logger_buf %lx oversize reserve mem %lx\n",
-			__func__, (unsigned long)dram_logger_buf,
-			(unsigned long)dram_logger_limit);
+			pr_debug("[SCP] %s: dram_logger_buf %px oversize reserve mem %px\n",
+			__func__, dram_logger_buf, dram_logger_limit);
 		goto exit;
 		}
 
@@ -1070,7 +1044,7 @@ char *scp_pickup_log_for_aee(void)
 		return NULL;
 	last_log = &scp_A_last_log[DEFAULT_IDX]; /* default value */
 
-	for (i = last_log_info.scp_log_buf_maxlen - 1; i >= CMP_SAFT_RANGE; i--) {
+	for (i = last_log_info.scp_log_buf_maxlen; i >= CMP_SAFT_RANGE; i--) {
 		if (scp_A_last_log[i-0] != keyword1[7])
 			continue;
 		if (scp_A_last_log[i-1] != keyword1[6])
@@ -1091,7 +1065,7 @@ char *scp_pickup_log_for_aee(void)
 		return last_log;
 	}
 
-	for (i = last_log_info.scp_log_buf_maxlen - 1; i >= CMP_SAFT_RANGE; i--) {
+	for (i = last_log_info.scp_log_buf_maxlen; i >= CMP_SAFT_RANGE; i--) {
 		if (scp_A_last_log[i-0] != keyword2[8])
 			continue;
 		if (scp_A_last_log[i-1] != keyword2[7])

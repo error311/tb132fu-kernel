@@ -6,7 +6,7 @@
  *
  */
 
-#include <dt-bindings/pinctrl/mt65xx.h>
+#include "mt65xx-donor-bindings.h"
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/gpio/driver.h>
@@ -504,6 +504,21 @@ int mtk_build_eint(struct mtk_pinctrl *hw, struct platform_device *pdev)
 	return mtk_eint_do_init(hw->eint);
 }
 EXPORT_SYMBOL_GPL(mtk_build_eint);
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+int mtk_build_eint_k52(struct mtk_pinctrl *hw, struct platform_device *pdev,
+			void __iomem *base, int irq)
+{
+	hw->eint = devm_kzalloc(hw->dev, sizeof(*hw->eint), GFP_KERNEL);
+	if (!hw->eint)
+		return -ENOMEM;
+	hw->eint->dev = hw->dev;
+	hw->eint->pctl = hw;
+	hw->eint->gpio_xlate = &mtk_eint_xt;
+	return mtk_eint_k52_prepare(hw->eint, base, irq);
+}
+EXPORT_SYMBOL_GPL(mtk_build_eint_k52);
+#endif
 
 /* Revision 0 */
 int mtk_pinconf_bias_disable_set(struct mtk_pinctrl *hw,

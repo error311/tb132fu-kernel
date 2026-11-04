@@ -313,6 +313,15 @@ static int prepare_fake_layer_buffer(struct drm_crtc *crtc)
 
 	for (i = 0; i < PRIMARY_OVL_PHY_LAYER_NR; i++) {
 		mtk_gem = mtk_drm_gem_create(crtc->dev, size, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (IS_ERR(mtk_gem)) {
+			int ret = PTR_ERR(mtk_gem);
+
+			while (i)
+				drm_framebuffer_put(fake_layer->fake_layer_buf[--i]);
+			return ret;
+		}
+#endif
 		draw_RGBA8888_buffer(mtk_gem->kvaddr, mode.width, mode.height,
 			(!((i + 0) % 3)) * 255 / (i / 3 + 1),
 			(!((i + 1) % 3)) * 255 / (i / 3 + 1),
@@ -630,6 +639,7 @@ void mtk_dump_mminfra_ck(void *_priv)
 	if (!priv)
 		return;
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	if (priv->data->mmsys_id == MMSYS_MT6989) {
 		static void __iomem *vlp_vote_done;
 
@@ -645,6 +655,8 @@ void mtk_dump_mminfra_ck(void *_priv)
 			mt_get_fmeter_freq(20, CKGEN_CK2),
 			mt_get_fmeter_freq(9, ABIST));
 	}
+#endif
+	/* MT6885/MT6893 has no measurement in this newer-SoC helper. */
 }
 
 int mtkfb_set_backlight_level_AOD(unsigned int level)
@@ -680,6 +692,9 @@ int __mtkfb_set_backlight_level(unsigned int level, unsigned int panel_ext_param
 		DDPPR_ERR("%s, invalid drm dev\n", __func__);
 		return -EINVAL;
 	}
+
+	if (list_empty(&drm_dev->mode_config.crtc_list))
+		return -ENODEV;
 
 	/* this debug cmd only for crtc0 */
 	crtc = list_first_entry(&(drm_dev)->mode_config.crtc_list,
@@ -1288,11 +1303,29 @@ void fake_engine(struct drm_crtc *crtc, unsigned int idx, unsigned int en,
 			for (i = 0; i < fake_eng_data->fake_eng_num; i++) {
 				gem[i] = mtk_drm_gem_create(crtc->dev,
 							1024*1024, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+				if (IS_ERR(gem[i])) {
+					long ret = PTR_ERR(gem[i]);
+
+					while (i)
+						mtk_drm_gem_free_object(&gem[--i]->base);
+					devm_kfree(crtc->dev->dev, gem);
+					gem = NULL;
+					DDPPR_ERR("fake engine allocation failed: %ld\n", ret);
+					return;
+				}
+#endif
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 				mtk_fake_engine_iommu_enable(crtc->dev, i);
+#endif
 				DDPMSG("fake_engine_%d va=0x%08lx, pa=0x%08x\n",
 					i, (unsigned long)gem[i]->kvaddr,
 					(unsigned int)gem[i]->dma_addr);
 			}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+			for (i = 0; i < fake_eng_data->fake_eng_num; i++)
+				mtk_fake_engine_iommu_enable(crtc->dev, i);
+#endif
 		}
 
 		if (fake_eng->share_port)
@@ -1516,7 +1549,12 @@ int mtk_ddic_dsi_send_cmd(struct mtk_ddic_dsi_msg *cmd_msg,
 	return ret;
 }
 
-static void set_cwb_info_buffer(struct drm_crtc *crtc, int format)
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static int
+#else
+static void
+#endif
+set_cwb_info_buffer(struct drm_crtc *crtc, int format)
 {
 
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
@@ -1542,6 +1580,18 @@ static void set_cwb_info_buffer(struct drm_crtc *crtc, int format)
 	for (i=0;i<CWB_BUFFER_NUM;i++) {
 		mtk_gem = mtk_drm_gem_create(
 		crtc->dev, mode.pitches[0] * mode.height, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (IS_ERR(mtk_gem)) {
+			int ret = PTR_ERR(mtk_gem);
+
+			while (i) {
+				i--;
+				drm_framebuffer_put(cwb_info->buffer[i].fb);
+				cwb_info->buffer[i].fb = NULL;
+			}
+			return ret;
+		}
+#endif
 		cwb_info->buffer[i].addr_mva = mtk_gem->dma_addr;
 		cwb_info->buffer[i].addr_va = (u64)mtk_gem->kvaddr;
 
@@ -1552,6 +1602,9 @@ static void set_cwb_info_buffer(struct drm_crtc *crtc, int format)
 			i, &cwb_info->buffer[i].addr_mva,
 			cwb_info->buffer[i].addr_va);
 	}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	return 0;
+#endif
 }
 
 int mtk_ddic_dsi_read_cmd(struct mtk_ddic_dsi_msg *cmd_msg)
@@ -2358,8 +2411,14 @@ static void mtk_drm_cwb_info_init(struct drm_crtc *crtc)
 	}
 
 	/*alloc && config two fb*/
-	if (!cwb_info->buffer[0].fb)
+	if (!cwb_info->buffer[0].fb) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (set_cwb_info_buffer(crtc, 0))
+			return;
+#else
 		set_cwb_info_buffer(crtc, 0);
+#endif
+	}
 
 	DDPMSG("[capture] enable capture, roi:(%d,%d,%d,%d)\n",
 		cwb_info->buffer[0].dst_roi.x,
@@ -2472,8 +2531,16 @@ bool mtk_drm_set_cwb_roi(struct mtk_rect rect)
 	if (rect.y + rect.height > cwb_info->src_roi.height)
 		rect.height = cwb_info->src_roi.height - rect.y;
 
-	if (!cwb_info->buffer[0].fb)
+	if (!cwb_info->buffer[0].fb) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (set_cwb_info_buffer(crtc, 0)) {
+			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
+			return false;
+		}
+#else
 		set_cwb_info_buffer(crtc, 0);
+#endif
+	}
 
 	/* update roi */
 	for (i = 0; i < CWB_BUFFER_NUM; i++) {
@@ -3994,7 +4061,15 @@ static void process_dbg_opt(const char *opt)
 		mtk_drm_idlemgr_kick(__func__, crtc, 1);
 		mtk_drm_set_idlemgr(crtc, 0, 1);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		ret = prepare_fake_layer_buffer(crtc);
+		if (ret) {
+			DDPPR_ERR("fake layer allocation failed: %d\n", ret);
+			return;
+		}
+#else
 		prepare_fake_layer_buffer(crtc);
+#endif
 
 		mtk_crtc = to_mtk_crtc(crtc);
 		if (!mask && mtk_crtc->fake_layer.fake_layer_mask)
@@ -4598,7 +4673,13 @@ static void process_dbg_opt(const char *opt)
 			drm_framebuffer_put(mtk_crtc->cwb_info->buffer[0].fb);
 			drm_framebuffer_put(mtk_crtc->cwb_info->buffer[1].fb);
 		}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		ret = set_cwb_info_buffer(crtc, color);
+		if (ret)
+			DDPPR_ERR("CWB allocation failed: %d\n", ret);
+#else
 		set_cwb_info_buffer(crtc, color);
+#endif
 
 		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 
@@ -5146,7 +5227,6 @@ static void process_dbg_opt(const char *opt)
 		int ret;
 		unsigned int i, j;
 		unsigned int *spr_ip_params;
-		struct mtk_drm_private *priv = drm_dev->dev_private;
 		struct device_node *node = NULL;
 		int val = 0;
 
@@ -5308,7 +5388,7 @@ static void process_dbg_opt(const char *opt)
 		struct mtk_dsi_cmd_msg *test_cmd;
 		struct mtk_dsi_cmd_option cmd_opt;
 
-		ret = sscanf(opt, "new_send_ddic_test_v3:%x,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", &flags, &rd, &slot, &package, &cmd_num, &transmit_mode,
+		ret = sscanf(opt, "new_send_ddic_test_v3:%x,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", &flags, &rd, &slot, &package, &cmd_num, &transmit_mode,
 			&tx_len[0], &tx_len[1], &tx_len[2], &tx_len[3], &tx_len[4]);
 		if (ret <= 0) {
 			DDPPR_ERR("new_send_ddic_test_v3 fail, ret=%d\n", ret);
@@ -5419,7 +5499,7 @@ static void process_dbg_opt(const char *opt)
 
 		rx_buf = (char *)test_cmd.cmd_msg->rx_buf;
 		for (i = 0; i < rx_len; i++)
-			DDPMSG("new_read_ddic, rx_data[%d]:0x%x, ret=%d\n", rx_buf[i], ret);
+			DDPMSG("new_read_ddic, rx_data[%d]:0x%x, ret=%d\n", i, rx_buf[i], ret);
 
 		vfree(msg.rx_buf);
 	}
@@ -6428,7 +6508,7 @@ void mtk_ovl_set_aod_scp_hrt(void)
 	struct mtk_drm_crtc *mtk_crtc;
 	struct mtk_ddp_comp *ovl_comp;
 	u32 bw_base;
-	unsigned int i, j, k;
+	unsigned int i, j;
 
 	/* this debug cmd only for crtc0 */
 	crtc = list_first_entry(&(drm_dev)->mode_config.crtc_list,

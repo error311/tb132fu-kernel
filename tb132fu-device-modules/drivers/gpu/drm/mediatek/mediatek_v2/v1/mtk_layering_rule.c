@@ -24,6 +24,7 @@
 #include "mtk_log.h"
 #include "mtk_rect.h"
 #include "mtk_drm_drv.h"
+#include "mtk_drm_crtc.h"
 #include "mtk_drm_graphics_base.h"
 
 #include <soc/mediatek/mmqos.h>
@@ -729,8 +730,12 @@ static bool _rollback_all_to_GPU_for_idle(struct drm_device *dev)
 
 	/* Slghtly modify this function for TUI */
 
-	if (atomic_read(&priv->rollback_all))
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	mtk_tb132fu_repaint_layering_probe(dev);
+#endif
+	if (atomic_read(&priv->rollback_all)) {
 		return true;
+	}
 
 	if (!mtk_drm_helper_get_opt(priv->helper_opt,
 				    MTK_DRM_OPT_IDLEMGR_BY_REPAINT) ||

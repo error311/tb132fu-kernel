@@ -386,7 +386,6 @@ void testcase_clkmgr_mdp(void);
 
 phys_addr_t cmdq_mdp_get_hw_reg(u32 base, u16 offset);
 phys_addr_t cmdq_mdp_get_hw_reg_msb(u32 base, u16 offset);
-u32 cmdq_mdp_get_hw_port(u32 base);
 s32 cmdq_mdp_get_rdma_idx(u32 base);
 u32 cmdq_mdp_vcp_pq_readback_support(void);
 void cmdq_mdp_vcp_pq_readback(struct cmdqRecStruct *handle, u16 engine,
@@ -409,3 +408,10 @@ extern phys_addr_t *mdp_engine_base_get(void);
 extern u32 mdp_engine_base_count(void);
 
 #endif				/* __MDP_COMMON_H__ */
+
+int cmdq_mdp_camera_common_clock(struct cmdqRecStruct *handle, bool enable);
+int cmdq_mdp_camera_clock_off(u64 engineFlag);
+int cmdq_mdp_camera_loop_off(u32 engine, unsigned long resetReg,
+ unsigned long resetStateReg, u32 resetMask, u32 resetValue, bool pollInitResult);
+
+int cmdq_mdp_camera_clock_on(u64 engineFlag);

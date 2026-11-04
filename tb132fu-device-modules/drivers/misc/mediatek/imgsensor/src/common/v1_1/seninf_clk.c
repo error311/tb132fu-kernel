@@ -4,9 +4,11 @@
  */
 
 #include <linux/clk.h>
+#include <linux/err.h>
 
 #include "seninf_clk.h"
 #include "platform_common.h"
+#include "../../../../../../../include/linux/soc/mediatek/mtk_tb132fu_camera_frontend.h"
 
 
 #ifdef DFS_CTRL_BY_OPP
@@ -195,7 +197,17 @@ enum SENINF_RETURN seninf_clk_init(struct SENINF_CLK *pclk)
 						gseninf_clk_name[i].pctrl);
 		atomic_set(&pclk->enable_cnt[i], 0);
 
-		if ((pclk->clk_sel[i] == NULL) || IS_ERR(pclk->clk_sel[i])) {
+		if (IS_ERR_OR_NULL(pclk->clk_sel[i])) {
+			/* All system, TG and MCLK sources are required on this board.
+			 * Later entries are the unused MT6835 system-frequency sources.
+			 */
+			if (tb132fu_camera_frontend_managed() &&
+			    i < SENINF_CLK_IDX_FREQ_MCLK_MAX) {
+				int ret = IS_ERR(pclk->clk_sel[i]) ? PTR_ERR(pclk->clk_sel[i]) : -ENODEV;
+
+				return dev_err_probe(&pclk->pplatform_device->dev, ret,
+					"required SENINF clock %s acquisition failed\n", gseninf_clk_name[i].pctrl);
+			}
 			PK_DBG("cannot get %d clock\n", i);
 			pclk->clk_sel[i] = NULL;
 		}
@@ -205,7 +217,7 @@ enum SENINF_RETURN seninf_clk_init(struct SENINF_CLK *pclk)
 			NULL, "seninf_lock_wakelock");
 	if (!pclk->seninf_wake_lock) {
 		PK_DBG("failed to get seninf_wake_lock\n");
-		return SENINF_RETURN_ERROR;
+		return tb132fu_camera_frontend_managed() ? -ENOMEM : SENINF_RETURN_ERROR;
 	}
 #endif
 	atomic_set(&pclk->wakelock_cnt, 0);
@@ -220,103 +232,64 @@ void seninf_clk_exit(struct SENINF_CLK *pclk)
 #endif
 }
 
+/* Caller serializes the board clock transaction. Preserve successful prior
+ * references when a later operation fails; the native caller retains/poisons.
+ */
 int seninf_clk_set(struct SENINF_CLK *pclk,
-					struct ACDK_SENSOR_MCLK_STRUCT *pmclk)
+                  struct ACDK_SENSOR_MCLK_STRUCT *pmclk)
 {
-	int i, ret = 0;
-	unsigned int idx_tg, idx_freq = 0;
+	unsigned int idx[3], n = 0, i, j, freq, tg;
+	int ret;
 
-	if (pmclk->TG >= SENINF_CLK_TG_MAX_NUM ||
+	if (!pmclk || pmclk->on > 1 || pmclk->TG >= SENINF_CLK_TG_MAX_NUM ||
 	    pmclk->freq > SENINF_CLK_MCLK_FREQ_MAX ||
-		pmclk->freq < SENINF_CLK_MCLK_FREQ_MIN) {
-		PK_DBG(
-	"[CAMERA SENSOR]kdSetSensorMclk out of range, tg = %d, freq = %d\n",
-		  pmclk->TG, pmclk->freq);
-		return -EFAULT;
+	    pmclk->freq < SENINF_CLK_MCLK_FREQ_MIN)
+		return -EINVAL;
+	for (freq = 0; freq < SENINF_CLK_IDX_FREQ_IDX_NUM; freq++)
+		if (pmclk->freq == gseninf_clk_freq[freq])
+			break;
+	if (freq == SENINF_CLK_IDX_FREQ_IDX_NUM)
+		return -EINVAL;
+	tg = pmclk->TG + SENINF_CLK_IDX_TG_MIN_NUM;
+	freq += SENINF_CLK_IDX_FREQ_MIN_NUM;
+	/* K52/6.6 timestamp workaround: TG1 owns one additional reference. */
+	if (IS_MT6893(pclk->g_platform_id) || IS_MT6885(pclk->g_platform_id))
+		idx[n++] = SENINF_CLK_IDX_TG_TOP_MUX_CAMTG;
+	idx[n++] = tg;
+	idx[n++] = freq;
+	/* Check the complete call before changing anything, including aliases. */
+	for (i = 0; i < n; i++) {
+		unsigned int refs = 1;
+		int count;
+
+		if (idx[i] >= SENINF_CLK_IDX_MAX_NUM ||
+		    IS_ERR_OR_NULL(pclk->clk_sel[idx[i]]))
+			return -ENODEV;
+		for (j = 0; j < n; j++)
+			if (j != i && idx[j] == idx[i])
+				refs++;
+		count = atomic_read(&pclk->enable_cnt[idx[i]]);
+		if (count < 0 || (!pmclk->on && count < refs))
+			return -EUCLEAN;
+		if (pmclk->on && count > INT_MAX - refs)
+			return -EOVERFLOW;
 	}
-
-	PK_DBG("[CAMERA SENSOR] CCF kdSetSensorMclk on= %d, freq= %d, TG= %d\n",
-	       pmclk->on, pmclk->freq, pmclk->TG);
-
-	seninf_clk_check(pclk);
-
-	for (i = 0; ((i < SENINF_CLK_IDX_FREQ_IDX_NUM) &&
-				(pmclk->freq != gseninf_clk_freq[i])); i++)
-		;
-
-	if (i >= SENINF_CLK_IDX_FREQ_IDX_NUM)
-		return -EFAULT;
-
-	idx_tg = pmclk->TG + SENINF_CLK_IDX_TG_MIN_NUM;
-	idx_freq = i + SENINF_CLK_IDX_FREQ_MIN_NUM;
-
 	if (pmclk->on) {
-		if (IS_MT6893(pclk->g_platform_id) || IS_MT6885(pclk->g_platform_id)) {
-			/* Workaround for timestamp: TG1 always ON */
-			if (pclk->clk_sel[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG]
-				!= NULL) {
-				if (clk_prepare_enable(
-					pclk->clk_sel[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG]))
-					PK_DBG("[CAMERA SENSOR] failed tg=%d\n",
-						SENINF_CLK_IDX_TG_TOP_MUX_CAMTG);
-				else
-					atomic_inc(
-					&pclk->enable_cnt[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG]);
-			}
+		for (i = 0; i < n; i++) {
+			ret = clk_prepare_enable(pclk->clk_sel[idx[i]]);
+			if (ret)
+				return ret;
+			atomic_inc(&pclk->enable_cnt[idx[i]]);
 		}
-
-		if (pclk->clk_sel[idx_tg] != NULL) {
-			if (clk_prepare_enable(pclk->clk_sel[idx_tg]))
-				PK_DBG("[CAMERA SENSOR] failed tg=%d\n",
-					pmclk->TG);
-			else
-				atomic_inc(&pclk->enable_cnt[idx_tg]);
-		}
-
-		if (pclk->clk_sel[idx_freq] != NULL) {
-			if (clk_prepare_enable(pclk->clk_sel[idx_freq]))
-				PK_DBG("[CAMERA SENSOR] failed freq idx= %d\n",
-					i);
-			else
-				atomic_inc(&pclk->enable_cnt[idx_freq]);
-		}
-
-		if ((pclk->clk_sel[idx_tg] != NULL) &&
-			(pclk->clk_sel[idx_freq] != NULL))
-			ret = clk_set_parent(
-				pclk->clk_sel[idx_tg],
-				pclk->clk_sel[idx_freq]);
-	} else {
-		if (pclk->clk_sel[idx_freq] != NULL) {
-			if (atomic_read(&pclk->enable_cnt[idx_freq]) > 0) {
-				clk_disable_unprepare(pclk->clk_sel[idx_freq]);
-				atomic_dec(&pclk->enable_cnt[idx_freq]);
-			}
-		}
-
-		if (pclk->clk_sel[idx_tg] != NULL) {
-			if (atomic_read(&pclk->enable_cnt[idx_tg]) > 0) {
-				clk_disable_unprepare(pclk->clk_sel[idx_tg]);
-				atomic_dec(&pclk->enable_cnt[idx_tg]);
-			}
-		}
-
-		if (IS_MT6893(pclk->g_platform_id) || IS_MT6885(pclk->g_platform_id)) {
-			/* Workaround for timestamp: TG1 always ON */
-			if (pclk->clk_sel[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG] != NULL) {
-				if (atomic_read(
-					&pclk->enable_cnt[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG])
-					> 0) {
-					clk_disable_unprepare(
-					pclk->clk_sel[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG]);
-					atomic_dec(
-					&pclk->enable_cnt[SENINF_CLK_IDX_TG_TOP_MUX_CAMTG]);
-				}
-			}
-		}
+		return clk_set_parent(pclk->clk_sel[tg], pclk->clk_sel[freq]);
 	}
-
-	return ret;
+	/* Reverse board ordering; never drop a reference absent from our ledger. */
+	while (n) {
+		i = idx[--n];
+		clk_disable_unprepare(pclk->clk_sel[i]);
+		atomic_dec(&pclk->enable_cnt[i]);
+	}
+	return 0;
 }
 
 
@@ -371,6 +344,49 @@ int seninf_sys_clk_set(struct SENINF_CLK *pclk,
 	return ret;
 }
 
+/* Managed frontend only: caller holds seninf_mutex. Each failed enable has
+ * already unwound itself; release only successful references from this call.
+ * The legacy void entry below retains its existing nonmanaged semantics.
+ */
+int seninf_clk_open_checked(struct SENINF_CLK *pclk)
+{
+	bool owned[SENINF_CLK_IDX_SYS_MAX_NUM] = { false };
+	int i, ret;
+
+	if (atomic_inc_return(&pclk->wakelock_cnt) == 1) {
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+		__pm_stay_awake(pclk->seninf_wake_lock);
+#endif
+	}
+	for (i = SENINF_CLK_IDX_SYS_MIN_NUM; i < SENINF_CLK_IDX_SYS_MAX_NUM; i++) {
+		if (IS_ERR_OR_NULL(pclk->clk_sel[i])) {
+			ret = IS_ERR(pclk->clk_sel[i]) ? PTR_ERR(pclk->clk_sel[i]) : -ENODEV;
+			goto unwind;
+		}
+		ret = clk_prepare_enable(pclk->clk_sel[i]);
+		if (ret)
+			goto unwind;
+		atomic_inc(&pclk->enable_cnt[i]);
+		owned[i] = true;
+	}
+	return 0;
+unwind:
+	PK_PR_ERR("SENINF managed clock open failed idx=%d ret=%d\n", i, ret);
+	while (i > SENINF_CLK_IDX_SYS_MIN_NUM) {
+		--i;
+		if (owned[i]) {
+			clk_disable_unprepare(pclk->clk_sel[i]);
+			atomic_dec(&pclk->enable_cnt[i]);
+		}
+	}
+	if (atomic_dec_and_test(&pclk->wakelock_cnt)) {
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+		__pm_relax(pclk->seninf_wake_lock);
+#endif
+	}
+	return ret;
+}
+
 void seninf_clk_open(struct SENINF_CLK *pclk)
 {
 	MINT32 i;
@@ -421,6 +437,10 @@ void seninf_clk_release(struct SENINF_CLK *pclk)
 
 unsigned int seninf_clk_get_meter(struct SENINF_CLK *pclk, unsigned int clk)
 {
+#ifdef NO_CLK_METER
+	pr_warn_once("seninf: clock meter is unavailable in this build\n");
+	return 0;
+#else
 /*
  *	unsigned int i = 0;
  *
@@ -457,5 +477,6 @@ unsigned int seninf_clk_get_meter(struct SENINF_CLK *pclk, unsigned int clk)
 	else
 		return 0;
 #endif
+#endif /* NO_CLK_METER */
 }
 

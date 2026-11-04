@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-2.0
+# Private retained TB132FU display board route; no donor platform selection.
+ifneq ($(CONFIG_MTK_TB132FU_DRM_V1_COHORT),y)
+$(error TB132FU display board objects require CONFIG_MTK_TB132FU_DRM_V1_COHORT=y)
+endif
+ifneq ($(CONFIG_TB132FU_MT6893_CLOCK_BUILTIN),y)
+$(error TB132FU display board objects require CONFIG_TB132FU_MT6893_CLOCK_BUILTIN=y)
+endif
+ifneq ($(CONFIG_DEVICE_MODULES_ALLOW_BUILTIN),y)
+$(error TB132FU display board objects require CONFIG_DEVICE_MODULES_ALLOW_BUILTIN=y)
+endif
+ifneq ($(CONFIG_ARM64),y)
+$(error TB132FU display board objects require CONFIG_ARM64=y)
+endif
+ifneq ($(filter y m,$(CONFIG_CPU_BIG_ENDIAN)),)
+$(error TB132FU display board objects require little endian)
+endif
+ifneq ($(CONFIG_OF),y)
+$(error TB132FU display board objects require CONFIG_OF=y)
+endif
+ifneq ($(CONFIG_COMMON_CLK),y)
+$(error TB132FU display board objects require CONFIG_COMMON_CLK=y)
+endif
+ifneq ($(CONFIG_COMMON_CLK_MEDIATEK),y)
+$(error TB132FU display board objects require CONFIG_COMMON_CLK_MEDIATEK=y)
+endif
+ifneq ($(CONFIG_MFD_SYSCON),y)
+$(error TB132FU display board objects require CONFIG_MFD_SYSCON=y)
+endif
+ifneq ($(filter y m,$(CONFIG_COMMON_CLK_MT6893)),)
+$(error TB132FU display board objects do not qualify CONFIG_COMMON_CLK_MT6893)
+endif
+ifneq ($(KCONFIG_EXT_PREFIX),tb132fu-device-modules/)
+$(error TB132FU display board objects require the genuine module prefix)
+endif
+
+obj-y += mt6893_display_power_sequence.o
+obj-y += mt6893_display_power_transaction.o
+obj-y += mt6893_display_power_clock.o
+obj-y += mt6893_display_mm_hold.o
+obj-y += mt6893_display_scp_publication.o
+obj-y += mt6893_display_board_owner.o
+
+# Exact MT6893 north-wrap I2C5/I2C6 gates; I2C5 is primary charger bus.
+ccflags-y += -I$(DEVICE_MODULES_PATH)/include
+obj-y += clk-mt6893-impn.o
+# K52 I2C8 south-wrap gate for the external BQ27541 gauge.
+obj-y += clk-mt6893-imps.o
+# The audio card needs these exact east-wrap I2C and audiosys providers.
+obj-$(CONFIG_TB132FU_MT6893_IMPE) += clk-mt6893-impe.o
+obj-$(CONFIG_TB132FU_MT6893_AUDIOSYS) += clk-mt6893-audsys-tb132fu.o
+CFLAGS_clk-mt6893-audsys-tb132fu.o += -I$(srctree)/drivers/clk/mediatek -I$(DEVICE_MODULES_PATH)/include
+obj-$(CONFIG_TB132FU_MT6893_CAM_MAIN_OWNED) += clk-mt6893-cam-main-tb132fu.o
+CFLAGS_clk-mt6893-cam-main-tb132fu.o += -I$(srctree)/drivers/clk/mediatek -I$(DEVICE_MODULES_PATH)/include
+obj-$(CONFIG_TB132FU_MT6893_CAM_RAWA_OWNED) += clk-mt6893-cam-rawa-tb132fu.o
+# Exact K52 dummy larb clocks and selected real DIP/RSC gates only.
+obj-$(CONFIG_TB132FU_MT6893_IMG2_IPE_OWNED) += clk-mt6893-img2-ipe-tb132fu.o
+# K52 IMG1 LARB9 dummy clock only; ISP owns its eventual post-power-on clear.
+obj-y += clk-mt6893-imgsys1-tb132fu.o
+
+# Checked fitted ABIST36 provider; no generic vendor clock selection.
+obj-$(CONFIG_MTK_TINYSYS_SCP_SUPPORT) += clk-fmeter.o clk-fmeter-tb132fu.o

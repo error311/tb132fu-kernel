@@ -238,7 +238,7 @@ static const struct mtk_iommu_port iommu_port_mt6768[] = {
 	MM_IOMMU_PORT_INIT("UNKNOWN", 0, 0, 0x0, 0)
 };
 
-struct mtk_iommu_port mm_port_mt6781[] = {
+static struct mtk_iommu_port mm_port_mt6781[] = {
 	/* Larb0 -- 4 */
 	MM_IOMMU_PORT_INIT("L0_DISP_POSTMASK0", 0, 0, 0x0, 0),
 	MM_IOMMU_PORT_INIT("L0_OVL_RDMA0_HDR", 0, 0, 0x0, 1),

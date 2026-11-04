@@ -8,6 +8,13 @@
 #include "mtk_log.h"
 
 static BLOCKING_NOTIFIER_HEAD(disp_notifier_list);
+static int primary_blank_state = -EAGAIN;
+
+int mtk_disp_notifier_blank_state(void)
+{
+	return READ_ONCE(primary_blank_state);
+}
+
 static BLOCKING_NOTIFIER_HEAD(disp_sub_notifier_list);
 static BLOCKING_NOTIFIER_HEAD(disp_3rd_notifier_list);
 
@@ -30,6 +37,13 @@ EXPORT_SYMBOL_GPL(mtk_disp_notifier_unregister);
 
 int mtk_disp_notifier_call_chain(unsigned long val, void *v)
 {
+	/* DSI0 is the fitted primary channel; sub/third chains stay separate.
+	 * Publish before callbacks so concurrent late consumers can read latest. */
+	if (v && ((val == MTK_DISP_EARLY_EVENT_BLANK &&
+		*(int *)v == MTK_DISP_BLANK_POWERDOWN) ||
+	    (val == MTK_DISP_EVENT_BLANK &&
+		*(int *)v == MTK_DISP_BLANK_UNBLANK)))
+		WRITE_ONCE(primary_blank_state, *(int *)v);
 	return blocking_notifier_call_chain(&disp_notifier_list, val, v);
 }
 EXPORT_SYMBOL_GPL(mtk_disp_notifier_call_chain);

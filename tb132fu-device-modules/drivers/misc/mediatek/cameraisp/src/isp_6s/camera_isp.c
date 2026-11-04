@@ -1,3 +1,7 @@
+#include <linux/soc/mediatek/mtk_tb132fu_camera_guard.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_ticket.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_retire.h>
+#include <linux/soc/mediatek/tb132fu_ccu_supplier.h>
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2015 MediaTek Inc.
@@ -10,32 +14,54 @@
  *     This file provides the other drivers ISP relative functions.
  *
  ******************************************************************************/
+#include <linux/soc/mediatek/mtk_tb132fu_camera_bw.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dma.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dma_lease.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_frontend.h>
+#include <linux/iommu.h>
+#include <linux/overflow.h>
+#include <linux/scatterlist.h>
+#include <linux/spinlock.h>
+#include <tb132fu-device-modules/include/soc/mediatek/smi.h>
 #include <linux/atomic.h>
+#include <linux/clk.h>
 #include <linux/cdev.h>
+#include <linux/capability.h>
+#include <linux/irq.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/ioport.h>
+#include <linux/io.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/poll.h>
 #include <linux/printk.h>  /*for kernel log reduction */
+#include <linux/panic.h>
 #include <linux/proc_fs.h> /* proc file use */
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
 #include <linux/slab.h>
-#include <linux/spinlock.h>
+#include <linux/sizes.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/dma-mapping.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
+#include <linux/iosys-map.h>
+#include <linux/pid.h>
 #include <linux/suspend.h>
 
-#include <soc/mediatek/smi.h>
 
 /* MET: define to enable MET */
 /* GKI: not support MET yet */
@@ -60,7 +86,6 @@
 #ifdef CONFIG_COMPAT
 /* 64 bit */
 #include <linux/compat.h>
-#include <linux/fs.h>
 #endif
 
 #if IS_ENABLED(CONFIG_PM_WAKELOCKS)
@@ -105,6 +130,16 @@
 #endif
 
 #define ISP_DEV_NAME "camera-isp"
+
+/* Native TB132FU owns an inert protocol-observation node only. */
+static bool tb132fu_isp_passive_probe(void)
+{
+	return of_machine_is_compatible("lenovo,tb132fu") &&
+		of_machine_is_compatible("mediatek,MT6893");
+}
+
+static bool tb132fu_native_armed;
+static bool tb132fu_native_powered;
 
 /*#define ENABLE_WAITIRQ_LOG*/ /* wait irq debug logs */
 /*#define ENABLE_STT_IRQ_LOG*/ /*show STT irq debug logs */
@@ -234,17 +269,17 @@ const struct ISR_TABLE IRQ_CB_TBL[ISP_IRQ_TYPE_AMOUNT] = {
 	/* device_name definded in IRQ_CB_TBL must be match with the node name
 	 * defined in dts.
 	 */
-	{ISP_Irq_CAM_A, 0, "cam1_legacy"},
-	{ISP_Irq_CAM_B, 0, "cam2_legacy"},
-	{ISP_Irq_CAM_C, 0, "cam3_legacy"},
-	{ISP_Irq_CAMSV_0, 0, "camsv0_legacy"},
-	{ISP_Irq_CAMSV_1, 0, "camsv1_legacy"},
-	{ISP_Irq_CAMSV_2, 0, "camsv2_legacy"},
-	{ISP_Irq_CAMSV_3, 0, "camsv3_legacy"},
-	{ISP_Irq_CAMSV_4, 0, "camsv4_legacy"},
-	{ISP_Irq_CAMSV_5, 0, "camsv5_legacy"},
-	{ISP_Irq_CAMSV_6, 0, "camsv6_legacy"},
-	{ISP_Irq_CAMSV_7, 0, "camsv7_legacy"}
+	{ISP_Irq_CAM_A, 0, "cam1"},
+	{ISP_Irq_CAM_B, 0, "cam2"},
+	{ISP_Irq_CAM_C, 0, "cam3"},
+	{ISP_Irq_CAMSV_0, 0, "camsv1"},
+	{ISP_Irq_CAMSV_1, 0, "camsv2"},
+	{ISP_Irq_CAMSV_2, 0, "camsv3"},
+	{ISP_Irq_CAMSV_3, 0, "camsv4"},
+	{ISP_Irq_CAMSV_4, 0, "camsv5"},
+	{ISP_Irq_CAMSV_5, 0, "camsv6"},
+	{ISP_Irq_CAMSV_6, 0, "camsv7"},
+	{ISP_Irq_CAMSV_7, 0, "camsv8"}
 #endif
 };
 
@@ -262,59 +297,59 @@ struct dentry *camisp_dbg_root;
  */
 static const struct of_device_id isp_of_ids[] = {
 	{
-		.compatible = "mediatek,camisp_legacy",
+		.compatible = "mediatek,camsys",
 	},
 	{
-		.compatible = "mediatek,cam1_legacy",
+		.compatible = "mediatek,cam1",
 	},
 	{
-		.compatible = "mediatek,cam1_inner_legacy",
+		.compatible = "mediatek,cam1_inner",
 	},
 	{
-		.compatible = "mediatek,camsys_rawa_legacy",
+		.compatible = "mediatek,camsys_a",
 	},
 	{
-		.compatible = "mediatek,cam2_legacy",
+		.compatible = "mediatek,cam2",
 	},
 	{
-		.compatible = "mediatek,cam2_inner_legacy",
+		.compatible = "mediatek,cam2_inner",
 	},
 	{
-		.compatible = "mediatek,camsys_rawb_legacy",
+		.compatible = "mediatek,camsys_b",
 	},
 	{
-		.compatible = "mediatek,cam3_legacy",
+		.compatible = "mediatek,cam3",
 	},
 	{
-		.compatible = "mediatek,cam3_inner_legacy",
+		.compatible = "mediatek,cam3_inner",
 	},
 	{
-		.compatible = "mediatek,camsys_rawc_legacy",
+		.compatible = "mediatek,camsys_c",
 	},
 
 	{
-		.compatible = "mediatek,camsv0_legacy",
+		.compatible = "mediatek,camsv1",
 	},
 	{
-		.compatible = "mediatek,camsv1_legacy",
+		.compatible = "mediatek,camsv2",
 	},
 	{
-		.compatible = "mediatek,camsv2_legacy",
+		.compatible = "mediatek,camsv3",
 	},
 	{
-		.compatible = "mediatek,camsv3_legacy",
+		.compatible = "mediatek,camsv4",
 	},
 	{
-		.compatible = "mediatek,camsv4_legacy",
+		.compatible = "mediatek,camsv5",
 	},
 	{
-		.compatible = "mediatek,camsv5_legacy",
+		.compatible = "mediatek,camsv6",
 	},
 	{
-		.compatible = "mediatek,camsv6_legacy",
+		.compatible = "mediatek,camsv7",
 	},
 	{
-		.compatible = "mediatek,camsv7_legacy",
+		.compatible = "mediatek,camsv8",
 	},
 	{} };
 
@@ -2677,6 +2712,18 @@ static void ISP_ConfigDMAControl(enum ISP_DEV_NODE_ENUM module)
  ******************************************************************************/
 static void ISP_EnableClock(enum ISP_DEV_NODE_ENUM module, bool En)
 {
+	/* The guarded K52 lifetime owns the complete CCF cohort, not per-module RPM. */
+	if (tb132fu_isp_passive_probe() && READ_ONCE(tb132fu_native_armed)) {
+		if (module < ISP_CAM_A_IDX || module > ISP_CAMSV_END_IDX)
+			return;
+		spin_lock(&IspInfo.SpinLockClock);
+		if (En)
+			G_u4EnableClockCount[module]++;
+		else if (G_u4EnableClockCount[module])
+			G_u4EnableClockCount[module]--;
+		spin_unlock(&IspInfo.SpinLockClock);
+		return;
+	}
 	if (IS_2RAW_PLATFORM(g_platform_id)) {
 		if (module == ISP_CAM_C_IDX) {
 			LOG_NOTICE("Not supported to ctrl clock: ISP_CAM_C_IDX\n");
@@ -2899,11 +2946,10 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 	int Ret = 0;
 	void __iomem *regBase;
 	struct ISP_REG_STRUCT *pReg = NULL;
-	struct ISP_REG_STRUCT reg;
 
 	if ((pRegIo->pData == NULL) ||
 			(pRegIo->Count == 0) ||
-			(pRegIo->Count > ISP_REG_RANGE)) {
+			(pRegIo->Count > ISP_REG_RANGE / sizeof(u32))) {
 		LOG_NOTICE(
 			"pRegIo->pData is NULL, Count:%d!!\n",
 			pRegIo->Count);
@@ -2971,7 +3017,7 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 		goto EXIT;
 	}
 
-	if (regBase < ISP_CAMSV0_BASE)
+	if (pReg->module < ISP_CAMSV0_IDX)
 		ispRange = ISP_REG_RANGE;
 	else
 		ispRange = PAGE_SIZE;
@@ -2985,31 +3031,20 @@ static int ISP_ReadReg(struct ISP_REG_IO_STRUCT *pRegIo)
 	}
 	spin_unlock(&(IspInfo.SpinLockClock));
 
+	/* Validate the entire copied batch before accessing the powered window. */
 	for (i = 0; i < pRegIo->Count; i++) {
-		if (get_user(reg.Addr, (unsigned int *)&pReg->Addr) != 0) {
-			LOG_NOTICE("get_user failed\n");
-			Ret = -EFAULT;
+		if (pReg[i].module != pReg[0].module ||
+		    pReg[i].Addr >= ispRange || (pReg[i].Addr & 3)) {
+			Ret = -EINVAL;
 			goto EXIT;
 		}
-
-		if ((regBase + reg.Addr) < (regBase + ispRange)) {
-			reg.Val = ISP_RD32(regBase + reg.Addr);
-		} else {
-			LOG_NOTICE("Wrong address(0x%lx)\n",
-				   (unsigned long)(regBase + reg.Addr));
-
-			reg.Val = 0;
-		}
-
-		if (put_user(reg.Val,
-			(unsigned int *)&(pRegIo->pData->Val)) != 0) {
-			LOG_NOTICE("put_user failed\n");
-			Ret = -EFAULT;
-			goto EXIT;
-		}
-		pReg++;
-		/* */
 	}
+	for (i = 0; i < pRegIo->Count; i++)
+		pReg[i].Val = ISP_RD32(regBase + pReg[i].Addr);
+	if (copy_to_user((void __user *)pRegIo->pData, pReg,
+			pRegIo->Count * sizeof(*pReg)))
+		Ret = -EFAULT;
+
 /* */
 EXIT:
 	if (pReg != NULL) {
@@ -3094,10 +3129,16 @@ static int ISP_WriteRegToHw(struct ISP_REG_STRUCT *pReg, unsigned int Count)
 	if (dbgWriteReg)
 		LOG_DBG("- E.\n");
 
-	if (regBase < ISP_CAMSV0_BASE)
+	if (pReg->module < ISP_CAMSV0_IDX)
 		ispRange = ISP_REG_RANGE;
 	else
 		ispRange = PAGE_SIZE;
+
+	/* Refuse mixed modules, unaligned or out-of-window offsets as one batch. */
+	for (i = 0; i < Count; i++)
+		if (pReg[i].module != pReg[0].module ||
+		    pReg[i].Addr >= ispRange || (pReg[i].Addr & 3))
+			return -EINVAL;
 
 	/*  */
 	for (i = 0; i < Count; i++) {
@@ -3129,8 +3170,8 @@ static int ISP_WriteReg(struct ISP_REG_IO_STRUCT *pRegIo)
 	int Ret = 0;
 	struct ISP_REG_STRUCT *pData = NULL;
 
-	if (((pRegIo->Count * sizeof(struct ISP_REG_STRUCT)) > 0xFFFFF000) ||
-		(pRegIo->Count == 0)) {
+	if (!pRegIo->pData || !pRegIo->Count ||
+	    pRegIo->Count > ISP_REG_RANGE / sizeof(u32)) {
 		LOG_NOTICE("pRegIo->Count error");
 		Ret = -EFAULT;
 		goto EXIT;
@@ -3141,8 +3182,7 @@ static int ISP_WriteReg(struct ISP_REG_IO_STRUCT *pRegIo)
 			(pRegIo->Count));
 	}
 
-	pData = kmalloc((pRegIo->Count) * sizeof(struct ISP_REG_STRUCT),
-			GFP_ATOMIC);
+	pData = kcalloc(pRegIo->Count, sizeof(*pData), GFP_KERNEL);
 
 	if (pData == NULL) {
 		LOG_INF(
@@ -4807,6 +4847,10 @@ static long ISP_ioctl(struct file *pFile, unsigned int Cmd, unsigned long Param)
 						"CAM_%d: vf already enabled\n",
 						module);
 				} else {
+					Ret = tb132fu_camera_guard_stream_start(
+						task_tgid(current));
+					if (Ret)
+						break;
 					ISP_WR32(
 						CAM_REG_TG_VF_CON(dev_node_idx),
 						(vf + 0x1));
@@ -6004,6 +6048,10 @@ static int ISP_open(struct inode *pInode, struct file *pFile)
 	int q = 0, p = 0;
 	struct ISP_USER_INFO_STRUCT *pUserInfo;
 
+	/* Native TB132FU uses separate inert file operations. */
+	if (tb132fu_isp_passive_probe() && !READ_ONCE(tb132fu_native_armed))
+		return -EOPNOTSUPP;
+
 	mutex_lock(&open_isp_mutex);
 	LOG_DBG("- E. UserCount: %d.\n", IspInfo.UserCount);
 
@@ -6021,6 +6069,9 @@ static int ISP_open(struct inode *pInode, struct file *pFile)
 			current->comm, current->pid, current->tgid);
 
 		Ret = -ENOMEM;
+		spin_unlock(&IspInfo.SpinLockIspRef);
+		mutex_unlock(&open_isp_mutex);
+		return Ret;
 	} else {
 		pUserInfo = (struct ISP_USER_INFO_STRUCT *)pFile->private_data;
 		pUserInfo->Pid = current->pid;
@@ -6378,6 +6429,175 @@ static const struct file_operations IspFileOper = {
 #endif
 };
 
+/* R26: observe the HAL protocol without entering the vendor ISP state machine.
+ * Root explicitly arms a short capture immediately before launching Camera.
+ * Boot-time opens cannot spend the capture budget while it is disarmed.
+ */
+#define TB132FU_ISP_TRACE_MAX 16
+static DEFINE_SPINLOCK(tb132fu_isp_trace_lock);
+static struct {
+	unsigned int cmd;
+	bool compat;
+	u8 value_kind;
+} tb132fu_isp_trace_seen[TB132FU_ISP_TRACE_MAX];
+static unsigned int tb132fu_isp_trace_count;
+static unsigned int tb132fu_isp_trace_epoch;
+static bool tb132fu_isp_trace_armed;
+
+static ssize_t trace_arm_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	unsigned long flags;
+	unsigned int epoch;
+	bool arm;
+
+	if (kstrtobool(buf, &arm))
+		return -EINVAL;
+	spin_lock_irqsave(&tb132fu_isp_trace_lock, flags);
+	tb132fu_isp_trace_armed = arm;
+	tb132fu_isp_trace_count = 0;
+	if (arm)
+		tb132fu_isp_trace_epoch++;
+	epoch = tb132fu_isp_trace_epoch;
+	spin_unlock_irqrestore(&tb132fu_isp_trace_lock, flags);
+	pr_info("tb132fu-isp-passive: trace %s epoch=%u\n",
+		arm ? "armed" : "disarmed", epoch);
+	return count;
+}
+static DEVICE_ATTR_WO(trace_arm);
+
+static bool tb132fu_isp_trace_ioctl(unsigned int cmd, bool compat,
+		bool value_valid, unsigned int value)
+{
+	unsigned long flags;
+	unsigned int i, slot = 0, epoch = 0;
+	u8 value_kind = value_valid ? (value == 1 ? 1 : 2) : 0;
+	bool armed;
+	bool log = false;
+
+	spin_lock_irqsave(&tb132fu_isp_trace_lock, flags);
+	armed = tb132fu_isp_trace_armed;
+	if (armed) {
+		for (i = 0; i < tb132fu_isp_trace_count; i++) {
+			if (tb132fu_isp_trace_seen[i].cmd == cmd &&
+			    tb132fu_isp_trace_seen[i].compat == compat &&
+			    tb132fu_isp_trace_seen[i].value_kind == value_kind)
+				break;
+		}
+		if (i == tb132fu_isp_trace_count &&
+		    i < TB132FU_ISP_TRACE_MAX) {
+			tb132fu_isp_trace_seen[i].cmd = cmd;
+			tb132fu_isp_trace_seen[i].compat = compat;
+			tb132fu_isp_trace_seen[i].value_kind = value_kind;
+			tb132fu_isp_trace_count++;
+			slot = i + 1;
+			epoch = tb132fu_isp_trace_epoch;
+			log = true;
+		}
+	}
+	spin_unlock_irqrestore(&tb132fu_isp_trace_lock, flags);
+
+	if (log && value_valid)
+		pr_info("tb132fu-isp-passive: epoch=%u ioctl=%u/%u "
+			"compat=%u cmd=0x%08x value=%u pid=%d comm=%s\n",
+			epoch, slot, TB132FU_ISP_TRACE_MAX, compat, cmd,
+			value, current->pid, current->comm);
+	else if (log)
+		pr_info("tb132fu-isp-passive: epoch=%u ioctl=%u/%u "
+			"compat=%u cmd=0x%08x pid=%d comm=%s\n",
+			epoch, slot, TB132FU_ISP_TRACE_MAX, compat, cmd,
+			current->pid, current->comm);
+	return armed;
+}
+
+static int tb132fu_native_open(struct inode *inode, struct file *file);
+static const struct file_operations tb132fu_native_fops;
+
+static int tb132fu_isp_passive_open(struct inode *inode, struct file *file)
+{
+	if (READ_ONCE(tb132fu_native_armed) || tb132fu_camera_guard_enabled()) {
+		replace_fops(file, &tb132fu_native_fops);
+		return tb132fu_native_open(inode, file);
+	}
+	file->private_data = NULL;
+	return nonseekable_open(inode, file);
+}
+
+static int tb132fu_isp_passive_release(struct inode *inode, struct file *file)
+{
+	return 0;
+}
+
+static long tb132fu_isp_passive_ioctl(struct file *file, unsigned int cmd,
+		unsigned long arg)
+{
+	if (cmd == ISP_WAKELOCK_CTRL) {
+		unsigned int control;
+
+		/* Background HAL calls retain R25's refusal while disarmed. */
+		if (!READ_ONCE(tb132fu_isp_trace_armed))
+			return -EOPNOTSUPP;
+		/* The vendor ABI encodes unsigned long but reads exactly 4 bytes. */
+		if (copy_from_user(&control, (void __user *)arg,
+				   sizeof(control))) {
+			return tb132fu_isp_trace_ioctl(cmd, false, false, 0) ?
+				-EFAULT : -EOPNOTSUPP;
+		}
+		if (!tb132fu_isp_trace_ioctl(cmd, false, true, control))
+			return -EOPNOTSUPP;
+		/* Protocol observation only: no wake source exists in passive probe. */
+		return 0;
+	}
+	tb132fu_isp_trace_ioctl(cmd, false, false, 0);
+	return -EOPNOTSUPP;
+}
+
+#ifdef CONFIG_COMPAT
+static long tb132fu_isp_passive_compat_ioctl(struct file *file,
+		unsigned int cmd, unsigned long arg)
+{
+	tb132fu_isp_trace_ioctl(cmd, true, false, 0);
+	return -EOPNOTSUPP;
+}
+#endif
+
+static ssize_t tb132fu_isp_passive_read(struct file *file, char __user *buf,
+		size_t count, loff_t *ppos)
+{
+	return -EOPNOTSUPP;
+}
+
+static ssize_t tb132fu_isp_passive_write(struct file *file,
+		const char __user *buf, size_t count, loff_t *ppos)
+{
+	return -EOPNOTSUPP;
+}
+
+static __poll_t tb132fu_isp_passive_poll(struct file *file, poll_table *wait)
+{
+	return EPOLLERR;
+}
+
+static int tb132fu_isp_passive_mmap(struct file *file,
+		struct vm_area_struct *vma)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct file_operations tb132fu_isp_passive_fops = {
+	.owner = THIS_MODULE,
+	.open = tb132fu_isp_passive_open,
+	.release = tb132fu_isp_passive_release,
+	.read = tb132fu_isp_passive_read,
+	.write = tb132fu_isp_passive_write,
+	.poll = tb132fu_isp_passive_poll,
+	.mmap = tb132fu_isp_passive_mmap,
+	.unlocked_ioctl = tb132fu_isp_passive_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = tb132fu_isp_passive_compat_ioctl,
+#endif
+};
+
 /*******************************************************************************
  *
  ******************************************************************************/
@@ -6444,41 +6664,41 @@ static unsigned int NodeName_to_DevIdx(const char *name)
 	 * The following compared string should be the same as the node name
 	 * defined in dts.
 	 */
-	if (strncmp(name, "camisp_legacy", strlen("camisp_legacy")) == 0)
+	if (strcmp(name, "camsys") == 0)
 		return ISP_CAMSYS_CONFIG_IDX;
-	else if (strncmp(name, "camsys_rawa_legacy", strlen("camsys_rawa_legacy")) == 0)
+	else if (strcmp(name, "camsys_a") == 0)
 		return ISP_CAMSYS_RAWA_CONFIG_IDX;
-	else if (strncmp(name, "camsys_rawb_legacy", strlen("camsys_rawb_legacy")) == 0)
+	else if (strcmp(name, "camsys_b") == 0)
 		return ISP_CAMSYS_RAWB_CONFIG_IDX;
-	else if (strncmp(name, "camsys_rawc_legacy", strlen("camsys_rawc_legacy")) == 0)
+	else if (strcmp(name, "camsys_c") == 0)
 		return ISP_CAMSYS_RAWC_CONFIG_IDX;
-	else if (strncmp(name, "cam1_inner_legacy", strlen("cam1_inner_legacy")) == 0)
+	else if (strcmp(name, "cam1_inner") == 0)
 		return ISP_CAM_A_INNER_IDX;
-	else if (strncmp(name, "cam2_inner_legacy", strlen("cam2_inner_legacy")) == 0)
+	else if (strcmp(name, "cam2_inner") == 0)
 		return ISP_CAM_B_INNER_IDX;
-	else if (strncmp(name, "cam3_inner_legacy", strlen("cam3_inner_legacy")) == 0)
+	else if (strcmp(name, "cam3_inner") == 0)
 		return ISP_CAM_C_INNER_IDX;
-	else if (strncmp(name, "cam1_legacy", strlen("cam1_legacy")) == 0)
+	else if (strcmp(name, "cam1") == 0)
 		return ISP_CAM_A_IDX;
-	else if (strncmp(name, "cam2_legacy", strlen("cam2_legacy")) == 0)
+	else if (strcmp(name, "cam2") == 0)
 		return ISP_CAM_B_IDX;
-	else if (strncmp(name, "cam3_legacy", strlen("cam3_legacy")) == 0)
+	else if (strcmp(name, "cam3") == 0)
 		return ISP_CAM_C_IDX;
-	else if (strncmp(name, "camsv0_legacy", strlen("camsv0_legacy")) == 0)
+	else if (strcmp(name, "camsv1") == 0)
 		return ISP_CAMSV0_IDX;
-	else if (strncmp(name, "camsv1_legacy", strlen("camsv1_legacy")) == 0)
+	else if (strcmp(name, "camsv2") == 0)
 		return ISP_CAMSV1_IDX;
-	else if (strncmp(name, "camsv2_legacy", strlen("camsv2_legacy")) == 0)
+	else if (strcmp(name, "camsv3") == 0)
 		return ISP_CAMSV2_IDX;
-	else if (strncmp(name, "camsv3_legacy", strlen("camsv3_legacy")) == 0)
+	else if (strcmp(name, "camsv4") == 0)
 		return ISP_CAMSV3_IDX;
-	else if (strncmp(name, "camsv4_legacy", strlen("camsv4_legacy")) == 0)
+	else if (strcmp(name, "camsv5") == 0)
 		return ISP_CAMSV4_IDX;
-	else if (strncmp(name, "camsv5_legacy", strlen("camsv5_legacy")) == 0)
+	else if (strcmp(name, "camsv6") == 0)
 		return ISP_CAMSV5_IDX;
-	else if (strncmp(name, "camsv6_legacy", strlen("camsv6_legacy")) == 0)
+	else if (strcmp(name, "camsv7") == 0)
 		return ISP_CAMSV6_IDX;
-	else if (strncmp(name, "camsv7_legacy", strlen("camsv7_legacy")) == 0)
+	else if (strcmp(name, "camsv8") == 0)
 		return ISP_CAMSV7_IDX;
 	else
 		return ISP_DEV_NODE_NUM;
@@ -6548,6 +6768,4408 @@ static void ISP_add_device_link(struct platform_device *pDev)
 /*******************************************************************************
  *
  ******************************************************************************/
+/* R24c: publish only the char node owned by the exact native CAMSYS device.
+ * No register mapping, clock, PM, IRQ, QoS, or runtime buffer is acquired.
+ */
+static DEFINE_MUTEX(tb132fu_isp_passive_lock);
+static struct platform_device *tb132fu_isp_passive_owner;
+static struct cdev tb132fu_isp_passive_cdev;
+static dev_t tb132fu_isp_passive_devno;
+static struct class *tb132fu_isp_passive_class;
+static struct device *tb132fu_isp_passive_device;
+/* R28b: one root-requested RAWA idle clock transaction per boot. */
+static DEFINE_MUTEX(tb132fu_rawa_idle_lock);
+static bool tb132fu_rawa_idle_done;
+
+static ssize_t rawa_idle_once_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct platform_device *pdev = dev_get_drvdata(dev);
+	struct device_node *raw_np = NULL, *spm_np = NULL, *supplier = NULL;
+	struct resource raw_res, spm_res, camsys_res;
+	struct clk *power = NULL, *cam = NULL, *tg = NULL;
+	void __iomem *raw = NULL, *spm = NULL;
+	u32 before0 = 0, before1 = 0, live0 = 0, live1 = 0;
+	u32 after0 = 0, after1 = 0, cg = 0;
+	bool power_on = false, cam_on = false, tg_on = false;
+	int ret = -ENODEV;
+
+	if (READ_ONCE(tb132fu_native_armed))
+		return -EBUSY;
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	if (!tb132fu_isp_passive_probe() || !pdev ||
+	    dev->parent != &pdev->dev ||
+	    pdev != READ_ONCE(tb132fu_isp_passive_owner) ||
+	    !pdev->dev.of_node ||
+	    strcmp(pdev->dev.of_node->name, "camsys") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,camsys") ||
+	    of_address_to_resource(pdev->dev.of_node, 0, &camsys_res) ||
+	    camsys_res.start != 0x1a000000 ||
+	    resource_size(&camsys_res) != SZ_64K)
+		return -ENODEV;
+
+	/* Independent of passive_lock: remove_file waits for active store. */
+	mutex_lock(&tb132fu_rawa_idle_lock);
+	if (READ_ONCE(tb132fu_native_armed) || tb132fu_camera_guard_enabled()) { ret = -EBUSY; goto unlock; }
+	if (tb132fu_rawa_idle_done) {
+		ret = -EALREADY;
+		goto unlock;
+	}
+	/* Failure also spends the one-shot; never repeat a partial cycle. */
+	tb132fu_rawa_idle_done = true;
+	raw_np = of_find_node_by_path("/syscon@1a04f000");
+	spm_np = of_find_node_by_path("/scpsys@10006000");
+	if (!raw_np || !spm_np || raw_np->parent != of_root ||
+	    spm_np->parent != of_root ||
+	    of_node_check_flag(raw_np, OF_DYNAMIC) ||
+	    of_node_check_flag(spm_np, OF_DYNAMIC) ||
+	    !of_device_is_available(raw_np) ||
+	    !of_device_is_available(spm_np) ||
+	    !of_device_is_compatible(raw_np, "mediatek,mt6893-camsys_rawa") ||
+	    !of_device_is_compatible(spm_np, "mediatek,mt6893-scpsys") ||
+	    of_address_to_resource(raw_np, 0, &raw_res) ||
+	    raw_res.start != 0x1a04f000 ||
+	    resource_size(&raw_res) != SZ_4K ||
+	    of_address_to_resource(spm_np, 0, &spm_res) ||
+	    spm_res.start != 0x10006000 ||
+	    resource_size(&spm_res) != SZ_4K)
+		goto out;
+	supplier = of_parse_phandle(raw_np, "pwr-regmap", 0);
+	if (supplier != spm_np)
+		goto out;
+	raw = ioremap(raw_res.start, resource_size(&raw_res));
+	spm = ioremap(spm_res.start, resource_size(&spm_res));
+	if (!raw || !spm) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	before0 = readl(spm + 0x16c);
+	before1 = readl(spm + 0x170);
+	if ((before0 | before1) & BIT(24)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	/* These three clock-names are present on the exact live camsys node. */
+	power = clk_get(&pdev->dev, "ISP_SCP_SYS_RAWA");
+	if (IS_ERR(power)) {
+		ret = PTR_ERR(power);
+		power = NULL;
+		goto out;
+	}
+	cam = clk_get(&pdev->dev, "CAMSYS_RAWACAM_CGPDN");
+	if (IS_ERR(cam)) {
+		ret = PTR_ERR(cam);
+		cam = NULL;
+		goto out;
+	}
+	tg = clk_get(&pdev->dev, "CAMSYS_RAWATG_CGPDN");
+	if (IS_ERR(tg)) {
+		ret = PTR_ERR(tg);
+		tg = NULL;
+		goto out;
+	}
+	ret = clk_prepare_enable(power);
+	if (ret)
+		goto out;
+	power_on = true;
+	live0 = readl(spm + 0x16c);
+	live1 = readl(spm + 0x170);
+	if ((live0 & live1 & BIT(24)) != BIT(24))
+		panic("TB132FU RAWA CCF prepare returned without physical power");
+	ret = clk_prepare_enable(cam);
+	if (ret)
+		goto out;
+	cam_on = true;
+	ret = clk_prepare_enable(tg);
+	if (ret)
+		goto out;
+	tg_on = true;
+	/* K52 RAWA clock provider declares CG status at this powered offset. */
+	cg = readl(raw + 0x0);
+out:
+	if (tg_on)
+		clk_disable_unprepare(tg);
+	if (cam_on)
+		clk_disable_unprepare(cam);
+	if (power_on)
+		clk_disable_unprepare(power);
+	if (spm) {
+		after0 = readl(spm + 0x16c);
+		after1 = readl(spm + 0x170);
+		dev_info(dev,
+			"RAWA idle ret=%d spm=%#x/%#x -> %#x/%#x -> %#x/%#x cg=%#x acquired=%u/%u/%u\n",
+			ret, before0, before1, live0, live1,
+			after0, after1, cg, power_on, cam_on, tg_on);
+		if (!ret && ((after0 | after1) & BIT(24)))
+			ret = -EUCLEAN;
+	}
+	if (tg)
+		clk_put(tg);
+	if (cam)
+		clk_put(cam);
+	if (power)
+		clk_put(power);
+	if (spm)
+		iounmap(spm);
+	if (raw)
+		iounmap(raw);
+	of_node_put(supplier);
+	of_node_put(spm_np);
+	of_node_put(raw_np);
+unlock:
+	mutex_unlock(&tb132fu_rawa_idle_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(rawa_idle_once);
+
+/* R38: acquire the complete legacy ISP clock cohort before native init.
+ * Root-only, once per boot. No ISP engine, IRQ, CQ or sensor register is mapped.
+ */
+int mtk_smi_tb132fu_camera_idle(struct device *camsys);
+static DEFINE_MUTEX(tb132fu_camera_idle_lock);
+static bool tb132fu_camera_idle_done;
+
+static ssize_t camera_idle_once_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	static const char * const clock_names[] = {
+		"ISP_SCP_SYS_MDP", "ISP_SCP_SYS_CAM",
+		"ISP_SCP_SYS_RAWA", "ISP_SCP_SYS_RAWB", "ISP_SCP_SYS_RAWC",
+		"CAMSYS_LARB13_CGPDN", "CAMSYS_LARB14_CGPDN",
+		"CAMSYS_LARB15_CGPDN", "CAMSYS_SENINF_CGPDN",
+		"TOPCKGEN_TOP_MUX_CCU", "CAMSYS_CCU0_CGPDN",
+		"CAMSYS_CAM_CGPDN", "CAMSYS_CAMTG_CGPDN",
+		"CAMSYS_CAMSV0_CGPDN", "CAMSYS_CAMSV1_CGPDN",
+		"CAMSYS_CAMSV2_CGPDN", "CAMSYS_CAMSV3_CGPDN",
+		"CAMSYS_RAWALARB16_CGPDN",
+		"CAMSYS_RAWACAM_CGPDN", "CAMSYS_RAWATG_CGPDN",
+		"CAMSYS_RAWBLARB17_CGPDN", "CAMSYS_RAWBCAM_CGPDN",
+		"CAMSYS_RAWBTG_CGPDN", "CAMSYS_RAWCLARB18_CGPDN",
+		"CAMSYS_RAWCCAM_CGPDN", "CAMSYS_RAWCTG_CGPDN",
+		"TOPCKGEN_TOP_MUX_CAMTM",
+	};
+	static const char * const raw_paths[] = {
+		"/syscon@1a04f000", "/syscon@1a06f000", "/syscon@1a08f000",
+	};
+	static const char * const raw_compatibles[] = {
+		"mediatek,mt6893-camsys_rawa", "mediatek,mt6893-camsys_rawb",
+		"mediatek,mt6893-camsys_rawc",
+	};
+	static const resource_size_t raw_addresses[] = {
+		0x1a04f000, 0x1a06f000, 0x1a08f000,
+	};
+	const u32 power_mask = GENMASK(26, 23);
+	struct platform_device *pdev = dev_get_drvdata(dev);
+	struct device_node *spm_np = NULL, *raw_np, *supplier;
+	struct resource res;
+	struct clk_bulk_data clocks[ARRAY_SIZE(clock_names)] = {};
+	void __iomem *spm = NULL, *raw[ARRAY_SIZE(raw_paths)] = {};
+	u32 before[2] = {}, live[2] = {}, after[2] = {}, cg[3] = {};
+	unsigned int i;
+	bool acquired = false;
+	int ret = -ENODEV;
+
+	if (READ_ONCE(tb132fu_native_armed))
+		return -EBUSY;
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+	if (!tb132fu_isp_passive_probe() || !pdev ||
+	    dev->parent != &pdev->dev ||
+	    pdev != READ_ONCE(tb132fu_isp_passive_owner) ||
+	    !pdev->dev.of_node ||
+	    strcmp(pdev->dev.of_node->name, "camsys") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,camsys") ||
+	    of_address_to_resource(pdev->dev.of_node, 0, &res) ||
+	    res.start != 0x1a000000 || resource_size(&res) != SZ_64K ||
+	    of_property_count_strings(pdev->dev.of_node, "clock-names") !=
+		ARRAY_SIZE(clock_names))
+		return -ENODEV;
+
+	mutex_lock(&tb132fu_camera_idle_lock);
+	if (READ_ONCE(tb132fu_native_armed) || tb132fu_camera_guard_enabled()) { ret = -EBUSY; goto unlock; }
+	if (tb132fu_camera_idle_done) {
+		ret = -EALREADY;
+		goto unlock;
+	}
+	/* A failure spends the request too: never repeat a partial power cycle. */
+	tb132fu_camera_idle_done = true;
+	spm_np = of_find_node_by_path("/scpsys@10006000");
+	if (!spm_np || spm_np->parent != of_root ||
+	    of_node_check_flag(spm_np, OF_DYNAMIC) ||
+	    !of_device_is_available(spm_np) ||
+	    !of_device_is_compatible(spm_np, "mediatek,mt6893-scpsys") ||
+	    of_address_to_resource(spm_np, 0, &res) ||
+	    res.start != 0x10006000 || resource_size(&res) != SZ_4K)
+		goto out;
+	spm = ioremap(res.start, resource_size(&res));
+	if (!spm) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	before[0] = readl(spm + 0x16c);
+	before[1] = readl(spm + 0x170);
+	if ((before[0] | before[1]) & power_mask) {
+		ret = -EBUSY;
+		goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(raw_paths); i++) {
+		raw_np = of_find_node_by_path(raw_paths[i]);
+		if (!raw_np) {
+			ret = -ENODEV;
+			goto out;
+		}
+		ret = -EXDEV;
+		supplier = of_parse_phandle(raw_np, "pwr-regmap", 0);
+		if (raw_np->parent == of_root &&
+		    !of_node_check_flag(raw_np, OF_DYNAMIC) &&
+		    of_device_is_available(raw_np) &&
+		    of_device_is_compatible(raw_np, raw_compatibles[i]) &&
+		    supplier == spm_np &&
+		    !of_address_to_resource(raw_np, 0, &res) &&
+		    res.start == raw_addresses[i] && resource_size(&res) == SZ_4K)
+			ret = 0;
+		of_node_put(supplier);
+		of_node_put(raw_np);
+		if (ret)
+			goto out;
+		raw[i] = ioremap(res.start, resource_size(&res));
+		if (!raw[i]) {
+			ret = -ENOMEM;
+			goto out;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(clocks); i++)
+		clocks[i].id = clock_names[i];
+	ret = clk_bulk_get(&pdev->dev, ARRAY_SIZE(clocks), clocks);
+	if (ret)
+		goto out;
+	acquired = true;
+	ret = clk_bulk_prepare_enable(ARRAY_SIZE(clocks), clocks);
+	if (ret)
+		goto out;
+	live[0] = readl(spm + 0x16c);
+	live[1] = readl(spm + 0x170);
+	if ((live[0] & live[1] & power_mask) != power_mask)
+		panic("TB132FU camera group prepared without physical power");
+	for (i = 0; i < ARRAY_SIZE(raw); i++) {
+		cg[i] = readl(raw[i]);
+		if (cg[i] & GENMASK(2, 0))
+			ret = -EUCLEAN;
+	}
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_idle(&pdev->dev);
+	clk_bulk_disable_unprepare(ARRAY_SIZE(clocks), clocks);
+out:
+	if (spm) {
+		after[0] = readl(spm + 0x16c);
+		after[1] = readl(spm + 0x170);
+		dev_info(dev,
+			"CAMERA idle ret=%d spm=%#x/%#x -> %#x/%#x -> %#x/%#x raw_cg=%#x/%#x/%#x clocks=%u\n",
+			ret, before[0], before[1], live[0], live[1],
+			after[0], after[1], cg[0], cg[1], cg[2], acquired);
+		if (!ret && ((after[0] | after[1]) & power_mask))
+			ret = -EUCLEAN;
+	}
+	if (acquired)
+		clk_bulk_put(ARRAY_SIZE(clocks), clocks);
+	for (i = 0; i < ARRAY_SIZE(raw); i++)
+		if (raw[i])
+			iounmap(raw[i]);
+	if (spm)
+		iounmap(spm);
+	of_node_put(spm_np);
+unlock:
+	mutex_unlock(&tb132fu_camera_idle_lock);
+	return ret ? ret : count;
+}
+static DEVICE_ATTR_WO(camera_idle_once);
+
+
+/* R39: explicit root arm publishes no new endpoint and powers nothing at boot.
+ * Resource slots match the K52 enum; only slots 4..17 are user mappings.
+ */
+struct mtk_smi_tb132fu_camera_handle;
+int mtk_smi_tb132fu_camera_prepare(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle **handle);
+int mtk_smi_tb132fu_camera_prepare_ready(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle *handle);
+int mtk_smi_tb132fu_camera_commit(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle *handle);
+int mtk_smi_tb132fu_camera_put(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle **handle);
+int mtk_smi_tb132fu_camera_ready(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle *handle);
+int mtk_smi_tb132fu_camera_sample(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle *handle);
+struct tb132fu_native_resource {
+	const char *path, *compatible;
+	resource_size_t base, size;
+	u32 spi;
+};
+static const struct tb132fu_native_resource tb132fu_native_resources[] = {
+	{ "/camsys@1a000000", "mediatek,camsys", 0x1a000000, 0x10000, 0 },
+	{ "/camsys_a@1a04f000", "mediatek,camsys_a", 0x1a04f000, 0x1000, 0 },
+	{ "/camsys_b@1a06f000", "mediatek,camsys_b", 0x1a06f000, 0x1000, 0 },
+	{ "/camsys_c@1a08f000", "mediatek,camsys_c", 0x1a08f000, 0x1000, 0 },
+	{ "/cam1_inner@1a038000", "mediatek,cam1_inner", 0x1a038000, 0x8000, 0 },
+	{ "/cam2_inner@1a058000", "mediatek,cam2_inner", 0x1a058000, 0x8000, 0 },
+	{ "/cam3_inner@1a078000", "mediatek,cam3_inner", 0x1a078000, 0x8000, 0 },
+	{ "/cam1@1a030000", "mediatek,cam1", 0x1a030000, 0x8000, 318 },
+	{ "/cam2@1a050000", "mediatek,cam2", 0x1a050000, 0x8000, 319 },
+	{ "/cam3@1a070000", "mediatek,cam3", 0x1a070000, 0x8000, 320 },
+	{ "/camsv1@1a090000", "mediatek,camsv1", 0x1a090000, 0x1000, 323 },
+	{ "/camsv2@1a091000", "mediatek,camsv2", 0x1a091000, 0x1000, 324 },
+	{ "/camsv3@1a092000", "mediatek,camsv3", 0x1a092000, 0x1000, 325 },
+	{ "/camsv4@1a093000", "mediatek,camsv4", 0x1a093000, 0x1000, 326 },
+	{ "/camsv5@1a094000", "mediatek,camsv5", 0x1a094000, 0x1000, 327 },
+	{ "/camsv6@1a095000", "mediatek,camsv6", 0x1a095000, 0x1000, 328 },
+	{ "/camsv7@1a096000", "mediatek,camsv7", 0x1a096000, 0x1000, 332 },
+	{ "/camsv8@1a097000", "mediatek,camsv8", 0x1a097000, 0x1000, 333 },
+};
+struct tb132fu_native_clock {
+	const char *name, *compatible;
+	resource_size_t base;
+	u32 id;
+};
+static const struct tb132fu_native_clock tb132fu_native_clock_specs[] = {
+	{ "ISP_SCP_SYS_MDP", "mediatek,mt6893-scpsys", 0x10006000, 19 },
+	{ "ISP_SCP_SYS_CAM", "mediatek,mt6893-scpsys", 0x10006000, 23 },
+	{ "ISP_SCP_SYS_RAWA", "mediatek,mt6893-scpsys", 0x10006000, 24 },
+	{ "ISP_SCP_SYS_RAWB", "mediatek,mt6893-scpsys", 0x10006000, 25 },
+	{ "ISP_SCP_SYS_RAWC", "mediatek,mt6893-scpsys", 0x10006000, 26 },
+	{ "CAMSYS_LARB13_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 0 },
+	{ "CAMSYS_LARB14_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 2 },
+	{ "CAMSYS_LARB15_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 3 },
+	{ "CAMSYS_SENINF_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 6 },
+	{ "TOPCKGEN_TOP_MUX_CCU", "mediatek,mt6893-topckgen", 0x10000000, 128 },
+	{ "CAMSYS_CCU0_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 11 },
+	{ "CAMSYS_CAM_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 4 },
+	{ "CAMSYS_CAMTG_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 5 },
+	{ "CAMSYS_CAMSV0_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 7 },
+	{ "CAMSYS_CAMSV1_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 8 },
+	{ "CAMSYS_CAMSV2_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 9 },
+	{ "CAMSYS_CAMSV3_CGPDN", "mediatek,mt6893-camsys_main", 0x1a000000, 10 },
+	{ "CAMSYS_RAWALARB16_CGPDN", "mediatek,mt6893-camsys_rawa", 0x1a04f000, 0 },
+	{ "CAMSYS_RAWACAM_CGPDN", "mediatek,mt6893-camsys_rawa", 0x1a04f000, 1 },
+	{ "CAMSYS_RAWATG_CGPDN", "mediatek,mt6893-camsys_rawa", 0x1a04f000, 2 },
+	{ "CAMSYS_RAWBLARB17_CGPDN", "mediatek,mt6893-camsys_rawb", 0x1a06f000, 0 },
+	{ "CAMSYS_RAWBCAM_CGPDN", "mediatek,mt6893-camsys_rawb", 0x1a06f000, 1 },
+	{ "CAMSYS_RAWBTG_CGPDN", "mediatek,mt6893-camsys_rawb", 0x1a06f000, 2 },
+	{ "CAMSYS_RAWCLARB18_CGPDN", "mediatek,mt6893-camsys_rawc", 0x1a08f000, 0 },
+	{ "CAMSYS_RAWCCAM_CGPDN", "mediatek,mt6893-camsys_rawc", 0x1a08f000, 1 },
+	{ "CAMSYS_RAWCTG_CGPDN", "mediatek,mt6893-camsys_rawc", 0x1a08f000, 2 },
+	{ "TOPCKGEN_TOP_MUX_CAMTM", "mediatek,mt6893-topckgen", 0x10000000, 175 },
+};
+static DEFINE_MUTEX(tb132fu_native_lock);
+static struct clk_bulk_data tb132fu_native_clocks[27];
+static struct mtk_smi_tb132fu_camera_handle *tb132fu_native_smi;
+static struct tb132fu_camera_iommu_handle tb132fu_native_memory;
+static int tb132fu_native_supplier_get(void);
+static bool tb132fu_native_dma_retained(void);
+static struct device_node *tb132fu_native_nodes[ISP_DEV_NODE_NUM];
+static unsigned int tb132fu_native_irq_count, tb132fu_native_users;
+static unsigned int tb132fu_native_frontends;
+static atomic_t tb132fu_native_vmas = ATOMIC_INIT(0);
+static atomic_t tb132fu_native_frontend_vmas = ATOMIC_INIT(0);
+static bool tb132fu_native_frontend_retiring;
+static bool tb132fu_native_dma_parked;
+static bool tb132fu_native_reaper_stopping;
+static int tb132fu_native_supplier_retire(void);
+static int tb132fu_native_dma_resume(struct pid *owner);
+static int tb132fu_native_dma_reap_idle(void);
+static bool tb132fu_native_dma_owner_allowed(struct pid *owner);
+static bool tb132fu_native_sensor_admitted;
+static struct task_struct *tb132fu_native_sensor_actor;
+static struct pid *tb132fu_native_sensor_owner;
+enum tb132fu_sensor_power_phase {
+	TB132FU_SENSOR_EMPTY, TB132FU_SENSOR_POWERING_ON, TB132FU_SENSOR_ON,
+	TB132FU_SENSOR_POWERING_OFF, TB132FU_SENSOR_UNCERTAIN,
+};
+static struct {
+	enum tb132fu_sensor_power_phase phase;
+	struct pid *owner;
+} tb132fu_native_sensor_power[2];
+static u64 tb132fu_native_sensor_on_total, tb132fu_native_sensor_off_total;
+
+static bool tb132fu_native_spent, tb132fu_native_clocks_acquired;
+static bool tb132fu_native_poisoned;
+static bool tb132fu_native_producer_clocks;
+/* Exact committed session Hz: MHz ioctls never change the CCF rate. */
+static unsigned long tb132fu_native_fixed_rate;
+static void __iomem *tb132fu_native_spm;
+
+static void tb132fu_native_free(void)
+{
+	unsigned int i;
+
+	while (tb132fu_native_irq_count) {
+		i = ISP_CAM_A_IDX + --tb132fu_native_irq_count;
+		free_irq(isp_devs[i].irq, (void *)&tb132fu_native_resources[i]);
+		irq_dispose_mapping(isp_devs[i].irq);
+		isp_devs[i].irq = 0;
+	}
+	if (isr_log_wq) {
+		destroy_workqueue(isr_log_wq);
+		isr_log_wq = NULL;
+	}
+	if (isp_wake_lock) {
+		wakeup_source_unregister(isp_wake_lock);
+		isp_wake_lock = NULL;
+	}
+	for (i = 0; i < ISP_IRQ_TYPE_AMOUNT; i++) {
+		kfree(pBuf_kmalloc[i]);
+		pBuf_kmalloc[i] = NULL;
+		pTbl_RTBuf[i] = NULL;
+		pstRTBuf[i] = NULL;
+	}
+	kfree(pLog_kmalloc);
+	pLog_kmalloc = NULL;
+	for (i = 0; i < ISP_DEV_NODE_NUM; i++) {
+		if (isp_devs[i].regs)
+			iounmap(isp_devs[i].regs);
+		memset(&isp_devs[i], 0, sizeof(isp_devs[i]));
+		of_node_put(tb132fu_native_nodes[i]);
+		tb132fu_native_nodes[i] = NULL;
+	}
+	if (tb132fu_native_spm) {
+		iounmap(tb132fu_native_spm);
+		tb132fu_native_spm = NULL;
+	}
+	if (tb132fu_native_clocks_acquired) {
+		clk_bulk_put(ARRAY_SIZE(tb132fu_native_clocks), tb132fu_native_clocks);
+		tb132fu_native_clocks_acquired = false;
+	}
+}
+
+static int tb132fu_native_admit(struct platform_device *pdev)
+{
+	struct device_node *node, *gic;
+	struct of_phandle_args args;
+	struct resource res;
+	u32 irq[3];
+	int index, ret;
+	unsigned int i;
+
+	BUILD_BUG_ON(ARRAY_SIZE(tb132fu_native_resources) != ISP_DEV_NODE_NUM);
+	if (!tb132fu_isp_passive_probe() || !pdev ||
+	    of_node_check_flag(pdev->dev.of_node, OF_DYNAMIC) ||
+	    !of_device_is_available(pdev->dev.of_node))
+		return -EXDEV;
+	/* Validate the complete immutable DT roster before any mapping or IRQ. */
+	for (i = 0; i < ISP_DEV_NODE_NUM; i++) {
+		const struct tb132fu_native_resource *r = &tb132fu_native_resources[i];
+		node = of_find_node_by_path(r->path);
+		tb132fu_native_nodes[i] = node;
+		if (!node || node->parent != of_root || of_node_check_flag(node, OF_DYNAMIC) ||
+		    !of_device_is_available(node) || !of_device_is_compatible(node, r->compatible) ||
+		    of_property_count_u32_elems(node, "reg") != 4 ||
+		    of_address_to_resource(node, 0, &res) || res.start != r->base ||
+		    resource_size(&res) != r->size)
+			return -EXDEV;
+		if (!r->spi) {
+			if (of_property_present(node, "interrupts"))
+				return -EXDEV;
+			continue;
+		}
+		if (i < ISP_CAM_A_IDX || !IRQ_CB_TBL[i - ISP_CAM_A_IDX].isr_fp ||
+		    strcmp(node->name, IRQ_CB_TBL[i - ISP_CAM_A_IDX].device_name))
+			return -EXDEV;
+		if (of_property_count_u32_elems(node, "interrupts") != 3 ||
+		    of_property_read_u32_array(node, "interrupts", irq, 3) ||
+		    irq[0] || irq[1] != r->spi || irq[2] != IRQ_TYPE_LEVEL_HIGH)
+			return -EXDEV;
+		gic = of_irq_find_parent(node);
+		ret = gic && of_device_is_compatible(gic, "arm,gic-v3") ? 0 : -EXDEV;
+		of_node_put(gic);
+		if (ret)
+			return ret;
+	}
+	if (tb132fu_native_nodes[0] != pdev->dev.of_node ||
+	    of_property_count_strings(pdev->dev.of_node, "clock-names") != 27 ||
+	    of_count_phandle_with_args(pdev->dev.of_node, "clocks", "#clock-cells") != 27)
+		return -EXDEV;
+	for (i = 0; i < ARRAY_SIZE(tb132fu_native_clock_specs); i++) {
+		const struct tb132fu_native_clock *c = &tb132fu_native_clock_specs[i];
+		index = of_property_match_string(pdev->dev.of_node, "clock-names", c->name);
+		if (index < 0)
+			return index;
+		ret = of_parse_phandle_with_args(pdev->dev.of_node, "clocks", "#clock-cells", index, &args);
+		if (ret)
+			return ret;
+		ret = args.np->parent == of_root && !of_node_check_flag(args.np, OF_DYNAMIC) &&
+			of_device_is_available(args.np) && args.args_count == 1 && args.args[0] == c->id &&
+			of_device_is_compatible(args.np, c->compatible) &&
+			!of_address_to_resource(args.np, 0, &res) && res.start == c->base &&
+			resource_size(&res) == SZ_4K ? 0 : -EXDEV;
+		of_node_put(args.np);
+		if (ret)
+			return ret;
+		tb132fu_native_clocks[i].id = c->name;
+	}
+	ret = clk_bulk_get(&pdev->dev, 27, tb132fu_native_clocks);
+	if (!ret)
+		tb132fu_native_clocks_acquired = true;
+	return ret;
+}
+
+static int tb132fu_native_software_init(void)
+{
+	unsigned int i, j;
+	size_t bytes = PAGE_ALIGN(sizeof(struct ISP_RT_BUF_STRUCT)) + PAGE_SIZE;
+	char *log;
+
+	spin_lock_init(&IspInfo.SpinLockIspRef);
+	spin_lock_init(&IspInfo.SpinLockIsp);
+	spin_lock_init(&IspInfo.SpinLockRTBC);
+	spin_lock_init(&IspInfo.SpinLockClock);
+	spin_lock_init(&SpinLock_UserKey);
+	RUNTIME_ISP_CAMSV_START_ST = ISP_IRQ_TYPE_INT_CAMSV_0_ST;
+	RUNTIME_ISP_CAMSV_START_IDX = ISP_CAMSV0_IDX;
+	for (i = 0; i < ISP_IRQ_TYPE_AMOUNT; i++) {
+		spin_lock_init(&IspInfo.SpinLockIrq[i]);
+		spin_lock_init(&IspInfo.SpinLockIrqCnt[i]);
+		init_waitqueue_head(&IspInfo.WaitQueueHead[i]);
+		pBuf_kmalloc[i] = kzalloc(bytes, GFP_KERNEL);
+		if (!pBuf_kmalloc[i])
+			return -ENOMEM;
+		pTbl_RTBuf[i] = (int *)ALIGN((unsigned long)pBuf_kmalloc[i], PAGE_SIZE);
+		pstRTBuf[i] = (struct ISP_RT_BUF_STRUCT *)pTbl_RTBuf[i];
+		pstRTBuf[i]->state = ISP_RTBC_STATE_INIT;
+		Tbl_RTBuf_MMPSize[i] = bytes / PAGE_SIZE;
+		IspInfo.IrqInfo.Mask[i][SIGNAL_INT] = i < ISP_IRQ_TYPE_INT_CAMSV_0_ST ?
+			INT_ST_MASK_CAM : INT_ST_MASK_CAMSV;
+		IspInfo.IrqInfo.ErrMask[i][SIGNAL_INT] = i < ISP_IRQ_TYPE_INT_CAMSV_0_ST ?
+			INT_ST_MASK_CAM_ERR : INT_ST_MASK_CAMSV_ERR;
+		if (i < ISP_IRQ_TYPE_INT_CAMSV_0_ST) {
+			IspInfo.IrqInfo.WarnMask[i][SIGNAL_INT] = INT_ST_MASK_CAM_WARN;
+			IspInfo.IrqInfo.Warn2Mask[i][SIGNAL_INT] = INT_ST_MASK_CAM_WARN_2;
+		}
+		isp_workque[i].module = i;
+		INIT_WORK(&isp_workque[i].isp_bh_work, ISP_BH_Workqueue);
+	}
+	for (i = 0; i < CAM_AMOUNT; i++)
+		for (j = 0; j < ISP_WAITQ_HEAD_IRQ_AMOUNT; j++)
+			init_waitqueue_head(&IspInfo.WaitQHeadCam[i][j]);
+	for (i = 0; i < CAMSV_AMOUNT; i++)
+		for (j = 0; j < ISP_WAITQ_HEAD_IRQ_SV_AMOUNT; j++)
+			init_waitqueue_head(&IspInfo.WaitQHeadCamsv[i][j]);
+	bytes = LOG_PPNUM * (ISP_IRQ_TYPE_AMOUNT * NORMAL_STR_LEN *
+		(DBG_PAGE + INF_PAGE + ERR_PAGE) + NORMAL_STR_LEN);
+	pLog_kmalloc = kzalloc(bytes, GFP_KERNEL);
+	if (!pLog_kmalloc)
+		return -ENOMEM;
+	log = pLog_kmalloc;
+	for (i = 0; i < LOG_PPNUM; i++) {
+		for (j = 0; j < ISP_IRQ_TYPE_AMOUNT; j++) {
+			gSvLog[j]._str[i][_LOG_DBG] = log;
+			log += NORMAL_STR_LEN * DBG_PAGE;
+			gSvLog[j]._str[i][_LOG_INF] = log;
+			log += NORMAL_STR_LEN * INF_PAGE;
+			gSvLog[j]._str[i][_LOG_ERR] = log;
+			log += NORMAL_STR_LEN * ERR_PAGE;
+		}
+		log += NORMAL_STR_LEN;
+	}
+	isr_log_wq = alloc_ordered_workqueue("tb132fu_isp_native", WQ_MEM_RECLAIM);
+	if (!isr_log_wq)
+		return -ENOMEM;
+	isp_wake_lock = wakeup_source_register(&tb132fu_isp_passive_owner->dev, "tb132fu_isp_native");
+	return isp_wake_lock ? 0 : -ENOMEM;
+}
+
+static int tb132fu_native_token(struct device *dev, const char *buf, size_t count)
+{
+ struct platform_device *pdev = dev_get_drvdata(dev);
+ const char *token;
+ unsigned int i;
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if (!pdev || pdev != READ_ONCE(tb132fu_isp_passive_owner) ||
+	    dev->parent != &pdev->dev || (count != 32 && count != 33) ||
+	    (count == 33 && buf[32] != '\n'))
+		return -EINVAL;
+	for (i = 0; i < 32; i++)
+		if (!((buf[i] >= '0' && buf[i] <= '9') || (buf[i] >= 'a' && buf[i] <= 'f')))
+			return -EINVAL;
+	token = strstr(saved_command_line, "tb132fu_diag.attempt=");
+	if (!token || (token != saved_command_line && token[-1] != ' '))
+		return -EXDEV;
+	token += strlen("tb132fu_diag.attempt=");
+	if (strncmp(token, buf, 32) || (token[32] && token[32] != ' '))
+		return -EXDEV;
+ return 0;
+}
+
+/* native_lock held. This only validates and prepares dormant software/resources;
+ * no supplier, clock, IRQ enable, producer or DMA grant occurs here. */
+static int tb132fu_native_prepare_locked(struct platform_device *pdev)
+{
+ unsigned int i;
+ int ret;
+ bool diag_locked = false;
+ lockdep_assert_held(&tb132fu_native_lock);
+ if (!pdev || pdev != tb132fu_isp_passive_owner)
+  return -ENODEV;
+ if (tb132fu_native_poisoned || tb132fu_native_frontend_retiring)
+  return -EIO;
+ if (tb132fu_native_armed)
+  return 0;
+	if (!mutex_trylock(&tb132fu_camera_idle_lock)) { ret = -EBUSY; goto out; }
+	if (!mutex_trylock(&tb132fu_rawa_idle_lock)) {
+		mutex_unlock(&tb132fu_camera_idle_lock);
+		ret = -EBUSY;
+		goto out;
+	}
+	diag_locked = true;
+	ret = tb132fu_native_admit(pdev);
+	if (ret)
+		goto fail;
+	ret = tb132fu_native_software_init();
+	if (ret)
+		goto fail;
+	tb132fu_native_spm = ioremap(0x10006000, SZ_4K);
+	if (!tb132fu_native_spm) { ret = -ENOMEM; goto fail; }
+	for (i = 0; i < ISP_DEV_NODE_NUM; i++) {
+		const struct tb132fu_native_resource *r = &tb132fu_native_resources[i];
+		isp_devs[i].dev = &pdev->dev;
+		isp_devs[i].regs = ioremap(r->base, i ? r->size : SZ_4K);
+		if (!isp_devs[i].regs) { ret = -ENOMEM; goto fail; }
+
+	}
+	WRITE_ONCE(tb132fu_native_armed, true);
+	dev_info(&pdev->dev, "native ISP armed: 18 exact resources, 11 dormant IRQs, 14 mmap windows; no hardware powered\n");
+	goto out;
+fail:
+	tb132fu_native_free();
+out:
+	if (diag_locked) {
+		mutex_unlock(&tb132fu_rawa_idle_lock);
+		mutex_unlock(&tb132fu_camera_idle_lock);
+	}
+ return ret;
+}
+
+static int tb132fu_native_guard_admit(struct pid *owner,
+  struct tb132fu_camera_guard_ticket **ticket)
+{
+ int ret;
+ *ticket = NULL;
+ if (!tb132fu_camera_guard_enabled())
+  return 0;
+ /* Sleepable admission is outside native/provider locks. Cohort admission
+  * preserves the original absolute deadline on every same-owner reopen. */
+ ret = tb132fu_camera_guard_capture_frontend_get(owner, ticket);
+ if (ret)
+  return ret;
+ mutex_lock(&tb132fu_native_lock);
+ ret = tb132fu_native_prepare_locked(tb132fu_isp_passive_owner);
+ if (!ret)
+  tb132fu_native_spent = true;
+ mutex_unlock(&tb132fu_native_lock);
+ ret = ret ?: tb132fu_camera_guard_check(owner);
+ if (ret) {
+  tb132fu_camera_guard_ticket_put(*ticket);
+  *ticket = NULL;
+ }
+ return ret;
+}
+
+static ssize_t native_arm_once_store(struct device *dev,
+  struct device_attribute *attr, const char *buf, size_t count)
+{
+ int ret = tb132fu_native_token(dev, buf, count);
+ if (ret)
+  return ret;
+ mutex_lock(&tb132fu_native_lock);
+ if (tb132fu_native_spent)
+  ret = -EALREADY;
+ else {
+  tb132fu_native_spent = true;
+  ret = tb132fu_native_prepare_locked(dev_get_drvdata(dev));
+ }
+ mutex_unlock(&tb132fu_native_lock);
+ return ret ? ret : count;
+}
+
+static DEVICE_ATTR_WO(native_arm_once);
+/* Runtime enable remains root/attempt authenticated. Fitted receiver routing
+ * must already have been established by its qualified SENINF probe. */
+#if IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+/* Nonblocking paired exclusion of the independently opened DIP cohort. */
+int tb132fu_dip_guard_lock_empty(void);
+void tb132fu_dip_guard_unlock(void);
+#endif
+
+/* Trylocks exclude preexisting diagnostic power cycles without lock inversion.
+ * Both diagnostic stores recheck guardian mode under their own idle mutex. */
+static int tb132fu_native_guard_lock_diagnostics(void)
+{
+ int ret;
+ lockdep_assert_held(&tb132fu_native_lock);
+ if (!mutex_trylock(&tb132fu_camera_idle_lock))
+  return -EBUSY;
+ if (!mutex_trylock(&tb132fu_rawa_idle_lock)) {
+  mutex_unlock(&tb132fu_camera_idle_lock);
+  return -EBUSY;
+ }
+#if IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+ ret = tb132fu_dip_guard_lock_empty();
+#else
+ ret = -EOPNOTSUPP;
+#endif
+ if (ret) {
+  mutex_unlock(&tb132fu_rawa_idle_lock);
+  mutex_unlock(&tb132fu_camera_idle_lock);
+ }
+ return ret;
+}
+
+static void tb132fu_native_guard_unlock_diagnostics(void)
+{
+ lockdep_assert_held(&tb132fu_native_lock);
+#if IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+ tb132fu_dip_guard_unlock();
+#endif
+ mutex_unlock(&tb132fu_rawa_idle_lock);
+ mutex_unlock(&tb132fu_camera_idle_lock);
+}
+
+static ssize_t native_guard_enable_store(struct device *dev,
+  struct device_attribute *attr, const char *buf, size_t count)
+{
+ int ret = tb132fu_native_token(dev, buf, count);
+ if (ret)
+  return ret;
+ mutex_lock(&tb132fu_native_lock);
+ if (tb132fu_camera_guard_enabled()) {
+  ret = 0; /* Never refresh or adopt a different owner. */
+  goto out;
+ }
+ if (tb132fu_camera_sensor_id_only()) {
+  ret = -EOPNOTSUPP;
+  goto out;
+ }
+ /* First enable cannot adopt an already admitted diagnostic producer or VMA.
+  * Armed also implies any retained CAM/CCU memory/borrower ownership. */
+ if (tb132fu_native_armed || tb132fu_native_powered ||
+     tb132fu_native_poisoned || tb132fu_native_frontend_retiring ||
+     tb132fu_native_users || tb132fu_native_frontends ||
+     atomic_read(&tb132fu_native_vmas) ||
+     atomic_read(&tb132fu_native_frontend_vmas)) {
+  ret = -EBUSY;
+  goto out;
+ }
+ ret = tb132fu_native_guard_lock_diagnostics();
+ if (ret)
+  goto out;
+ /* Central enable publishes mode and queues precreated safety work only.
+  * No provider/native callbacks or sample waits occur under these locks. */
+ ret = tb132fu_camera_guard_enable();
+ tb132fu_native_guard_unlock_diagnostics();
+out:
+ mutex_unlock(&tb132fu_native_lock);
+ return ret ? ret : count;
+}
+
+static DEVICE_ATTR_WO(native_guard_enable);
+
+/* Deliberate low-temperature safety-lane qualification, before any camera
+ * preparation. Counted exact options prevent prefix/trailing-data admission. */
+static ssize_t native_guard_reset_test_store(struct device *dev,
+  struct device_attribute *attr, const char *buf, size_t count)
+{
+ size_t len = count;
+ bool direct;
+ int ret;
+ if (len && buf[len - 1] == '\n')
+  len--;
+ if (len == 41 && buf[32] == ' ' && !memcmp(buf + 33, "hardware", 8))
+  direct = false;
+ else if (len == 39 && buf[32] == ' ' && !memcmp(buf + 33, "direct", 6))
+  direct = true;
+ else
+  return -EINVAL;
+ ret = tb132fu_native_token(dev, buf, 32);
+ if (ret)
+  return ret;
+ mutex_lock(&tb132fu_native_lock);
+ if (!tb132fu_camera_guard_enabled()) {
+  ret = -EOPNOTSUPP;
+  goto out;
+ }
+ if (tb132fu_native_armed || tb132fu_native_powered ||
+     tb132fu_native_poisoned || tb132fu_native_frontend_retiring ||
+     tb132fu_native_users || tb132fu_native_frontends ||
+     atomic_read(&tb132fu_native_vmas) ||
+     atomic_read(&tb132fu_native_frontend_vmas)) {
+  ret = -EBUSY;
+  goto out;
+ }
+ ret = tb132fu_native_guard_lock_diagnostics();
+ if (ret)
+  goto out;
+ /* Central test claims the real independent watchdog and either waits for
+  * its hardware expiry or invokes direct PSCI. It grants no camera owner. */
+ ret = tb132fu_camera_guard_test_reset(direct);
+ tb132fu_native_guard_unlock_diagnostics();
+out:
+ mutex_unlock(&tb132fu_native_lock);
+ return ret ? ret : count;
+}
+
+static DEVICE_ATTR_WO(native_guard_reset_test);
+
+
+
+static int tb132fu_native_request_irqs(void)
+{
+	unsigned int i;
+	int ret;
+
+	if (tb132fu_native_irq_count == ISP_IRQ_TYPE_AMOUNT)
+		return 0;
+	for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++) {
+		const struct tb132fu_native_resource *r = &tb132fu_native_resources[i];
+		if (r->spi) {
+			int irq = irq_of_parse_and_map(tb132fu_native_nodes[i], 0);
+			struct irq_data *data = irq_get_irq_data(irq);
+			if (!irq || !data || irqd_to_hwirq(data) != r->spi + 32 ||
+			    irq_get_trigger_type(irq) != IRQ_TYPE_LEVEL_HIGH) {
+				if (irq) irq_dispose_mapping(irq);
+				ret = -EXDEV; goto fail;
+			}
+			ret = request_irq(irq, IRQ_CB_TBL[i - ISP_CAM_A_IDX].isr_fp,
+				IRQF_NO_AUTOEN | IRQF_TRIGGER_HIGH, kbasename(r->path), (void *)r);
+			if (ret) { irq_dispose_mapping(irq); goto fail; }
+			isp_devs[i].irq = irq;
+			tb132fu_native_irq_count++;
+		}
+	}
+	return 0;
+fail:
+	while (tb132fu_native_irq_count) {
+		i = ISP_CAM_A_IDX + --tb132fu_native_irq_count;
+		free_irq(isp_devs[i].irq, (void *)&tb132fu_native_resources[i]);
+		irq_dispose_mapping(isp_devs[i].irq);
+		isp_devs[i].irq = 0;
+	}
+	return ret;
+}
+
+/* Shared physical guard: check SPM before reading powered CAM/RAW CGs. */
+static int tb132fu_native_physical_ready(struct device *dev)
+{
+	u32 main, raw_a, raw_b, raw_c;
+
+	/* SPM confirmation precedes access to powered clock/engine registers. */
+	if ((readl(tb132fu_native_spm + 0x16c) &
+	     readl(tb132fu_native_spm + 0x170) & GENMASK(26, 23)) != GENMASK(26, 23))
+		return -EHOSTDOWN;
+	main = readl(CAMSYS_REG_CG_CON);
+	raw_a = readl(CAMSYS_RAWA_REG_CG_CON);
+	raw_b = readl(CAMSYS_RAWB_REG_CG_CON);
+	raw_c = readl(CAMSYS_RAWC_REG_CG_CON);
+	if ((main & GENMASK(13, 6)) || ((raw_a | raw_b | raw_c) & 7)) {
+		dev_err(dev, "ISP physical gates unavailable main=%x raw=%x/%x/%x\n",
+			main, raw_a, raw_b, raw_c);
+		return -EHOSTDOWN;
+	}
+	return 0;
+}
+
+/* Only the kernel may touch engines during PREPARED supplier ownership.
+ * K52 reset handshakes do not submit CQ/DMA or need enabled engine IRQs.
+ * Every poll is bounded; failed acknowledgement must not reach user fops.
+ */
+static int tb132fu_native_startup_ready(struct device *dev)
+{
+	int ret;
+
+	/* Early SENINF allocation already owns a committed, idle supplier graph.
+	 * Promotion retains that graph and its DMA mappings while resetting ISP.
+	 */
+	if (tb132fu_native_frontends)
+		ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+	else
+		ret = mtk_smi_tb132fu_camera_prepare_ready(dev, tb132fu_native_smi);
+	return ret ? ret : tb132fu_native_physical_ready(dev);
+}
+
+/* Caller holds the native lifetime lock and all27 producer clocks. This read-
+ * only proof must precede the SMI idle samples and any dma-buf/supplier puts.
+ */
+static int tb132fu_native_producers_disabled(struct device *dev)
+{
+	unsigned int i;
+	u32 vf, cmos;
+	bool sv;
+	int ret;
+
+	BUILD_BUG_ON(ISP_CAMSV_END_IDX - ISP_CAM_A_IDX + 1 != 11);
+	if (!READ_ONCE(tb132fu_native_powered))
+		return -EHOSTDOWN;
+	ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+	if (ret)
+		return ret;
+	ret = tb132fu_native_physical_ready(dev);
+	if (ret)
+		return ret;
+	for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++) {
+		sv = i >= ISP_CAMSV0_IDX;
+		vf = readl(sv ? CAMSV_REG_TG_VF_CON(i) : CAM_REG_TG_VF_CON(i));
+		cmos = readl(sv ? CAMSV_REG_TG_SEN_MODE(i) : CAM_REG_TG_SEN_MODE(i));
+		if ((vf | cmos) & BIT(0)) {
+			dev_err(dev, "ISP teardown producer still enabled module=%u vf=%x cmos=%x\n",
+				i, vf, cmos);
+			return -EBUSY;
+		}
+	}
+	return 0;
+}
+
+static int tb132fu_native_quiesce_reset(struct device *dev)
+{
+	unsigned int i;
+	u32 old, value, dma;
+	u64 deadline;
+	void __iomem *vf, *cmos, *sw;
+	bool sv, acknowledged;
+	int ret;
+
+	/* Stop every producer input before resetting any engine. Preserve all
+	 * control bits except the donor VF/CMOS enable bit, and verify readback.
+	 */
+	for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++) {
+		ret = tb132fu_native_startup_ready(dev);
+		if (ret)
+			return ret;
+		sv = i >= ISP_CAMSV0_IDX;
+		vf = sv ? CAMSV_REG_TG_VF_CON(i) : CAM_REG_TG_VF_CON(i);
+		cmos = sv ? CAMSV_REG_TG_SEN_MODE(i) : CAM_REG_TG_SEN_MODE(i);
+		old = readl(vf);
+		writel(old & ~BIT(0), vf);
+		value = readl(vf);
+		if (value & BIT(0)) {
+			dev_err(dev, "ISP startup VF quiesce readback failed module=%u before=%x observed=%x\n",
+				i, old, value);
+			return -EIO;
+		}
+		old = readl(cmos);
+		writel(old & ~BIT(0), cmos);
+		value = readl(cmos);
+		if (value & BIT(0)) {
+			dev_err(dev, "ISP startup CMOS quiesce readback failed module=%u before=%x observed=%x\n",
+				i, old, value);
+			return -EIO;
+		}
+	}
+	for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++) {
+		ret = tb132fu_native_startup_ready(dev);
+		if (ret)
+			return ret;
+		sv = i >= ISP_CAMSV0_IDX;
+		sw = sv ? CAMSV_REG_SW_CTL(i) : CAM_REG_CTL_SW_CTL(i);
+		/* K52 RAW: 0 -> 1 -> bit1 ack -> 4 -> 0.
+		 * K52 SV: 1 -> low-two-bit ack -> 4 -> 0; SV1 may
+		 * acknowledge IMGO/UFEO through DMA_SOFT_RSTSTAT bits0/5.
+		 */
+		if (!sv)
+			writel(0, sw);
+		writel(1, sw);
+		deadline = ktime_get_ns() + 5 * NSEC_PER_MSEC;
+		dma = 0;
+		for (;;) {
+			value = readl(sw);
+			acknowledged = sv ? (value & 3) == 3 : !!(value & BIT(1));
+			if (!acknowledged && i == ISP_CAMSV1_IDX) {
+				dma = readl(CAMSV_REG_DMA_SOF_RSTSTAT(i));
+				acknowledged = (dma & DMA_ST_MASK_CAMSV_IMGO_OR_UFO) ==
+					DMA_ST_MASK_CAMSV_IMGO_OR_UFO;
+			}
+			if (acknowledged)
+				break;
+			if (ktime_get_ns() >= deadline) {
+				dev_err(dev, "ISP startup reset timeout module=%u sw=%x dma=%x\n",
+					i, value, dma);
+				return -ETIMEDOUT;
+			}
+			udelay(1);
+		}
+		writel(4, sw);
+		writel(0, sw);
+		value = readl(sw);
+		/* Acknowledge bits may be read-only; command bits must be deasserted. */
+		if (value & (BIT(0) | BIT(2))) {
+			dev_err(dev, "ISP startup reset deassert failed module=%u sw=%x\n", i, value);
+			return -EIO;
+		}
+		ret = tb132fu_native_startup_ready(dev);
+		if (ret)
+			return ret;
+		vf = sv ? CAMSV_REG_TG_VF_CON(i) : CAM_REG_TG_VF_CON(i);
+		cmos = sv ? CAMSV_REG_TG_SEN_MODE(i) : CAM_REG_TG_SEN_MODE(i);
+		if ((readl(vf) | readl(cmos)) & BIT(0)) {
+			dev_err(dev, "ISP startup reset left producer enabled module=%u\n", i);
+			return -EIO;
+		}
+		dev_info(dev, "ISP startup reset acknowledged module=%u sw=%x dma=%x\n",
+			i, value, dma);
+	}
+	return 0;
+}
+
+/* Stable per-file TGID references also cover the vm_file lifetime. */
+struct tb132fu_camera_vma_lease {
+	atomic_t vmas;
+	struct pid *owner; /* borrowed from the vm_file-pinned containing session */
+};
+
+struct tb132fu_native_session {
+	struct list_head list;
+	struct file *file;
+	struct pid *owner;
+	struct device *frontend;
+	struct tb132fu_camera_vma_lease frontend_vma;
+	bool activated, quiesced;
+	/* RAW ISP minimum demand; vm_file pins this per-file lifetime. */
+	unsigned int requested_floor_mhz;
+};
+static LIST_HEAD(tb132fu_native_sessions);
+static bool tb132fu_native_receiver_scope;
+struct tb132fu_camera_ccu_lease {
+	struct device *ccu;
+	struct file *file; /* identity only; main's file/session holds this lifetime */
+	struct pid *owner;
+	u64 generation;
+};
+static struct tb132fu_camera_ccu_lease *tb132fu_native_ccu;
+
+int mtk_smi_tb132fu_camera_hold(struct device *dev,
+		struct mtk_smi_tb132fu_camera_handle **handle);
+
+bool tb132fu_camera_frontend_managed(void)
+{
+	return tb132fu_isp_passive_probe();
+}
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VENC_COHORT)
+/* CPU-only VCU capability/control scope. The existing exact attempt-bound
+ * ISP arm is reused; this never grants VENC power, register mmap or DMA.
+ * A trylock avoids a VCU/session -> ISP/producer blocking lock inversion.
+ */
+int tb132fu_camera_vcu_control_scope(void)
+{
+ int ret = -EAGAIN;
+
+ if (in_atomic() || irqs_disabled())
+  return -EWOULDBLOCK;
+ if (!mutex_trylock(&tb132fu_native_lock))
+  return -EAGAIN;
+ if (tb132fu_isp_passive_owner && tb132fu_native_spent && tb132fu_native_armed &&
+     !tb132fu_native_poisoned && !tb132fu_native_frontend_retiring)
+  ret = 0;
+ mutex_unlock(&tb132fu_native_lock);
+ return ret;
+}
+#endif
+
+static bool tb132fu_native_frontend_authentic(struct device *dev)
+{
+	struct device_node *node;
+	struct resource res;
+	bool valid;
+
+	if (!dev || !dev->of_node)
+		return false;
+	node = of_find_node_by_path("/seninf_top@1a004000");
+	if (!node)
+		return false;
+	valid = dev->of_node == node && of_device_is_available(node) &&
+		!of_address_to_resource(node, 0, &res) &&
+		res.start == 0x1a004000 && resource_size(&res) == 0x1000;
+	if (valid && !tb132fu_camera_sensor_id_only())
+		valid = of_property_match_string(node, "reg-names", "analog") == 1 &&
+			!of_address_to_resource(node, 1, &res) &&
+			res.start == 0x11c80000 && resource_size(&res) == 0x10000;
+	of_node_put(node);
+	return valid;
+}
+
+int tb132fu_camera_frontend_get(struct device *seninf, struct file *file)
+{
+	struct tb132fu_native_session *session, *existing;
+	int ret = -EHOSTDOWN;
+	struct tb132fu_camera_guard_ticket *ticket = NULL;
+
+	if (!file || !tb132fu_native_frontend_authentic(seninf))
+		return -ENODEV;
+	ret = tb132fu_native_guard_admit(task_tgid(current), &ticket);
+	if (ret)
+		return ret;
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+	if (!session) {
+		tb132fu_camera_guard_ticket_put(ticket);
+		return -ENOMEM;
+	}
+	session->file = file;
+	session->owner = get_pid(task_tgid(current));
+	session->frontend_vma.owner = session->owner;
+	session->frontend = get_device(seninf);
+	mutex_lock(&tb132fu_native_lock);
+	/* Mode can change while this caller waits for native_lock. */
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(task_tgid(current));
+		if (ret)
+			goto out;
+	}
+	ret = -EHOSTDOWN;
+	if (!tb132fu_isp_passive_owner || !tb132fu_native_armed ||
+	    !tb132fu_native_clocks_acquired || tb132fu_native_poisoned ||
+	    tb132fu_native_frontend_retiring)
+		goto out;
+	if (tb132fu_native_frontends == UINT_MAX) {
+		ret = -EMFILE;
+		goto out;
+	}
+	list_for_each_entry(existing, &tb132fu_native_sessions, list) {
+		if (existing->file == file) {
+			ret = -EEXIST;
+			goto out;
+		}
+		if (existing->owner != session->owner) {
+			ret = -EACCES;
+			goto out;
+		}
+	}
+	/* A closed CameraClient may leave HAL allocation handles alive. Their
+	 * retained translations belong to the original PID object even when the
+	 * ordinary file/session list is empty. Retire newly unowned allocations
+	 * at the already-proven idle boundary before admitting another frontend.
+	 */
+	if (tb132fu_native_dma_parked) {
+		/* Reap only genuinely unowned maps under the admitted empty native
+		 * transaction. Exited-HAL pins are not external buffer ownership.
+		 * Any old-owner map still externally owned remains PARKED and blocks
+		 * the successor; never transfer its identity or resume it as new work.
+		 */
+		ret = tb132fu_native_supplier_retire();
+		if (ret)
+			goto out;
+		if (!tb132fu_native_dma_owner_allowed(session->owner)) {
+			ret = -EACCES;
+			goto out;
+		}
+	}
+	/* First SENINF admission precedes the pinned HAL's CAMMUX cleanup.
+	 * Require an empty software producer/rail/VMA transaction while holding
+	 * native_lock; an existing hardware owner must not be taken over here.
+	 */
+	if (!tb132fu_native_frontends &&
+	    (tb132fu_native_ccu || tb132fu_native_users || tb132fu_native_powered ||
+	     tb132fu_native_producer_clocks || atomic_read(&tb132fu_native_vmas) ||
+	     atomic_read(&tb132fu_native_frontend_vmas) ||
+	     !tb132fu_camera_sensor_power_idle(0) ||
+	     !tb132fu_camera_sensor_power_idle(1))) {
+		ret = -EBUSY;
+		dev_err(seninf, "camera first frontend refused: existing producer, rail or VMA ownership\n");
+		goto out;
+	}
+	ret = tb132fu_native_supplier_get();
+	if (ret)
+		goto retain;
+	if (tb132fu_native_dma_parked) {
+		ret = tb132fu_native_dma_resume(session->owner);
+		if (ret)
+			goto retain;
+	}
+	/* This grants allocator access only. ISP fops still require a real ISP
+	 * open, its software state, reset acknowledgement and producer clocks.
+	 */
+	tb132fu_native_frontends++;
+	tb132fu_native_dma_parked = false;
+	list_add_tail(&session->list, &tb132fu_native_sessions);
+	/* Published session now owns native lifetime under this retained lock. */
+	tb132fu_camera_guard_ticket_put(ticket);
+	return 0;
+retain:
+	if (tb132fu_native_smi || tb132fu_native_memory.lease) {
+		tb132fu_native_poisoned = true;
+		__pm_stay_awake(isp_wake_lock);
+	} else {
+		__pm_relax(isp_wake_lock);
+	}
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	if (session) {
+		put_device(session->frontend);
+		put_pid(session->owner);
+		kfree(session);
+	}
+	tb132fu_camera_guard_ticket_put(ticket);
+	return ret;
+}
+
+int tb132fu_camera_frontend_fail(struct device *seninf, struct file *file,
+			       int error)
+{
+	struct tb132fu_native_session *session;
+	int ret = -ESTALE;
+
+	if (!file || error >= 0)
+		return -EINVAL;
+	mutex_lock(&tb132fu_native_lock);
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->file == file && session->frontend == seninf) {
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+			dev_err(seninf, "camera frontend teardown uncertain ret=%d; lease retained, new work blocked\n",
+				error);
+			ret = 0;
+			break;
+		}
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* All session helpers below require the native lifetime mutex. */
+static struct tb132fu_native_session *tb132fu_native_frontend_session(
+		struct device *dev, struct file *file)
+{
+	struct tb132fu_native_session *session;
+
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->file == file && session->frontend == dev)
+			return session;
+	return NULL;
+}
+
+int tb132fu_camera_frontend_opened(struct device *dev, struct file *file)
+{
+	struct tb132fu_native_session *session;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	session = tb132fu_native_frontend_session(dev, file);
+	if (!session || session->activated || session->quiesced ||
+	    tb132fu_native_poisoned || tb132fu_native_frontend_retiring)
+		return -EUCLEAN;
+	session->activated = true;
+	return 0;
+}
+
+void tb132fu_camera_frontend_unlock(void)
+{
+	mutex_unlock(&tb132fu_native_lock);
+}
+
+int tb132fu_camera_frontend_lock(struct device *dev, struct file *file)
+{
+	struct tb132fu_native_session *session;
+	int ret = -EACCES;
+
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(task_tgid(current));
+		if (ret)
+			return ret;
+	}
+	mutex_lock(&tb132fu_native_lock);
+	/* Mode can change while this caller waits for native_lock. */
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(task_tgid(current));
+		if (ret)
+			goto fail;
+	}
+	ret = -EACCES;
+	session = tb132fu_native_frontend_session(dev, file);
+	if (!session || session->owner != task_tgid(current) ||
+	    !session->activated || session->quiesced)
+		goto fail;
+	ret = -EHOSTDOWN;
+	if (!tb132fu_native_armed || tb132fu_native_poisoned ||
+	    tb132fu_native_frontend_retiring)
+		goto fail;
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+					 tb132fu_native_smi);
+	if (!ret)
+		return 0;
+fail:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+struct tb132fu_camera_vma_lease *tb132fu_camera_frontend_vma_lease(
+		struct device *dev, struct file *file)
+{
+	struct tb132fu_native_session *session;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	session = tb132fu_native_frontend_session(dev, file);
+	if (!session || session->owner != task_tgid(current) ||
+	    !session->activated || session->quiesced ||
+	    tb132fu_native_poisoned || tb132fu_native_frontend_retiring)
+		return ERR_PTR(-EACCES);
+	return &session->frontend_vma;
+}
+
+void tb132fu_camera_frontend_vma_get(struct tb132fu_camera_vma_lease *lease)
+{
+	/* The VMA's vm_file keeps the containing session alive. These callbacks
+	 * also run on VMA splitting under mmap_lock: do not take native_lock.
+	 */
+	if (WARN_ON_ONCE(!lease)) {
+		WRITE_ONCE(tb132fu_native_poisoned, true);
+		return;
+	}
+	if (WARN_ON_ONCE(atomic_inc_return(&lease->vmas) <= 0))
+		WRITE_ONCE(tb132fu_native_poisoned, true);
+	if (WARN_ON_ONCE(atomic_inc_return(&tb132fu_native_frontend_vmas) <= 0))
+		WRITE_ONCE(tb132fu_native_poisoned, true);
+}
+
+void tb132fu_camera_frontend_vma_put(struct tb132fu_camera_vma_lease *lease)
+{
+	/* mmap_lock may be held: never take native_lock in a VMA callback. */
+	if (WARN_ON_ONCE(!lease)) {
+		WRITE_ONCE(tb132fu_native_poisoned, true);
+		return;
+	}
+	if (WARN_ON_ONCE(atomic_dec_return(&lease->vmas) < 0))
+		WRITE_ONCE(tb132fu_native_poisoned, true);
+	if (WARN_ON_ONCE(atomic_dec_return(&tb132fu_native_frontend_vmas) < 0))
+		WRITE_ONCE(tb132fu_native_poisoned, true);
+}
+
+bool tb132fu_camera_frontend_vma_owned(struct tb132fu_camera_vma_lease *lease)
+{
+	/* Called under mmap_lock. The file retains the PID, clock and supplier
+	 * lease; no native_lock acquisition or revocation is allowed here.
+	 */
+	return lease &&
+		(!tb132fu_camera_guard_enabled() ||
+		 !tb132fu_camera_guard_check(lease->owner)) && lease->owner == task_tgid(current) &&
+		atomic_read(&lease->vmas) > 0 &&
+		!READ_ONCE(tb132fu_native_poisoned);
+}
+
+bool tb132fu_camera_sensor_owned(void)
+{
+	return READ_ONCE(tb132fu_native_sensor_actor) == current;
+}
+
+void tb132fu_camera_sensor_fail(int error)
+{
+	lockdep_assert_held(&tb132fu_native_lock);
+	tb132fu_native_poisoned = true;
+	if (isp_wake_lock)
+		__pm_stay_awake(isp_wake_lock);
+	if (tb132fu_isp_passive_owner)
+		dev_err(&tb132fu_isp_passive_owner->dev,
+			"camera sensor/receiver uncertain ret=%d; ownership retained\n",
+			error);
+}
+
+int tb132fu_camera_sensor_lock(struct pid *owner, bool require_frontend)
+{
+	struct tb132fu_native_session *session;
+	bool found = false;
+	int ret = -EACCES;
+
+	if (!owner)
+		return -EINVAL;
+	/* Static fitted metadata (require_frontend=false) never starts a timer. */
+	if (tb132fu_camera_sensor_owned())
+		return -EDEADLK;
+	mutex_lock(&tb132fu_native_lock);
+	if (tb132fu_native_poisoned || tb132fu_native_frontend_retiring)
+		goto fail;
+	if (require_frontend) {
+		if (!tb132fu_isp_passive_owner || !tb132fu_native_armed)
+			goto fail;
+		list_for_each_entry(session, &tb132fu_native_sessions, list)
+			if (session->frontend && session->activated &&
+			    !session->quiesced && session->owner == owner)
+				found = true;
+		if (!found)
+			goto fail;
+		/* No owned frontend means the metadata-only caller may use its exact
+		 * static fallback. Only a genuine hardware grant checks the cohort. */
+		if (tb132fu_camera_guard_enabled()) {
+			ret = tb132fu_camera_guard_check(owner);
+			if (ret)
+				goto fail;
+		}
+		ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+						 tb132fu_native_smi);
+		if (ret)
+			goto fail;
+		/* Conservatively latch any admitted sensor ioctl, including metadata:
+		 * this stage has no per-command hardware/page retirement certificate.
+		 */
+		tb132fu_native_sensor_admitted = true;
+	}
+	tb132fu_native_sensor_owner = owner;
+	WRITE_ONCE(tb132fu_native_sensor_actor, current);
+	return 0;
+fail:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+int tb132fu_camera_sensor_stop_lock(struct pid *owner)
+{
+	struct tb132fu_native_session *session;
+	u64 generation = 0;
+	bool found = false;
+	int ret;
+
+	if (!owner || tb132fu_camera_sensor_owned())
+		return -EACCES;
+	ret = tb132fu_camera_guard_stop_validate(owner, &generation);
+	if (ret)
+		return ret;
+	mutex_lock(&tb132fu_native_lock);
+	ret = -EACCES;
+	if (tb132fu_native_poisoned || tb132fu_native_frontend_retiring ||
+	    !tb132fu_isp_passive_owner || !tb132fu_native_armed)
+		goto fail;
+	list_for_each_entry(session, &tb132fu_native_sessions, list) {
+		if (!session->frontend || !session->activated || session->quiesced)
+			continue;
+		if (session->owner != owner)
+			goto fail;
+		found = true;
+	}
+	if (!found)
+		goto fail;
+	/* Recheck the exact sealed generation after acquiring the provider lock. */
+	ret = tb132fu_camera_guard_stop_validate(owner, &generation);
+	if (ret)
+		goto fail;
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+					 tb132fu_native_smi);
+	if (ret)
+		goto fail;
+	tb132fu_native_sensor_admitted = true;
+	tb132fu_native_sensor_owner = owner;
+	WRITE_ONCE(tb132fu_native_sensor_actor, current);
+	return 0;
+fail:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+void tb132fu_camera_sensor_unlock(void)
+{
+	lockdep_assert_held(&tb132fu_native_lock);
+	WRITE_ONCE(tb132fu_native_sensor_actor, NULL);
+	tb132fu_native_sensor_owner = NULL;
+	mutex_unlock(&tb132fu_native_lock);
+}
+
+/* A digital-only legacy DT retains the physically qualified ID-only scope. */
+bool tb132fu_camera_sensor_id_only(void)
+{
+	return tb132fu_isp_passive_probe() && !READ_ONCE(tb132fu_native_receiver_scope);
+}
+
+int tb132fu_camera_receiver_configure(struct device *dev, bool enable)
+{
+	struct resource res;
+	int ret = 0;
+
+	if (!tb132fu_native_frontend_authentic(dev))
+		return -ENODEV;
+	if (enable && !of_property_read_bool(dev->of_node,
+					   "mediatek,tb132fu-fitted-dphy"))
+		return 0;
+	if (enable &&
+	    (of_property_match_string(dev->of_node, "reg-names", "analog") != 1 ||
+	     of_address_to_resource(dev->of_node, 1, &res) ||
+	     res.start != 0x11c80000 || resource_size(&res) != 0x10000))
+		return -ENODEV;
+	mutex_lock(&tb132fu_native_lock);
+	if (tb132fu_native_armed || tb132fu_native_frontends || tb132fu_native_users ||
+	    atomic_read(&tb132fu_native_frontend_vmas) || atomic_read(&tb132fu_native_vmas) ||
+	    !tb132fu_camera_sensor_power_idle(0) || !tb132fu_camera_sensor_power_idle(1))
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(tb132fu_native_receiver_scope, enable);
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+bool tb132fu_camera_sensor_power_idle(unsigned int idx)
+{
+	lockdep_assert_held(&tb132fu_native_lock);
+	return idx < ARRAY_SIZE(tb132fu_native_sensor_power) &&
+		tb132fu_native_sensor_power[idx].phase == TB132FU_SENSOR_EMPTY &&
+		!tb132fu_native_sensor_power[idx].owner;
+}
+
+static struct device *tb132fu_native_sensor_frontend(void)
+{
+	struct tb132fu_native_session *session;
+
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->frontend && session->activated && !session->quiesced &&
+		    session->owner == tb132fu_native_sensor_owner)
+			return session->frontend;
+	return NULL;
+}
+
+static bool tb132fu_native_sensor_sessions_owned(void)
+{
+	struct tb132fu_native_session *session;
+	bool frontend = false;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	list_for_each_entry(session, &tb132fu_native_sessions, list) {
+		if (session->owner != tb132fu_native_sensor_owner)
+			return false;
+		if (session->frontend) {
+			if (!session->activated || session->quiesced)
+				return false;
+			frontend = true;
+		}
+	}
+	return frontend;
+}
+
+int tb132fu_camera_sensor_power_prepare(unsigned int idx, bool on)
+{
+	struct device *frontend;
+	unsigned int i;
+	int ret;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (!tb132fu_camera_sensor_owned() || !tb132fu_native_sensor_owner)
+		return -EACCES;
+	if (idx >= ARRAY_SIZE(tb132fu_native_sensor_power))
+		return -EINVAL;
+	if (!tb132fu_native_armed || tb132fu_native_poisoned ||
+	    tb132fu_native_frontend_retiring)
+		return -EBUSY;
+	if (tb132fu_camera_sensor_id_only()) {
+		if (tb132fu_native_users || tb132fu_native_powered ||
+		    tb132fu_native_producer_clocks || atomic_read(&tb132fu_native_vmas) ||
+		    atomic_read(&tb132fu_native_frontend_vmas))
+			return -EBUSY;
+	} else if (!tb132fu_native_sensor_sessions_owned()) {
+		return -EACCES;
+	}
+	frontend = tb132fu_native_sensor_frontend();
+	if (!frontend)
+		return -ENODEV;
+	ret = tb132fu_seninf_sensor_id_ready(frontend, idx);
+	if (ret)
+		return ret;
+	if (on) {
+		for (i = 0; i < ARRAY_SIZE(tb132fu_native_sensor_power); i++)
+			if (!tb132fu_camera_sensor_power_idle(i) &&
+			    (tb132fu_camera_sensor_id_only() || i == idx ||
+			     tb132fu_native_sensor_power[i].phase != TB132FU_SENSOR_ON ||
+			     tb132fu_native_sensor_power[i].owner != tb132fu_native_sensor_owner))
+				return -EALREADY;
+		tb132fu_native_sensor_power[idx].owner = get_pid(tb132fu_native_sensor_owner);
+		tb132fu_native_sensor_power[idx].phase = TB132FU_SENSOR_POWERING_ON;
+	} else {
+		if (tb132fu_native_sensor_power[idx].phase != TB132FU_SENSOR_ON ||
+		    tb132fu_native_sensor_power[idx].owner != tb132fu_native_sensor_owner)
+			return -EUCLEAN;
+		tb132fu_native_sensor_power[idx].phase = TB132FU_SENSOR_POWERING_OFF;
+	}
+	return 0;
+}
+
+int tb132fu_camera_sensor_power_complete(unsigned int idx, bool on, int error)
+{
+	struct device *frontend;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (idx >= ARRAY_SIZE(tb132fu_native_sensor_power) || !tb132fu_camera_sensor_owned()) {
+		tb132fu_camera_sensor_fail(-EUCLEAN);
+		return -EUCLEAN;
+	}
+	if (tb132fu_native_sensor_power[idx].owner != tb132fu_native_sensor_owner ||
+	    tb132fu_native_sensor_power[idx].phase !=
+	    (on ? TB132FU_SENSOR_POWERING_ON : TB132FU_SENSOR_POWERING_OFF))
+		error = -EUCLEAN;
+	if (!error && on) {
+		/* First publish ANA access after every checked board power step.
+		 * Fault callbacks cannot take native_lock; pending power alone must
+		 * not grant a new PFN to another thread in this owner TGID.
+		 */
+		frontend = tb132fu_native_sensor_frontend();
+		error = frontend ? tb132fu_seninf_route_claim(frontend, idx) : -ENODEV;
+	}
+	if (error) {
+		tb132fu_native_sensor_power[idx].phase = TB132FU_SENSOR_UNCERTAIN;
+		tb132fu_camera_sensor_fail(error);
+		return error;
+	}
+	if (on) {
+		tb132fu_native_sensor_power[idx].phase = TB132FU_SENSOR_ON;
+		tb132fu_native_sensor_on_total++;
+	} else {
+		tb132fu_native_sensor_power[idx].phase = TB132FU_SENSOR_EMPTY;
+		put_pid(tb132fu_native_sensor_power[idx].owner);
+		tb132fu_native_sensor_power[idx].owner = NULL;
+		tb132fu_native_sensor_off_total++;
+	}
+	return 0;
+}
+
+int tb132fu_camera_sensor_power_ready(unsigned int idx)
+{
+	struct device *frontend;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (!tb132fu_camera_sensor_owned() || idx >= ARRAY_SIZE(tb132fu_native_sensor_power))
+		return -EACCES;
+	if (tb132fu_native_poisoned ||
+	    tb132fu_native_sensor_power[idx].phase != TB132FU_SENSOR_ON ||
+	    tb132fu_native_sensor_power[idx].owner != tb132fu_native_sensor_owner)
+		return -EHOSTDOWN;
+	frontend = tb132fu_native_sensor_frontend();
+	return frontend ? tb132fu_seninf_sensor_id_ready(frontend, idx) : -ENODEV;
+}
+
+static ssize_t native_sensor_state_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	unsigned int owners;
+	ssize_t result;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	mutex_lock(&tb132fu_native_lock);
+	owners = !!tb132fu_native_sensor_power[0].owner + !!tb132fu_native_sensor_power[1].owner;
+	result = sysfs_emit(buf, "main=%u sub=%u owners=%u on_total=%llu off_total=%llu id_only=%u poisoned=%u\n",
+		tb132fu_native_sensor_power[0].phase, tb132fu_native_sensor_power[1].phase,
+		owners, (unsigned long long)tb132fu_native_sensor_on_total,
+		(unsigned long long)tb132fu_native_sensor_off_total,
+		tb132fu_camera_sensor_id_only(), tb132fu_native_poisoned);
+	mutex_unlock(&tb132fu_native_lock);
+	return result;
+}
+static DEVICE_ATTR_RO(native_sensor_state);
+
+/* Caller obtained a checked sensor stop. Rail OFF does not retire receiver,
+ * ISP, buffers or mapped register pages: HAL still uses them afterwards.
+ */
+int tb132fu_camera_sensor_poweroff(void)
+{
+	struct device *frontend;
+	unsigned int i;
+	int ret = -EBUSY;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (!tb132fu_camera_sensor_owned())
+		return -EACCES;
+	if (tb132fu_native_poisoned)
+		goto fail;
+	if (tb132fu_camera_sensor_id_only()) {
+		if (tb132fu_native_users || tb132fu_native_powered ||
+		    tb132fu_native_producer_clocks || atomic_read(&tb132fu_native_vmas) ||
+		    atomic_read(&tb132fu_native_frontend_vmas))
+			goto fail;
+	} else if (!tb132fu_native_sensor_sessions_owned()) {
+		ret = -EACCES;
+		/* The sensor FD can outlive checked SENINF retirement. Final close
+		 * needs no hardware access when active sessions, DMA suppliers,
+		 * mappings and sensor rails have already retired.
+		 */
+		if (!tb132fu_native_smi && !tb132fu_native_frontends &&
+		    !tb132fu_native_users && !tb132fu_native_powered &&
+		    !tb132fu_native_producer_clocks && !tb132fu_native_ccu &&
+		    !atomic_read(&tb132fu_native_vmas) &&
+		    !atomic_read(&tb132fu_native_frontend_vmas)) {
+			for (i = 0; i < ARRAY_SIZE(tb132fu_native_sensor_power); i++)
+				if (!tb132fu_camera_sensor_power_idle(i))
+					goto fail;
+			return 0;
+		}
+		goto fail;
+	}
+	for (i = 0; i < ARRAY_SIZE(tb132fu_native_sensor_power); i++)
+		if (tb132fu_native_sensor_power[i].phase != TB132FU_SENSOR_EMPTY &&
+		    (tb132fu_native_sensor_power[i].phase != TB132FU_SENSOR_ON ||
+		     tb132fu_native_sensor_power[i].owner != tb132fu_native_sensor_owner))
+			goto fail;
+	if (!tb132fu_native_smi && !tb132fu_native_frontends) {
+		for (i = 0; i < ARRAY_SIZE(tb132fu_native_sensor_power); i++)
+			if (!tb132fu_camera_sensor_power_idle(i))
+				goto fail;
+		return 0;
+	}
+	frontend = tb132fu_native_sensor_frontend();
+	if (!frontend) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	if (!tb132fu_camera_sensor_id_only()) {
+		/* No idle claim and no receiver MMIO here. Outstanding DMA keeps its
+		 * buffers, IRQs, clocks and supplier references until final retirement.
+		 */
+		ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+						 tb132fu_native_smi);
+		if (!ret)
+			return 0;
+		goto fail;
+	}
+	/* ID-only has never admitted sensor Open/start or writable producer MMIO.
+	 * Caller owns this sensor through the later checked board power OFF.
+	 * No shared receiver/PHY writes are authorized by this proof.
+	 */
+	ret = tb132fu_seninf_quiesce(frontend, false);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_sample(&tb132fu_isp_passive_owner->dev,
+						  tb132fu_native_smi);
+	if (!ret)
+		return 0;
+fail:
+	tb132fu_camera_sensor_fail(ret);
+	return ret;
+}
+
+int tb132fu_camera_frontend_quiesce(struct device *dev, struct file *file)
+{
+	struct tb132fu_native_session *session, *other;
+	bool active_other = false;
+	int ret = -EUCLEAN;
+
+	mutex_lock(&tb132fu_native_lock);
+	session = tb132fu_native_frontend_session(dev, file);
+	if (!session || !session->activated || session->quiesced ||
+	    tb132fu_native_poisoned)
+		goto fail;
+	/* release must follow the actual last vm_file put, including split VMAs.
+	 * A different frontend's mapping is not evidence about this file.
+	 */
+	if (atomic_read(&session->frontend_vma.vmas)) {
+		ret = -EBUSY;
+		goto fail;
+	}
+	/* Count active sessions, not raw open count: concurrent releases must
+	 * not each assume the other will stop hardware before the last clk put.
+	 */
+	list_for_each_entry(other, &tb132fu_native_sessions, list)
+		if (other != session && other->frontend && other->activated &&
+		    !other->quiesced)
+			active_other = true;
+	if (active_other) {
+		session->quiesced = true;
+		ret = 0;
+		goto out;
+	}
+	tb132fu_native_frontend_retiring = true;
+	if (!tb132fu_camera_sensor_power_idle(0) || !tb132fu_camera_sensor_power_idle(1)) {
+		ret = -EBUSY;
+		goto fail;
+	}
+	if (tb132fu_native_users || tb132fu_native_powered ||
+	    tb132fu_native_producer_clocks || atomic_read(&tb132fu_native_vmas) ||
+	    atomic_read(&tb132fu_native_frontend_vmas)) {
+		ret = -EBUSY;
+		goto fail;
+	}
+	tb132fu_native_sensor_owner = session->owner;
+	WRITE_ONCE(tb132fu_native_sensor_actor, current);
+	ret = tb132fu_imgsensor_quiesce(session->owner, false);
+	if (!ret)
+		ret = tb132fu_seninf_quiesce(dev, tb132fu_native_sensor_admitted);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_sample(&tb132fu_isp_passive_owner->dev,
+						  tb132fu_native_smi);
+	if (!ret)
+		ret = tb132fu_imgsensor_quiesce(session->owner, true);
+	WRITE_ONCE(tb132fu_native_sensor_actor, NULL);
+	tb132fu_native_sensor_owner = NULL;
+	if (ret)
+		goto fail;
+	session->quiesced = true;
+	goto out;
+fail:
+	tb132fu_camera_sensor_fail(ret);
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+static bool tb132fu_native_current_session(void)
+{
+	struct tb132fu_native_session *session;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (tb132fu_camera_guard_enabled() &&
+	    tb132fu_camera_guard_check(task_tgid(current)))
+		return false;
+	if (tb132fu_native_frontend_retiring)
+		return false;
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->owner == task_tgid(current) &&
+		    (!session->frontend || (session->activated && !session->quiesced)))
+			return true;
+	return false;
+}
+
+static int tb132fu_native_open(struct inode *inode, struct file *file)
+{
+	struct device *dev = &tb132fu_isp_passive_owner->dev;
+	unsigned int i;
+	unsigned long rate;
+	int ret;
+	struct tb132fu_camera_guard_ticket *ticket = NULL;
+	bool clocks_enabled = false;
+	struct tb132fu_native_session *session;
+
+	if (tb132fu_camera_sensor_id_only())
+		return -EOPNOTSUPP;
+
+	ret = tb132fu_native_guard_admit(task_tgid(current), &ticket);
+	if (ret)
+		return ret;
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+	if (!session) {
+		tb132fu_camera_guard_ticket_put(ticket);
+		return -ENOMEM;
+	}
+	session->file = file;
+	session->owner = get_pid(task_tgid(current));
+	mutex_lock(&tb132fu_native_lock);
+	/* Mode can change while this caller waits for native_lock. */
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(task_tgid(current));
+		if (ret)
+			goto out;
+	}
+	if (!tb132fu_native_armed || tb132fu_native_poisoned ||
+	    tb132fu_native_frontend_retiring) { ret = -EIO; goto out; }
+	{
+		struct tb132fu_native_session *existing;
+
+		list_for_each_entry(existing, &tb132fu_native_sessions, list)
+			if (existing->owner != session->owner) {
+				ret = -EACCES;
+				goto out;
+			}
+	}
+	if (tb132fu_native_users == UINT_MAX) { ret = -EMFILE; goto out; }
+	if (!tb132fu_native_users && tb132fu_native_ccu) { ret = -EBUSY; goto out; }
+	if (!tb132fu_native_users) {
+		/* Authenticate and retain the entire supplier graph before power.
+		 * PREPARED grants kernel reset access only, not a native fd or DMA.
+		 */
+		__pm_stay_awake(isp_wake_lock);
+		if (tb132fu_native_frontends)
+			ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+		else
+			ret = mtk_smi_tb132fu_camera_prepare(dev, &tb132fu_native_smi);
+		if (ret)
+			goto retain;
+		ret = tb132fu_native_request_irqs();
+		if (ret)
+			goto retain;
+		ret = clk_bulk_prepare_enable(27, tb132fu_native_clocks);
+		if (ret)
+			goto retain;
+		clocks_enabled = true;
+		tb132fu_native_producer_clocks = true;
+		if ((readl(tb132fu_native_spm + 0x16c) &
+		     readl(tb132fu_native_spm + 0x170) & GENMASK(26, 23)) != GENMASK(26, 23)) {
+			ret = -EHOSTDOWN;
+			goto retain;
+		}
+		ret = tb132fu_native_quiesce_reset(dev);
+		if (ret)
+			goto retain;
+		/* Commit retains the unchanged strict STAT/internal == 0 proof. */
+		if (tb132fu_native_frontends)
+			ret = mtk_smi_tb132fu_camera_sample(dev, tb132fu_native_smi);
+		else
+			ret = mtk_smi_tb132fu_camera_commit(dev, tb132fu_native_smi);
+		if (ret)
+			goto retain;
+		ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+		if (ret)
+			goto retain;
+		/* The previous HAL configuration can free buffers after its last
+		 * ISP close while SENINF remains open. Reclaim only now-unowned CAM
+		 * mappings after the existing all-producer reset/idle proof, before
+		 * ISP_open, IRQ enable or publishing this new file. CCU, old ISP
+		 * files and register VMAs cannot coexist with this first-open phase.
+		 */
+		ret = tb132fu_native_dma_reap_idle();
+		if (ret)
+			goto retain;
+		/* CAM gate -> cam_ck -> cam_sel, authenticated at native probe. */
+		rate = clk_get_rate(tb132fu_native_clocks[11].clk);
+		if (rate < 500000 || (u64)rate > (u64)UINT_MAX * 1000000) {
+			ret = -EIO;
+			goto retain;
+		}
+		tb132fu_native_fixed_rate = rate;
+	}
+	/* The native policy holds 624 MHz; a default demand must be satisfied
+	 * before admitting a new file, including additional opens.
+	 */
+	if (tb132fu_native_fixed_rate != 624000000UL ||
+	    clk_get_rate(tb132fu_native_clocks[11].clk) != 624000000UL) {
+		ret = -ESTALE;
+		if (!tb132fu_native_users)
+			goto retain;
+		goto out;
+	}
+	/* Allocate per-file/native software state only after supplier commit.
+	 * IRQs remain dormant until these state transitions have completed.
+	 */
+	ret = ISP_open(inode, file);
+	if (ret) {
+		if (file->private_data)
+			ISP_release(inode, file);
+		if (!tb132fu_native_users)
+			goto retain;
+		goto out;
+	}
+	if (!tb132fu_native_users) {
+		WRITE_ONCE(tb132fu_native_powered, true);
+		for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++)
+			G_u4EnableClockCount[i] = 1;
+		for (i = ISP_CAM_A_IDX; i <= ISP_CAM_C_IDX; i++)
+			ISP_ConfigDMAControl(i);
+		for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++)
+			enable_irq(isp_devs[i].irq);
+	}
+	session->requested_floor_mhz = 624;
+	tb132fu_native_users++;
+	list_add_tail(&session->list, &tb132fu_native_sessions);
+	session = NULL;
+	goto out;
+retain:
+	if (tb132fu_native_smi) {
+		tb132fu_native_poisoned = true;
+		__pm_stay_awake(isp_wake_lock);
+		dev_err(dev, "ISP startup refused ret=%d; suppliers/pins retained, all27=%u, IRQs dormant\n",
+			ret, clocks_enabled);
+	} else {
+		__pm_relax(isp_wake_lock);
+	}
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	if (session) {
+		put_pid(session->owner);
+		kfree(session);
+	}
+	tb132fu_camera_guard_ticket_put(ticket);
+	return ret;
+}
+
+/* K52 imports pin RAW buffers; allocation/configuration/IOVA remain owned by
+ * ION and its exact pseudo-IOMMU client. These entries never attach or map.
+ * The legacy table spans all opens, including fd references retained by VMAs.
+ * A stable TGID identity prevents unrelated fd tables from sharing an entry.
+ */
+#define TB132FU_NATIVE_ION_KEEP_MAX 128
+struct tb132fu_native_ion_pin {
+	struct list_head list;
+	struct dma_buf *buffer;
+	struct pid *owner;
+	unsigned int module, port, refs;
+	int fd;
+};
+static LIST_HEAD(tb132fu_native_ion_pins);
+static DEFINE_MUTEX(tb132fu_native_ion_lock);
+
+static bool tb132fu_native_ion_module(unsigned int module)
+{
+	/* The actual K52 table deliberately excludes inner and CAMSV modules. */
+	return module >= ISP_CAM_A_IDX && module <= ISP_CAM_C_IDX;
+}
+
+static bool tb132fu_native_ion_command(unsigned int cmd)
+{
+	return cmd == ISP_ION_IMPORT || cmd == ISP_ION_FREE ||
+	       cmd == ISP_ION_FREE_BY_HWMODULE;
+}
+
+static void tb132fu_native_ion_drop(unsigned int module, struct pid *owner)
+{
+	struct tb132fu_native_ion_pin *pin, *next;
+	LIST_HEAD(retired);
+
+	mutex_lock(&tb132fu_native_ion_lock);
+	list_for_each_entry_safe(pin, next, &tb132fu_native_ion_pins, list)
+		if ((!owner || pin->owner == owner) &&
+		    (module == ISP_DEV_NODE_NUM || pin->module == module))
+			list_move_tail(&pin->list, &retired);
+	mutex_unlock(&tb132fu_native_ion_lock);
+	/* A final put may unmap ION backing: never put under a spinlock. */
+	list_for_each_entry_safe(pin, next, &retired, list) {
+		list_del(&pin->list);
+		dma_buf_put(pin->buffer);
+		put_pid(pin->owner);
+		kfree(pin);
+	}
+}
+
+static long tb132fu_native_ion_ioctl(unsigned int cmd, unsigned long arg)
+{
+	struct ISP_DEV_ION_NODE_STRUCT node;
+	struct tb132fu_native_ion_pin *pin, *match = NULL;
+	struct dma_buf *buffer = NULL, *retired = NULL;
+	struct pid *owner = task_tgid(current);
+	unsigned int occupied = 0;
+	int ret = 0;
+
+	/* This pointer-free record has the same 104-byte ARM32/ARM64 ABI. */
+	BUILD_BUG_ON(sizeof(node) != 104);
+	BUILD_BUG_ON(offsetof(struct ISP_DEV_ION_NODE_STRUCT, memID) != 8);
+	BUILD_BUG_ON(offsetof(struct ISP_DEV_ION_NODE_STRUCT, dma_pa) != 16);
+	BUILD_BUG_ON(offsetof(struct ISP_DEV_ION_NODE_STRUCT, va) != 24);
+	BUILD_BUG_ON(offsetof(struct ISP_DEV_ION_NODE_STRUCT, size) != 32);
+	/* Unobserved bulk retirement has no producer-quiescence contract yet. */
+	if (cmd == ISP_ION_FREE_BY_HWMODULE)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&node, (void __user *)arg, sizeof(node)))
+		return -EFAULT;
+	if (!tb132fu_native_ion_module(node.devNode) || node.dmaPort < 0 ||
+	    node.dmaPort >= _dma_max_wr_ || node.memID <= 0)
+		return -EFAULT;
+	if (cmd == ISP_ION_IMPORT) {
+		buffer = dma_buf_get(node.memID);
+		if (IS_ERR(buffer))
+			return PTR_ERR(buffer);
+	}
+	mutex_lock(&tb132fu_native_ion_lock);
+	list_for_each_entry(pin, &tb132fu_native_ion_pins, list) {
+		if (pin->module != node.devNode || pin->port != node.dmaPort)
+			continue;
+		occupied++;
+		if (pin->owner == owner && pin->fd == node.memID)
+			match = pin;
+	}
+	if (cmd == ISP_ION_IMPORT) {
+		if (match) {
+			/* Resolve every import fd. A recycled numeric fd must not pin an
+			 * unrelated object while the prior import is still outstanding.
+			 */
+			if (match->buffer != buffer)
+				ret = -ESTALE;
+			else if (match->refs == UINT_MAX)
+				ret = -EOVERFLOW;
+			else
+				match->refs++;
+		} else if (occupied >= TB132FU_NATIVE_ION_KEEP_MAX) {
+			ret = -ENOSPC;
+		} else {
+			pin = kzalloc(sizeof(*pin), GFP_KERNEL);
+			if (!pin) {
+				ret = -ENOMEM;
+			} else {
+				pin->buffer = buffer;
+				pin->owner = get_pid(owner);
+				pin->module = node.devNode;
+				pin->port = node.dmaPort;
+				pin->fd = node.memID;
+				pin->refs = 1;
+				list_add_tail(&pin->list, &tb132fu_native_ion_pins);
+				buffer = NULL; /* This entry owns the one dma-buf reference. */
+			}
+		}
+	} else if (!match) {
+		ret = -EFAULT;
+	} else if (!--match->refs) {
+		retired = match->buffer;
+		list_del(&match->list);
+		put_pid(match->owner);
+		kfree(match);
+	}
+	mutex_unlock(&tb132fu_native_ion_lock);
+	if (buffer)
+		dma_buf_put(buffer);
+	if (retired)
+		dma_buf_put(retired);
+	return ret;
+}
+
+#if defined(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+    IS_BUILTIN(CONFIG_MTK_IOMMU_V2) && IS_BUILTIN(CONFIG_ION) && \
+    IS_BUILTIN(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT)
+/* Metadata only: never hold this lock over a supplier/exporter operation.
+ * A map owns one reference; a reused IOVA does not create another claim.
+ * Cross-broker mapping is refused until a shared P1/P2 contract is qualified.
+ */
+struct tb132fu_camera_dma_claim_entry {
+	struct list_head list;
+	struct ion_buffer *buffer;
+	u32 broker;
+	unsigned int refs;
+};
+
+static LIST_HEAD(tb132fu_camera_dma_claims);
+static DEFINE_MUTEX(tb132fu_camera_dma_claim_lock);
+
+static bool tb132fu_camera_dma_broker_allowed(u32 broker)
+{
+	return broker == TB132FU_DMA_BROKER_CAM ||
+	       broker == TB132FU_DMA_BROKER_DIP ||
+	       (IS_BUILTIN(CONFIG_MTK_CAMERA_RSC_ISP6S) &&
+		broker == TB132FU_DMA_BROKER_RSC) ||
+	       (IS_BUILTIN(CONFIG_MTK_TB132FU_CCU_NATIVE) &&
+		broker == TB132FU_DMA_BROKER_CCU);
+}
+
+int tb132fu_camera_dma_claim(struct ion_buffer *buffer, u32 broker)
+{
+	struct tb132fu_camera_dma_claim_entry *entry;
+	int ret = 0;
+
+	if (!buffer || !tb132fu_camera_dma_broker_allowed(broker))
+		return -EINVAL;
+	mutex_lock(&tb132fu_camera_dma_claim_lock);
+	list_for_each_entry(entry, &tb132fu_camera_dma_claims, list) {
+		if (entry->buffer != buffer)
+			continue;
+		if (entry->broker != broker)
+			ret = -EBUSY;
+		else if (entry->refs == UINT_MAX)
+			ret = -EOVERFLOW;
+		else
+			entry->refs++;
+		goto out;
+	}
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	entry->buffer = buffer;
+	entry->broker = broker;
+	entry->refs = 1;
+	list_add_tail(&entry->list, &tb132fu_camera_dma_claims);
+out:
+	mutex_unlock(&tb132fu_camera_dma_claim_lock);
+	return ret;
+}
+
+int tb132fu_camera_dma_unclaim(struct ion_buffer *buffer, u32 broker)
+{
+	struct tb132fu_camera_dma_claim_entry *entry;
+	int ret = -EUCLEAN;
+
+	if (!buffer || !tb132fu_camera_dma_broker_allowed(broker))
+		return -EINVAL;
+	mutex_lock(&tb132fu_camera_dma_claim_lock);
+	list_for_each_entry(entry, &tb132fu_camera_dma_claims, list) {
+		if (entry->buffer != buffer)
+			continue;
+		if (entry->broker != broker || !entry->refs)
+			goto out;
+		if (!--entry->refs) {
+			list_del(&entry->list);
+			kfree(entry);
+		}
+		ret = 0;
+		break;
+	}
+out:
+	mutex_unlock(&tb132fu_camera_dma_claim_lock);
+	return ret;
+}
+
+enum tb132fu_native_dma_phase {
+	TB132FU_DMA_ATTACHING,
+	TB132FU_DMA_MAPPING,
+	TB132FU_DMA_READY,
+	TB132FU_DMA_PARKED,
+	TB132FU_DMA_RETIRING,
+	TB132FU_DMA_QUARANTINED,
+};
+
+struct tb132fu_native_dma_map {
+	struct list_head list;
+	struct ion_buffer *key;
+	struct dma_buf *buffer;
+	struct dma_buf_attachment *attachment;
+	struct sg_table *table;
+	struct device *client;
+	struct iommu_domain *domain;
+	struct pid *owner;
+	dma_addr_t iova;
+	size_t length, span;
+	u32 port;
+	enum tb132fu_native_dma_phase phase;
+	unsigned int borrowers;
+};
+
+/* Map/cache/retirement hold native_lock. The separate registry lock lets the
+ * ION exporter validate its exact attachment without reentering native_lock.
+ * Never hold this registry lock across a DMA-BUF or DMA API operation.
+ */
+static LIST_HEAD(tb132fu_native_dma_maps);
+static DEFINE_MUTEX(tb132fu_native_dma_registry_lock);
+static unsigned int tb132fu_native_dma_count;
+static u64 tb132fu_native_dma_mapped_total, tb132fu_native_dma_retired_total;
+
+static bool tb132fu_native_dma_owner_allowed(struct pid *owner)
+{
+	struct tb132fu_native_dma_map *map;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list)
+		if (map->owner != owner)
+			return false;
+	return true;
+}
+
+static void tb132fu_native_dma_phase(struct tb132fu_native_dma_map *map,
+				   enum tb132fu_native_dma_phase phase)
+{
+	mutex_lock(&tb132fu_native_dma_registry_lock);
+	map->phase = phase;
+	mutex_unlock(&tb132fu_native_dma_registry_lock);
+}
+
+static bool tb132fu_native_dma_attachment_phase(struct dma_buf_attachment *attachment,
+					      enum tb132fu_native_dma_phase phase,
+					      bool require_tgid)
+{
+	struct tb132fu_native_dma_map *map;
+	bool owned = false;
+
+	if (!attachment || !tb132fu_isp_passive_probe())
+		return false;
+	mutex_lock(&tb132fu_native_dma_registry_lock);
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list)
+		if (map->phase == phase &&
+		    map->attachment == attachment &&
+		    map->buffer == attachment->dmabuf &&
+		    map->client == attachment->dev &&
+		    (!require_tgid || map->owner == task_tgid(current)) &&
+		    tb132fu_camera_iova_port_allowed(map->port) &&
+		    READ_ONCE(tb132fu_native_armed) &&
+		    READ_ONCE(tb132fu_native_smi) &&
+		    (phase == TB132FU_DMA_RETIRING ||
+		     READ_ONCE(tb132fu_native_users) ||
+		     READ_ONCE(tb132fu_native_frontends)) &&
+		    !READ_ONCE(tb132fu_native_poisoned) &&
+		    (phase == TB132FU_DMA_RETIRING ||
+		     !tb132fu_camera_guard_enabled() ||
+		     !tb132fu_camera_guard_check(map->owner))) {
+			/* Map/cache/drop establish the live supplier proof before
+			 * exporter entry. The registry phase and retained supplier
+			 * lease also cover early maps and final unmap after ISP stop.
+			 * Do not reenter native_lock or take a supplier lock here.
+			 */
+			owned = true;
+			break;
+		}
+	mutex_unlock(&tb132fu_native_dma_registry_lock);
+	return owned;
+}
+
+bool tb132fu_camera_dma_attachment_owned(struct dma_buf_attachment *attachment)
+{
+	return tb132fu_native_dma_attachment_phase(attachment, TB132FU_DMA_MAPPING, true);
+}
+
+bool tb132fu_camera_dma_attachment_syncable(struct dma_buf_attachment *attachment)
+{
+	return tb132fu_native_dma_attachment_phase(attachment, TB132FU_DMA_READY, false);
+}
+
+bool tb132fu_camera_dma_attachment_retiring(struct dma_buf_attachment *attachment)
+{
+	return tb132fu_native_dma_attachment_phase(attachment, TB132FU_DMA_RETIRING, false);
+}
+
+static int tb132fu_native_dma_translations(struct tb132fu_native_dma_map *map,
+					 bool mapped)
+{
+	struct scatterlist *sg;
+	size_t offset = 0;
+	unsigned int i;
+
+	if (!map->table || !map->domain || !map->span)
+		return -EINVAL;
+	for_each_sgtable_sg(map->table, sg, i) {
+		size_t page, next;
+
+		if (sg->offset || !sg->length || !PAGE_ALIGNED(sg->length) ||
+		    check_add_overflow(offset, (size_t)sg->length, &next) ||
+		    next > map->span)
+			return -ERANGE;
+		for (page = 0; page < sg->length; page += PAGE_SIZE) {
+			phys_addr_t phys = iommu_iova_to_phys(map->domain,
+						map->iova + offset + page);
+
+			if (mapped ? phys != sg_phys(sg) + page : phys != 0)
+				return -EIO;
+		}
+		offset = next;
+	}
+	return offset == map->span ? 0 : -ERANGE;
+}
+
+/* No producer admission until every preserved allocation still resolves to
+ * its exact pinned pages. A cached HAL address need not issue GET_IOVA again.
+ * PARKED does not grant cache/borrow/map permission through the registry.
+ */
+static int tb132fu_native_dma_resume(struct pid *owner)
+{
+	struct tb132fu_native_dma_map *map;
+	int ret;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (!tb132fu_native_dma_owner_allowed(owner))
+		return -EACCES;
+	ret = tb132fu_native_supplier_get();
+	if (ret)
+		return ret;
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map->phase != TB132FU_DMA_PARKED || map->borrowers)
+			return -EUCLEAN;
+		ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+						 tb132fu_native_smi);
+		if (!ret)
+			ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			return ret;
+		}
+	}
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list)
+		tb132fu_native_dma_phase(map, TB132FU_DMA_READY);
+	return 0;
+}
+
+static int tb132fu_native_dma_validate(struct tb132fu_native_dma_map *map)
+{
+	struct scatterlist *sg;
+	dma_addr_t cursor, next;
+	size_t span = 0, next_span;
+	unsigned int i;
+
+	if (!map->table || !map->table->sgl || !map->table->nents ||
+	    !map->table->orig_nents || !map->domain ||
+	    map->domain->type != IOMMU_DOMAIN_DMA ||
+	    !map->domain->geometry.force_aperture ||
+	    map->domain->geometry.aperture_start != 0x200000000ULL ||
+	    map->domain->geometry.aperture_end != 0x2ffffffffULL)
+		return -EXDEV;
+	map->iova = sg_dma_address(map->table->sgl);
+	cursor = map->iova;
+	if (!PAGE_ALIGNED(cursor) || cursor < 0x200000000ULL)
+		return -ERANGE;
+	for_each_sgtable_dma_sg(map->table, sg, i) {
+		size_t length = sg_dma_len(sg);
+
+		if (!length || !PAGE_ALIGNED(length) ||
+		    sg_dma_address(sg) != cursor ||
+		    check_add_overflow(cursor, (dma_addr_t)length, &next) ||
+		    check_add_overflow(span, length, &next_span) ||
+		    next > 0x300000000ULL)
+			return -ERANGE;
+		cursor = next;
+		span = next_span;
+	}
+	if (span < map->length || span > SZ_64M)
+		return -ERANGE;
+	map->span = span;
+	return tb132fu_native_dma_translations(map, true);
+}
+
+/* The ION handle supplies an authentic exporter reference. Retain our own
+ * reference independently of the user's handle/fd and use buffer identity,
+ * not export identity, to recognize repeated exports of the same allocation.
+ */
+
+
+static int tb132fu_native_dma_cache_range(struct tb132fu_native_dma_map *map,
+		enum tb132fu_camera_cache_op op, size_t offset, size_t length);
+
+static int tb132fu_cam_dma_lease_cache(struct tb132fu_camera_dma_lease *lease,
+		enum tb132fu_camera_cache_op op)
+{
+	struct tb132fu_native_dma_map *map;
+	size_t offset, end;
+	int ret = -ESTALE;
+
+	if (tb132fu_camera_guard_enabled() &&
+	    tb132fu_camera_guard_check(lease ? lease->owner : NULL))
+		return -EACCES;
+
+	bool cam_owned = tb132fu_camera_sensor_owned();
+	if (cam_owned) lockdep_assert_held(&tb132fu_native_lock);
+	else mutex_lock(&tb132fu_native_lock);
+	if (!(tb132fu_isp_passive_owner && tb132fu_native_smi) || !tb132fu_native_armed || tb132fu_native_poisoned ||
+	    !tb132fu_native_current_session()) { ret = -EACCES; goto out; }
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map != lease->producer_map) continue;
+		if (map->key != lease->key || map->owner != lease->owner ||
+		    map->owner != task_tgid(current) || map->buffer != lease->buffer ||
+		    map->client != lease->producer_client || map->domain != lease->domain ||
+		    iommu_get_domain_for_dev(lease->consumer_client) != map->domain ||
+		    !map->borrowers || map->phase != TB132FU_DMA_READY ||
+		    lease->iova < map->iova) break;
+		offset = lease->iova - map->iova;
+		if (offset != lease->allocation_offset) break;
+		ret = -ERANGE;
+		if (check_add_overflow(offset, lease->length, &end) || end > map->length)
+			break;
+		ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev, tb132fu_native_smi);
+		if (!ret) ret = tb132fu_native_dma_translations(map, true);
+		if (!ret) ret = tb132fu_native_dma_cache_range(map, op, offset, lease->length);
+		if (!ret) ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			lease->quarantined = true;
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+		}
+		break;
+	}
+out:
+	if (!cam_owned) mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+static int tb132fu_cam_dma_lease_release(struct tb132fu_camera_dma_lease *lease,
+		bool hardware_retired)
+{
+	struct tb132fu_native_dma_map *map;
+	int ret = -ESTALE;
+
+	bool cam_owned = tb132fu_camera_sensor_owned();
+	if (cam_owned) lockdep_assert_held(&tb132fu_native_lock);
+	else mutex_lock(&tb132fu_native_lock);
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map != lease->producer_map) continue;
+		if (map->owner != lease->owner || map->buffer != lease->buffer ||
+		    map->client != lease->producer_client || map->domain != lease->domain ||
+		    !map->borrowers || map->phase != TB132FU_DMA_READY) break;
+		ret = hardware_retired ? mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev, tb132fu_native_smi) : -EUCLEAN;
+		if (!ret) ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+			break;
+		}
+		map->borrowers--;
+		ret = 0;
+		break;
+	}
+	if (!cam_owned) mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+static int tb132fu_cam_dma_borrow(struct ion_buffer *key, struct dma_buf *export,
+		u32 address, size_t offset, size_t length, bool address_only,
+		struct tb132fu_camera_dma_lease *lease)
+{
+	struct tb132fu_native_dma_map *map;
+	dma_addr_t resolved;
+	size_t end, actual_offset;
+	int ret = -ENOENT;
+
+	bool cam_owned = tb132fu_camera_sensor_owned();
+	if (cam_owned) lockdep_assert_held(&tb132fu_native_lock);
+	else mutex_lock(&tb132fu_native_lock);
+	if (!(tb132fu_isp_passive_owner && tb132fu_native_smi) || !tb132fu_native_armed || tb132fu_native_poisoned ||
+	    !tb132fu_native_current_session()) goto out;
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev, tb132fu_native_smi);
+	if (ret) goto out;
+	ret = -ENOENT;
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map->owner != task_tgid(current)) continue;
+		if (!address_only && (map->key != key || !export ||
+		    export->priv != map->key || export->size != map->length)) continue;
+		actual_offset = offset;
+		if (address_only) {
+			u32 first = lower_32_bits(map->iova);
+			if (address < first || (size_t)(address - first) >= map->length) continue;
+			actual_offset = address - first;
+		}
+		if (check_add_overflow(map->iova, (dma_addr_t)actual_offset, &resolved) ||
+		    lower_32_bits(resolved) != address) continue;
+		ret = -ERANGE;
+		if (check_add_overflow(actual_offset, length, &end) || end > map->length ||
+		    resolved < 0x200000000ULL || resolved > 0x2ffffffffULL ||
+		    length - 1 > 0x2ffffffffULL - resolved) break;
+		/* Whole-allocation requests are created only by the MSS broker.
+		 * Authenticate original requested bytes and every full-allocation
+		 * bound before the existing full-map translation proof and pin.
+		 */
+		if (lease->whole_allocation &&
+		    (!address_only || lease->consumer_broker != TB132FU_DMA_BROKER_MSS ||
+		     !map->buffer || !map->client || map->buffer->priv != map->key || !map->key ||
+		     !map->length || map->length > SZ_16M || !lower_32_bits(map->iova) ||
+		     map->buffer->size != map->length ||
+		     map->iova < 0x200000000ULL || map->iova > 0x2ffffffffULL ||
+		     map->length - 1 > 0x2ffffffffULL - map->iova)) break;
+		ret = -EXDEV;
+		if (map->phase != TB132FU_DMA_READY ||
+		    iommu_get_domain_for_dev(lease->consumer_client) != map->domain) break;
+		ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+			break;
+		}
+		if (map->borrowers == UINT_MAX) { ret = -EOVERFLOW; break; }
+		/* Ref acquisition occurs before unlocking the producer. Drop cannot
+		 * retire any map while its counted consumers hold this exact object.
+		 */
+		lease->key = map->key;
+		lease->buffer = map->buffer;
+		get_dma_buf(lease->buffer);
+		lease->owner = get_pid(map->owner);
+		lease->producer_client = get_device(map->client);
+		lease->domain = map->domain;
+		lease->producer_map = map;
+		lease->producer_broker = TB132FU_DMA_BROKER_CAM;
+		lease->requested_offset = actual_offset;
+		lease->iova = lease->whole_allocation ? map->iova : resolved;
+		lease->length = lease->whole_allocation ? map->length : length;
+		lease->allocation_offset = lease->whole_allocation ? 0 : actual_offset;
+		lease->release = tb132fu_cam_dma_lease_release;
+		lease->cache = tb132fu_cam_dma_lease_cache;
+		map->borrowers++;
+		ret = 0;
+		break;
+	}
+out:
+	if (!cam_owned) mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* Bound pinned consumers independently of the producer map count. */
+#define TB132FU_CAMERA_MAX_DMA_LEASES 4096
+static atomic_t tb132fu_camera_dma_lease_count = ATOMIC_INIT(0);
+
+static bool tb132fu_camera_dma_consumer_allowed(u32 broker)
+{
+	return (IS_BUILTIN(CONFIG_MTK_CAMERA_RSC_ISP6S) &&
+		broker == TB132FU_DMA_BROKER_RSC) ||
+		(IS_BUILTIN(CONFIG_MTK_TB132FU_MSS_NATIVE) &&
+		broker == TB132FU_DMA_BROKER_MSS);
+}
+
+static int tb132fu_camera_dma_lease_get(struct device *consumer, u32 broker,
+		struct ion_buffer *key, struct dma_buf *export, u32 address,
+		size_t offset, size_t length, bool address_only, bool whole_allocation,
+		struct tb132fu_camera_dma_lease **out)
+{
+	struct tb132fu_camera_dma_lease *lease;
+	int ret;
+
+	if (!out || *out) return -EINVAL;
+	*out = NULL;
+	if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+	if (!consumer || !address || !length || length > SZ_64M ||
+	    !tb132fu_camera_dma_consumer_allowed(broker)) return -EINVAL;
+	if (atomic_inc_return(&tb132fu_camera_dma_lease_count) >
+	    TB132FU_CAMERA_MAX_DMA_LEASES) {
+		atomic_dec(&tb132fu_camera_dma_lease_count);
+		return -ENOSPC;
+	}
+	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
+	if (!lease) { ret = -ENOMEM; goto count; }
+	lease->consumer_broker = broker;
+	lease->whole_allocation = whole_allocation;
+	lease->consumer_client = get_device(consumer);
+	if (!lease->consumer_client) { ret = -ENODEV; goto free; }
+	ret = tb132fu_cam_dma_borrow(key, export, address, offset, length,
+			address_only, lease);
+#if IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+	if (ret == -ENOENT)
+		ret = tb132fu_dip_dma_borrow(key, export, address, offset, length,
+				address_only, lease);
+#endif
+	if (ret) goto consumer;
+	*out = lease;
+	return 0;
+consumer:
+	put_device(lease->consumer_client);
+free:
+	kfree(lease);
+count:
+	atomic_dec(&tb132fu_camera_dma_lease_count);
+	return ret;
+}
+
+int tb132fu_camera_dma_lease_fd(struct device *consumer, u32 broker,
+		u32 fd, u32 address, size_t offset, size_t length,
+		struct tb132fu_camera_dma_lease **out)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_CCU_NATIVE)
+	struct dma_buf *export;
+	struct ion_buffer *key;
+	int ret;
+#endif
+	if (tb132fu_camera_guard_enabled() &&
+	    tb132fu_camera_guard_check(task_tgid(current)))
+		return -EACCES;
+
+
+	if (!out || *out) return -EINVAL;
+	*out = NULL;
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_CCU_NATIVE)
+	/* The selected exporter authentication is compiled with the CCU port.
+	 * Its absence does not authorize an unchecked FD interpretation.
+	 */
+	return -EOPNOTSUPP;
+#else
+	export = dma_buf_get(fd);
+	if (IS_ERR(export)) return PTR_ERR(export);
+	ret = tb132fu_ion_multimedia_export(export, &key);
+	if (!ret)
+		ret = tb132fu_camera_dma_lease_get(consumer, broker, key, export,
+			address, offset, length, false, false, out);
+	dma_buf_put(export);
+	return ret;
+#endif
+}
+
+int tb132fu_camera_dma_lease_address(struct device *consumer, u32 broker,
+		u32 address, size_t length, struct tb132fu_camera_dma_lease **out)
+{
+	if (tb132fu_camera_guard_enabled() &&
+	    tb132fu_camera_guard_check(task_tgid(current)))
+		return -EACCES;
+
+	return tb132fu_camera_dma_lease_get(consumer, broker, NULL, NULL,
+		address, 0, length, true, false, out);
+}
+
+int tb132fu_camera_dma_lease_allocation_address(struct device *consumer,
+		u32 address, size_t length, size_t *slice_offset,
+		struct tb132fu_camera_dma_lease **out)
+{
+	int ret;
+
+	if (!slice_offset || !out || *out) return -EINVAL;
+	*slice_offset = 0;
+	*out = NULL;
+	if (!IS_BUILTIN(CONFIG_MTK_TB132FU_MSS_NATIVE)) return -EOPNOTSUPP;
+	if (!tb132fu_camera_sensor_owned()) return -EACCES;
+	if (tb132fu_camera_guard_enabled() &&
+	    tb132fu_camera_guard_check(task_tgid(current))) return -EACCES;
+	ret = tb132fu_camera_dma_lease_get(consumer, TB132FU_DMA_BROKER_MSS,
+		NULL, NULL, address, 0, length, true, true, out);
+	if (!ret) *slice_offset = (*out)->requested_offset;
+	return ret;
+}
+
+dma_addr_t tb132fu_camera_dma_lease_iova(const struct tb132fu_camera_dma_lease *lease)
+{
+	return lease && !lease->quarantined ? lease->iova : 0;
+}
+
+size_t tb132fu_camera_dma_lease_length(const struct tb132fu_camera_dma_lease *lease)
+{
+	return lease && !lease->quarantined ? lease->length : 0;
+}
+
+
+/* Retained allocation metadata only. The caller must reacquire the complete
+ * allocation and validate its current producer/domain/translations before DMA.
+ * No cache operation, new mapping or producer-completion claim occurs here.
+ */
+int tb132fu_camera_dma_lease_allocation(
+		const struct tb132fu_camera_dma_lease *lease,
+		size_t *offset, size_t *bytes)
+{
+	size_t end;
+
+	if (!offset || !bytes || offset == bytes)
+		return -EINVAL;
+	*offset = 0;
+	*bytes = 0;
+	if (!lease || !lease->buffer || !lease->key || !lease->owner ||
+	    !lease->producer_map || !lease->producer_client ||
+	    !lease->consumer_client || !lease->domain || !lease->release ||
+	    !lease->cache || !lease->length || lease->quarantined)
+		return -EINVAL;
+	if (in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	if (!tb132fu_camera_sensor_owned() || lease->owner != task_tgid(current))
+		return -EACCES;
+	if (lease->buffer->priv != lease->key || !lease->buffer->size ||
+	    lease->buffer->size > SZ_64M ||
+	    check_add_overflow(lease->allocation_offset, lease->length, &end) ||
+	    end > lease->buffer->size || lease->allocation_offset > lease->iova)
+		return -ERANGE;
+	*offset = lease->allocation_offset;
+	*bytes = lease->buffer->size;
+	return 0;
+}
+
+int tb132fu_camera_dma_lease_cache(struct tb132fu_camera_dma_lease *lease,
+		enum tb132fu_camera_cache_op op)
+{
+	int ret;
+
+	if (!lease || !lease->cache || !lease->key || !lease->buffer ||
+	    !lease->length || lease->quarantined)
+		return -EINVAL;
+	if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+	if (lease->owner != task_tgid(current)) return -EACCES;
+	if (op != TB132FU_CAMERA_CACHE_CLEAN &&
+	    op != TB132FU_CAMERA_CACHE_INVALIDATE &&
+	    op != TB132FU_CAMERA_CACHE_FLUSH)
+		return -EOPNOTSUPP;
+	ret = lease->cache(lease, op);
+	if (ret && ret != -EACCES && ret != -EOPNOTSUPP && ret != -EINVAL)
+		lease->quarantined = true;
+	return ret;
+}
+
+bool tb132fu_camera_dma_lease_same_allocation(
+		const struct tb132fu_camera_dma_lease *a,
+		const struct tb132fu_camera_dma_lease *b)
+{
+	return a && b && a->key && a->key == b->key &&
+		!a->quarantined && !b->quarantined;
+}
+
+int tb132fu_camera_dma_lease_copy_cpu(struct tb132fu_camera_dma_lease *lease,
+		void *destination, size_t length)
+{
+	struct iosys_map mapping = IOSYS_MAP_INIT_VADDR(NULL);
+	struct ion_buffer *key;
+	size_t end;
+	int ret, finish;
+
+	if (!destination || !length || length > TB132FU_CAMERA_CQ_COPY_MAX)
+		return -EINVAL;
+	memset(destination, 0, length);
+	if (!lease || !lease->buffer || lease->quarantined ||
+	    length != lease->length || lease->consumer_broker != TB132FU_DMA_BROKER_MSS)
+		return -EINVAL;
+	if (in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	if (!tb132fu_camera_sensor_owned() || lease->owner != task_tgid(current))
+		return -EACCES;
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_CCU_NATIVE)
+	return -EOPNOTSUPP;
+#else
+	/* Reject secure/non-MM exporters before obtaining a CPU mapping. */
+	ret = tb132fu_ion_multimedia_export(lease->buffer, &key);
+	if (ret)
+		return ret;
+	if (key != lease->key || check_add_overflow(lease->allocation_offset,
+			length, &end) || end > lease->buffer->size)
+		return -ERANGE;
+	/* HAL built this CQ on the CPU before ENQ. Preserve dirty CPU bytes,
+	 * then establish CPU visibility on exactly this lease range. The shared
+	 * cache backend verifies owner/supplier/domain/full translations both
+	 * before and after sync. Whole-allocation begin_cpu_access would touch
+	 * unrelated CQ slots, so use the existing exact-range cache contract.
+	 */
+	ret = tb132fu_camera_dma_lease_cache(lease, TB132FU_CAMERA_CACHE_FLUSH);
+	if (ret)
+		return ret;
+	/* Do not block with native lifetime locks waiting on an exporter holder.
+	 * No producer/cache lock is acquired while the reservation is held.
+	 */
+	if (!dma_resv_trylock(lease->buffer->resv)) {
+		ret = -EBUSY;
+		goto finish;
+	}
+	ret = dma_buf_vmap(lease->buffer, &mapping);
+	if (!ret) {
+		if (mapping.is_iomem || iosys_map_is_null(&mapping)) {
+			ret = -EOPNOTSUPP;
+		} else {
+			dma_rmb();
+			iosys_map_memcpy_from(destination, &mapping,
+					     lease->allocation_offset, length);
+		}
+		dma_buf_vunmap(lease->buffer, &mapping);
+	}
+	dma_resv_unlock(lease->buffer->resv);
+finish:
+	/* The CPU copy is read-only. Return this exact range to its established
+	 * producer contract and revalidate before any diagnostic publication.
+	 */
+	finish = tb132fu_camera_dma_lease_cache(lease, TB132FU_CAMERA_CACHE_CLEAN);
+	if (finish)
+		ret = finish;
+	if (ret)
+		memset(destination, 0, length);
+	return ret;
+#endif
+}
+
+int tb132fu_camera_dma_lease_put(struct tb132fu_camera_dma_lease **held,
+		bool hardware_retired)
+{
+	struct tb132fu_camera_dma_lease *lease;
+	int ret;
+
+	if (!held || !*held) return -EINVAL;
+	if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+	lease = *held;
+	if (!lease->release || lease->quarantined) return -EUCLEAN;
+	ret = lease->release(lease, hardware_retired);
+	if (ret) { lease->quarantined = true; return ret; }
+	*held = NULL;
+	dma_buf_put(lease->buffer);
+	put_pid(lease->owner);
+	put_device(lease->producer_client);
+	put_device(lease->consumer_client);
+	kfree(lease);
+	atomic_dec(&tb132fu_camera_dma_lease_count);
+	return 0;
+}
+
+int tb132fu_camera_owned_iova(struct ion_buffer *buffer, struct dma_buf *dmabuf,
+			    u32 port, dma_addr_t *iova, size_t *length)
+{
+	struct device *dev;
+	struct tb132fu_native_dma_map *map;
+	int ret;
+	if (tb132fu_camera_guard_enabled() &&
+	    tb132fu_camera_guard_check(task_tgid(current)))
+		return -EACCES;
+
+
+	if (!iova || !length || !buffer || !dmabuf || dmabuf->priv != buffer)
+		return -EINVAL;
+	*iova = 0;
+	*length = 0;
+	if (!tb132fu_camera_iova_port_allowed(port) || !tb132fu_isp_passive_probe() ||
+	    !dmabuf->size || dmabuf->size > SZ_64M)
+		return -EOPNOTSUPP;
+	mutex_lock(&tb132fu_native_lock);
+	ret = -EHOSTDOWN;
+	if (!tb132fu_isp_passive_owner || !tb132fu_native_armed ||
+	    (!tb132fu_native_users && !tb132fu_native_frontends) ||
+	    tb132fu_native_poisoned || !tb132fu_native_current_session())
+		goto out;
+	dev = &tb132fu_isp_passive_owner->dev;
+	ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+	if (!ret && !tb132fu_native_memory.lease)
+		ret = mtk_smi_tb132fu_camera_memory_get(dev, tb132fu_native_smi,
+						      &tb132fu_native_memory);
+	else if (!ret)
+		ret = mtk_iommu_tb132fu_camera_memory_ready(&tb132fu_native_memory);
+	if (ret)
+		goto out;
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list)
+		if (map->key == buffer && map->owner == task_tgid(current) &&
+		    map->port == port) {
+			ret = -ESTALE;
+			if (map->phase == TB132FU_DMA_READY && map->length == dmabuf->size) {
+				ret = tb132fu_native_dma_translations(map, true);
+				if (ret) {
+					tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+					tb132fu_native_poisoned = true;
+					__pm_stay_awake(isp_wake_lock);
+					goto out;
+				}
+				*iova = map->iova;
+				*length = map->length;
+				ret = 0;
+			}
+			goto out;
+		}
+	if (tb132fu_native_dma_count >= 2048) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = mtk_smi_tb132fu_camera_dma_client(dev, tb132fu_native_smi,
+					    port, &map->client);
+	if (ret)
+		goto free_map;
+	map->domain = iommu_get_domain_for_dev(map->client);
+	if (!map->domain) {
+		ret = -ENODEV;
+		goto put_client;
+	}
+	ret = tb132fu_camera_dma_claim(buffer, TB132FU_DMA_BROKER_CAM);
+	if (ret)
+		goto put_client;
+	map->key = buffer;
+	map->buffer = dmabuf;
+	get_dma_buf(dmabuf);
+	map->owner = get_pid(task_tgid(current));
+	map->length = dmabuf->size;
+	map->port = port;
+	map->phase = TB132FU_DMA_ATTACHING;
+	map->attachment = dma_buf_attach(dmabuf, map->client);
+	if (IS_ERR(map->attachment)) {
+		ret = PTR_ERR(map->attachment);
+		goto put_buffer;
+	}
+	mutex_lock(&tb132fu_native_dma_registry_lock);
+	list_add_tail(&map->list, &tb132fu_native_dma_maps);
+	map->phase = TB132FU_DMA_MAPPING;
+	tb132fu_native_dma_count++;
+	mutex_unlock(&tb132fu_native_dma_registry_lock);
+	map->table = dma_buf_map_attachment_unlocked(map->attachment, DMA_BIDIRECTIONAL);
+	if (IS_ERR(map->table)) {
+		ret = PTR_ERR(map->table);
+		map->table = NULL;
+		goto quarantine;
+	}
+	ret = tb132fu_native_dma_validate(map);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+	if (ret)
+		goto quarantine;
+	tb132fu_native_dma_phase(map, TB132FU_DMA_READY);
+	tb132fu_native_dma_mapped_total++;
+	*iova = map->iova;
+	*length = map->length;
+	dev_info(dev, "owned camera IOVA ready port=%u size=%zu nents=%u/%u\n",
+		 port, map->length, map->table->nents, map->table->orig_nents);
+	ret = 0;
+	goto out;
+quarantine:
+	/* A map was attempted. Preserve pages/attachment/client even when its
+	 * exporter reports failure; an error is not a proof of full rollback.
+	 */
+	tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+	tb132fu_native_poisoned = true;
+	__pm_stay_awake(isp_wake_lock);
+	dev_err(dev, "owned camera IOVA refused ret=%d; mapping references retained\n", ret);
+	goto out;
+put_buffer:
+	if (tb132fu_camera_dma_unclaim(buffer, TB132FU_DMA_BROKER_CAM)) {
+		map->attachment = NULL;
+		map->phase = TB132FU_DMA_QUARANTINED;
+		mutex_lock(&tb132fu_native_dma_registry_lock);
+		list_add_tail(&map->list, &tb132fu_native_dma_maps);
+		tb132fu_native_dma_count++;
+		mutex_unlock(&tb132fu_native_dma_registry_lock);
+		tb132fu_native_poisoned = true;
+		__pm_stay_awake(isp_wake_lock);
+		ret = -EUCLEAN;
+		goto out;
+	}
+	put_pid(map->owner);
+	dma_buf_put(map->buffer);
+put_client:
+	put_device(map->client);
+free_map:
+	kfree(map);
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* Native lock held; the complete mapped SG/page proof passed before entry.
+ * Split at both original physical and mapped DMA segment boundaries: IOMMU
+ * single-sync translates the first IOVA then syncs a physical extent, so a
+ * merged DMA segment must never turn discontiguous backing into one sync.
+ * The user VA selected a checked allocation offset; it is never flushed.
+ */
+static int tb132fu_native_dma_cache_range(struct tb132fu_native_dma_map *map,
+					enum tb132fu_camera_cache_op op,
+					size_t offset, size_t length)
+{
+	struct scatterlist *sg, *dma_sg = map->table->sgl;
+	size_t position = 0, end, completed = 0;
+	size_t dma_start = 0, dma_end = sg_dma_len(dma_sg);
+	unsigned int i, dma_index = 0;
+
+	if (!length || check_add_overflow(offset, length, &end) ||
+	    end > map->length)
+		return -ERANGE;
+	for_each_sgtable_sg(map->table, sg, i) {
+		size_t segment_end, start, stop, count;
+
+		if (check_add_overflow(position, (size_t)sg->length, &segment_end))
+			return -ERANGE;
+		start = max(offset, position);
+		stop = min(end, segment_end);
+		while (start < stop) {
+			while (start >= dma_end) {
+				if (++dma_index >= map->table->nents)
+					return -ERANGE;
+				dma_sg = sg_next(dma_sg);
+				if (!dma_sg || !sg_dma_len(dma_sg))
+					return -ERANGE;
+				dma_start = dma_end;
+				if (check_add_overflow(dma_start,
+						       (size_t)sg_dma_len(dma_sg), &dma_end))
+					return -ERANGE;
+			}
+			count = min(stop, dma_end) - start;
+			if (op == TB132FU_CAMERA_CACHE_CLEAN ||
+			    op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_single_range_for_device(map->client,
+					sg_dma_address(dma_sg), start - dma_start, count,
+					DMA_BIDIRECTIONAL);
+			if (op == TB132FU_CAMERA_CACHE_INVALIDATE ||
+			    op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_single_range_for_cpu(map->client,
+					sg_dma_address(dma_sg), start - dma_start, count,
+					DMA_BIDIRECTIONAL);
+			completed += count;
+			start += count;
+		}
+		position = segment_end;
+		if (position >= end)
+			break;
+	}
+	return completed == length ? 0 : -ERANGE;
+}
+
+/* An imported ION handle authorizes CPU access to its allocation, not ISP
+ * submission. Match DMA-BUF begin_cpu_access for the whole-buffer INVALIDATE
+ * used by gralloc in mediaswcodec: validate the retained producer's session and
+ * attachment rather than requiring the importing CPU reader to be the HAL.
+ * native_lock pins every mapping/session through the actual cache operation.
+ */
+static bool tb132fu_native_cache_reader_session(
+		struct tb132fu_native_dma_map *map)
+{
+	struct tb132fu_native_session *session;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (tb132fu_native_frontend_retiring ||
+	    !tb132fu_camera_dma_attachment_syncable(map->attachment))
+		return false;
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->owner == map->owner &&
+		    (!session->frontend || (session->activated && !session->quiesced)))
+			return true;
+	return false;
+}
+
+int tb132fu_camera_dma_cache(struct ion_buffer *buffer,
+			    enum tb132fu_camera_cache_op op, bool whole,
+			    unsigned long user_address, size_t requested_length,
+			    bool from_kernel, bool *handled)
+{
+	struct tb132fu_native_dma_map *map;
+	size_t offset = 0, length;
+	int ret = 0, range_ret = 0;
+	bool matched = false;
+	bool shared_invalidate = whole && !from_kernel &&
+		op == TB132FU_CAMERA_CACHE_INVALIDATE;
+
+	if (!handled)
+		return -EINVAL;
+	*handled = false;
+	if (!buffer || !tb132fu_isp_passive_probe())
+		return 0;
+	/* The ION handle pins buffer. Resolve only an offset before taking any
+	 * owner lock; mmap/release paths may take owner locks under mmap_lock.
+	 * Later VMA replacement cannot redirect DMA sync to another allocation.
+	 * An unrelated buffer keeps its existing cache path even if this check
+	 * refuses its VA. Revalidate registry ownership under native_lock below.
+	 */
+	if (!whole && !from_kernel && op != TB132FU_CAMERA_CACHE_UNSUPPORTED)
+		range_ret = tb132fu_ion_camera_buffer_range(buffer, user_address,
+							requested_length, &offset);
+	length = requested_length;
+	mutex_lock(&tb132fu_native_lock);
+	/* Validate every selected route before changing any cache state. */
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map->key != buffer)
+			continue;
+		*handled = true;
+		if (map->owner != task_tgid(current) && !shared_invalidate)
+			continue;
+		matched = true;
+		if (whole)
+			length = map->length; /* ION allocation stays opaque to ISP. */
+		ret = -EACCES;
+		if (map->owner == task_tgid(current)) {
+			if (!tb132fu_native_current_session())
+				goto out;
+		} else if (!tb132fu_native_cache_reader_session(map)) {
+			goto out;
+		}
+		if ((!tb132fu_native_users && !tb132fu_native_frontends) ||
+		    tb132fu_native_poisoned || map->phase != TB132FU_DMA_READY)
+			goto out;
+		ret = -EOPNOTSUPP;
+		if (from_kernel || op == TB132FU_CAMERA_CACHE_UNSUPPORTED)
+			goto out;
+		if (!whole && range_ret) {
+			ret = range_ret;
+			goto out;
+		}
+		if (!length || offset > map->length ||
+		    length > map->length - offset) {
+			ret = -ERANGE;
+			goto out;
+		}
+		ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+						 tb132fu_native_smi);
+		if (!ret)
+			ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+			goto out;
+		}
+	}
+	if (*handled && !matched) {
+		ret = -EACCES;
+		goto out;
+	}
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map->key != buffer ||
+		    (map->owner != task_tgid(current) && !shared_invalidate))
+			continue;
+		if (whole) {
+			if (op == TB132FU_CAMERA_CACHE_CLEAN || op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_sgtable_for_device(map->client, map->table, DMA_BIDIRECTIONAL);
+			if (op == TB132FU_CAMERA_CACHE_INVALIDATE || op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_sgtable_for_cpu(map->client, map->table, DMA_BIDIRECTIONAL);
+		} else {
+			ret = tb132fu_native_dma_cache_range(map, op, offset, length);
+			if (ret)
+				goto out;
+		}
+	}
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* Caller owns native_lock and a quiescent CAM producer interval. */
+static int tb132fu_native_dma_retire_map(struct tb132fu_native_dma_map *map)
+{
+	struct device *dev = &tb132fu_isp_passive_owner->dev;
+	int ret;
+
+	tb132fu_native_dma_phase(map, TB132FU_DMA_RETIRING);
+	dma_buf_unmap_attachment_unlocked(map->attachment, map->table, DMA_BIDIRECTIONAL);
+	/* This exporter caches SG mappings. Retire the exact DMA mapping
+	 * while retaining its cached table for the absence proof below.
+	 */
+	ret = tb132fu_ion_camera_attachment_unmap(map->attachment, map->table);
+	if (!ret)
+		ret = tb132fu_native_dma_translations(map, false);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+	if (ret) {
+		tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+		return ret;
+	}
+	dma_buf_detach(map->buffer, map->attachment);
+	map->attachment = NULL;
+	map->table = NULL;
+	ret = tb132fu_camera_dma_unclaim(map->key, TB132FU_DMA_BROKER_CAM);
+	if (ret) {
+		tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+		tb132fu_native_poisoned = true;
+		__pm_stay_awake(isp_wake_lock);
+		return ret;
+	}
+	mutex_lock(&tb132fu_native_dma_registry_lock);
+	list_del(&map->list);
+	tb132fu_native_dma_count--;
+	mutex_unlock(&tb132fu_native_dma_registry_lock);
+	dma_buf_put(map->buffer);
+	put_pid(map->owner);
+	put_device(map->client);
+	kfree(map);
+	tb132fu_native_dma_retired_total++;
+	return 0;
+}
+
+/* First ISP open only: the existing reset/SMI commit has completed, old
+ * ISP files/VMAs and CCU are absent, and IRQs/new file admission are dormant.
+ * native_lock prevents concurrent map/cache/borrow admission. Keep still-owned
+ * or downstream-borrowed allocations READY; no supplier or memory lease is
+ * released here. This is not the full frontend retirement/parking boundary.
+ */
+static int tb132fu_native_dma_reap_idle(void)
+{
+	struct tb132fu_native_dma_map *map, *next;
+	struct device *dev = &tb132fu_isp_passive_owner->dev;
+	int ret;
+
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (tb132fu_native_users || tb132fu_native_ccu ||
+	    atomic_read(&tb132fu_native_vmas) || tb132fu_native_powered ||
+	    !tb132fu_native_producer_clocks || tb132fu_native_poisoned ||
+	    tb132fu_native_frontend_retiring)
+		return -EBUSY;
+	/* Validate the complete cohort before the first destructive operation.
+	 * A borrower pins its map, but never excuses an invalid translation.
+	 */
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map->phase != TB132FU_DMA_READY)
+			return -EUCLEAN;
+		ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+		if (!ret)
+			ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			return ret;
+		}
+	}
+	list_for_each_entry_safe(map, next, &tb132fu_native_dma_maps, list) {
+		if (map->borrowers || tb132fu_ion_camera_buffer_external(map->key))
+			continue;
+		ret = tb132fu_native_dma_retire_map(map);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/* Called only after all11 producers/IRQs/work and SMI pending words are idle,
+ * while the exact client, supplier clocks and any BW lease remain retained.
+ */
+static int tb132fu_native_dma_drop(void)
+{
+	struct tb132fu_native_dma_map *map, *next;
+	struct device *dev = &tb132fu_isp_passive_owner->dev;
+	int ret;
+
+	/* Validate the whole idle cohort before any mutation. Real allocation
+	 * owners, excluding our tagged private exports, keep their stable IOVA.
+	 * A private mapping reference alone must never keep itself alive forever.
+	 */
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		if (map->borrowers)
+			return -EBUSY;
+		if (map->phase != TB132FU_DMA_READY && map->phase != TB132FU_DMA_PARKED)
+			return -EUCLEAN;
+		ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+		if (!ret)
+			ret = tb132fu_native_dma_translations(map, true);
+		if (ret) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_QUARANTINED);
+			return ret;
+		}
+	}
+	list_for_each_entry_safe(map, next, &tb132fu_native_dma_maps, list) {
+		if (tb132fu_ion_camera_buffer_external(map->key)) {
+			tb132fu_native_dma_phase(map, TB132FU_DMA_PARKED);
+			continue;
+		}
+		ret = tb132fu_native_dma_retire_map(map);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static ssize_t native_dma_state_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	unsigned int ready = 0, quarantined = 0, sessions = 0, parked = 0;
+	struct tb132fu_native_dma_map *map;
+	struct tb132fu_native_session *session;
+	ssize_t result;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	mutex_lock(&tb132fu_native_lock);
+	list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+		ready += map->phase == TB132FU_DMA_READY;
+		parked += map->phase == TB132FU_DMA_PARKED;
+		quarantined += map->phase == TB132FU_DMA_QUARANTINED;
+	}
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		sessions++;
+	result = sysfs_emit(buf, "maps=%u ready=%u quarantined=%u sessions=%u users=%u frontends=%u poisoned=%u mapped_total=%llu retired_total=%llu parked=%u\n",
+			tb132fu_native_dma_count, ready, quarantined, sessions,
+			tb132fu_native_users, tb132fu_native_frontends, tb132fu_native_poisoned,
+			(unsigned long long)tb132fu_native_dma_mapped_total,
+			(unsigned long long)tb132fu_native_dma_retired_total, parked);
+	mutex_unlock(&tb132fu_native_lock);
+	return result;
+}
+static DEVICE_ATTR_RO(native_dma_state);
+#else
+static bool tb132fu_native_dma_owner_allowed(struct pid *owner)
+{
+	return true;
+}
+
+static int tb132fu_native_dma_resume(struct pid *owner)
+{
+	return -EOPNOTSUPP;
+}
+
+static int tb132fu_native_dma_drop(void)
+{
+	return 0;
+}
+
+static int tb132fu_native_dma_reap_idle(void)
+{
+	return 0;
+}
+
+static ssize_t native_dma_state_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return -EOPNOTSUPP;
+}
+static DEVICE_ATTR_RO(native_dma_state);
+#endif
+
+static int tb132fu_native_supplier_get(void)
+{
+ struct device *dev = &tb132fu_isp_passive_owner->dev;
+ int ret;
+
+ lockdep_assert_held(&tb132fu_native_lock);
+ __pm_stay_awake(isp_wake_lock);
+ if (!tb132fu_native_smi) {
+  ret = mtk_smi_tb132fu_camera_hold(dev, &tb132fu_native_smi);
+  if (ret)
+   goto retain;
+ }
+ ret = mtk_smi_tb132fu_camera_ready(dev, tb132fu_native_smi);
+ if (!ret && tb132fu_native_memory.lease)
+  ret = mtk_iommu_tb132fu_camera_memory_ready(&tb132fu_native_memory);
+ if (!ret)
+  return 0;
+retain:
+ if (tb132fu_native_smi || tb132fu_native_memory.lease) {
+  tb132fu_native_poisoned = true;
+  __pm_stay_awake(isp_wake_lock);
+ } else {
+  __pm_relax(isp_wake_lock);
+ }
+ return ret;
+}
+
+static bool tb132fu_native_dma_retained(void)
+{
+#if defined(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+    IS_BUILTIN(CONFIG_MTK_IOMMU_V2) && IS_BUILTIN(CONFIG_ION) && \
+    IS_BUILTIN(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT)
+ return tb132fu_native_memory.lease || tb132fu_native_dma_parked ||
+  tb132fu_native_dma_count;
+#else
+ return tb132fu_native_memory.lease || tb132fu_native_dma_parked;
+#endif
+}
+
+/* Native lock held; no ISP file/VMA or SENINF file/VMA can admit work.
+ * ISP close proves producer stop before dropping its clocks. A frontend
+ * that never promoted to ISP completes checked sensor/receiver shutdown before
+ * its last own clock put. Separate SENINF VMA accounting also gates retirement.
+ * The retained SMI clocks keep the bank/fault/idle and unmap proofs live.
+ */
+static int tb132fu_native_supplier_retire(void)
+{
+	struct device *dev = &tb132fu_isp_passive_owner->dev;
+	int ret;
+
+	if (!tb132fu_camera_sensor_power_idle(0) || !tb132fu_camera_sensor_power_idle(1))
+		return -EBUSY;
+	if (tb132fu_native_users || tb132fu_native_frontends || tb132fu_native_ccu ||
+	    tb132fu_native_powered || tb132fu_native_producer_clocks ||
+	    tb132fu_native_poisoned || atomic_read(&tb132fu_native_vmas) ||
+	    atomic_read(&tb132fu_native_frontend_vmas))
+		return -EBUSY;
+	ret = tb132fu_native_supplier_get();
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_sample(dev, tb132fu_native_smi);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_bw_release(dev, tb132fu_native_smi);
+	/* Imported native pins are not external HAL allocation ownership. */
+	if (!ret) {
+		tb132fu_native_ion_drop(ISP_DEV_NODE_NUM, NULL);
+		ret = tb132fu_native_dma_drop();
+	}
+	if (ret)
+		goto retain;
+#if defined(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+    IS_BUILTIN(CONFIG_MTK_IOMMU_V2) && IS_BUILTIN(CONFIG_ION) && \
+    IS_BUILTIN(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT)
+	if (tb132fu_native_dma_count && !tb132fu_native_memory.lease) {
+		ret = -EUCLEAN;
+		goto retain;
+	}
+	tb132fu_native_dma_parked = tb132fu_native_dma_count != 0;
+
+#endif
+	/* Last actual mapping retired under live SMI/TLB/absence proof. */
+	if (!tb132fu_native_dma_parked && tb132fu_native_memory.lease) {
+		ret = mtk_iommu_tb132fu_camera_memory_put(&tb132fu_native_memory);
+		if (ret)
+			goto retain;
+	}
+	ret = mtk_smi_tb132fu_camera_put(dev, &tb132fu_native_smi);
+	if (ret || tb132fu_native_smi)
+		goto retain;
+	tb132fu_native_frontend_retiring = false;
+	tb132fu_native_sensor_admitted = false;
+	__pm_relax(isp_wake_lock);
+	return 0;
+retain:
+	tb132fu_native_poisoned = true;
+	__pm_stay_awake(isp_wake_lock);
+	dev_err(dev, "camera frontend retirement refused ret=%d; supplier/mapping ownership retained\n",
+		ret);
+	return ret ? ret : -EUCLEAN;
+}
+
+/* Successful checked native retirement publishes only dormant or parked
+ * memory. Hold actual native and diagnostic locks until central disarm commits;
+ * never power suppliers or invoke a new teardown merely to obtain this proof.
+ */
+int tb132fu_cam_guard_lock_empty(void)
+{
+ struct tb132fu_native_dma_map *map;
+ unsigned int parked = 0;
+ if (!mutex_trylock(&tb132fu_native_lock))
+  return -EBUSY;
+ if (!mutex_trylock(&tb132fu_camera_idle_lock))
+  goto busy;
+ if (!mutex_trylock(&tb132fu_rawa_idle_lock))
+  goto camera_busy;
+ if (!tb132fu_isp_passive_owner || tb132fu_native_poisoned ||
+     !list_empty(&tb132fu_native_sessions) || tb132fu_native_users ||
+     tb132fu_native_frontends || tb132fu_native_ccu ||
+     tb132fu_native_powered || tb132fu_native_producer_clocks ||
+     tb132fu_native_smi || tb132fu_native_frontend_retiring ||
+     tb132fu_native_sensor_actor || tb132fu_native_sensor_owner ||
+     atomic_read(&tb132fu_native_vmas) ||
+     atomic_read(&tb132fu_native_frontend_vmas) ||
+     !tb132fu_camera_sensor_power_idle(0) ||
+     !tb132fu_camera_sensor_power_idle(1))
+  goto rawa_busy;
+ list_for_each_entry(map, &tb132fu_native_dma_maps, list) {
+  if (map->phase != TB132FU_DMA_PARKED || map->borrowers ||
+      !map->owner || !map->buffer || !map->attachment || !map->domain)
+   goto rawa_busy;
+  parked++;
+ }
+ if (parked != tb132fu_native_dma_count ||
+     (parked && (!tb132fu_native_dma_parked || !tb132fu_native_memory.lease)) ||
+     (!parked && (tb132fu_native_dma_parked || tb132fu_native_memory.lease)))
+  goto rawa_busy;
+ return 0;
+rawa_busy:
+ mutex_unlock(&tb132fu_rawa_idle_lock);
+camera_busy:
+ mutex_unlock(&tb132fu_camera_idle_lock);
+busy:
+ mutex_unlock(&tb132fu_native_lock);
+ return -EBUSY;
+}
+
+void tb132fu_cam_guard_unlock(void)
+{
+ lockdep_assert_held(&tb132fu_native_lock);
+ mutex_unlock(&tb132fu_rawa_idle_lock);
+ mutex_unlock(&tb132fu_camera_idle_lock);
+ mutex_unlock(&tb132fu_native_lock);
+}
+
+static void tb132fu_native_dma_external_reap(struct work_struct *work)
+{
+	mutex_lock(&tb132fu_native_lock);
+	/* With native guardian enabled, PARKED allocations are dormant ownership.
+	 * Reaping would reacquire SMI/power after the empty barrier disarmed the
+	 * cohort watchdog. Defer it to the existing next-frontend transaction:
+	 * that path holds a counted admission ticket before taking native_lock,
+	 * retires unowned allocations, then resumes the still-owned mappings.
+	 * Queued notifications may run, but cannot acquire a supplier here.
+	 * The explicitly armed legacy diagnostic path retains its old reaper.
+	 */
+	if (!tb132fu_camera_guard_enabled() &&
+	    !READ_ONCE(tb132fu_native_reaper_stopping) &&
+	    tb132fu_isp_passive_owner && tb132fu_native_dma_parked &&
+	    !tb132fu_native_poisoned &&
+	    !tb132fu_native_users && !tb132fu_native_frontends && !tb132fu_native_ccu &&
+	    !tb132fu_native_powered && !tb132fu_native_producer_clocks &&
+	    !atomic_read(&tb132fu_native_vmas) && !atomic_read(&tb132fu_native_frontend_vmas))
+		tb132fu_native_supplier_retire();
+	mutex_unlock(&tb132fu_native_lock);
+}
+
+static DECLARE_WORK(tb132fu_native_dma_reap_work, tb132fu_native_dma_external_reap);
+
+void tb132fu_camera_dma_external_changed(void)
+{
+	/* Queue-only even when a caller still holds client/native locks. The
+	 * same work item may be queued again while running; an already-pending
+	 * sweep covers another notification. No raw allocator pointer escapes.
+	 */
+	if (!READ_ONCE(tb132fu_native_reaper_stopping))
+		schedule_work(&tb132fu_native_dma_reap_work);
+}
+
+static int tb132fu_native_release(struct inode *inode, struct file *file)
+{
+	struct tb132fu_native_session *session, *found = NULL;
+	unsigned int i;
+	int ret = 0;
+
+	mutex_lock(&tb132fu_native_lock);
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->file == file && !session->frontend) {
+			found = session;
+			break;
+		}
+	if (!found || !tb132fu_native_users) {
+		tb132fu_native_poisoned = true;
+		__pm_stay_awake(isp_wake_lock);
+		ret = -EUCLEAN;
+		goto out;
+	}
+	list_del(&found->list);
+	put_pid(found->owner);
+	kfree(found);
+	if (tb132fu_native_users == 1)
+		for (i = ISP_CAMSV0_IDX; i <= ISP_CAMSV_END_IDX; i++)
+			ISP_StopSVHW(i);
+	ISP_release(inode, file);
+	if (!--tb132fu_native_users) {
+		/* vm_file also retains the file: release cannot precede its last VMA. */
+		if (atomic_read(&tb132fu_native_vmas))
+			panic("TB132FU ISP file released with live register VMA");
+		for (i = ISP_CAM_A_IDX; i <= ISP_CAMSV_END_IDX; i++)
+			disable_irq(isp_devs[i].irq);
+		flush_workqueue(isr_log_wq);
+		ret = tb132fu_native_producers_disabled(&tb132fu_isp_passive_owner->dev);
+		if (!ret)
+			ret = mtk_smi_tb132fu_camera_sample(&tb132fu_isp_passive_owner->dev,
+					tb132fu_native_smi);
+		if (!ret)
+			ret = mtk_smi_tb132fu_camera_bw_release(&tb132fu_isp_passive_owner->dev,
+					tb132fu_native_smi);
+		if (ret) {
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+			dev_err(&tb132fu_isp_passive_owner->dev,
+				"native ISP teardown refused ret=%d; clocks/suppliers retained, IRQs disabled\n", ret);
+			goto out;
+		}
+		tb132fu_native_ion_drop(ISP_DEV_NODE_NUM, NULL);
+		WRITE_ONCE(tb132fu_native_powered, false);
+		tb132fu_native_fixed_rate = 0;
+		clk_bulk_disable_unprepare(27, tb132fu_native_clocks);
+		tb132fu_native_producer_clocks = false;
+		/* K52 allocation buffers outlive these temporary ISP opens.
+		 * Keep their actual bank/client and pages until frontend retirement.
+		 */
+		if (!tb132fu_native_frontends && !tb132fu_native_ccu)
+			ret = tb132fu_native_supplier_retire();
+	}
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+int tb132fu_camera_frontend_put(struct device *seninf, struct file *file)
+{
+	struct tb132fu_native_session *session, *found = NULL;
+	int ret = 0;
+
+	mutex_lock(&tb132fu_native_lock);
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->file == file && session->frontend == seninf) {
+			found = session;
+			break;
+		}
+	if (!found || !tb132fu_native_frontends || tb132fu_native_poisoned ||
+	    (found->activated && !found->quiesced) ||
+	    atomic_read(&found->frontend_vma.vmas)) {
+		ret = -EUCLEAN;
+		if (tb132fu_native_smi) {
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+		}
+		goto out;
+	}
+	list_del(&found->list);
+	tb132fu_native_frontends--;
+	/* Release may run in a different task after fd passing or VMA close.
+	 * The authenticated file/device pair owns this reference, not current.
+	 */
+	put_device(found->frontend);
+	put_pid(found->owner);
+	kfree(found);
+	if (!tb132fu_native_frontends && !tb132fu_native_users && !tb132fu_native_ccu)
+		ret = tb132fu_native_supplier_retire();
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+int mtk_smi_tb132fu_camera_ccu_idle(struct device *camsys,
+		struct mtk_smi_tb132fu_camera_handle *handle);
+
+static bool tb132fu_native_ccu_device(struct device *dev)
+{
+	struct resource res;
+	struct device_node *node;
+	bool valid;
+
+	if (!dev || !dev->driver || !device_is_bound(dev) ||
+	    strcmp(dev->driver->name, "tb132fu-ccu-native"))
+		return false;
+	node = of_find_node_by_path("/ccu@1a101000");
+	valid = node && dev->of_node == node && node->parent == of_root &&
+		!of_node_check_flag(node, OF_DYNAMIC) &&
+		of_device_is_available(node) &&
+		of_device_is_compatible(node, "mediatek,ccu") &&
+		!of_address_to_resource(node, 0, &res) &&
+		res.start == 0x1a101000 && resource_size(&res) == SZ_4K;
+	of_node_put(node);
+	return valid;
+}
+
+int tb132fu_camera_ccu_get(struct device *ccu, struct file *file,
+		struct pid *owner, u64 generation,
+		struct tb132fu_camera_ccu_lease **out)
+{
+	struct tb132fu_native_session *session;
+	struct tb132fu_camera_ccu_lease *lease;
+	bool admitted = false;
+	int ret = -EACCES;
+
+	if (!out || !file || !owner || !generation || owner != task_tgid(current))
+		return -EINVAL;
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(owner);
+		if (ret)
+			return ret;
+	}
+	ret = -EACCES;
+	*out = NULL;
+	if (!tb132fu_native_ccu_device(ccu))
+		return -ENODEV;
+	lease = kzalloc(sizeof(*lease), GFP_KERNEL);
+	if (!lease)
+		return -ENOMEM;
+	mutex_lock(&tb132fu_native_lock);
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(owner);
+		if (ret)
+			goto out;
+	}
+	ret = -EACCES;
+	if (!tb132fu_isp_passive_owner || !tb132fu_native_armed ||
+	    tb132fu_native_poisoned || tb132fu_native_frontend_retiring ||
+	    !tb132fu_native_smi || !tb132fu_native_users ||
+	    !tb132fu_native_powered || !tb132fu_native_producer_clocks)
+		goto out;
+	if (tb132fu_native_ccu) {
+		ret = -EBUSY;
+		goto out;
+	}
+	/* R12 opens ISP before CCU. Join that actual owner's committed hold;
+	 * neither a new competing CAM hold nor raw CCF counts establish a lease.
+	 */
+	list_for_each_entry(session, &tb132fu_native_sessions, list) {
+		if (session->owner != owner)
+			goto out;
+		if (!session->frontend)
+			admitted = true;
+	}
+	if (!admitted)
+		goto out;
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+					 tb132fu_native_smi);
+	if (ret)
+		goto out;
+	lease->ccu = get_device(ccu);
+	lease->file = file;
+	lease->owner = get_pid(owner);
+	lease->generation = generation;
+	tb132fu_native_ccu = lease;
+	*out = lease;
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	if (ret)
+		kfree(lease);
+	return ret;
+}
+
+static int tb132fu_native_ccu_ready_locked(struct tb132fu_camera_ccu_lease *lease)
+{
+	lockdep_assert_held(&tb132fu_native_lock);
+	if (!lease || lease != tb132fu_native_ccu || !lease->file ||
+	    !lease->owner || !lease->generation || !tb132fu_isp_passive_owner ||
+	    !tb132fu_native_armed || tb132fu_native_poisoned || !tb132fu_native_smi)
+		return -ESTALE;
+	return mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+					  tb132fu_native_smi);
+}
+
+int tb132fu_camera_ccu_ready(struct tb132fu_camera_ccu_lease *lease)
+{
+	int ret;
+
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_check(lease ? lease->owner : NULL);
+		if (ret)
+			return ret;
+	}
+	mutex_lock(&tb132fu_native_lock);
+	if (tb132fu_camera_guard_enabled())
+		ret = tb132fu_camera_guard_check(lease ? lease->owner : NULL);
+	else
+		ret = 0;
+	if (!ret)
+		ret = tb132fu_native_ccu_ready_locked(lease);
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+int tb132fu_camera_ccu_idle(struct tb132fu_camera_ccu_lease *lease)
+{
+	int ret;
+
+	mutex_lock(&tb132fu_native_lock);
+	ret = tb132fu_native_ccu_ready_locked(lease);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_ccu_idle(&tb132fu_isp_passive_owner->dev,
+						   tb132fu_native_smi);
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+int tb132fu_camera_ccu_put(struct tb132fu_camera_ccu_lease **out, bool stopped)
+{
+	struct tb132fu_camera_ccu_lease *lease;
+	int ret;
+
+	if (!out || !*out)
+		return -EINVAL;
+	if (!stopped)
+		return -EBUSY;
+	lease = *out;
+	mutex_lock(&tb132fu_native_lock);
+	ret = tb132fu_native_ccu_ready_locked(lease);
+	if (!ret)
+		ret = mtk_smi_tb132fu_camera_ccu_idle(&tb132fu_isp_passive_owner->dev,
+						   tb132fu_native_smi);
+	if (ret)
+		goto out;
+	tb132fu_native_ccu = NULL;
+	if (!tb132fu_native_users && !tb132fu_native_frontends) {
+		ret = tb132fu_native_supplier_retire();
+		if (ret) {
+			tb132fu_native_ccu = lease;
+			goto out;
+		}
+	}
+	*out = NULL;
+	put_device(lease->ccu);
+	put_pid(lease->owner);
+	kfree(lease);
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* Pointer-free K52 clock payloads have the same layout for native/compat.
+ * Advertise the currently held CAM clock only. No rate or QoS vote is made.
+ */
+static bool tb132fu_native_fixed_clock_command(unsigned int cmd)
+{
+	switch (cmd) {
+	case ISP_GET_SUPPORTED_ISP_CLOCKS:
+	case SV_GET_SUPPORTED_ISP_CLOCKS:
+	case ISP_GET_CUR_ISP_CLOCK:
+	case SV_GET_CUR_ISP_CLOCK:
+	case ISP_DFS_UPDATE:
+	case SV_DFS_UPDATE:
+	case ISP_DFS_CTRL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static long tb132fu_native_fixed_clock_ioctl(struct file *file,
+		unsigned int cmd, void __user *arg)
+{
+	struct ISP_CLK_INFO supported = { 0 };
+	struct ISP_GET_CLK_INFO clock_info = { 0 };
+	unsigned long rate;
+	unsigned int mhz, requested = 0;
+	struct tb132fu_native_session *session, *found = NULL;
+	bool raw = cmd == ISP_GET_SUPPORTED_ISP_CLOCKS ||
+		cmd == ISP_GET_CUR_ISP_CLOCK || cmd == ISP_DFS_UPDATE ||
+		cmd == ISP_DFS_CTRL;
+	bool publish_floor = false;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct ISP_CLK_INFO) != 44);
+	BUILD_BUG_ON(sizeof(struct ISP_GET_CLK_INFO) != 8);
+	BUILD_BUG_ON(sizeof(requested) != 4);
+	mutex_lock(&tb132fu_native_lock);
+	if (!tb132fu_native_armed || tb132fu_native_poisoned ||
+	    !tb132fu_native_users || !file->private_data ||
+	    !READ_ONCE(tb132fu_native_powered)) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (raw) {
+		list_for_each_entry(session, &tb132fu_native_sessions, list)
+			if (session->file == file && !session->frontend &&
+			    session->owner == task_tgid(current)) {
+				found = session;
+				break;
+			}
+		if (!found) {
+			ret = -EACCES;
+			goto out;
+		}
+	}
+	/* camera_ready rejects PREPARED/uncommitted handles and lost leases. */
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+			tb132fu_native_smi);
+	if (ret)
+		goto out;
+	if (raw) {
+		ret = tb132fu_native_physical_ready(&tb132fu_isp_passive_owner->dev);
+		if (ret)
+			goto out;
+	}
+	rate = clk_get_rate(tb132fu_native_clocks[11].clk);
+	if (!tb132fu_native_fixed_rate || rate != tb132fu_native_fixed_rate ||
+	    (raw && rate != 624000000UL)) {
+		ret = -ESTALE;
+		goto out;
+	}
+	/* The ABI is whole MHz; preserve exact Hz for the drift checks. */
+	mhz = DIV_ROUND_CLOSEST_ULL((u64)rate, 1000000);
+	switch (cmd) {
+	case ISP_GET_SUPPORTED_ISP_CLOCKS:
+	case SV_GET_SUPPORTED_ISP_CLOCKS:
+		supported.clklevelcnt = 1;
+		supported.clklevel[0] = mhz;
+		ret = copy_to_user(arg, &supported, sizeof(supported)) ? -EFAULT : 0;
+		break;
+	case ISP_GET_CUR_ISP_CLOCK:
+	case SV_GET_CUR_ISP_CLOCK:
+		clock_info.curClk = mhz;
+		clock_info.targetClk = raw ? found->requested_floor_mhz : mhz;
+		ret = copy_to_user(arg, &clock_info, sizeof(clock_info)) ? -EFAULT : 0;
+		break;
+	case ISP_DFS_CTRL:
+		if (copy_from_user(&requested, arg, sizeof(requested))) {
+			ret = -EFAULT;
+			break;
+		}
+		/* Captured CTRL value 1 clears the software minimum demand.
+		 * It is not a MHz request or hardware power enable. K52/Lyriq
+		 * clear demand here; retain the physical 624 MHz and all leases.
+		 * Other unproven command values remain unavailable.
+		 */
+		ret = requested == 1 ? 0 : -EOPNOTSUPP;
+		if (!ret) {
+			requested = 0;
+			publish_floor = true;
+		}
+		break;
+	case ISP_DFS_UPDATE:
+	case SV_DFS_UPDATE:
+		if (copy_from_user(&requested, arg, sizeof(requested))) {
+			ret = -EFAULT;
+			break;
+		}
+		/* RAW DFS is a minimum demand, not an exact leaf-rate setter.
+		 * Only the captured 312 and existing 624 MHz demands are qualified.
+		 * SV retains its existing unchanged-rate-only contract.
+		 */
+		if (raw) {
+			ret = (requested == 312 || requested == 624) &&
+				(u64)requested * 1000000 <= (u64)rate ? 0 : -EOPNOTSUPP;
+			publish_floor = !ret;
+		} else {
+			ret = requested == mhz ? 0 : -EOPNOTSUPP;
+		}
+		break;
+	default:
+		ret = -ENOIOCTLCMD;
+		break;
+	}
+	if (ret != -EFAULT) {
+		int ready;
+
+		ready = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+				tb132fu_native_smi);
+		if (!ready && raw)
+			ready = tb132fu_native_physical_ready(&tb132fu_isp_passive_owner->dev);
+		if (ready)
+			ret = ready;
+		else if (clk_get_rate(tb132fu_native_clocks[11].clk) != rate)
+			ret = -ESTALE;
+	}
+	/* No copy fault, lost lease, physical fault or Hz drift may publish demand.
+	 * No clock, voltage or bandwidth policy is changed by this software floor.
+	 */
+	if (!ret && publish_floor)
+		found->requested_floor_mhz = requested;
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* Both captured RAW commands are pointer-free native/compat layouts. The
+ * outer native lock pins the committed SMI handle through provider callbacks
+ * while the SMI broker drops its hardware lock to avoid recursive acquisition.
+ */
+static bool tb132fu_native_bw_command(unsigned int cmd)
+{
+	return cmd == ISP_SET_PM_QOS_INFO || cmd == ISP_SET_PM_QOS;
+}
+static long tb132fu_native_bw_ioctl(struct file *file, unsigned int cmd,
+		void __user *arg)
+{
+	struct tb132fu_camera_bw_payload request;
+	u32 clear[2];
+	int ret;
+
+	BUILD_BUG_ON(sizeof(request) != sizeof(struct ISP_PM_QOS_INFO_STRUCT));
+	BUILD_BUG_ON(sizeof(request) != 260);
+	BUILD_BUG_ON(sizeof(clear) != 8);
+	if (cmd == ISP_SET_PM_QOS_INFO) {
+		if (copy_from_user(&request, arg, sizeof(request)))
+			return -EFAULT;
+	} else if (cmd == ISP_SET_PM_QOS) {
+		if (copy_from_user(clear, arg, sizeof(clear)))
+			return -EFAULT;
+	} else {
+		return -ENOIOCTLCMD;
+	}
+	mutex_lock(&tb132fu_native_lock);
+	if (!tb132fu_native_armed || tb132fu_native_poisoned ||
+	    !tb132fu_native_users || !file->private_data ||
+	    !READ_ONCE(tb132fu_native_powered)) {
+		ret = -EHOSTDOWN;
+		goto out;
+	}
+	if (!tb132fu_native_fixed_rate ||
+	    clk_get_rate(tb132fu_native_clocks[11].clk) != tb132fu_native_fixed_rate) {
+		ret = -ESTALE;
+		goto out;
+	}
+	if (cmd == ISP_SET_PM_QOS_INFO)
+		ret = mtk_smi_tb132fu_camera_bw_update(&tb132fu_isp_passive_owner->dev,
+				tb132fu_native_smi, &request);
+	else if (clear[1] > 1)
+		ret = -EOPNOTSUPP;
+	else if (clear[0])
+		/* K52 E_BW_CLR only clears when word0 == MFALSE (0).
+		 * Any nonzero word0 preserves all logical requests and hardware
+		 * votes. Admit the no-op only within this ready owned lifetime.
+		 */
+		ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+				tb132fu_native_smi);
+	else
+		ret = mtk_smi_tb132fu_camera_bw_clear(&tb132fu_isp_passive_owner->dev,
+				tb132fu_native_smi, clear[1]);
+	if (ret) {
+		int ready = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+				tb132fu_native_smi);
+
+		if (ready) {
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+		}
+	} else if (clk_get_rate(tb132fu_native_clocks[11].clk) != tb132fu_native_fixed_rate) {
+		/* An unowned producer-rate change invalidates admission even after
+		 * a real bandwidth acknowledgement. Keep physical ownership.
+		 */
+		ret = -ESTALE;
+		tb132fu_native_poisoned = true;
+		__pm_stay_awake(isp_wake_lock);
+	}
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+/* CAMSV bandwidth and mutable clock/QoS control remain unavailable. */
+static bool tb132fu_native_qos_unavailable(unsigned int cmd)
+{
+	switch (cmd) {
+	case SV_SET_PM_QOS:
+	case SV_SET_PM_QOS_INFO:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* The syscall itself retains this file. Check its exact stable owner before
+ * legacy handlers; their file lifetime cannot disappear during that syscall.
+ */
+static int tb132fu_native_file_admit(struct file *file)
+{
+	struct tb132fu_native_session *session;
+	int ret = -EACCES;
+
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_validate(task_tgid(current));
+		if (ret)
+			return ret;
+	}
+	mutex_lock(&tb132fu_native_lock);
+	/* Mode can change while this caller waits for native_lock. */
+	if (tb132fu_camera_guard_enabled()) {
+		ret = tb132fu_camera_guard_validate(task_tgid(current));
+		if (ret)
+			goto out;
+	}
+	ret = -EACCES;
+	if (!tb132fu_native_armed || tb132fu_native_poisoned ||
+	    tb132fu_native_frontend_retiring || !tb132fu_native_powered)
+		goto out;
+	list_for_each_entry(session, &tb132fu_native_sessions, list)
+		if (session->file == file && !session->frontend &&
+		    session->owner == task_tgid(current)) {
+			ret = 0;
+			break;
+		}
+out:
+	mutex_unlock(&tb132fu_native_lock);
+	return ret;
+}
+
+/* Exact software completion/query paths. No engine register access, DMA
+ * publication, cache maintenance or producer admission occurs in these bodies.
+ * All other commands retain the full fresh supplier check below. */
+static bool tb132fu_native_completion_command(unsigned int cmd)
+{
+	switch (cmd) {
+	case ISP_WAIT_IRQ:
+	case ISP_CLEAR_IRQ:
+	case ISP_GET_CUR_SOF:
+	case ISP_GET_INT_ERR:
+	case ISP_GET_DMA_ERR:
+	case ISP_GET_GLOBAL_TIME:
+		return true;
+	default:
+		return false;
+	}
+}
+#ifdef CONFIG_COMPAT
+static bool tb132fu_native_compat_completion_command(unsigned int cmd)
+{
+	/* The pointer-size encoded commands have distinct compat numbers. */
+	if (cmd == COMPAT_ISP_GET_CUR_SOF || cmd == COMPAT_ISP_GET_DMA_ERR)
+		return true;
+	return cmd == ISP_WAIT_IRQ || cmd == ISP_CLEAR_IRQ ||
+		cmd == ISP_GET_INT_ERR || cmd == ISP_GET_GLOBAL_TIME;
+}
+#endif
+
+static long tb132fu_native_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int ret;
+
+	ret = tb132fu_native_file_admit(file);
+	if (ret)
+		return ret;
+	if (tb132fu_native_completion_command(cmd)) {
+		long completed;
+
+		/* The file pins this session through a blocking wait. Recheck
+		 * owner/lifetime/guardian/poison after dispatch before publishing
+		 * success; no supplier snapshot grants new hardware permission. */
+		completed = ISP_ioctl(file, cmd, arg);
+		ret = tb132fu_native_file_admit(file);
+		return ret ? ret : completed;
+	}
+	/* The live supplier check is after owner admission, outside native_lock.
+	 * The syscall pins file/session and the last native user retains the SMI
+	 * handle through dispatch. Recheck mutable poison/fault/power state here.
+	 */
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+						 tb132fu_native_smi);
+	if (ret)
+		return ret;
+	/* Supplier validation can wait; revalidate local lifetime and health. */
+	ret = tb132fu_native_file_admit(file);
+	if (ret)
+		return ret;
+
+	if (tb132fu_native_fixed_clock_command(cmd))
+		return tb132fu_native_fixed_clock_ioctl(file, cmd, (void __user *)arg);
+	if (tb132fu_native_bw_command(cmd))
+		return tb132fu_native_bw_ioctl(file, cmd, (void __user *)arg);
+
+	if (tb132fu_native_qos_unavailable(cmd))
+		return -ENODEV;
+
+	if (!READ_ONCE(tb132fu_native_powered) || !file->private_data)
+		return -EHOSTDOWN;
+	/* Legacy HAL owns a global first-open clock lifetime; no per-module RPM. */
+	if (cmd == ISP_POWER_CTRL)
+		return -EOPNOTSUPP;
+	if (tb132fu_native_ion_command(cmd))
+		return tb132fu_native_ion_ioctl(cmd, arg);
+	return ISP_ioctl(file, cmd, arg);
+}
+#ifdef CONFIG_COMPAT
+static long tb132fu_native_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	int ret;
+
+	ret = tb132fu_native_file_admit(file);
+	if (ret)
+		return ret;
+	if (tb132fu_native_compat_completion_command(cmd)) {
+		long completed;
+
+		/* The file pins this session through a blocking wait. Recheck
+		 * owner/lifetime/guardian/poison after dispatch before publishing
+		 * success; no supplier snapshot grants new hardware permission. */
+		completed = ISP_ioctl_compat(file, cmd, arg);
+		ret = tb132fu_native_file_admit(file);
+		return ret ? ret : completed;
+	}
+	/* The live supplier check is after owner admission, outside native_lock.
+	 * The syscall pins file/session and the last native user retains the SMI
+	 * handle through dispatch. Recheck mutable poison/fault/power state here.
+	 */
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev,
+						 tb132fu_native_smi);
+	if (ret)
+		return ret;
+	/* Supplier validation can wait; revalidate local lifetime and health. */
+	ret = tb132fu_native_file_admit(file);
+	if (ret)
+		return ret;
+
+	/* Direct routing also covers SV_GET_SUPPORTED omitted by legacy compat. */
+	if (tb132fu_native_fixed_clock_command(cmd))
+		return tb132fu_native_fixed_clock_ioctl(file, cmd, compat_ptr(arg));
+	if (tb132fu_native_bw_command(cmd))
+		return tb132fu_native_bw_ioctl(file, cmd, compat_ptr(arg));
+
+	if (tb132fu_native_qos_unavailable(cmd))
+		return -ENODEV;
+
+	if (!READ_ONCE(tb132fu_native_powered) || !file->private_data)
+		return -EHOSTDOWN;
+	if (cmd == COMPAT_ISP_POWER_CTRL)
+		return -EOPNOTSUPP;
+	if (tb132fu_native_ion_command(cmd))
+		return tb132fu_native_ion_ioctl(cmd, (unsigned long)compat_ptr(arg));
+	return ISP_ioctl_compat(file, cmd, arg);
+}
+#endif
+static void tb132fu_native_vma_open(struct vm_area_struct *vma)
+{
+	atomic_inc(&tb132fu_native_vmas);
+}
+static void tb132fu_native_vma_close(struct vm_area_struct *vma)
+{
+	atomic_dec(&tb132fu_native_vmas);
+}
+static const struct vm_operations_struct tb132fu_native_vm_ops = {
+	.open = tb132fu_native_vma_open, .close = tb132fu_native_vma_close,
+};
+static int tb132fu_native_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	resource_size_t base;
+	unsigned int i;
+	int ret = -EPERM;
+
+	ret = tb132fu_native_file_admit(file);
+	if (ret)
+		return ret;
+
+	if (!file->private_data || !READ_ONCE(tb132fu_native_powered) ||
+	    vma->vm_pgoff > (ULONG_MAX >> PAGE_SHIFT) || !(vma->vm_flags & VM_SHARED) ||
+	    (vma->vm_flags & VM_EXEC))
+		return -EPERM;
+	ret = mtk_smi_tb132fu_camera_ready(&tb132fu_isp_passive_owner->dev, tb132fu_native_smi);
+	if (ret)
+		return ret;
+	/* Supplier validation can wait; revalidate local lifetime and health. */
+	ret = tb132fu_native_file_admit(file);
+	if (ret)
+		return ret;
+	ret = -EPERM;
+	base = (resource_size_t)vma->vm_pgoff << PAGE_SHIFT;
+	for (i = ISP_CAM_A_INNER_IDX; i < ISP_DEV_NODE_NUM; i++)
+		if (base == tb132fu_native_resources[i].base &&
+		    vma->vm_end > vma->vm_start &&
+		    vma->vm_end - vma->vm_start <= tb132fu_native_resources[i].size) {
+			ret = ISP_mmap(file, vma);
+			break;
+		}
+	if (!ret) {
+		vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP | VM_DONTCOPY);
+		vm_flags_clear(vma, VM_MAYEXEC);
+		vma->vm_ops = &tb132fu_native_vm_ops;
+		tb132fu_native_vma_open(vma);
+	}
+	return ret;
+}
+static const struct file_operations tb132fu_native_fops = {
+	.owner = THIS_MODULE, .open = tb132fu_native_open,
+	.release = tb132fu_native_release, .mmap = tb132fu_native_mmap,
+	.unlocked_ioctl = tb132fu_native_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = tb132fu_native_compat_ioctl,
+#endif
+};
+
+static int tb132fu_isp_probe_passive(struct platform_device *pdev)
+{
+	struct resource res;
+	struct device *dev;
+	int ret;
+
+	if (!pdev || !pdev->dev.of_node ||
+	    strcmp(pdev->dev.of_node->name, "camsys") ||
+	    !of_device_is_compatible(pdev->dev.of_node, "mediatek,camsys"))
+		return -ENODEV;
+	ret = of_address_to_resource(pdev->dev.of_node, 0, &res);
+	if (ret || res.start != 0x1a000000 || resource_size(&res) != 0x10000)
+		return -ENODEV;
+
+	mutex_lock(&tb132fu_isp_passive_lock);
+	if (tb132fu_isp_passive_owner) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = alloc_chrdev_region(&tb132fu_isp_passive_devno, 0, 1, ISP_DEV_NAME);
+	if (ret)
+		goto unlock;
+	cdev_init(&tb132fu_isp_passive_cdev, &tb132fu_isp_passive_fops);
+	tb132fu_isp_passive_cdev.owner = THIS_MODULE;
+	ret = cdev_add(&tb132fu_isp_passive_cdev,
+			tb132fu_isp_passive_devno, 1);
+	if (ret)
+		goto put_cdev;
+	tb132fu_isp_passive_class = class_create("ispdrv");
+	if (IS_ERR(tb132fu_isp_passive_class)) {
+		ret = PTR_ERR(tb132fu_isp_passive_class);
+		tb132fu_isp_passive_class = NULL;
+		goto remove_cdev;
+	}
+	dev = device_create(tb132fu_isp_passive_class, &pdev->dev,
+			tb132fu_isp_passive_devno, pdev, ISP_DEV_NAME);
+	if (IS_ERR(dev)) {
+		ret = PTR_ERR(dev);
+		goto destroy_class;
+	}
+	ret = device_create_file(dev, &dev_attr_trace_arm);
+	if (ret)
+		goto destroy_device;
+	if (IS_ENABLED(CONFIG_TB132FU_MT6893_CAM_RAWA_OWNED)) {
+		ret = device_create_file(dev, &dev_attr_rawa_idle_once);
+		if (ret)
+			goto remove_trace_arm;
+		ret = device_create_file(dev, &dev_attr_camera_idle_once);
+		if (ret)
+			goto remove_rawa_idle;
+		ret = device_create_file(dev, &dev_attr_native_arm_once);
+		if (ret)
+			goto remove_camera_idle;
+		ret = device_create_file(dev, &dev_attr_native_guard_enable);
+		if (ret)
+			goto remove_native_arm;
+		ret = device_create_file(dev, &dev_attr_native_guard_reset_test);
+		if (ret)
+			goto remove_native_arm;
+		ret = device_create_file(dev, &dev_attr_native_dma_state);
+		if (ret)
+			goto remove_native_arm;
+		ret = device_create_file(dev, &dev_attr_native_sensor_state);
+		if (ret)
+			goto remove_native_dma;
+	}
+	tb132fu_isp_passive_device = dev;
+	tb132fu_isp_passive_owner = pdev;
+	ret = 0;
+	goto unlock;
+
+remove_native_dma:
+	device_remove_file(dev, &dev_attr_native_dma_state);
+remove_native_arm:
+	device_remove_file(dev, &dev_attr_native_guard_reset_test);
+	device_remove_file(dev, &dev_attr_native_guard_enable);
+	device_remove_file(dev, &dev_attr_native_arm_once);
+
+remove_camera_idle:
+	device_remove_file(dev, &dev_attr_camera_idle_once);
+remove_rawa_idle:
+	device_remove_file(dev, &dev_attr_rawa_idle_once);
+remove_trace_arm:
+	device_remove_file(dev, &dev_attr_trace_arm);
+destroy_device:
+	device_destroy(tb132fu_isp_passive_class, tb132fu_isp_passive_devno);
+destroy_class:
+	class_destroy(tb132fu_isp_passive_class);
+	tb132fu_isp_passive_class = NULL;
+remove_cdev:
+	cdev_del(&tb132fu_isp_passive_cdev);
+	goto unregister_region;
+put_cdev:
+	kobject_put(&tb132fu_isp_passive_cdev.kobj);
+unregister_region:
+	unregister_chrdev_region(tb132fu_isp_passive_devno, 1);
+unlock:
+	mutex_unlock(&tb132fu_isp_passive_lock);
+	return ret;
+}
+
+static void tb132fu_isp_remove_passive(struct platform_device *pdev)
+{
+	unsigned long flags;
+
+	mutex_lock(&tb132fu_isp_passive_lock);
+	if (tb132fu_isp_passive_owner == pdev) {
+		WRITE_ONCE(tb132fu_native_reaper_stopping, true);
+		cancel_work_sync(&tb132fu_native_dma_reap_work);
+		device_remove_file(tb132fu_isp_passive_device, &dev_attr_native_sensor_state);
+		device_remove_file(tb132fu_isp_passive_device, &dev_attr_native_dma_state);
+		device_remove_file(tb132fu_isp_passive_device, &dev_attr_native_guard_reset_test);
+		device_remove_file(tb132fu_isp_passive_device, &dev_attr_native_guard_enable);
+		device_remove_file(tb132fu_isp_passive_device, &dev_attr_native_arm_once);
+		mutex_lock(&tb132fu_native_lock);
+		if (tb132fu_native_users || tb132fu_native_frontends ||
+		    atomic_read(&tb132fu_native_vmas) ||
+		    atomic_read(&tb132fu_native_frontend_vmas) ||
+		    tb132fu_native_ccu || tb132fu_native_smi || tb132fu_native_dma_retained())
+			panic("TB132FU native ISP retirement with retained owner");
+		if (tb132fu_native_spent)
+			tb132fu_native_free();
+		WRITE_ONCE(tb132fu_native_armed, false);
+		mutex_unlock(&tb132fu_native_lock);
+		if (IS_ENABLED(CONFIG_TB132FU_MT6893_CAM_RAWA_OWNED)) {
+			device_remove_file(tb132fu_isp_passive_device,
+					&dev_attr_camera_idle_once);
+			device_remove_file(tb132fu_isp_passive_device,
+					&dev_attr_rawa_idle_once);
+		}
+		device_remove_file(tb132fu_isp_passive_device,
+				&dev_attr_trace_arm);
+		spin_lock_irqsave(&tb132fu_isp_trace_lock, flags);
+		tb132fu_isp_trace_armed = false;
+		tb132fu_isp_trace_count = 0;
+		spin_unlock_irqrestore(&tb132fu_isp_trace_lock, flags);
+		tb132fu_isp_passive_device = NULL;
+		device_destroy(tb132fu_isp_passive_class,
+				tb132fu_isp_passive_devno);
+		class_destroy(tb132fu_isp_passive_class);
+		tb132fu_isp_passive_class = NULL;
+		cdev_del(&tb132fu_isp_passive_cdev);
+		unregister_chrdev_region(tb132fu_isp_passive_devno, 1);
+		tb132fu_isp_passive_owner = NULL;
+	}
+	mutex_unlock(&tb132fu_isp_passive_lock);
+}
+
 static int ISP_probe(struct platform_device *pDev)
 {
 	int Ret = 0;
@@ -6561,6 +11183,9 @@ static int ISP_probe(struct platform_device *pDev)
 	struct device *dev = NULL;
 	int camsv_shift = 0;
 #endif
+
+	if (tb132fu_isp_passive_probe())
+		return tb132fu_isp_probe_passive(pDev);
 
 	LOG_INF("- E. ISP driver probe.\n");
 
@@ -6609,14 +11234,18 @@ static int ISP_probe(struct platform_device *pDev)
 		pDev->dev.of_node->name,
 		(unsigned long)isp_devs[dev_idx].regs);
 #ifndef EP_NO_CLKMGR /* MTCMOS */
-	if ((strncmp(pDev->dev.of_node->name, "cam1_legacy", strlen("cam1_legacy")) == 0) ||
-		(strncmp(pDev->dev.of_node->name, "cam2_legacy", strlen("cam2_legacy")) == 0) ||
-		(strncmp(pDev->dev.of_node->name, "cam3_legacy", strlen("cam3_legacy")) == 0) ||
-		(strncmp(pDev->dev.of_node->name, "camisp_legacy", strlen("camisp_legacy")) == 0))
+	if ((strcmp(pDev->dev.of_node->name, "cam1") == 0) ||
+		(strcmp(pDev->dev.of_node->name, "cam2") == 0) ||
+		(strcmp(pDev->dev.of_node->name, "cam3") == 0) ||
+		(strcmp(pDev->dev.of_node->name, "camsys") == 0))
 		pm_runtime_enable(&pDev->dev);
 #endif
 	/* get IRQ ID and request IRQ */
-	isp_devs[dev_idx].irq = irq_of_parse_and_map(pDev->dev.of_node, 0);
+	/* Passive TB132FU probe must not register or briefly enable a CAM IRQ. */
+	if (tb132fu_isp_passive_probe())
+		isp_devs[dev_idx].irq = 0;
+	else
+		isp_devs[dev_idx].irq = irq_of_parse_and_map(pDev->dev.of_node, 0);
 
 	if (isp_devs[dev_idx].irq > 0) {
 		/* Get IRQ Flag from device node */
@@ -6780,26 +11409,28 @@ static int ISP_probe(struct platform_device *pDev)
 		isp_clk.ISP_CAM_CAMSV3 =
 			devm_clk_get(&pDev->dev, "CAMSYS_CAMSV3_CGPDN");
 
-		isp_clk.ISP_CAM_LARB16_RAWA =
-			devm_clk_get(&pDev->dev, "CAMSYS_RAWALARB16_CGPDN");
-		isp_clk.ISP_CAM_SUBSYS_RAWA =
-			devm_clk_get(&pDev->dev, "CAMSYS_RAWACAM_CGPDN");
-		isp_clk.ISP_CAM_TG_RAWA =
-			devm_clk_get(&pDev->dev, "CAMSYS_RAWATG_CGPDN");
-		isp_clk.ISP_CAM_LARB17_RAWB =
-			devm_clk_get(&pDev->dev, "CAMSYS_RAWBLARB17_CGPDN");
-		isp_clk.ISP_CAM_SUBSYS_RAWB =
-			devm_clk_get(&pDev->dev, "CAMSYS_RAWBCAM_CGPDN");
-		isp_clk.ISP_CAM_TG_RAWB =
-			devm_clk_get(&pDev->dev, "CAMSYS_RAWBTG_CGPDN");
+		if (!tb132fu_isp_passive_probe()) {
+			isp_clk.ISP_CAM_LARB16_RAWA =
+				devm_clk_get(&pDev->dev, "CAMSYS_RAWALARB16_CGPDN");
+			isp_clk.ISP_CAM_SUBSYS_RAWA =
+				devm_clk_get(&pDev->dev, "CAMSYS_RAWACAM_CGPDN");
+			isp_clk.ISP_CAM_TG_RAWA =
+				devm_clk_get(&pDev->dev, "CAMSYS_RAWATG_CGPDN");
+			isp_clk.ISP_CAM_LARB17_RAWB =
+				devm_clk_get(&pDev->dev, "CAMSYS_RAWBLARB17_CGPDN");
+			isp_clk.ISP_CAM_SUBSYS_RAWB =
+				devm_clk_get(&pDev->dev, "CAMSYS_RAWBCAM_CGPDN");
+			isp_clk.ISP_CAM_TG_RAWB =
+				devm_clk_get(&pDev->dev, "CAMSYS_RAWBTG_CGPDN");
 
-		if (IS_3RAW_PLATFORM(g_platform_id)) {
-			isp_clk.ISP_CAM_LARB18_RAWC =
-				devm_clk_get(&pDev->dev, "CAMSYS_RAWCLARB18_CGPDN");
-			isp_clk.ISP_CAM_SUBSYS_RAWC =
-				devm_clk_get(&pDev->dev, "CAMSYS_RAWCCAM_CGPDN");
-			isp_clk.ISP_CAM_TG_RAWC =
-				devm_clk_get(&pDev->dev, "CAMSYS_RAWCTG_CGPDN");
+			if (IS_3RAW_PLATFORM(g_platform_id)) {
+				isp_clk.ISP_CAM_LARB18_RAWC =
+					devm_clk_get(&pDev->dev, "CAMSYS_RAWCLARB18_CGPDN");
+				isp_clk.ISP_CAM_SUBSYS_RAWC =
+					devm_clk_get(&pDev->dev, "CAMSYS_RAWCCAM_CGPDN");
+				isp_clk.ISP_CAM_TG_RAWC =
+					devm_clk_get(&pDev->dev, "CAMSYS_RAWCTG_CGPDN");
+			}
 		}
 
 		isp_clk.ISP_TOP_MUX_CAMTM =
@@ -6876,43 +11507,45 @@ static int ISP_probe(struct platform_device *pDev)
 			return PTR_ERR(isp_clk.ISP_CAM_CAMSV3);
 		}
 
-		if (IS_ERR(isp_clk.ISP_CAM_LARB16_RAWA)) {
-			LOG_NOTICE("cannot get ISP_CAM_LARB16_RAWA clock\n");
-			return PTR_ERR(isp_clk.ISP_CAM_LARB16_RAWA);
-		}
-		if (IS_ERR(isp_clk.ISP_CAM_SUBSYS_RAWA)) {
-			LOG_NOTICE("cannot get ISP_CAM_SUBSYS_RAWA clock\n");
-			return PTR_ERR(isp_clk.ISP_CAM_SUBSYS_RAWA);
-		}
-		if (IS_ERR(isp_clk.ISP_CAM_TG_RAWA)) {
-			LOG_NOTICE("cannot get ISP_CAM_TG_RAWA clock\n");
-			return PTR_ERR(isp_clk.ISP_CAM_TG_RAWA);
-		}
-		if (IS_ERR(isp_clk.ISP_CAM_LARB17_RAWB)) {
-			LOG_NOTICE("cannot get ISP_CAM_LARB17_RAWB clock\n");
-			return PTR_ERR(isp_clk.ISP_CAM_LARB17_RAWB);
-		}
-		if (IS_ERR(isp_clk.ISP_CAM_SUBSYS_RAWB)) {
-			LOG_NOTICE("cannot get ISP_CAM_SUBSYS_RAWB clock\n");
-			return PTR_ERR(isp_clk.ISP_CAM_SUBSYS_RAWB);
-		}
-		if (IS_ERR(isp_clk.ISP_CAM_TG_RAWB)) {
-			LOG_NOTICE("cannot get ISP_CAM_TG_RAWB clock\n");
-			return PTR_ERR(isp_clk.ISP_CAM_TG_RAWB);
-		}
+		if (!tb132fu_isp_passive_probe()) {
+			if (IS_ERR(isp_clk.ISP_CAM_LARB16_RAWA)) {
+				LOG_NOTICE("cannot get ISP_CAM_LARB16_RAWA clock\n");
+				return PTR_ERR(isp_clk.ISP_CAM_LARB16_RAWA);
+			}
+			if (IS_ERR(isp_clk.ISP_CAM_SUBSYS_RAWA)) {
+				LOG_NOTICE("cannot get ISP_CAM_SUBSYS_RAWA clock\n");
+				return PTR_ERR(isp_clk.ISP_CAM_SUBSYS_RAWA);
+			}
+			if (IS_ERR(isp_clk.ISP_CAM_TG_RAWA)) {
+				LOG_NOTICE("cannot get ISP_CAM_TG_RAWA clock\n");
+				return PTR_ERR(isp_clk.ISP_CAM_TG_RAWA);
+			}
+			if (IS_ERR(isp_clk.ISP_CAM_LARB17_RAWB)) {
+				LOG_NOTICE("cannot get ISP_CAM_LARB17_RAWB clock\n");
+				return PTR_ERR(isp_clk.ISP_CAM_LARB17_RAWB);
+			}
+			if (IS_ERR(isp_clk.ISP_CAM_SUBSYS_RAWB)) {
+				LOG_NOTICE("cannot get ISP_CAM_SUBSYS_RAWB clock\n");
+				return PTR_ERR(isp_clk.ISP_CAM_SUBSYS_RAWB);
+			}
+			if (IS_ERR(isp_clk.ISP_CAM_TG_RAWB)) {
+				LOG_NOTICE("cannot get ISP_CAM_TG_RAWB clock\n");
+				return PTR_ERR(isp_clk.ISP_CAM_TG_RAWB);
+			}
 
-		if (IS_3RAW_PLATFORM(g_platform_id)) {
-			if (IS_ERR(isp_clk.ISP_CAM_LARB18_RAWC)) {
-				LOG_NOTICE("cannot get ISP_CAM_LARB18_RAWC clock\n");
-				return PTR_ERR(isp_clk.ISP_CAM_LARB18_RAWC);
-			}
-			if (IS_ERR(isp_clk.ISP_CAM_SUBSYS_RAWC)) {
-				LOG_NOTICE("cannot get ISP_CAM_SUBSYS_RAWC clock\n");
-				return PTR_ERR(isp_clk.ISP_CAM_SUBSYS_RAWC);
-			}
-			if (IS_ERR(isp_clk.ISP_CAM_TG_RAWC)) {
-				LOG_NOTICE("cannot get ISP_CAM_TG_RAWC clock\n");
-				return PTR_ERR(isp_clk.ISP_CAM_TG_RAWC);
+			if (IS_3RAW_PLATFORM(g_platform_id)) {
+				if (IS_ERR(isp_clk.ISP_CAM_LARB18_RAWC)) {
+					LOG_NOTICE("cannot get ISP_CAM_LARB18_RAWC clock\n");
+					return PTR_ERR(isp_clk.ISP_CAM_LARB18_RAWC);
+				}
+				if (IS_ERR(isp_clk.ISP_CAM_SUBSYS_RAWC)) {
+					LOG_NOTICE("cannot get ISP_CAM_SUBSYS_RAWC clock\n");
+					return PTR_ERR(isp_clk.ISP_CAM_SUBSYS_RAWC);
+				}
+				if (IS_ERR(isp_clk.ISP_CAM_TG_RAWC)) {
+					LOG_NOTICE("cannot get ISP_CAM_TG_RAWC clock\n");
+					return PTR_ERR(isp_clk.ISP_CAM_TG_RAWC);
+				}
 			}
 		}
 
@@ -7096,21 +11729,27 @@ static void ISP_remove(struct platform_device *pDev)
 	/*    struct resource *pRes; */
 	int IrqNum;
 	/*  */
+	if (tb132fu_isp_passive_probe()) {
+		tb132fu_isp_remove_passive(pDev);
+		return;
+	}
 	LOG_DBG("- E.");
 #ifndef EP_NO_CLKMGR /* CCF */
-	if ((strncmp(pDev->dev.of_node->name, "cam1_legacy", strlen("cam1_legacy")) == 0) ||
-		(strncmp(pDev->dev.of_node->name, "cam2_legacy", strlen("cam2_legacy")) == 0) ||
-		(strncmp(pDev->dev.of_node->name, "cam3_legacy", strlen("cam3_legacy")) == 0) ||
-		(strncmp(pDev->dev.of_node->name, "camisp_legacy", strlen("camisp_legacy")) == 0))
+	if ((strcmp(pDev->dev.of_node->name, "cam1") == 0) ||
+		(strcmp(pDev->dev.of_node->name, "cam2") == 0) ||
+		(strcmp(pDev->dev.of_node->name, "cam3") == 0) ||
+		(strcmp(pDev->dev.of_node->name, "camsys") == 0))
 		pm_runtime_disable(&pDev->dev);
 #endif
 	/* unregister char driver. */
 	ISP_UnregCharDev();
 
-	/* Release IRQ */
-	disable_irq(IspInfo.IrqNum);
-	IrqNum = platform_get_irq(pDev, 0);
-	free_irq(IrqNum, NULL);
+	/* The passive TB132FU probe did not request an IRQ. */
+	if (!tb132fu_isp_passive_probe()) {
+		disable_irq(IspInfo.IrqNum);
+		IrqNum = platform_get_irq(pDev, 0);
+		free_irq(IrqNum, NULL);
+	}
 
 	/*  */
 	device_destroy(pIspClass, IspDevNo);
@@ -7202,6 +11841,7 @@ static struct platform_driver IspDriver = {.probe = ISP_probe,
 					   .resume = ISP_resume,
 					   .driver = {
 						   .name = ISP_DEV_NAME,
+						   .suppress_bind_attrs = true,
 						   .owner = THIS_MODULE,
 #ifdef CONFIG_OF
 						   .of_match_table = isp_of_ids,
@@ -7430,9 +12070,13 @@ static int __init ISP_Init(void)
 
 	/*  */
 	atomic_set(&G_u4DevNodeCt, 0);
-	/*  */
+	/* The passive branch owns only one native CAMSYS char node. */
+	if (tb132fu_isp_passive_probe()) {
+		g_platform_id = 0x6893;
+		return platform_driver_register(&IspDriver);
+	}
 
-	g_platform_id = GET_PLATFORM_ID("mediatek,camisp_legacy");
+	g_platform_id = GET_PLATFORM_ID("mediatek,camsys");
 	if (g_platform_id == 0) {
 		LOG_NOTICE("get platform id failed\n");
 		return -ENODEV;
@@ -7606,6 +12250,10 @@ static void __exit ISP_Exit(void)
 	int i, j;
 
 	LOG_DBG("- B.");
+	if (tb132fu_isp_passive_probe()) {
+		platform_driver_unregister(&IspDriver);
+		return;
+	}
 	/*  */
 	platform_driver_unregister(&IspDriver);
 	/*  */
@@ -9336,6 +13984,12 @@ irqreturn_t ISP_Irq_CAMSV(enum ISP_IRQ_TYPE_ENUM irq_module,
 		}
 	}
 	spin_unlock(&(IspInfo.SpinLockIrq[module]));
+	if ((IrqStatus & SV_HW_PASS1_DON_ST) && !ErrStatus &&
+	    READ_ONCE(G_u4EnableClockCount[cam_idx]) &&
+	    READ_ONCE(tb132fu_native_powered) &&
+	    READ_ONCE(tb132fu_native_users) &&
+	    !READ_ONCE(tb132fu_native_poisoned))
+		tb132fu_camera_guard_frame_done();
 	/*  */
 	if (IrqStatus & SV_SOF_INT_ST) {
 		wake_up_interruptible(
@@ -11722,6 +16376,12 @@ LB_CAM_SOF_IGNORE:
 		}
 	}
 	spin_unlock(&(IspInfo.SpinLockIrq[module]));
+	if ((IrqStatus & HW_PASS1_DON_ST) && !ErrStatus &&
+	    READ_ONCE(G_u4EnableClockCount[cam_idx]) &&
+	    READ_ONCE(tb132fu_native_powered) &&
+	    READ_ONCE(tb132fu_native_users) &&
+	    !READ_ONCE(tb132fu_native_poisoned))
+		tb132fu_camera_guard_frame_done();
 	/*  */
 	if (IrqStatus & SOF_INT_ST) {
 		wake_up_interruptible(
@@ -11887,6 +16547,7 @@ static void ISP_BH_Workqueue(struct work_struct *pWork)
  ******************************************************************************/
 module_init(ISP_Init);
 module_exit(ISP_Exit);
+MODULE_IMPORT_NS(DMA_BUF);
 MODULE_DESCRIPTION("Camera ISP driver");
 MODULE_AUTHOR("SW7");
 MODULE_LICENSE("GPL");

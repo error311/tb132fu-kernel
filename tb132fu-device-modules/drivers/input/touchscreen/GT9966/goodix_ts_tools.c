@@ -25,6 +25,17 @@
 #include <linux/ioctl.h>
 #include <linux/wait.h>
 #include "goodix_ts_core.h"
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* No auxiliary interfaces or firmware/config file requests in this mode. */
+int goodix_tools_init(void)
+{
+	return -EOPNOTSUPP;
+}
+void goodix_tools_exit(void)
+{
+}
+
+#else
 
 #define GOODIX_TOOLS_NAME		"gtp_tools"
 #define GOODIX_TOOLS_VER_MAJOR		1
@@ -501,3 +512,4 @@ void goodix_tools_exit(void)
 	kfree(goodix_tools_dev);
 	ts_info("Debug tools miscdev exit");
 }
+#endif /* !CONFIG_TB132FU_GOODIX_READ_EXISTING_FW */

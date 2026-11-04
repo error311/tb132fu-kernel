@@ -107,6 +107,13 @@ config SND_SOC_MT6885_MT6359P
 	  Select Y if you have such device.
 	  If unsure select "N".
 
+config SND_SOC_MT6885_MT6359_TB132FU
+	tristate "ASoC audio card for Lenovo TB132FU with MT6359 codec"
+	depends on SND_SOC_MT6885 && DEVICE_MODULES_SND_SOC_MT6359
+	depends on SND_SOC_CS35L43_TB132FU
+	help
+	  Register the TB132FU MT6885 audio card using its MT6359 codec.
+
 config SND_SOC_MT6873
 	tristate "ASoC support for Mediatek MT6873 chip"
 	depends on ARCH_MEDIATEK

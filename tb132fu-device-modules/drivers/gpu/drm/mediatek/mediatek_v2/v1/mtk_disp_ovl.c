@@ -3,6 +3,9 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#include <linux/buildid.h>
+#include <linux/init.h>
+#include <linux/string.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_framebuffer.h>
 #include <linux/clk.h>
@@ -11,6 +14,7 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/dma-mapping.h>
+#include <linux/atomic.h>
 #include <linux/ratelimit.h>
 #include <linux/iommu.h>
 #include <arm/arm-smmu-v3/arm-smmu-v3.h>
@@ -44,6 +48,21 @@
 #include "../mml/mtk-mml.h"
 #include <soc/mediatek/smi.h>
 #include "mtk_drm_fb.h"
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static const char *tb132fu_alpha_boot_attempt(void)
+{
+	const char *attempt = strstr(saved_command_line, "tb132fu_diag.attempt=");
+
+	return attempt ? attempt + sizeof("tb132fu_diag.attempt=") - 1 : "unbound";
+}
+
+/* Native printk_once is best effort; identity work occurs only when printing. */
+#define TB132FU_ALPHA_BOOT_MARK(phase, fmt, ...) \
+	pr_notice_once("TB132FU_ALPHA_BOOT phase=" phase \
+		" attempt=%.32s build=%20phN " fmt "\n", \
+		tb132fu_alpha_boot_attempt(), vmlinux_build_id, ##__VA_ARGS__)
+#endif
 
 int mtk_dprec_mmp_dump_ovl_layer(struct mtk_plane_state *plane_state);
 
@@ -953,7 +972,6 @@ static void mtk_ovl_update_hrt_usage(struct mtk_drm_crtc *mtk_crtc,
 	struct mtk_disp_ovl *ovl = comp_to_ovl(comp);
 	unsigned int lye_id = plane_state->comp_state.lye_id;
 	unsigned int ext_lye_id = plane_state->comp_state.ext_lye_id;
-	int crtc_idx = drm_crtc_index(&mtk_crtc->base);
 	unsigned int fmt;
 	unsigned int phy_id = 0;
 
@@ -2313,6 +2331,38 @@ static int mtk_ovl_yuv_matrix_convert(enum mtk_drm_dataspace plane_ds)
 	return OVL_CON_MTX_BT601_TO_RGB;
 }
 
+static atomic_t tb132fu_v79_ovl_config_count = ATOMIC_INIT(0);
+static atomic_t tb132fu_v79_ovl_body_count = ATOMIC_INIT(0);
+static atomic_t tb132fu_v79_ovl_header_count = ATOMIC_INIT(0);
+static atomic_t tb132fu_v80_first_afbc = ATOMIC_INIT(0);
+static struct cmdq_pkt *tb132fu_v80_afbc_packet;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+struct cmdq_pkt *mtk_tb132fu_v80_first_afbc_pkt(void);
+
+struct cmdq_pkt *mtk_tb132fu_v80_first_afbc_pkt(void)
+{
+	return READ_ONCE(tb132fu_v80_afbc_packet);
+}
+#endif
+
+static void tb132fu_v79_ovl_addr_log(struct mtk_ddp_comp *comp,
+				    int id, dma_addr_t addr,
+				    bool header, bool ext)
+{
+	atomic_t *count = header ? &tb132fu_v79_ovl_header_count :
+				   &tb132fu_v79_ovl_body_count;
+	int seq;
+
+	if (!addr)
+		return;
+	seq = atomic_inc_return(count);
+	if (seq <= 64)
+		pr_info("tb132fu_v79_display ovl_%s seq=%d comp=%d %s_layer=%d addr=%pad\n",
+			header ? "header" : "body", seq, comp->id,
+			ext ? "ext" : "phy", id, &addr);
+}
+
 static void write_phy_layer_addr_cmdq(struct mtk_ddp_comp *comp,
 				      struct cmdq_pkt *handle, int id,
 				      dma_addr_t addr)
@@ -2327,6 +2377,7 @@ static void write_phy_layer_addr_cmdq(struct mtk_ddp_comp *comp,
 		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_ADDR_MSB(id),
 			       DO_SHIFT_RIGHT(addr, 32), 0xf);
+	tb132fu_v79_ovl_addr_log(comp, id, addr, false, false);
 }
 
 static void write_ext_layer_addr_cmdq(struct mtk_ddp_comp *comp,
@@ -2343,6 +2394,7 @@ static void write_ext_layer_addr_cmdq(struct mtk_ddp_comp *comp,
 		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_EL_ADDR_MSB(id),
 			        DO_SHIFT_RIGHT(addr, 32), 0xf);
+	tb132fu_v79_ovl_addr_log(comp, id, addr, false, true);
 }
 
 static void write_phy_layer_hdr_addr_cmdq(struct mtk_ddp_comp *comp,
@@ -2359,6 +2411,7 @@ static void write_phy_layer_hdr_addr_cmdq(struct mtk_ddp_comp *comp,
 		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_ADDR_MSB(id),
 			       (DO_SHIFT_RIGHT(addr, 32) << 8), 0xf00);
+	tb132fu_v79_ovl_addr_log(comp, id, addr, true, false);
 }
 
 static void write_ext_layer_hdr_addr_cmdq(struct mtk_ddp_comp *comp,
@@ -2375,6 +2428,7 @@ static void write_ext_layer_hdr_addr_cmdq(struct mtk_ddp_comp *comp,
 		cmdq_pkt_write(handle, comp->cmdq_base,
 			       comp->regs_pa + DISP_REG_OVL_EL_ADDR_MSB(id),
 			       (addr >> 24), 0xf00);
+	tb132fu_v79_ovl_addr_log(comp, id, addr, true, true);
 }
 
 static void write_sec_phy_layer_addr_cmdq(struct mtk_ddp_comp *comp,
@@ -2775,6 +2829,65 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 		DDPPR_ERR("%s, %s has no CRTC\n", __func__, mtk_dump_comp_str(comp));
 		return;
 	}
+	if (pending->addr && !pending->is_sec) {
+		int seq = atomic_inc_return(&tb132fu_v79_ovl_config_count);
+
+		if (seq <= 64)
+			pr_info("tb132fu_v79_display ovl_config seq=%d comp=%d idx=%u phy=%u ext=%u base=%pad w=%u h=%u src_x=%u src_y=%u pitch=0x%x fmt=0x%08x compress=%llu pkt=%px\n",
+				seq, comp->id, idx, state->comp_state.lye_id,
+				state->comp_state.ext_lye_id, &pending->addr,
+				pending->width, pending->height,
+				pending->src_x, pending->src_y,
+				pending->pitch, pending->format,
+				(unsigned long long)
+				pending->prop_val[PLANE_PROP_COMPRESS], handle);
+		if (comp->id == DDP_COMPONENT_OVL1_2L &&
+		    comp->regs_pa == 0x14101000 && idx == 0 &&
+		    state->comp_state.lye_id == 0 &&
+		    state->comp_state.ext_lye_id == 0 &&
+		    pending->enable &&
+		    pending->width == 1280 && pending->height == 1536 &&
+		    pending->src_x == 1280 && pending->src_y == 0 &&
+		    pending->pitch == 0x2800 &&
+		    pending->prop_val[PLANE_PROP_COMPRESS] &&
+		    atomic_cmpxchg(&tb132fu_v80_first_afbc, 0, 1) == 0) {
+			WRITE_ONCE(tb132fu_v80_afbc_packet, handle);
+			pr_info("tb132fu_v80_ovl first_afbc config_seq=%d pkt=%px base=%pad\n",
+				seq, handle, &pending->addr);
+		}
+		if (comp->id == DDP_COMPONENT_OVL1_2L &&
+		    comp->regs_pa == 0x14101000 && idx == 0 &&
+		    state->comp_state.lye_id == 0 &&
+		    state->comp_state.ext_lye_id == 0 &&
+		    pending->enable &&
+		    pending->prop_val[PLANE_PROP_COMPRESS] &&
+		    atomic_read(&tb132fu_v80_first_afbc)) {
+			int poll_ret;
+			dma_addr_t poll_slot;
+
+			/* A left-pipe STREAM_EOF does not prove the right OVL has
+			 * finished fetching the previous buffer. Apply the same
+			 * bounded right-EOF barrier to every compressed layer-0
+			 * replacement, including full-to-partial frame transitions.
+			 */
+			poll_ret = cmdq_pkt_poll_timeout(handle, 0x06000000,
+				SUBSYS_NO_SUPPORT,
+				comp->regs_pa + DISP_REG_OVL_ADDCON_DBG,
+				REG_FLD_MASK(ADDCON_DBG_FLD_ROI_Y), 1667,
+				mtk_get_gpr(comp->mtk_crtc, handle));
+			poll_slot = mtk_get_gce_backup_slot_pa(comp->mtk_crtc,
+				DISP_SLOT_TB132FU_V90_POLL_Y);
+			if (!poll_ret && poll_slot)
+				poll_ret = cmdq_pkt_write_reg_addr(handle, poll_slot,
+					CMDQ_THR_SPR_IDX2, ~0U);
+			else if (!poll_ret)
+				poll_ret = -ENODEV;
+			if (seq <= 64 || !(seq % 32) || poll_ret)
+				pr_info("tb132fu_v91_ovl_eof config_seq=%d h=%u src_y=%u pkt=%px poll_construct=%d slot=%pad\n",
+					seq, pending->height, pending->src_y,
+					handle, poll_ret, &poll_slot);
+		}
+	}
 
 	mtk_crtc = comp->mtk_crtc;
 	crtc = &mtk_crtc->base;
@@ -2844,11 +2957,32 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 	mtk_ovl_color_manage(comp, idx, state, handle);
 
 	alpha = 0xFF & (state->base.alpha >> 8);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	TB132FU_ALPHA_BOOT_MARK("ovl-before-alpha-state", "layer=%u format=%08x",
+			       idx, fmt);
+	alpha_con = !state->tb132fu_legacy_alpha_disabled;
+	/* Match K52's opaque RGBX/XRGB optimization without disabling fades. */
+	if (alpha == 0xFF &&
+	    (fmt == DRM_FORMAT_RGBX8888 || fmt == DRM_FORMAT_BGRX8888 ||
+	     fmt == DRM_FORMAT_XRGB8888 || fmt == DRM_FORMAT_XBGR8888))
+		alpha_con = 0;
+#endif
 
 	DDPINFO("Blending: state->base.alpha =0x%x, alpha = 0x%x\n", state->base.alpha, alpha);
 	if (state->base.fb) {
 		if (state->base.fb->format->has_alpha) {
 			pixel_blend_mode = state->base.pixel_blend_mode;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+			/*
+			 * Installed legacy HWC encodes HWC2 premultiplied blend in
+			 * this exact private framebuffer token, as accepted by K52.
+			 * Its token predates the current DRM vendor namespace.
+			 */
+			if (!state->tb132fu_legacy_alpha_disabled &&
+			    pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&
+			    pending->modifier == 0x0a00000000000001ULL)
+				pixel_blend_mode = DRM_MODE_BLEND_PREMULTI;
+#endif
 			DDPINFO("Blending:real alpha exist X mode(%x)\n", fmt);
 		}
 		DDPINFO("Blending: has_alpha %d pixel_blend_mode=0x%x\n",
@@ -2861,6 +2995,11 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 	con = ovl_fmt_convert(ovl, fmt, modifier,
 			pending->prop_val[PLANE_PROP_COMPRESS]);
 	con |= (alpha_con << 8) | alpha;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	TB132FU_ALPHA_BOOT_MARK("ovl-blend-selected",
+		"layer=%u format=%08x alpha=%u alpha_con=%u blend=%u con=%08x",
+		idx, fmt, alpha, alpha_con, pixel_blend_mode, con);
+#endif
 
 	if (fmt == DRM_FORMAT_UYVY || fmt == DRM_FORMAT_YUYV) {
 		unsigned int prop = (unsigned int)pending->prop_val[PLANE_PROP_DATASPACE];
@@ -4585,6 +4724,188 @@ static dma_addr_t read_ext_layer_hdr_addr(struct mtk_ddp_comp *comp, int id)
 	return layer_addr;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * First-panel OVL handoff admission.  The caller establishes the reserved
+ * identity bridge and owns the startup transaction.  A NULL handle performs
+ * the same complete observation without queueing any register write.
+ */
+#define TB132FU_BOOT_FB_BASE		0x7a500000ULL
+#define TB132FU_BOOT_FB_SIZE		0x02d00000ULL
+#define TB132FU_BOOT_FB_PITCH		0x00002800U
+#define TB132FU_BOOT_FB_PANEL_WIDTH	2560U
+#define TB132FU_BOOT_FB_PANEL_HEIGHT	1536U
+#define TB132FU_BOOT_FB_ARGB8888		2U
+
+struct tb132fu_ovl_boot_plane {
+	bool active;
+	dma_addr_t replacement_addr;
+};
+
+static int tb132fu_ovl_queue_phy_addr(struct mtk_ddp_comp *comp,
+		struct cmdq_pkt *handle, int id, dma_addr_t addr)
+{
+	struct mtk_disp_ovl *ovl = comp_to_ovl(comp);
+	int ret;
+
+	ret = cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DISP_REG_OVL_ADDR(ovl, id), addr, ~0);
+	if (ret)
+		return ret;
+	if (!ovl->data->is_support_34bits)
+		return 0;
+	return cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DISP_REG_OVL_ADDR_MSB(id),
+			DO_SHIFT_RIGHT(addr, 32), 0xf);
+}
+
+static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
+				      struct cmdq_pkt *handle, void *params,
+				      struct mtk_ddp_fb_info *fb_info)
+{
+	struct tb132fu_ovl_boot_plane plane[OVL_PHY_LAYER_NR] = { };
+	struct mtk_drm_gem_obj *gem;
+	struct mtk_disp_ovl *ovl;
+	dma_addr_t replacement_base;
+	u64 inherited_end, replacement_end, relative, span;
+	u32 src_on, ext_con, datapath, secure, clr_fmt_ext, allowed, active_src;
+	unsigned int layer_num, active = 0;
+	int i, ret;
+
+	if (!comp || !comp->regs || !comp->mtk_crtc || !fb_info ||
+	    params != fb_info || !fb_info->fb_gem)
+		return -EINVAL;
+	ovl = comp_to_ovl(comp);
+	if (!ovl || !ovl->data)
+		return -ENODEV;
+	gem = fb_info->fb_gem;
+	replacement_base = gem->dma_addr;
+	if (fb_info->fb_pa != TB132FU_BOOT_FB_BASE ||
+	    fb_info->width != TB132FU_BOOT_FB_PANEL_WIDTH ||
+	    fb_info->height != TB132FU_BOOT_FB_PANEL_HEIGHT * 3U ||
+	    fb_info->pitch != TB132FU_BOOT_FB_PITCH ||
+	    fb_info->size != TB132FU_BOOT_FB_SIZE ||
+	    !gem->kvaddr ||
+	    gem->size != TB132FU_BOOT_FB_SIZE ||
+	    gem->base.size != TB132FU_BOOT_FB_SIZE ||
+	    replacement_base > U32_MAX - (TB132FU_BOOT_FB_SIZE - 1))
+		return -ERANGE;
+	inherited_end = TB132FU_BOOT_FB_BASE + TB132FU_BOOT_FB_SIZE;
+	replacement_end = (u64)replacement_base + TB132FU_BOOT_FB_SIZE;
+	if (!((u64)replacement_end <= TB132FU_BOOT_FB_BASE ||
+	      (u64)replacement_base >= inherited_end))
+		return -EXDEV;
+
+	layer_num = mtk_ovl_layer_num(comp);
+	if (!layer_num || layer_num > OVL_PHY_LAYER_NR)
+		return -EOPNOTSUPP;
+	allowed = GENMASK(layer_num - 1, 0);
+	src_on = readl(comp->regs + DISP_REG_OVL_SRC_CON);
+	ext_con = readl(comp->regs + DISP_REG_OVL_DATAPATH_EXT_CON);
+	active_src = src_on & allowed;
+	/* Disabled/relay components own no memory fetch and need no geometry. */
+	if (!active_src && !(ext_con & GENMASK(OVL_EXT_LYE_NUM - 1, 0)))
+		return 0;
+	/* Extended planes are deliberately outside this first handoff. */
+	if (ext_con & GENMASK(OVL_EXT_LYE_NUM - 1, 0))
+		return -EOPNOTSUPP;
+	if ((layer_num < OVL_PHY_LAYER_NR &&
+	     (src_on & GENMASK(OVL_PHY_LAYER_NR - 1, layer_num))) ||
+	    (src_on & (DISP_OVL_FORCE_CONSTANT_LAYER |
+		       DISP_OVL_FORCE_RELAY_MODE)))
+		return -EOPNOTSUPP;
+	datapath = readl(comp->regs + DISP_REG_OVL_DATAPATH_CON);
+	secure = readl(comp->regs + OVL_SECURE);
+	clr_fmt_ext = readl(comp->regs + DISP_REG_OVL_CLRFMT_EXT);
+	{
+		u32 roi = readl(comp->regs + DISP_REG_OVL_ROI_SIZE);
+		u32 roi_w = roi & GENMASK(12, 0);
+		u32 roi_h = (roi >> 16) & GENMASK(12, 0);
+
+		if (!roi_w || !roi_h || roi_w > TB132FU_BOOT_FB_PANEL_WIDTH ||
+		    roi_h > TB132FU_BOOT_FB_PANEL_HEIGHT)
+			return -EOPNOTSUPP;
+	}
+	/* Snapshot and admit every plane before the first queued address write. */
+	for (i = 0; i < layer_num; i++) {
+		u32 con, size, offset, pitch, pitch_msb, rdma;
+		u32 width, height, dst_x, dst_y, pitch_bytes;
+		u32 roi = readl(comp->regs + DISP_REG_OVL_ROI_SIZE);
+		u32 roi_w = roi & GENMASK(12, 0);
+		u32 roi_h = (roi >> 16) & GENMASK(12, 0);
+		dma_addr_t addr;
+
+		if (!(src_on & BIT(i)))
+			continue;
+		if ((datapath & BIT(i + 4)) || (secure & BIT(i)) ||
+		    (clr_fmt_ext & (0x3U << (i * 4))))
+			return -EOPNOTSUPP;
+		con = readl(comp->regs + DISP_REG_OVL_CON(i));
+		size = readl(comp->regs + DISP_REG_OVL_SRC_SIZE(i));
+		offset = readl(comp->regs + DISP_REG_OVL_OFFSET(i));
+		pitch = readl(comp->regs + DISP_REG_OVL_PITCH(i));
+		pitch_msb = readl(comp->regs + DISP_REG_OVL_PITCH_MSB(i));
+		rdma = readl(comp->regs + DISP_REG_OVL_RDMA_CTRL(i));
+		width = size & GENMASK(12, 0);
+		height = (size >> 16) & GENMASK(12, 0);
+		dst_x = offset & GENMASK(12, 0);
+		dst_y = (offset >> 16) & GENMASK(12, 0);
+		pitch_bytes = REG_FLD_VAL_GET(L_PITCH_FLD_SRC_PITCH, pitch) |
+			(REG_FLD_VAL_GET(L_PITCH_MSB_FLD_SRC_PITCH_MSB,
+					pitch_msb) << 16);
+		if (REG_FLD_VAL_GET(L_CON_FLD_LSRC, con) != 0 ||
+		    REG_FLD_VAL_GET(L_CON_FLD_CFMT, con) !=
+			TB132FU_BOOT_FB_ARGB8888 ||
+		    (con & (CON_VERTICAL_FLIP | CON_HORI_FLIP |
+			REG_FLD_MASK(L_CON_FLD_EN_3D) |
+			REG_FLD_MASK(L_CON_FLD_EN_LANDSCAPE) |
+			REG_FLD_MASK(L_CON_FLD_EN_R_FIRST) |
+			REG_FLD_MASK(L_CON_FLD_BTSW) |
+			REG_FLD_MASK(L_CON_FLD_RGB_SWAP))) ||
+		    !width || !height || width > TB132FU_BOOT_FB_PANEL_WIDTH ||
+		    height > TB132FU_BOOT_FB_PANEL_HEIGHT ||
+		    (u64)dst_x + width > roi_w || (u64)dst_y + height > roi_h ||
+		    !pitch_bytes || pitch_bytes < width * 4U ||
+		    (pitch_msb & (BIT(20) | BIT(16))) ||
+		    (rdma & (BIT(4) | BIT(0))) != BIT(0) ||
+		    readl(comp->regs + DISP_REG_OVL_SYSRAM_CFG(i)))
+			return -EOPNOTSUPP;
+
+		addr = read_phy_layer_addr(comp, i);
+		if ((u64)addr < TB132FU_BOOT_FB_BASE ||
+		    (u64)addr >= inherited_end)
+			return -ERANGE;
+		relative = (u64)addr - TB132FU_BOOT_FB_BASE;
+		/* Nonzero clip only reduces this conservative linear footprint. */
+		span = ((u64)height - 1) * pitch_bytes + (u64)width * 4U;
+		if (span > TB132FU_BOOT_FB_SIZE - relative)
+			return -ERANGE;
+		plane[i].active = true;
+		plane[i].replacement_addr = replacement_base + relative;
+		if ((u64)plane[i].replacement_addr < (u64)replacement_base ||
+		    span > replacement_end - (u64)plane[i].replacement_addr)
+			return -ERANGE;
+		active++;
+	}
+	if (!active)
+		return -ENODATA;
+
+	/* Preflight-only call: the complete component snapshot produced no writes. */
+	if (!handle)
+		return 0;
+
+	for (i = 0; i < layer_num; i++) {
+		if (!plane[i].active)
+			continue;
+		ret = tb132fu_ovl_queue_phy_addr(comp, handle, i,
+					   plane[i].replacement_addr);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+#else
 static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
 				      struct cmdq_pkt *handle, void *params,
 				      struct mtk_ddp_fb_info *fb_info)
@@ -4673,6 +4994,7 @@ static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
 
 	return 0;
 }
+#endif
 
 static void mtk_ovl_backup_info_cmp(struct mtk_ddp_comp *comp, bool *compare)
 {
@@ -5188,11 +5510,94 @@ other:
 		}
 		break;
 	}
+	case OVL_TB132FU_WHITE_STATUS: {
+		struct mtk_tb132fu_ovl_status *status = params;
+
+		if (!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) ||
+		    !of_machine_is_compatible("lenovo,tb132fu") ||
+		    !of_machine_is_compatible("mediatek,MT6893") ||
+		    (comp->id != DDP_COMPONENT_OVL0 &&
+		     comp->id != DDP_COMPONENT_OVL1) ||
+		    (comp->regs_pa != 0x14000000 &&
+		     comp->regs_pa != 0x14100000) ||
+		    !status || !comp->regs)
+			return -EINVAL;
+		status->observed_addr = read_phy_layer_addr(comp, 1);
+		status->en = readl(comp->regs + DISP_REG_OVL_EN);
+		status->roi_size = readl(comp->regs + DISP_REG_OVL_ROI_SIZE);
+		status->src_con = readl(comp->regs + DISP_REG_OVL_SRC_CON);
+		status->con = readl(comp->regs + DISP_REG_OVL_CON(1));
+		status->src_size = readl(comp->regs + DISP_REG_OVL_SRC_SIZE(1));
+		status->offset = readl(comp->regs + DISP_REG_OVL_OFFSET(1));
+		status->pitch_msb = readl(comp->regs + DISP_REG_OVL_PITCH_MSB(1));
+		status->pitch = readl(comp->regs + DISP_REG_OVL_PITCH(1));
+		status->clip = readl(comp->regs + DISP_REG_OVL_CLIP(1));
+		status->rdma_ctrl = readl(comp->regs + DISP_REG_OVL_RDMA_CTRL(1));
+		status->datapath_con = readl(comp->regs + DISP_REG_OVL_DATAPATH_CON);
+		status->datapath_ext_con =
+			readl(comp->regs + DISP_REG_OVL_DATAPATH_EXT_CON);
+		status->clrfmt_ext = readl(comp->regs + DISP_REG_OVL_CLRFMT_EXT);
+		status->sysram_cfg = readl(comp->regs + DISP_REG_OVL_SYSRAM_CFG(1));
+		status->sysram_buf0 =
+			readl(comp->regs + DISP_REG_OVL_SYSRAM_BUF0_ADDR(1));
+		status->sysram_buf1 =
+			readl(comp->regs + DISP_REG_OVL_SYSRAM_BUF1_ADDR(1));
+		status->secure = readl(comp->regs + OVL_SECURE);
+		status->domain = readl(comp->regs + OVL_LAYER_DOMAIN);
+		if (!status->verify)
+			break;
+		if (status->observed_addr != status->expected_addr ||
+		    status->en != 1 || status->roi_size != 0x06000500 ||
+		    status->src_con != (BIT(1) | DISP_OVL_FORCE_RELAY_MODE) ||
+		    status->con != 0x000020ff || /* opaque XRGB8888, AEN off */
+		    status->src_size != 0x06000500 || status->offset ||
+		    status->pitch_msb || status->pitch != 0x10002800 ||
+		    status->clip || status->rdma_ctrl != 1 ||
+		    (status->datapath_con & BIT(5)) || status->datapath_ext_con ||
+		    (status->clrfmt_ext & GENMASK(5, 4)) || status->sysram_cfg ||
+		    status->sysram_buf0 || status->sysram_buf1 || status->secure ||
+		    (status->domain & GENMASK(12, 8)))
+			return -EIO;
+		break;
+	}
+	case OVL_TB132FU_CONSTANT_L0_STATUS: {
+		struct mtk_tb132fu_ovl_l0_status *status = params;
+
+		if (!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) ||
+		    !of_machine_is_compatible("lenovo,tb132fu") ||
+		    !of_machine_is_compatible("mediatek,MT6893") ||
+		    !priv || !priv->data || priv->data->mmsys_id != MMSYS_MT6885 ||
+		    !priv->power_state || !comp->mtk_crtc ||
+		    !comp->mtk_crtc->enabled ||
+		    (comp->id != DDP_COMPONENT_OVL0_2L &&
+		     comp->id != DDP_COMPONENT_OVL1_2L) ||
+		    (comp->regs_pa != 0x14001000 &&
+		     comp->regs_pa != 0x14101000) ||
+		    !comp->dev || !comp->dev->of_node ||
+		    !of_device_is_compatible(comp->dev->of_node,
+					     "mediatek,mt6885-disp-ovl") ||
+		    comp->blank_mode || !status || !comp->regs)
+			return -EINVAL;
+		status->addr = read_phy_layer_addr(comp, 0);
+		status->en = readl(comp->regs + DISP_REG_OVL_EN);
+		status->roi_size = readl(comp->regs + DISP_REG_OVL_ROI_SIZE);
+		status->src_con = readl(comp->regs + DISP_REG_OVL_SRC_CON);
+		status->con = readl(comp->regs + DISP_REG_OVL_CON(0));
+		status->src_size = readl(comp->regs + DISP_REG_OVL_SRC_SIZE(0));
+		status->offset = readl(comp->regs + DISP_REG_OVL_OFFSET(0));
+		status->rdma_ctrl = readl(comp->regs + DISP_REG_OVL_RDMA_CTRL(0));
+		status->clr = readl(comp->regs + DISP_REG_OVL_L0_CLR(0));
+		break;
+	}
 	case OVL_REPLACE_BOOTUP_MVA: {
 		struct mtk_ddp_fb_info *fb_info =
 			(struct mtk_ddp_fb_info *)params;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		ret = mtk_ovl_replace_bootup_mva(comp, handle, params, fb_info);
+#else
 		mtk_ovl_replace_bootup_mva(comp, handle, params, fb_info);
+#endif
 		if (priv->data->mmsys_id == MMSYS_MT6989)
 			iommu_dev_disable_feature(comp->dev, IOMMU_DEV_FEAT_BYPASS_S1);
 		break;

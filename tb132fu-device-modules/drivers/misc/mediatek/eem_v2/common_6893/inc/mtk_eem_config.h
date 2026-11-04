@@ -10,7 +10,7 @@
 /* #define EEM_NOT_READY		(1) */
 #define CONFIG_EEM_SHOWLOG	(0)
 #define EN_ISR_LOG		(0)
-#define EN_PI_VOLT_LOG		(1)
+#define EN_PI_VOLT_LOG		(!IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER))
 #define EN_READ_SSPM_THER		(1)
 #define EEM_BANK_SOC		(0) /* use voltage bin, so disable it */
 #define EARLY_PORTING		(0) /* for detecting real vboot in eem_init01 */
@@ -22,7 +22,7 @@
 //#define MC50_LOAD
 
 /* FIX ME */
-#define UPDATE_TO_UPOWER	(1)
+#define UPDATE_TO_UPOWER	IS_ENABLED(CONFIG_MTK_UNIFIED_POWER)
 #define EEM_LOCKTIME_LIMIT	(3000)
 #define ENABLE_LOO              (0)
 #define ENABLE_LOO_B            (0)

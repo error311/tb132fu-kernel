@@ -33,6 +33,9 @@ enum {
 #endif
 };
 
+/* Built-in consumers may synchronize a late registration with current state.
+ * -EAGAIN means no primary blank event has been published yet. */
+int mtk_disp_notifier_blank_state(void);
 int mtk_disp_notifier_register(const char *source, struct notifier_block *nb);
 int mtk_disp_notifier_unregister(struct notifier_block *nb);
 int mtk_disp_notifier_call_chain(unsigned long val, void *v);

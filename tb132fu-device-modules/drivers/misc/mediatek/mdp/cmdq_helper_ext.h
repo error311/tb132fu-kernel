@@ -40,6 +40,14 @@ enum TASK_STATE_ENUM {
 	TASK_STATE_TIMEOUT,     /* task timeout */
 };
 
+/* Submission is independent of the IRQ/completion task state. */
+enum cmdq_submission_state {
+	CMDQ_SUBMISSION_NEW,
+	CMDQ_SUBMISSION_PREPARED,
+	CMDQ_SUBMISSION_ADMITTED,
+	CMDQ_SUBMISSION_UNSENT,
+};
+
 
 #define CMDQ_LONGSTRING_MAX (180)
 #define CMDQ_DELAY_RELEASE_RESOURCE_MS (1000)
@@ -558,6 +566,7 @@ struct WriteAddrStruct {
 
 /* resource unit between each module */
 struct ResourceUnitStruct {
+ struct list_head camera_borrowers;
 	struct list_head list_entry;
 	CMDQ_TIME notify;	/* notify time from module prepare */
 	CMDQ_TIME lock;		/* lock time from module lock */
@@ -673,7 +682,20 @@ struct mdp_readback_engine {
 	u32 param;
 };
 
+struct tb132fu_mdp_lifetime;
 struct cmdqRecStruct {
+ struct tb132fu_mdp_lifetime *camera_life;
+ bool camera_origin_admitted;
+ bool camera_mdp_path;
+ bool camera_supplier_held;
+ bool camera_common_acquired;
+ bool camera_controller_held;
+ bool camera_engine_retired;
+ bool camera_submitted;
+ bool camera_mbox_acquired;
+ u32 camera_larbs;
+ u32 camera_common_clocks;
+ struct list_head camera_quarantine;
 	struct list_head list_entry;
 	struct cmdq_pkt *pkt;
 	struct cmdq_pkt *pkt_rb; /* pkt for readback command */
@@ -712,6 +734,8 @@ struct cmdqRecStruct {
 	/* task executing data */
 	atomic_t exec;
 	enum TASK_STATE_ENUM state;	/* task life cycle */
+	enum cmdq_submission_state submission_state;
+	s32 submission_error;
 	s32 thread;
 	s32 thread_rb; /* pkt for readback command */
 	enum cmdq_thread_dispatch thd_dispatch;

@@ -16,6 +16,11 @@
 #include <linux/arm-smccc.h> /* for Kernel Native SMC API */
 #include <linux/soc/mediatek/mtk_sip_svc.h> /* for SMC ID table */
 
+/* The 6.12 core SIP header omits the vendor audio operation. */
+#ifndef MTK_SIP_AUDIO_CONTROL
+#define MTK_SIP_AUDIO_CONTROL MTK_SIP_SMC_CMD(0x517)
+#endif
+
 #include "../common/mtk-afe-debug.h"
 #include "../common/mtk-afe-platform-driver.h"
 #include "../common/mtk-afe-fe-dai.h"
@@ -3266,19 +3271,38 @@ err_irq:
 }
 #endif
 
+static int mt6885_afe_runtime_fail(struct mtk_base_afe *afe, int error)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+
+	mutex_lock(&priv->audio_power_lock);
+	if (!priv->audio_power_error)
+		priv->audio_power_error = error ?: -EIO;
+	priv->audio_power_phase = 4;
+	mutex_unlock(&priv->audio_power_lock);
+	dev_err(afe->dev, "AFE runtime error %d; power ownership quarantined\n",
+		priv->audio_power_error);
+	return priv->audio_power_error;
+}
+
 static int mt6885_afe_runtime_suspend(struct device *dev)
 {
 	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+	struct mt6885_afe_private *priv = afe->platform_priv;
 	unsigned int value = 0;
 	int ret;
 
+	if (READ_ONCE(priv->audio_power_error))
+		return READ_ONCE(priv->audio_power_error);
 	dev_info(afe->dev, "%s()\n", __func__);
 
 	if (!afe->regmap)
 		goto skip_regmap;
 
 	/* disable AFE */
-	regmap_update_bits(afe->regmap, AFE_DAC_CON0, 0x1, 0x0);
+	ret = regmap_update_bits(afe->regmap, AFE_DAC_CON0, 0x1, 0x0);
+	if (ret)
+		return mt6885_afe_runtime_fail(afe, ret);
 
 	ret = regmap_read_poll_timeout(afe->regmap,
 				       AFE_DAC_MON,
@@ -3286,26 +3310,39 @@ static int mt6885_afe_runtime_suspend(struct device *dev)
 				       (value & AFE_ON_RETM_MASK_SFT) == 0,
 				       20,
 				       1 * 1000 * 1000);
-	if (ret)
+	if (ret) {
 		dev_warn(afe->dev, "%s(), ret %d\n", __func__, ret);
+		return mt6885_afe_runtime_fail(afe, ret);
+	}
 
 	/* make sure all irq status are cleared */
-	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, 0xffffffff);
-	regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, 0xffffffff);
+	ret = regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, 0xffffffff);
+	if (!ret)
+		ret = regmap_write(afe->regmap, AFE_IRQ_MCU_CLR, 0xffffffff);
+	if (ret)
+		return mt6885_afe_runtime_fail(afe, ret);
 
 	/* reset sgen */
-	regmap_write(afe->regmap, AFE_SINEGEN_CON0, 0x0);
-	regmap_update_bits(afe->regmap, AFE_SINEGEN_CON2,
+	ret = regmap_write(afe->regmap, AFE_SINEGEN_CON0, 0x0);
+	if (!ret)
+		ret = regmap_update_bits(afe->regmap, AFE_SINEGEN_CON2,
 			   INNER_LOOP_BACK_MODE_MASK_SFT,
 			   0x3f << INNER_LOOP_BACK_MODE_SFT);
+	if (ret)
+		return mt6885_afe_runtime_fail(afe, ret);
 
 	/* cache only */
 	regcache_cache_only(afe->regmap, true);
 	regcache_mark_dirty(afe->regmap);
 
 skip_regmap:
-	mt6885_afe_disable_clock(afe);
-	return 0;
+	/* K52 retires the regular AFE clocks first. PG_AUDIO's own three
+	 * references then remain until bus/SRAM/power-off is acknowledged.
+	 */
+	ret = mt6885_afe_disable_clock(afe);
+	if (ret)
+		return ret;
+	return mt6885_afe_domain_power_off(afe);
 }
 
 static int mt6885_afe_runtime_resume(struct device *dev)
@@ -3314,36 +3351,54 @@ static int mt6885_afe_runtime_resume(struct device *dev)
 	struct mt6885_afe_private *afe_priv = afe->platform_priv;
 	int ret;
 
+	if (READ_ONCE(afe_priv->audio_power_error))
+		return READ_ONCE(afe_priv->audio_power_error);
 	dev_info(afe->dev, "%s()\n", __func__);
 
 	ret = mt6885_afe_enable_clock(afe);
 	if (ret)
-		return ret;
+		return mt6885_afe_runtime_fail(afe, ret);
 
 	if (!afe->regmap)
 		goto skip_regmap;
 
 	regcache_cache_only(afe->regmap, false);
-	regcache_sync(afe->regmap);
+	ret = regcache_sync(afe->regmap);
+	if (ret)
+		goto fail_cache;
 
 	/* enable audio sys DCM for power saving */
-	regmap_update_bits(afe_priv->infracfg,
+	ret = regmap_update_bits(afe_priv->infracfg,
 			   PERI_BUS_DCM_CTRL, 0x1 << 29, 0x1 << 29);
-	regmap_update_bits(afe->regmap, AUDIO_TOP_CON0, 0x1 << 29, 0x1 << 29);
+	if (!ret)
+		ret = regmap_update_bits(afe->regmap, AUDIO_TOP_CON0,
+					 0x1 << 29, 0x1 << 29);
+	if (ret)
+		goto fail_cache;
 
 	/* force cpu use 8_24 format when writing 32bit data */
-	regmap_update_bits(afe->regmap, AFE_MEMIF_CON0,
+	ret = regmap_update_bits(afe->regmap, AFE_MEMIF_CON0,
 			   CPU_HD_ALIGN_MASK_SFT, 0 << CPU_HD_ALIGN_SFT);
+	if (ret)
+		goto fail_cache;
 
 	/* set all output port to 24bit */
-	regmap_write(afe->regmap, AFE_CONN_24BIT, 0xffffffff);
-	regmap_write(afe->regmap, AFE_CONN_24BIT_1, 0xffffffff);
+	ret = regmap_write(afe->regmap, AFE_CONN_24BIT, 0xffffffff);
+	if (!ret)
+		ret = regmap_write(afe->regmap, AFE_CONN_24BIT_1, 0xffffffff);
+	if (ret)
+		goto fail_cache;
 
 	/* enable AFE */
-	regmap_update_bits(afe->regmap, AFE_DAC_CON0, 0x1, 0x1);
+	ret = regmap_update_bits(afe->regmap, AFE_DAC_CON0, 0x1, 0x1);
+	if (ret)
+		goto fail_cache;
 
 skip_regmap:
 	return 0;
+fail_cache:
+	regcache_cache_only(afe->regmap, true);
+	return mt6885_afe_runtime_fail(afe, ret);
 }
 
 static int mt6885_afe_pcm_copy(struct snd_pcm_substream *substream,
@@ -6058,9 +6113,69 @@ static const dai_register_cb dai_register_cbs[] = {
 	mt6885_dai_memif_register,
 };
 
+static ssize_t audio_power_state_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct mtk_base_afe *afe = dev_get_drvdata(dev);
+
+	return mt6885_afe_domain_status(afe, buf);
+}
+static DEVICE_ATTR_RO(audio_power_state);
+
+static struct attribute *audio_power_attrs[] = {
+	&dev_attr_audio_power_state.attr,
+	NULL,
+};
+
+static const struct attribute_group audio_power_group = {
+	.attrs = audio_power_attrs,
+};
+
+static void mt6885_afe_add_power_observation(struct device *dev)
+{
+	int ret = devm_device_add_group(dev, &audio_power_group);
+
+	if (ret)
+		dev_warn(dev, "audio power observation unavailable: %d\n", ret);
+}
+
+static int mt6885_afe_probe_failure(struct mtk_base_afe *afe, int error)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	struct device *dev = afe->dev;
+
+	pm_runtime_disable(dev);
+	mt6885_set_local_afe(NULL);
+#if IS_ENABLED(CONFIG_DEBUG_FS)
+	debugfs_remove(afe->debugfs);
+	afe->debugfs = NULL;
+#endif
+	if (priv->audio_domain_clocks_held) {
+		/* This fitted driver is built-in, has no unbind attributes and no
+		 * OF-overlay removal. Bind a deliberately nonfunctional owner so
+		 * devres cannot discard uncertain power/clock ownership on a failed
+		 * probe. No ASoC component was successfully registered on this path.
+		 */
+		mutex_lock(&priv->audio_power_lock);
+		priv->audio_probe_error = error ?: -EIO;
+		priv->audio_probe_quarantined = true;
+		if (!priv->audio_power_error)
+			priv->audio_power_error = priv->audio_probe_error;
+		priv->audio_power_phase = 4;
+		mutex_unlock(&priv->audio_power_lock);
+		mt6885_afe_add_power_observation(dev);
+		dev_err(dev, "AFE probe failed %d; bound quarantine, audio unavailable, power error %d\n",
+			priv->audio_probe_error, priv->audio_power_error);
+		return 0;
+	}
+	dev_pm_syscore_device(dev, false);
+	dev_set_drvdata(dev, NULL);
+	return error;
+}
+
 static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 {
-	int ret, i;
+	int ret, inverse, i;
 #if !defined(CONFIG_FPGA_EARLY_PORTING) || defined(FORCE_FPGA_ENABLE_IRQ)
 	int irq_id;
 #endif
@@ -6080,15 +6195,13 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 	if (!afe)
 		return -ENOMEM;
 
-	platform_set_drvdata(pdev, afe);
-	mt6885_set_local_afe(afe);
-
 	afe->platform_priv = devm_kzalloc(&pdev->dev, sizeof(*afe_priv),
 					  GFP_KERNEL);
 	if (!afe->platform_priv)
 		return -ENOMEM;
 
 	afe_priv = afe->platform_priv;
+	mutex_init(&afe_priv->audio_power_lock);
 
 	afe->dev = &pdev->dev;
 	dev = afe->dev;
@@ -6100,9 +6213,19 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	/* Map resources before the first callback can own power or clocks. */
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	afe->base_addr = devm_ioremap_resource(&pdev->dev, res);
+	if (IS_ERR(afe->base_addr))
+		return PTR_ERR(afe->base_addr);
+
+	platform_set_drvdata(pdev, afe);
+	mt6885_set_local_afe(afe);
 	pm_runtime_enable(&pdev->dev);
-	if (!pm_runtime_enabled(&pdev->dev))
+	if (!pm_runtime_enabled(&pdev->dev)) {
+		ret = -EOPNOTSUPP;
 		goto err_pm_disable;
+	}
 
 	/* Audio device is part of genpd.
 	 * Set audio as syscore device to prevent
@@ -6111,40 +6234,48 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 	 */
 	dev_pm_syscore_device(&pdev->dev, true);
 
-	/* regmap init */
-	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-
-	afe->base_addr = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR(afe->base_addr))
-		return PTR_ERR(afe->base_addr);
-
 	/* enable clock for regcache get default value from hw */
-	pm_runtime_get_sync(&pdev->dev);
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret < 0)
+		goto err_pm_disable;
 
 	afe->regmap = devm_regmap_init_mmio(&pdev->dev, afe->base_addr,
 					    &mt6885_afe_regmap_config);
-	if (IS_ERR(afe->regmap))
-		return PTR_ERR(afe->regmap);
+	if (IS_ERR(afe->regmap)) {
+		ret = PTR_ERR(afe->regmap);
+		afe->regmap = NULL;
+		inverse = pm_runtime_put_sync(&pdev->dev);
+		if (inverse < 0)
+			dev_err(dev, "regmap init failed %d; power inverse failed %d\n",
+				ret, inverse);
+		goto err_pm_disable;
+	}
 
-	pm_runtime_put_sync(&pdev->dev);
+	ret = pm_runtime_put_sync(&pdev->dev);
+	if (ret < 0)
+		goto err_pm_disable;
 
 	regcache_cache_only(afe->regmap, true);
 	regcache_mark_dirty(afe->regmap);
 
 	/* init gpio */
 	ret = mt6885_afe_gpio_init(afe);
-	if (ret)
-		dev_err(dev, "init gpio error\n");
+	if (ret) {
+		dev_err(dev, "init gpio error: %d\n", ret);
+		goto err_pm_disable;
+	}
 
 	/* init sram */
 	afe->sram = devm_kzalloc(&pdev->dev, sizeof(struct mtk_audio_sram),
 				 GFP_KERNEL);
-	if (!afe->sram)
-		return -ENOMEM;
+	if (!afe->sram) {
+		ret = -ENOMEM;
+		goto err_pm_disable;
+	}
 
 	ret = mtk_audio_sram_init(dev, afe->sram, &mt6885_sram_ops);
 	if (ret)
-		return ret;
+		goto err_pm_disable;
 
 	/* init memif */
 	afe->is_memif_bit_banding = 0;
@@ -6153,8 +6284,10 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->memif = devm_kcalloc(dev, afe->memif_size, sizeof(*afe->memif),
 				  GFP_KERNEL);
 
-	if (!afe->memif)
-		return -ENOMEM;
+	if (!afe->memif) {
+		ret = -ENOMEM;
+		goto err_pm_disable;
+	}
 
 	for (i = 0; i < afe->memif_size; i++) {
 		afe->memif[i].data = &memif_data[i];
@@ -6170,8 +6303,10 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 	afe->irqs = devm_kcalloc(dev, afe->irqs_size, sizeof(*afe->irqs),
 				 GFP_KERNEL);
 
-	if (!afe->irqs)
-		return -ENOMEM;
+	if (!afe->irqs) {
+		ret = -ENOMEM;
+		goto err_pm_disable;
+	}
 
 	for (i = 0; i < afe->irqs_size; i++)
 		afe->irqs[i].irq_data = &irq_data[i];
@@ -6181,14 +6316,15 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 	irq_id = platform_get_irq(pdev, 0);
 	if (irq_id <= 0) {
 		dev_err(dev, "%pOFn no irq found\n", dev->of_node);
-		return irq_id < 0 ? irq_id : -ENXIO;
+		ret = irq_id < 0 ? irq_id : -ENXIO;
+		goto err_pm_disable;
 	}
 	ret = devm_request_irq(dev, irq_id, mt6885_afe_irq_handler,
 			       IRQF_TRIGGER_NONE,
 			       "Afe_ISR_Handle", (void *)afe);
 	if (ret) {
 		dev_err(dev, "could not request_irq for Afe_ISR_Handle\n");
-		return ret;
+		goto err_pm_disable;
 	}
 	ret = enable_irq_wake(irq_id);
 	if (ret < 0)
@@ -6257,24 +6393,24 @@ static int mt6885_afe_pcm_dev_probe(struct platform_device *pdev)
 #if IS_ENABLED(CONFIG_MTK_ULTRASND_PROXIMITY)
 	ultra_set_dsp_afe(afe);
 #endif
+	mt6885_afe_add_power_observation(dev);
 	return 0;
 
 err_pm_disable:
-	pm_runtime_disable(&pdev->dev);
-
-	return ret;
+	return mt6885_afe_probe_failure(afe, ret);
 }
 
 static void mt6885_afe_pcm_dev_remove(struct platform_device *pdev)
 {
 	struct mtk_base_afe *afe = platform_get_drvdata(pdev);
+	struct mt6885_afe_private *priv = afe->platform_priv;
 
 	pm_runtime_disable(&pdev->dev);
-	if (!pm_runtime_status_suspended(&pdev->dev))
+	if (!priv->audio_probe_quarantined &&
+	    !pm_runtime_status_suspended(&pdev->dev))
 		mt6885_afe_runtime_suspend(&pdev->dev);
 
-	/* disable afe clock */
-	mt6885_afe_disable_clock(afe);
+	/* runtime_suspend owns the one complete clock/domain inverse. */
 }
 
 static const struct of_device_id mt6885_afe_pcm_dt_match[] = {
@@ -6291,6 +6427,7 @@ static const struct dev_pm_ops mt6885_afe_pm_ops = {
 static struct platform_driver mt6885_afe_pcm_driver = {
 	.driver = {
 		   .name = "mt6885-audio",
+		   .suppress_bind_attrs = true,
 		   .of_match_table = mt6885_afe_pcm_dt_match,
 #if IS_ENABLED(CONFIG_PM)
 		   .pm = &mt6885_afe_pm_ops,

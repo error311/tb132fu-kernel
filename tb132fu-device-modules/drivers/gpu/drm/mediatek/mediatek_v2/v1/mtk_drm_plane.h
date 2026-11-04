@@ -225,6 +225,15 @@ struct mtk_plane_state {
 	/* property */
 	uint64_t prop_val[PLANE_PROP_MAX];
 	enum mml_mode mml_mode;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Legacy HWC's explicit AEN control is separate from global opacity.
+	 * Inverse storage keeps reset and zero-created constant planes enabled.
+	 * These fields occupy verified padding before mml_cfg: existing offsets,
+	 * total size, embedded state-array strides and CRTC layouts stay intact.
+	 */
+	bool tb132fu_legacy_alpha_disabled;
+	bool tb132fu_resolve_legacy_blend;
+#endif
 	struct mml_submit *mml_cfg;
 };
 

@@ -12,12 +12,16 @@
  **************************************************************/
 /* MET: define to enable MET*/
 
+#include <linux/soc/mediatek/mtk_tb132fu_camera_guard.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_ticket.h>
 //#include <error_test.h>
 #include <linux/types.h>
 #include <linux/device.h>
 #include <linux/cdev.h>
 #include <linux/platform_device.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/capability.h>
 #include <linux/proc_fs.h> /* proc file use */
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -48,7 +52,8 @@
 
 #ifdef CONFIG_MTK_IOMMU_V2
 /* #include <mach/mt_iommu.h> */ /* [GKI Modify]- */
-#include "mtk_iommu.h" /* [GKI Modify]+ */
+#include <mach/mt_iommu.h>
+#include <mach/pseudo_m4u.h>
 /* #include "mach/pseudo_m4u.h" */
 #else
 #ifdef CONFIG_MTK_M4U
@@ -67,9 +72,22 @@
 #endif
 
 #include <linux/module.h>
+#include <linux/clk-provider.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dip_mdp.h>
 #include <linux/kernel.h>
 #include <linux/init.h>
 #include <linux/list.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/miscdevice.h>
+#include <linux/of.h>
+#include <linux/sizes.h>
+#include <linux/sysfs.h>
+#include <linux/iommu.h>
+#include <linux/overflow.h>
+#include <linux/scatterlist.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dma.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_dma_lease.h>
 
 /*for SMI BW debug log*/
 /*#include"../../../smi/smi_debug.h" YWclose*/
@@ -80,6 +98,7 @@
 #ifdef CONFIG_COMPAT
 /* 64 bit */
 #include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/compat.h>
 #endif
 
@@ -185,6 +204,8 @@ pr_info(MyTag "[%s] " format, __func__, ##args)
 pr_info(MyTag "[%s] " format, __func__, ##args)
 #define LOG_AST(format, args...) \
 pr_debug(MyTag "[%s] " format, __func__, ##args)
+
+static bool tb132fu_dip_native_armed;
 
 bool g_DIP_PMState;
 uint32_t mtk_dip_count;
@@ -4395,12 +4416,12 @@ static inline void DIP_Load_InitialSettings(void)
  **************************************************************/
 static void DIP_EnableClock(bool En)
 {
+	/* Exact-board fops own checked suppliers and clocks for the open lifetime. */
+	if (READ_ONCE(tb132fu_dip_native_armed))
+		return;
+
 #if defined(EP_NO_CLKMGR)
 	unsigned int setReg;
-#endif
-
-#ifdef CONFIG_MTK_IOMMU_V2
-	int ret = 0;
 #endif
 
 	if (En) {
@@ -6132,7 +6153,7 @@ static long DIP_ioctl(
 			sizeof(struct DIP_WAIT_IRQ_STRUCT)) == 0) {
 			/*  */
 			if ((IrqInfo.Type >= DIP_IRQ_TYPE_AMOUNT) ||
-				(IrqInfo.Type <= 0)) {
+				(IrqInfo.Type < 0)) {
 				Ret = -EFAULT;
 				LOG_ERR("invalid type(%d)\n", IrqInfo.Type);
 				goto EXIT;
@@ -6425,6 +6446,8 @@ static int compat_get_dip_read_register_data(
 
 	ret = (long)copy_from_user(&data32, compat_ptr(arg),
 			(unsigned long)sizeof(struct compat_DIP_REG_IO_STRUCT));
+	if (ret)
+		return -EFAULT;
 
 	data->pData = compat_ptr(data32.pData);
 	data->Count = data32.Count;
@@ -6475,6 +6498,8 @@ static int compat_get_dip_mem_info(
 
 	ret = (long)copy_from_user(&data32, compat_ptr(arg),
 			(unsigned long)sizeof(struct compat_DIP_MEM_INFO_STRUCT));
+	if (ret)
+		return -EFAULT;
 
 	data->MemInfoCmd = data32.MemInfoCmd;
 	data->MemPa = data32.MemPa;
@@ -6615,6 +6640,8 @@ static signed int DIP_open(
 		LOG_ERR("(process, pid, tgid) = (%s, %d, %d)\n",
 			current->comm, current->pid, current->tgid);
 		Ret = -ENOMEM;
+		spin_unlock(&(IspInfo.SpinLockIspRef));
+		goto EXIT;
 	} else {
 		pUserInfo = (struct DIP_USER_INFO_STRUCT *)pFile->private_data;
 		pUserInfo->Pid = current->pid;
@@ -8137,6 +8164,8 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 
 	pr_info("[MFB_M4U]fault call port=%d, mva=0x%lx", port, mva);
 
+	switch (port) {
+	case MTK_M4U_ID(9, 18):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8167,7 +8196,9 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSF_BASE + 0xC84),
 		DIP_RD32(MSF_BASE + 0xC88),
 		DIP_RD32(MSF_BASE + 0xC8C));
+		break;
 
+	case MTK_M4U_ID(9, 19):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8203,7 +8234,9 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSF_BASE + 0xB84),
 		DIP_RD32(MSF_BASE + 0xB88),
 		DIP_RD32(MSF_BASE + 0xB8C));
+		break;
 
+	case MTK_M4U_ID(9, 20):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8239,7 +8272,9 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSF_BASE + 0xBC4),
 		DIP_RD32(MSF_BASE + 0xBC8),
 		DIP_RD32(MSF_BASE + 0xBCC));
+		break;
 
+	case MTK_M4U_ID(9, 21):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8258,7 +8293,9 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 	pr_info("omcmv:0x%08x, stride:0x%08x,",
 		DIP_RD32(MSS_BASE + 0x120),
 		DIP_RD32(MSS_BASE + 0x124));
+		break;
 
+	case MTK_M4U_ID(9, 22):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8282,7 +8319,9 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSS_BASE + 0x198),
 		DIP_RD32(MSS_BASE + 0x19C),
 		DIP_RD32(MSS_BASE + 0x1A0));
+		break;
 
+	case MTK_M4U_ID(9, 23):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8309,6 +8348,8 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSS_BASE + 0xA48),
 		DIP_RD32(MSS_BASE + 0xA4C));
 		break;
+
+	case MTK_M4U_ID(9, 24):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8344,7 +8385,9 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSF_BASE + 0x9C4),
 		DIP_RD32(MSF_BASE + 0x9C8),
 		DIP_RD32(MSF_BASE + 0x9CC));
+		break;
 
+	case MTK_M4U_ID(9, 25):
 	pr_info("msftdr:0x%08x, msstdr:0x%08x diptdr:0x%08x",
 		DIP_RD32(MSF_BASE + 0x804),
 		DIP_RD32(MSS_BASE + 0x804),
@@ -8380,6 +8423,7 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 		DIP_RD32(MSS_BASE + 0x9C4),
 		DIP_RD32(MSS_BASE + 0x9C8),
 		DIP_RD32(MSS_BASE + 0x9CC));
+		break;
 
 	default:  //
 		for (loop = 0; loop < (0x39C/0x4); loop++) {
@@ -8411,6 +8455,1807 @@ enum m4u_callback_ret_t MFB_M4U_TranslationFault_callback(int port,
 #endif
 }
 #endif
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+	IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+/* This board has a separate, inert DIP endpoint.  The vendor driver's init,
+ * probe and open paths register live CMDQ callbacks and reset engine state.
+ * Validate the whole packaged six-node graph before publishing its name.
+ */
+struct tb132fu_dip_passive_node {
+	struct device *dev;
+	unsigned int index;
+};
+
+struct tb132fu_dip_node_desc {
+	const char *path;
+	const char *compatible;
+	resource_size_t base;
+	resource_size_t size;
+	u32 irq;
+	bool syscon;
+};
+
+static const struct tb132fu_dip_node_desc tb132fu_dip_nodes[] = {
+	{ "/imgsys_config@15020000", "mediatek,imgsys", 0x15020000, SZ_4K, 0, true },
+	{ "/dip_a0@15021000", "mediatek,dip1", 0x15021000, 0xc000, 344, false },
+	{ "/mssdl@15012000", "mediatek,mssdl", 0x15012000, SZ_4K, 349, false },
+	{ "/msfdl@15010000", "mediatek,msfdl", 0x15010000, SZ_4K, 346, false },
+	{ "/imgsys2_config@15820000", "mediatek,imgsys2", 0x15820000, SZ_4K, 0, true },
+	{ "/dip_b0@15821000", "mediatek,dip2", 0x15821000, 0xc000, 351, false },
+};
+
+ssize_t mtk_smi_tb132fu_dip_idle_show(struct device *dev, char *buf);
+ssize_t mtk_smi_tb132fu_dip_idle_store(struct device *dev,
+		const char *buf, size_t count);
+
+static bool tb132fu_dip_passive_board(void)
+{
+	return of_machine_is_compatible("lenovo,tb132fu") &&
+	       of_machine_is_compatible("mediatek,MT6893");
+}
+
+static int tb132fu_dip_clock_graph(struct device_node *anchor)
+{
+	static const char * const names[] = {
+		"DIP_CG_IMG_LARB9", "DIP_CG_IMG_DIP",
+		"DIP_CG_IMG_LARB11", "DIP_CG_IMG_DIP2",
+		"DIP_CG_IMG_DIP_MSS", "DIP_CG_IMG_MFB_DIP",
+	};
+	static const unsigned int providers[] = { 0, 0, 1, 1, 0, 0 };
+	static const unsigned int ids[] = { 0, 2, 0, 2, 5, 3 };
+	static const char * const paths[] = {
+		"/syscon@15020000", "/syscon@15820000",
+	};
+	static const char * const compatibles[] = {
+		"mediatek,mt6893-imgsys1", "mediatek,mt6893-imgsys2",
+	};
+	static const resource_size_t bases[] = { 0x15020000, 0x15820000 };
+	struct device_node *provider[2] = {};
+	struct of_phandle_args args;
+	struct resource res;
+	const char *name;
+	u32 cells;
+	unsigned int i;
+	int ret = -ENODEV;
+
+	if (of_property_count_strings(anchor, "clock-names") != ARRAY_SIZE(names) ||
+	    of_count_phandle_with_args(anchor, "clocks", "#clock-cells") !=
+		ARRAY_SIZE(names) ||
+	    of_property_count_u32_elems(anchor, "clocks") != 2 * ARRAY_SIZE(names))
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(provider); i++) {
+		provider[i] = of_find_node_by_path(paths[i]);
+		if (!provider[i] || provider[i]->parent != of_root ||
+		    of_node_check_flag(provider[i], OF_DYNAMIC) ||
+		    !of_device_is_available(provider[i]) ||
+		    !of_device_is_compatible(provider[i], compatibles[i]) ||
+		    of_address_to_resource(provider[i], 0, &res) ||
+		    res.start != bases[i] || resource_size(&res) != SZ_4K ||
+		    of_property_read_u32(provider[i], "#clock-cells", &cells) ||
+		    cells != 1)
+			goto out;
+	}
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		ret = -ENODEV;
+		if (of_property_read_string_index(anchor, "clock-names", i, &name) ||
+		    strcmp(name, names[i]) ||
+		    of_parse_phandle_with_args(anchor, "clocks", "#clock-cells",
+					   i, &args))
+			goto out;
+		ret = args.np == provider[providers[i]] && args.args_count == 1 &&
+		      args.args[0] == ids[i] ? 0 : -ENODEV;
+		of_node_put(args.np);
+		if (ret)
+			goto out;
+	}
+out:
+	for (i = 0; i < ARRAY_SIZE(provider); i++)
+		of_node_put(provider[i]);
+	return ret;
+}
+
+static int tb132fu_dip_passive_graph(struct device_node *probe,
+		unsigned int *probe_index)
+{
+	struct device_node *node;
+	struct resource res;
+	const char *compatible;
+	u32 irq[3];
+	unsigned int i;
+	int ret = -ENODEV;
+
+	if (!tb132fu_dip_passive_board())
+		return ret;
+	if (probe_index)
+		*probe_index = ARRAY_SIZE(tb132fu_dip_nodes);
+	for (i = 0; i < ARRAY_SIZE(tb132fu_dip_nodes); i++) {
+		const struct tb132fu_dip_node_desc *desc = &tb132fu_dip_nodes[i];
+
+		node = of_find_node_by_path(desc->path);
+		if (!node)
+			return ret;
+		if (node->parent != of_root || of_node_check_flag(node, OF_DYNAMIC) ||
+		    !of_device_is_available(node) ||
+		    of_property_present(node, "status") ||
+		    of_property_count_strings(node, "compatible") !=
+			(desc->syscon ? 2 : 1) ||
+		    of_property_read_string_index(node, "compatible", 0,
+					  &compatible) ||
+		    strcmp(compatible, desc->compatible) ||
+		    (desc->syscon &&
+		     (of_property_read_string_index(node, "compatible", 1,
+						&compatible) ||
+		      strcmp(compatible, "syscon"))) ||
+		    of_property_count_u32_elems(node, "reg") != 4 ||
+		    of_address_to_resource(node, 0, &res) ||
+		    res.start != desc->base || resource_size(&res) != desc->size ||
+		    of_property_present(node, "iommus") ||
+		    of_property_present(node, "mediatek,larb") ||
+		    of_property_present(node, "power-domains") ||
+		    of_property_present(node, "assigned-clocks") ||
+		    of_property_present(node, "assigned-clock-parents") ||
+		    of_property_present(node, "assigned-clock-rates"))
+			goto put_node;
+		if (desc->irq) {
+			if (of_property_count_u32_elems(node, "interrupts") != 3 ||
+			    of_property_read_u32_array(node, "interrupts", irq, 3) ||
+			    irq[0] != 0 || irq[1] != desc->irq || irq[2] != 4)
+				goto put_node;
+		} else if (of_property_present(node, "interrupts")) {
+			goto put_node;
+		}
+		if (i == 0) {
+			if (tb132fu_dip_clock_graph(node))
+				goto put_node;
+		} else if (of_property_present(node, "clocks") ||
+			   of_property_present(node, "clock-names")) {
+			goto put_node;
+		}
+		if (probe == node && probe_index)
+			*probe_index = i;
+		of_node_put(node);
+	}
+	return !probe || (probe_index &&
+		*probe_index < ARRAY_SIZE(tb132fu_dip_nodes)) ? 0 : -ENODEV;
+put_node:
+	of_node_put(node);
+	return ret;
+}
+
+/* Native A path. B/MSS/MSF windows remain mapped but are not initialized.
+ * K52's observed DIP reset and memory-info calls target A; arbitrary PFN and
+ * the donor's unattached DMA-buf ioctls are never admitted here.
+ */
+struct mtk_smi_tb132fu_img_handle;
+int mtk_smi_tb132fu_img_hold(struct device *img,
+		struct mtk_smi_tb132fu_img_handle **handle);
+int mtk_smi_tb132fu_img_put(struct device *img,
+		struct mtk_smi_tb132fu_img_handle **handle);
+int mtk_smi_tb132fu_img_ready(struct device *img,
+		struct mtk_smi_tb132fu_img_handle *handle);
+int mtk_smi_tb132fu_img_idle(struct device *img,
+		struct mtk_smi_tb132fu_img_handle *handle);
+
+static DEFINE_MUTEX(tb132fu_dip_native_lock);
+static struct mtk_smi_tb132fu_img_handle *tb132fu_dip_native_hold;
+static struct clk_bulk_data tb132fu_dip_native_clks[] = {
+	{ .id = "DIP_CG_IMG_LARB9" }, { .id = "DIP_CG_IMG_DIP" },
+	{ .id = "DIP_CG_IMG_LARB11" }, { .id = "DIP_CG_IMG_DIP2" },
+	{ .id = "DIP_CG_IMG_DIP_MSS" }, { .id = "DIP_CG_IMG_MFB_DIP" },
+};
+static struct device *tb132fu_dip_native_dev;
+static bool tb132fu_dip_native_spent, tb132fu_dip_native_poisoned;
+static unsigned int tb132fu_dip_native_users;
+static int tb132fu_dip_native_irq;
+/* A dup aliases the same struct file; the donor owns file->private_data. */
+struct tb132fu_dip_file_session {
+ struct list_head link;
+ struct file *file;
+ struct pid *owner;
+};
+static LIST_HEAD(tb132fu_dip_native_sessions);
+static struct pid *tb132fu_dip_native_owner;
+static unsigned int tb132fu_dip_native_session_count;
+static bool tb132fu_dip_native_irq_enabled;
+
+/* Caller holds tb132fu_dip_native_lock. A quarantined entry has file=NULL. */
+static struct tb132fu_dip_file_session *tb132fu_dip_session(struct file *file)
+{
+ struct tb132fu_dip_file_session *session;
+ list_for_each_entry(session, &tb132fu_dip_native_sessions, link)
+  if (session->file == file)
+   return session;
+ return NULL;
+}
+
+static int tb132fu_dip_session_admit(struct file *file)
+{
+ struct tb132fu_dip_file_session *session = tb132fu_dip_session(file);
+ if (tb132fu_camera_guard_enabled() &&
+     tb132fu_camera_guard_check(session ? session->owner : NULL))
+  return -EACCES;
+ if (!session || !session->owner ||
+     session->owner != task_tgid(current) ||
+     tb132fu_dip_native_owner != session->owner ||
+     !file->private_data)
+  return -EACCES;
+ if (!tb132fu_dip_native_armed || tb132fu_dip_native_poisoned ||
+     !tb132fu_dip_native_users || !tb132fu_dip_native_hold)
+  return -EOPNOTSUPP;
+ return 0;
+}
+
+static bool tb132fu_dip_native_current_session(void)
+{
+ struct tb132fu_dip_file_session *session;
+ if (tb132fu_camera_guard_enabled() &&
+     tb132fu_camera_guard_check(tb132fu_dip_native_owner))
+  return false;
+ if (!tb132fu_dip_native_owner ||
+     tb132fu_dip_native_owner != task_tgid(current) ||
+     !tb132fu_dip_native_users || !tb132fu_dip_native_hold)
+  return false;
+ list_for_each_entry(session, &tb132fu_dip_native_sessions, link)
+  if (session->file && session->owner == task_tgid(current))
+   return true;
+ return false;
+}
+
+enum tb132fu_dip_dma_phase {
+	TB132FU_DIP_DMA_ATTACHING,
+	TB132FU_DIP_DMA_MAPPING,
+	TB132FU_DIP_DMA_READY,
+	TB132FU_DIP_DMA_RETIRING,
+	TB132FU_DIP_DMA_QUARANTINED,
+};
+
+struct tb132fu_dip_dma_map {
+	struct list_head list;
+	struct ion_buffer *key;
+	struct dma_buf *buffer;
+	struct dma_buf_attachment *attachment;
+	struct sg_table *table;
+	struct device *client;
+	struct iommu_domain *domain;
+	struct pid *owner;
+	dma_addr_t iova;
+	size_t length, span;
+	u32 port;
+	enum tb132fu_dip_dma_phase phase;
+	unsigned int borrowers;
+};
+
+/* Map/cache/retirement hold native_lock. The separate registry lock lets the
+ * ION exporter validate its exact attachment without reentering native_lock.
+ * Never hold this registry lock across a DMA-BUF or DMA API operation.
+ */
+static LIST_HEAD(tb132fu_dip_dma_maps);
+static DEFINE_MUTEX(tb132fu_dip_dma_registry_lock);
+static unsigned int tb132fu_dip_dma_count;
+static u64 tb132fu_dip_dma_mapped_total, tb132fu_dip_dma_retired_total;
+
+static void tb132fu_dip_dma_phase(struct tb132fu_dip_dma_map *map,
+				   enum tb132fu_dip_dma_phase phase)
+{
+	mutex_lock(&tb132fu_dip_dma_registry_lock);
+	map->phase = phase;
+	mutex_unlock(&tb132fu_dip_dma_registry_lock);
+}
+
+static bool tb132fu_dip_dma_attachment_phase(struct dma_buf_attachment *attachment,
+					      enum tb132fu_dip_dma_phase phase,
+					      bool require_tgid)
+{
+	struct tb132fu_dip_dma_map *map;
+	bool owned = false;
+
+	if (!attachment || !tb132fu_dip_native_dev)
+		return false;
+	mutex_lock(&tb132fu_dip_dma_registry_lock);
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list)
+		if (map->phase == phase &&
+		    map->attachment == attachment &&
+		    map->buffer == attachment->dmabuf &&
+		    map->client == attachment->dev &&
+		    (!require_tgid || map->owner == task_tgid(current)) &&
+		    tb132fu_dip_iova_port_allowed(map->port) &&
+		    READ_ONCE(tb132fu_dip_native_armed) &&
+		    READ_ONCE(tb132fu_dip_native_hold) &&
+		    (phase == TB132FU_DIP_DMA_RETIRING ||
+		     READ_ONCE(tb132fu_dip_native_users)) &&
+		    !READ_ONCE(tb132fu_dip_native_poisoned)) {
+			/* Map/cache/drop establish the live supplier proof before
+			 * exporter entry. The registry phase and retained supplier
+			 * lease also cover early maps and final unmap after DIP idle.
+			 * Do not reenter native_lock or take a supplier lock here.
+			 */
+			owned = true;
+			break;
+		}
+	mutex_unlock(&tb132fu_dip_dma_registry_lock);
+	return owned;
+}
+
+bool tb132fu_dip_dma_attachment_owned(struct dma_buf_attachment *attachment)
+{
+	return tb132fu_dip_dma_attachment_phase(attachment, TB132FU_DIP_DMA_MAPPING, true);
+}
+
+bool tb132fu_dip_dma_attachment_syncable(struct dma_buf_attachment *attachment)
+{
+	return tb132fu_dip_dma_attachment_phase(attachment, TB132FU_DIP_DMA_READY, false);
+}
+
+bool tb132fu_dip_dma_attachment_retiring(struct dma_buf_attachment *attachment)
+{
+	return tb132fu_dip_dma_attachment_phase(attachment, TB132FU_DIP_DMA_RETIRING, false);
+}
+
+static int tb132fu_dip_dma_translations(struct tb132fu_dip_dma_map *map,
+					 bool mapped)
+{
+	struct scatterlist *sg;
+	size_t offset = 0;
+	unsigned int i;
+
+	if (!map->table || !map->domain || !map->span)
+		return -EINVAL;
+	for_each_sgtable_sg(map->table, sg, i) {
+		size_t page, next;
+
+		if (sg->offset || !sg->length || !PAGE_ALIGNED(sg->length) ||
+		    check_add_overflow(offset, (size_t)sg->length, &next) ||
+		    next > map->span)
+			return -ERANGE;
+		for (page = 0; page < sg->length; page += PAGE_SIZE) {
+			phys_addr_t phys = iommu_iova_to_phys(map->domain,
+						map->iova + offset + page);
+
+			if (mapped ? phys != sg_phys(sg) + page : phys != 0)
+				return -EIO;
+		}
+		offset = next;
+	}
+	return offset == map->span ? 0 : -ERANGE;
+}
+
+static int tb132fu_dip_dma_validate(struct tb132fu_dip_dma_map *map)
+{
+	struct scatterlist *sg;
+	dma_addr_t cursor, next;
+	size_t span = 0, next_span;
+	unsigned int i;
+
+	if (!map->table || !map->table->sgl || !map->table->nents ||
+	    !map->table->orig_nents || !map->domain ||
+	    map->domain->type != IOMMU_DOMAIN_DMA ||
+	    !map->domain->geometry.force_aperture ||
+	    map->domain->geometry.aperture_start != 0x200000000ULL ||
+	    map->domain->geometry.aperture_end != 0x2ffffffffULL)
+		return -EXDEV;
+	map->iova = sg_dma_address(map->table->sgl);
+	cursor = map->iova;
+	if (!PAGE_ALIGNED(cursor) || cursor < 0x200000000ULL)
+		return -ERANGE;
+	for_each_sgtable_dma_sg(map->table, sg, i) {
+		size_t length = sg_dma_len(sg);
+
+		if (!length || !PAGE_ALIGNED(length) ||
+		    sg_dma_address(sg) != cursor ||
+		    check_add_overflow(cursor, (dma_addr_t)length, &next) ||
+		    check_add_overflow(span, length, &next_span) ||
+		    next > 0x300000000ULL)
+			return -ERANGE;
+		cursor = next;
+		span = next_span;
+	}
+	if (span < map->length || span > SZ_64M)
+		return -ERANGE;
+	map->span = span;
+	return tb132fu_dip_dma_translations(map, true);
+}
+
+/* The ION handle supplies an authentic exporter reference. Retain our own
+ * reference independently of the user's handle/fd and use buffer identity,
+ * not export identity, to recognize repeated exports of the same allocation.
+ */
+
+
+static int tb132fu_dip_dma_cache_range(struct tb132fu_dip_dma_map *map,
+		enum tb132fu_camera_cache_op op, size_t offset, size_t length);
+
+static int tb132fu_dip_dma_lease_cache(struct tb132fu_camera_dma_lease *lease,
+		enum tb132fu_camera_cache_op op)
+{
+	struct tb132fu_dip_dma_map *map;
+	size_t offset, end;
+	int ret = -ESTALE;
+
+	mutex_lock(&tb132fu_dip_native_lock);
+	if (!(tb132fu_dip_native_dev && tb132fu_dip_native_hold) || !tb132fu_dip_native_armed || tb132fu_dip_native_poisoned ||
+	    !tb132fu_dip_native_current_session()) { ret = -EACCES; goto out; }
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+		if (map != lease->producer_map) continue;
+		if (map->key != lease->key || map->owner != lease->owner ||
+		    map->owner != task_tgid(current) || map->buffer != lease->buffer ||
+		    map->client != lease->producer_client || map->domain != lease->domain ||
+		    iommu_get_domain_for_dev(lease->consumer_client) != map->domain ||
+		    !map->borrowers || map->phase != TB132FU_DIP_DMA_READY ||
+		    lease->iova < map->iova) break;
+		offset = lease->iova - map->iova;
+		if (offset != lease->allocation_offset) break;
+		ret = -ERANGE;
+		if (check_add_overflow(offset, lease->length, &end) || end > map->length)
+			break;
+		ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev, tb132fu_dip_native_hold);
+		if (!ret) ret = tb132fu_dip_dma_translations(map, true);
+		if (!ret) ret = tb132fu_dip_dma_cache_range(map, op, offset, lease->length);
+		if (!ret) ret = tb132fu_dip_dma_translations(map, true);
+		if (ret) {
+			lease->quarantined = true;
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			tb132fu_dip_native_poisoned = true;
+			__pm_stay_awake(isp_mdp_wake_lock);
+		}
+		break;
+	}
+out:
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return ret;
+}
+
+static int tb132fu_dip_dma_lease_release(struct tb132fu_camera_dma_lease *lease,
+		bool hardware_retired)
+{
+	struct tb132fu_dip_dma_map *map;
+	int ret = -ESTALE;
+
+	mutex_lock(&tb132fu_dip_native_lock);
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+		if (map != lease->producer_map) continue;
+		if (map->owner != lease->owner || map->buffer != lease->buffer ||
+		    map->client != lease->producer_client || map->domain != lease->domain ||
+		    !map->borrowers || map->phase != TB132FU_DIP_DMA_READY) break;
+		ret = hardware_retired ? mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev, tb132fu_dip_native_hold) : -EUCLEAN;
+		if (!ret) ret = tb132fu_dip_dma_translations(map, true);
+		if (ret) {
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			tb132fu_dip_native_poisoned = true;
+			__pm_stay_awake(isp_mdp_wake_lock);
+			break;
+		}
+		map->borrowers--;
+		ret = 0;
+		break;
+	}
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return ret;
+}
+
+int tb132fu_dip_dma_borrow(struct ion_buffer *key, struct dma_buf *export,
+		u32 address, size_t offset, size_t length, bool address_only,
+		struct tb132fu_camera_dma_lease *lease)
+{
+	struct tb132fu_dip_dma_map *map;
+	dma_addr_t resolved;
+	size_t end, actual_offset;
+	int ret = -ENOENT;
+
+	mutex_lock(&tb132fu_dip_native_lock);
+	if (!(tb132fu_dip_native_dev && tb132fu_dip_native_hold) || !tb132fu_dip_native_armed || tb132fu_dip_native_poisoned ||
+	    !tb132fu_dip_native_current_session()) goto out;
+	ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev, tb132fu_dip_native_hold);
+	if (ret) goto out;
+	ret = -ENOENT;
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+		if (map->owner != task_tgid(current)) continue;
+		if (!address_only && (map->key != key || !export ||
+		    export->priv != map->key || export->size != map->length)) continue;
+		actual_offset = offset;
+		if (address_only) {
+			u32 first = lower_32_bits(map->iova);
+			if (address < first || (size_t)(address - first) >= map->length) continue;
+			actual_offset = address - first;
+		}
+		if (check_add_overflow(map->iova, (dma_addr_t)actual_offset, &resolved) ||
+		    lower_32_bits(resolved) != address) continue;
+		ret = -ERANGE;
+		if (check_add_overflow(actual_offset, length, &end) || end > map->length ||
+		    resolved < 0x200000000ULL || resolved > 0x2ffffffffULL ||
+		    length - 1 > 0x2ffffffffULL - resolved) break;
+		/* Whole-allocation requests are created only by the MSS broker.
+		 * Authenticate original requested bytes and every full-allocation
+		 * bound before the existing full-map translation proof and pin.
+		 */
+		if (lease->whole_allocation &&
+		    (!address_only || lease->consumer_broker != TB132FU_DMA_BROKER_MSS ||
+		     !map->buffer || !map->client || map->buffer->priv != map->key || !map->key ||
+		     !map->length || map->length > SZ_16M || !lower_32_bits(map->iova) ||
+		     map->buffer->size != map->length ||
+		     map->iova < 0x200000000ULL || map->iova > 0x2ffffffffULL ||
+		     map->length - 1 > 0x2ffffffffULL - map->iova)) break;
+		ret = -EXDEV;
+		if (map->phase != TB132FU_DIP_DMA_READY ||
+		    iommu_get_domain_for_dev(lease->consumer_client) != map->domain) break;
+		ret = tb132fu_dip_dma_translations(map, true);
+		if (ret) {
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			tb132fu_dip_native_poisoned = true;
+			__pm_stay_awake(isp_mdp_wake_lock);
+			break;
+		}
+		if (map->borrowers == UINT_MAX) { ret = -EOVERFLOW; break; }
+		/* Ref acquisition occurs before unlocking the producer. Drop cannot
+		 * retire any map while its counted consumers hold this exact object.
+		 */
+		lease->key = map->key;
+		lease->buffer = map->buffer;
+		get_dma_buf(lease->buffer);
+		lease->owner = get_pid(map->owner);
+		lease->producer_client = get_device(map->client);
+		lease->domain = map->domain;
+		lease->producer_map = map;
+		lease->producer_broker = TB132FU_DMA_BROKER_DIP;
+		lease->requested_offset = actual_offset;
+		lease->iova = lease->whole_allocation ? map->iova : resolved;
+		lease->length = lease->whole_allocation ? map->length : length;
+		lease->allocation_offset = lease->whole_allocation ? 0 : actual_offset;
+		lease->release = tb132fu_dip_dma_lease_release;
+		lease->cache = tb132fu_dip_dma_lease_cache;
+		map->borrowers++;
+		ret = 0;
+		break;
+	}
+out:
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return ret;
+}
+
+int tb132fu_dip_owned_iova(struct ion_buffer *buffer, struct dma_buf *dmabuf,
+			    u32 port, dma_addr_t *iova, size_t *length)
+{
+	struct device *dev;
+	struct tb132fu_dip_dma_map *map;
+	int ret, unclaim_ret;
+
+	if (!iova || !length || !buffer || !dmabuf || dmabuf->priv != buffer)
+		return -EINVAL;
+	*iova = 0;
+	*length = 0;
+	if (!tb132fu_dip_iova_port_allowed(port) || !tb132fu_dip_native_dev ||
+	    !dmabuf->size || dmabuf->size > SZ_64M)
+		return -EOPNOTSUPP;
+	mutex_lock(&tb132fu_dip_native_lock);
+	ret = -EHOSTDOWN;
+	if (!tb132fu_dip_native_dev || !tb132fu_dip_native_armed ||
+	    !tb132fu_dip_native_users ||
+	    tb132fu_dip_native_poisoned || !tb132fu_dip_native_current_session())
+		goto out;
+	dev = tb132fu_dip_native_dev;
+	ret = mtk_smi_tb132fu_img_ready(dev, tb132fu_dip_native_hold);
+	if (ret)
+		goto out;
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list)
+		if (map->key == buffer && map->owner == task_tgid(current) &&
+		    map->port == port) {
+			ret = -ESTALE;
+			if (map->phase == TB132FU_DIP_DMA_READY && map->length == dmabuf->size) {
+				ret = tb132fu_dip_dma_translations(map, true);
+				if (ret) {
+					tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+					tb132fu_dip_native_poisoned = true;
+					__pm_stay_awake(isp_mdp_wake_lock);
+					goto out;
+				}
+				*iova = map->iova;
+				*length = map->length;
+				ret = 0;
+			}
+			goto out;
+		}
+	if (tb132fu_dip_dma_count >= 128) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = mtk_smi_tb132fu_img_dma_client(dev, tb132fu_dip_native_hold,
+					    port, &map->client);
+	if (ret)
+		goto free_map;
+	map->domain = iommu_get_domain_for_dev(map->client);
+	if (!map->domain) {
+		ret = -ENODEV;
+		goto put_client;
+	}
+	/* A buffer has one native camera broker until its proven final unmap.
+	 * Keep this claim on every quarantined or partially mapped path.
+	 */
+	ret = tb132fu_camera_dma_claim(buffer, TB132FU_DMA_BROKER_DIP);
+	if (ret)
+		goto put_client;
+	map->key = buffer;
+	map->buffer = dmabuf;
+	get_dma_buf(dmabuf);
+	map->owner = get_pid(task_tgid(current));
+	map->length = dmabuf->size;
+	map->port = port;
+	map->phase = TB132FU_DIP_DMA_ATTACHING;
+	map->attachment = dma_buf_attach(dmabuf, map->client);
+	if (IS_ERR(map->attachment)) {
+		ret = PTR_ERR(map->attachment);
+		goto put_buffer;
+	}
+	mutex_lock(&tb132fu_dip_dma_registry_lock);
+	list_add_tail(&map->list, &tb132fu_dip_dma_maps);
+	map->phase = TB132FU_DIP_DMA_MAPPING;
+	tb132fu_dip_dma_count++;
+	mutex_unlock(&tb132fu_dip_dma_registry_lock);
+	map->table = dma_buf_map_attachment_unlocked(map->attachment, DMA_BIDIRECTIONAL);
+	if (IS_ERR(map->table)) {
+		ret = PTR_ERR(map->table);
+		map->table = NULL;
+		goto quarantine;
+	}
+	ret = tb132fu_dip_dma_validate(map);
+	if (!ret)
+		ret = mtk_smi_tb132fu_img_ready(dev, tb132fu_dip_native_hold);
+	if (ret)
+		goto quarantine;
+	tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_READY);
+	tb132fu_dip_dma_mapped_total++;
+	*iova = map->iova;
+	*length = map->length;
+	dev_info(dev, "owned DIP IOVA ready port=%u size=%zu nents=%u/%u\n",
+		 port, map->length, map->table->nents, map->table->orig_nents);
+	ret = 0;
+	goto out;
+quarantine:
+	/* A map was attempted. Preserve pages/attachment/client even when its
+	 * exporter reports failure; an error is not a proof of full rollback.
+	 */
+	tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+	tb132fu_dip_native_poisoned = true;
+	__pm_stay_awake(isp_mdp_wake_lock);
+	dev_err(dev, "owned DIP IOVA refused ret=%d; mapping references retained\n", ret);
+	goto out;
+put_buffer:
+	/* Attach failed before any exporter map. A failed claim release is still
+	 * uncertain ownership: keep every reference and refuse further work.
+	 */
+	map->attachment = NULL;
+	unclaim_ret = tb132fu_camera_dma_unclaim(buffer,
+					 TB132FU_DMA_BROKER_DIP);
+	if (unclaim_ret) {
+		mutex_lock(&tb132fu_dip_dma_registry_lock);
+		list_add_tail(&map->list, &tb132fu_dip_dma_maps);
+		map->phase = TB132FU_DIP_DMA_QUARANTINED;
+		tb132fu_dip_dma_count++;
+		mutex_unlock(&tb132fu_dip_dma_registry_lock);
+		tb132fu_dip_native_poisoned = true;
+		__pm_stay_awake(isp_mdp_wake_lock);
+		dev_err(dev, "owned DIP claim release refused after attach error: %d\n",
+			unclaim_ret);
+		ret = unclaim_ret;
+		goto out;
+	}
+	put_pid(map->owner);
+	dma_buf_put(map->buffer);
+put_client:
+	put_device(map->client);
+free_map:
+	kfree(map);
+out:
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return ret;
+}
+
+/* DIP native lock held; the complete mapped SG/page proof passed before entry.
+ * Split at both original physical and mapped DMA segment boundaries: IOMMU
+ * single-sync translates the first IOVA then syncs a physical extent, so a
+ * merged DMA segment must never turn discontiguous backing into one sync.
+ * The user VA selected a checked allocation offset; it is never flushed.
+ */
+static int tb132fu_dip_dma_cache_range(struct tb132fu_dip_dma_map *map,
+					enum tb132fu_camera_cache_op op,
+					size_t offset, size_t length)
+{
+	struct scatterlist *sg, *dma_sg = map->table->sgl;
+	size_t position = 0, end, completed = 0;
+	size_t dma_start = 0, dma_end = sg_dma_len(dma_sg);
+	unsigned int i, dma_index = 0;
+
+	if (!length || check_add_overflow(offset, length, &end) ||
+	    end > map->length)
+		return -ERANGE;
+	for_each_sgtable_sg(map->table, sg, i) {
+		size_t segment_end, start, stop, count;
+
+		if (check_add_overflow(position, (size_t)sg->length, &segment_end))
+			return -ERANGE;
+		start = max(offset, position);
+		stop = min(end, segment_end);
+		while (start < stop) {
+			while (start >= dma_end) {
+				if (++dma_index >= map->table->nents)
+					return -ERANGE;
+				dma_sg = sg_next(dma_sg);
+				if (!dma_sg || !sg_dma_len(dma_sg))
+					return -ERANGE;
+				dma_start = dma_end;
+				if (check_add_overflow(dma_start,
+						       (size_t)sg_dma_len(dma_sg), &dma_end))
+					return -ERANGE;
+			}
+			count = min(stop, dma_end) - start;
+			if (op == TB132FU_CAMERA_CACHE_CLEAN ||
+			    op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_single_range_for_device(map->client,
+					sg_dma_address(dma_sg), start - dma_start, count,
+					DMA_BIDIRECTIONAL);
+			if (op == TB132FU_CAMERA_CACHE_INVALIDATE ||
+			    op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_single_range_for_cpu(map->client,
+					sg_dma_address(dma_sg), start - dma_start, count,
+					DMA_BIDIRECTIONAL);
+			completed += count;
+			start += count;
+		}
+		position = segment_end;
+		if (position >= end)
+			break;
+	}
+	return completed == length ? 0 : -ERANGE;
+}
+
+int tb132fu_dip_dma_cache(struct ion_buffer *buffer,
+			    enum tb132fu_camera_cache_op op, bool whole,
+			    unsigned long user_address, size_t requested_length,
+			    bool from_kernel, bool *handled)
+{
+	struct tb132fu_dip_dma_map *map;
+	size_t offset = 0, length;
+	int ret = 0, range_ret = 0;
+	bool matched = false;
+
+	if (!handled)
+		return -EINVAL;
+	*handled = false;
+	if (!buffer || !tb132fu_dip_native_dev)
+		return 0;
+	/* The ION handle pins buffer. Resolve only an offset before taking any
+	 * owner lock; mmap/release paths may take owner locks under mmap_lock.
+	 * Later VMA replacement cannot redirect DMA sync to another allocation.
+	 * An unrelated buffer keeps its existing cache path even if this check
+	 * refuses its VA. Revalidate registry ownership under native_lock below.
+	 */
+	if (!whole && !from_kernel && op != TB132FU_CAMERA_CACHE_UNSUPPORTED)
+		range_ret = tb132fu_ion_camera_buffer_range(buffer, user_address,
+							requested_length, &offset);
+	length = requested_length;
+	mutex_lock(&tb132fu_dip_native_lock);
+	/* Validate every current-owner route before changing any cache state. */
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+		if (map->key != buffer)
+			continue;
+		*handled = true;
+		if (map->owner != task_tgid(current))
+			continue;
+		matched = true;
+		if (whole)
+			length = map->length; /* ION allocation stays opaque to DIP. */
+		ret = -EACCES;
+		if (!tb132fu_dip_native_current_session() ||
+		    !tb132fu_dip_native_users ||
+		    tb132fu_dip_native_poisoned || map->phase != TB132FU_DIP_DMA_READY)
+			goto out;
+		ret = -EOPNOTSUPP;
+		if (from_kernel || op == TB132FU_CAMERA_CACHE_UNSUPPORTED)
+			goto out;
+		if (!whole && range_ret) {
+			ret = range_ret;
+			goto out;
+		}
+		if (!length || offset > map->length ||
+		    length > map->length - offset) {
+			ret = -ERANGE;
+			goto out;
+		}
+		ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+						 tb132fu_dip_native_hold);
+		if (!ret)
+			ret = tb132fu_dip_dma_translations(map, true);
+		if (ret) {
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			tb132fu_dip_native_poisoned = true;
+			__pm_stay_awake(isp_mdp_wake_lock);
+			goto out;
+		}
+	}
+	if (*handled && !matched) {
+		ret = -EACCES;
+		goto out;
+	}
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+		if (map->key != buffer || map->owner != task_tgid(current))
+			continue;
+		if (whole) {
+			if (op == TB132FU_CAMERA_CACHE_CLEAN || op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_sgtable_for_device(map->client, map->table, DMA_BIDIRECTIONAL);
+			if (op == TB132FU_CAMERA_CACHE_INVALIDATE || op == TB132FU_CAMERA_CACHE_FLUSH)
+				dma_sync_sgtable_for_cpu(map->client, map->table, DMA_BIDIRECTIONAL);
+		} else {
+			ret = tb132fu_dip_dma_cache_range(map, op, offset, length);
+			if (ret)
+				goto out;
+		}
+	}
+out:
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return ret;
+}
+
+/* Native lock held after DIP IRQ disable and all three IMG idle samples,
+ * while DIP clocks, IMG client and wake lease remain retained.
+ */
+static int tb132fu_dip_dma_drop(void)
+{
+	struct tb132fu_dip_dma_map *map, *next;
+	struct device *dev = tb132fu_dip_native_dev;
+	int ret;
+
+	/* Preflight the complete set before changing any phase or mapping. */
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list)
+		if (map->borrowers) return -EBUSY;
+	list_for_each_entry_safe(map, next, &tb132fu_dip_dma_maps, list) {
+		if (map->phase != TB132FU_DIP_DMA_READY)
+			return -EUCLEAN;
+		ret = mtk_smi_tb132fu_img_ready(dev, tb132fu_dip_native_hold);
+		if (!ret)
+			ret = tb132fu_dip_dma_translations(map, true);
+		if (ret) {
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			return ret;
+		}
+		tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_RETIRING);
+		dma_buf_unmap_attachment_unlocked(map->attachment, map->table, DMA_BIDIRECTIONAL);
+		/* This exporter caches SG mappings. Retire the exact DMA mapping
+		 * while retaining its cached table for the absence proof below.
+		 */
+		ret = tb132fu_ion_camera_attachment_unmap(map->attachment, map->table);
+		if (!ret)
+			ret = tb132fu_dip_dma_translations(map, false);
+		if (!ret)
+			ret = mtk_smi_tb132fu_img_ready(dev, tb132fu_dip_native_hold);
+		if (ret) {
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			return ret;
+		}
+		dma_buf_detach(map->buffer, map->attachment);
+		/* Detach can free the table; preserve the pinned buffer and map until
+		 * the shared claim confirms that this broker has released it.
+		 */
+		map->attachment = NULL;
+		map->table = NULL;
+		ret = tb132fu_camera_dma_unclaim(map->key,
+					   TB132FU_DMA_BROKER_DIP);
+		if (ret) {
+			tb132fu_dip_dma_phase(map, TB132FU_DIP_DMA_QUARANTINED);
+			tb132fu_dip_native_poisoned = true;
+			__pm_stay_awake(isp_mdp_wake_lock);
+			return ret;
+		}
+		mutex_lock(&tb132fu_dip_dma_registry_lock);
+		list_del(&map->list);
+		tb132fu_dip_dma_count--;
+		mutex_unlock(&tb132fu_dip_dma_registry_lock);
+		dma_buf_put(map->buffer);
+		put_pid(map->owner);
+		put_device(map->client);
+		kfree(map);
+		tb132fu_dip_dma_retired_total++;
+	}
+	return 0;
+}
+
+/* A CMDQ camera packet borrows the actual native file, not a synthetic
+ * clock callback. The last VFS put owns DIP IRQ/map/clock/IMG retirement.
+ * Acquire before publication, in the original owner's sleepable context.
+ */
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+int tb132fu_camera_dip_mdp_get(struct pid *origin, struct file **out)
+{
+ struct tb132fu_dip_file_session *session;
+ struct tb132fu_dip_dma_map *map;
+ struct file *file = NULL;
+ unsigned int i, maps = 0;
+ int ret = -EACCES;
+
+ if (!out || !origin || origin != task_tgid(current) ||
+     in_atomic() || in_interrupt() || irqs_disabled())
+  return -EINVAL;
+ *out = NULL;
+ mutex_lock(&tb132fu_dip_native_lock);
+ if (tb132fu_camera_guard_check(origin))
+  goto unlock;
+ if (!tb132fu_dip_native_dev || !tb132fu_dip_native_armed ||
+     tb132fu_dip_native_poisoned || !tb132fu_dip_native_users ||
+     !tb132fu_dip_native_hold || !tb132fu_dip_native_irq_enabled ||
+     tb132fu_dip_native_owner != origin || G_u4DipEnClkCnt != 1)
+  goto unlock;
+ list_for_each_entry(session, &tb132fu_dip_native_sessions, link) {
+  if (session->owner != origin || !session->file ||
+      !session->file->private_data)
+   continue;
+  /* Final release may already be waiting for native_lock with f_count=0.
+   * Never resurrect that file. The registry keeps the pointer allocated
+   * until release obtains this same lock.
+   */
+  file = get_file_active(&session->file);
+  if (file)
+   break;
+ }
+ if (!file)
+  goto unlock;
+ ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+                                tb132fu_dip_native_hold);
+ if (ret)
+  goto unlock;
+ for (i = 0; i < ARRAY_SIZE(tb132fu_dip_native_clks); i++) {
+  struct clk *clk = tb132fu_dip_native_clks[i].clk;
+
+  if (IS_ERR_OR_NULL(clk) || !__clk_get_enable_count(clk) ||
+      !__clk_is_enabled(clk)) {
+   ret = -EUCLEAN;
+   goto unlock;
+  }
+ }
+ list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+  if (map->owner != origin || map->phase != TB132FU_DIP_DMA_READY ||
+      !map->buffer || !map->attachment || !map->table ||
+      !map->client || !map->domain) {
+   ret = -EUCLEAN;
+   goto unlock;
+  }
+  ret = tb132fu_dip_dma_translations(map, true);
+  if (ret)
+   goto unlock;
+  maps++;
+ }
+ if (!maps || maps != tb132fu_dip_dma_count) {
+  ret = -EUCLEAN;
+  goto unlock;
+ }
+ *out = file;
+ file = NULL;
+ ret = 0;
+unlock:
+ mutex_unlock(&tb132fu_dip_native_lock);
+ /* fput may invoke this driver's release: native_lock must be dropped. */
+ if (file)
+  fput(file);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_get);
+
+/* Called only by the optional, already-admitted packet observer in its
+ * original sleepable owner context. Never wait for native_lock: observations
+ * must not reverse a submission/retirement lock order or delay teardown.
+ * No get/put, cache maintenance, MMIO, map mutation, or guard transition.
+ * SG pages are CPU-visible only; even two equal reads do not prove what the
+ * device fetched. Actual map length, never HAL MemSizeDiff, bounds every byte.
+ */
+int tb132fu_camera_dip_snapshot(u32 address, void *first, void *second,
+ size_t length, struct tb132fu_dip_snapshot_info *info)
+{
+ struct tb132fu_dip_dma_map *map, *selected = NULL;
+ struct scatterlist *sg;
+ dma_addr_t iova = 0x200000000ULL | address;
+ size_t offset, end, position = 0;
+ unsigned int i;
+ int ret = -EACCES;
+
+ if (!first || !second || first == second || !info || !address || !length ||
+     length > TB132FU_DIP_SNAPSHOT_MAX ||
+     in_atomic() || in_interrupt() || irqs_disabled())
+  return -EINVAL;
+ memset(info, 0, sizeof(*info));
+ memset(first, 0, length);
+ memset(second, 0, length);
+ if (!mutex_trylock(&tb132fu_dip_native_lock))
+  return -EBUSY;
+ if (!tb132fu_dip_native_armed || tb132fu_dip_native_poisoned ||
+     !tb132fu_dip_native_users || !tb132fu_dip_native_hold ||
+     tb132fu_dip_native_owner != task_tgid(current) ||
+     !tb132fu_dip_native_current_session())
+  goto out;
+ list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+  if (map->owner != task_tgid(current) ||
+      map->phase != TB132FU_DIP_DMA_READY ||
+      iova < map->iova || iova - map->iova >= map->length)
+   continue;
+  if (selected) { ret = -EEXIST; goto out; }
+  selected = map;
+ }
+ map = selected;
+ if (!map) { ret = -ENOENT; goto out; }
+ offset = iova - map->iova;
+ if (length > map->length - offset) { ret = -ERANGE; goto out; }
+ end = offset + length;
+ if (!map->buffer || map->buffer->priv != map->key ||
+     map->buffer->size != map->length || !map->attachment ||
+     map->attachment->dmabuf != map->buffer ||
+     map->attachment->dev != map->client || !map->client || !map->domain ||
+     !map->table || !map->table->sgl || !map->table->orig_nents ||
+     !tb132fu_dip_iova_port_allowed(map->port) ||
+     map->domain->type != IOMMU_DOMAIN_DMA ||
+     !map->domain->geometry.force_aperture ||
+     map->domain->geometry.aperture_start != 0x200000000ULL ||
+     map->domain->geometry.aperture_end != 0x2ffffffffULL) {
+  ret = -EUCLEAN; goto out;
+ }
+ /* Authenticate the requested physical pages against this retained mapping.
+  * Stop at the requested range; no full-allocation observation scan. */
+ for_each_sgtable_sg(map->table, sg, i) {
+  size_t next, start, stop, page;
+  if (sg->offset || !sg->length || !PAGE_ALIGNED(sg->length) ||
+      check_add_overflow(position, (size_t)sg->length, &next) ||
+      next > map->span) { ret = -ERANGE; goto out; }
+  start = max(offset, position);
+  stop = min(end, next);
+  if (start < stop)
+   for (page = round_down(start - position, PAGE_SIZE);
+        page < stop - position; page += PAGE_SIZE)
+    if (iommu_iova_to_phys(map->domain, map->iova + position + page) !=
+        sg_phys(sg) + page) { ret = -EIO; goto out; }
+  position = next;
+  if (position >= end) break;
+ }
+ if (position < end) { ret = -ERANGE; goto out; }
+ if (sg_pcopy_to_buffer(map->table->sgl, map->table->orig_nents,
+                        first, length, offset) != length ||
+     sg_pcopy_to_buffer(map->table->sgl, map->table->orig_nents,
+                        second, length, offset) != length) {
+  ret = -EIO; goto out;
+ }
+ info->iova = iova;
+ info->allocation_length = map->length;
+ info->port = map->port;
+ info->stable = !memcmp(first, second, length);
+ ret = 0;
+out:
+ mutex_unlock(&tb132fu_dip_native_lock);
+ if (ret) {
+  memset(info, 0, sizeof(*info));
+  memset(first, 0, length);
+  memset(second, 0, length);
+ }
+ return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_snapshot);
+
+#endif
+
+static ssize_t native_dma_state_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	unsigned int ready = 0, quarantined = 0, sessions = 0;
+	struct tb132fu_dip_dma_map *map;
+	struct tb132fu_dip_file_session *session;
+	ssize_t result;
+
+	mutex_lock(&tb132fu_dip_native_lock);
+	list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+		ready += map->phase == TB132FU_DIP_DMA_READY;
+		quarantined += map->phase == TB132FU_DIP_DMA_QUARANTINED;
+	}
+	list_for_each_entry(session, &tb132fu_dip_native_sessions, link)
+		sessions++;
+	result = sysfs_emit(buf, "maps=%u ready=%u quarantined=%u sessions=%u users=%u poisoned=%u mapped_total=%llu retired_total=%llu\n",
+			tb132fu_dip_dma_count, ready, quarantined, sessions,
+			tb132fu_dip_native_users, tb132fu_dip_native_poisoned,
+			(unsigned long long)tb132fu_dip_dma_mapped_total,
+			(unsigned long long)tb132fu_dip_dma_retired_total);
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return result;
+}
+static DEVICE_ATTR(native_dma_state, 0400, native_dma_state_show, NULL);
+
+static void tb132fu_dip_native_cleanup(void)
+{
+	unsigned int i;
+
+	if (tb132fu_dip_native_hold || tb132fu_dip_native_users ||
+	    tb132fu_dip_native_session_count || tb132fu_dip_native_owner ||
+	    tb132fu_dip_dma_count)
+		panic("TB132FU held native DIP retirement");
+	if (tb132fu_dip_native_irq) {
+		free_irq(tb132fu_dip_native_irq, tb132fu_dip_native_dev);
+		irq_dispose_mapping(tb132fu_dip_native_irq);
+		tb132fu_dip_native_irq = 0;
+		tb132fu_dip_native_irq_enabled = false;
+	}
+	if (dip_devs) {
+		for (i = 0; i < ARRAY_SIZE(tb132fu_dip_nodes); i++)
+			if (dip_devs[i].regs)
+				iounmap(dip_devs[i].regs);
+		kfree(dip_devs);
+		dip_devs = NULL;
+	}
+	if (tb132fu_dip_native_clks[0].clk)
+		clk_bulk_put(ARRAY_SIZE(tb132fu_dip_native_clks),
+				tb132fu_dip_native_clks);
+	for (i = 0; i < ARRAY_SIZE(tb132fu_dip_native_clks); i++)
+		tb132fu_dip_native_clks[i].clk = NULL;
+	wakeup_source_unregister(dip_wake_lock);
+	wakeup_source_unregister(isp_mdp_wake_lock);
+	dip_wake_lock = isp_mdp_wake_lock = NULL;
+	kfree(pLog_kmalloc);
+	pLog_kmalloc = NULL;
+	tb132fu_dip_native_dev = NULL;
+	WRITE_ONCE(tb132fu_dip_native_armed, false);
+}
+
+static int tb132fu_dip_native_software_init(struct device *dev)
+{
+	unsigned int i, j;
+	char *log;
+	size_t bytes = DIP_IRQ_TYPE_AMOUNT * NORMAL_STR_LEN *
+		(DBG_PAGE + INF_PAGE + ERR_PAGE + 1) * LOG_PPNUM;
+
+	pLog_kmalloc = kzalloc(max_t(size_t, bytes, PAGE_SIZE), GFP_KERNEL);
+	if (!pLog_kmalloc)
+		return -ENOMEM;
+	log = pLog_kmalloc;
+	for (i = 0; i < LOG_PPNUM; i++) {
+		for (j = 0; j < DIP_IRQ_TYPE_AMOUNT; j++) {
+			gSvLog[j]._str[i][_LOG_DBG] = log;
+			log += NORMAL_STR_LEN * DBG_PAGE;
+			gSvLog[j]._str[i][_LOG_INF] = log;
+			log += NORMAL_STR_LEN * INF_PAGE;
+			gSvLog[j]._str[i][_LOG_ERR] = log;
+			log += NORMAL_STR_LEN * ERR_PAGE;
+		}
+		log += NORMAL_STR_LEN;
+	}
+	spin_lock_init(&IspInfo.SpinLockIspRef);
+	spin_lock_init(&IspInfo.SpinLockIsp);
+	spin_lock_init(&IspInfo.SpinLockRTBC);
+	spin_lock_init(&IspInfo.SpinLockClock);
+	spin_lock_init(&SpinLock_P2FrameList);
+	spin_lock_init(&SpinLockRegScen);
+	spin_lock_init(&SpinLock_UserKey);
+	for (i = 0; i < DIP_IRQ_TYPE_AMOUNT; i++) {
+		spin_lock_init(&IspInfo.SpinLockIrq[i]);
+		spin_lock_init(&IspInfo.SpinLockIrqCnt[i]);
+		init_waitqueue_head(&IspInfo.WaitQueueHead[i]);
+#if (DIP_BOTTOMHALF_WORKQ == 1)
+		dip_workque[i].module = i;
+		INIT_WORK(&dip_workque[i].dip_bh_work, DIP_BH_Workqueue);
+#endif
+	}
+	init_waitqueue_head(&P2WaitQueueHead_WaitDeque);
+	init_waitqueue_head(&P2WaitQueueHead_WaitFrame);
+	init_waitqueue_head(&P2WaitQueueHead_WaitFrameEQDforDQ);
+	dip_wake_lock = wakeup_source_register(dev, "tb132fu-dip-user");
+	isp_mdp_wake_lock = wakeup_source_register(dev, "tb132fu-dip-native");
+	if (!dip_wake_lock || !isp_mdp_wake_lock)
+		return -ENOMEM;
+	IspInfo.UserCount = 0;
+	/* Both mapped/supplied banks require the exact donor CQ defaults. */
+	mtk_dip_count = 2;
+	max_tdr_no = MAX_ISP_TILE_TDR_TOTAL_HEXNO;
+	mfb_base_hw = msf_base_hw = 0x15010000;
+	mss_base_hw = 0x15012000;
+	return 0;
+}
+
+static struct miscdevice tb132fu_dip_passive_misc;
+
+/* Called while CAM native_lock is held: trylock never waits through a DIP
+ * borrower -> CAM lock order. Success retains DIP lock until mode publication. */
+int tb132fu_dip_guard_lock_empty(void)
+{
+ if (!tb132fu_dip_passive_misc.parent ||
+     !device_is_bound(tb132fu_dip_passive_misc.parent))
+  return -EPROBE_DEFER;
+ if (!mutex_trylock(&tb132fu_dip_native_lock))
+  return -EBUSY;
+ if (tb132fu_dip_native_poisoned || tb132fu_dip_native_hold ||
+     tb132fu_dip_native_users || tb132fu_dip_native_session_count ||
+     tb132fu_dip_native_owner || tb132fu_dip_dma_count ||
+     READ_ONCE(G_u4DipEnClkCnt) || tb132fu_dip_native_irq_enabled) {
+  mutex_unlock(&tb132fu_dip_native_lock);
+  return -EBUSY;
+ }
+ return 0;
+}
+
+void tb132fu_dip_guard_unlock(void)
+{
+ lockdep_assert_held(&tb132fu_dip_native_lock);
+ mutex_unlock(&tb132fu_dip_native_lock);
+}
+
+
+static int tb132fu_dip_native_prepare_locked(struct device *dev)
+{
+ struct device_node *node;
+ struct irq_data *irqdata;
+ unsigned int i;
+ int irq, ret;
+ lockdep_assert_held(&tb132fu_dip_native_lock);
+ if (!dev || dev != tb132fu_dip_passive_misc.parent)
+  return -ENODEV;
+ if (tb132fu_dip_native_poisoned)
+  return -EIO;
+ if (tb132fu_dip_native_armed)
+  return 0;
+	ret = tb132fu_dip_passive_graph(dev->of_node, &i);
+	if (ret || i) { ret = ret ?: -EXDEV; goto out; }
+	tb132fu_dip_native_dev = dev;
+	ret = tb132fu_dip_native_software_init(dev);
+	if (ret)
+		goto fail;
+	dip_devs = kcalloc(ARRAY_SIZE(tb132fu_dip_nodes), sizeof(*dip_devs), GFP_KERNEL);
+	if (!dip_devs) { ret = -ENOMEM; goto fail; }
+	for (i = 0; i < ARRAY_SIZE(tb132fu_dip_nodes); i++) {
+		dip_devs[i].dev = dev;
+		dip_devs[i].regs = ioremap(tb132fu_dip_nodes[i].base,
+				tb132fu_dip_nodes[i].size);
+		if (!dip_devs[i].regs) { ret = -ENOMEM; goto fail; }
+	}
+	ret = clk_bulk_get(dev, ARRAY_SIZE(tb132fu_dip_native_clks),
+			tb132fu_dip_native_clks);
+	if (ret)
+		goto fail;
+	node = of_find_node_by_path(tb132fu_dip_nodes[1].path);
+	irq = irq_of_parse_and_map(node, 0);
+	of_node_put(node);
+	irqdata = irq_get_irq_data(irq);
+	if (!irq || !irqdata || irqd_to_hwirq(irqdata) != 344 + 32 ||
+	    irq_get_trigger_type(irq) != IRQ_TYPE_LEVEL_HIGH) {
+		if (irq)
+			irq_dispose_mapping(irq);
+		ret = -EXDEV;
+		goto fail;
+	}
+	ret = request_irq(irq, DIP_Irq_DIP_A,
+			IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "tb132fu-dip-a", dev);
+	if (ret) { irq_dispose_mapping(irq); goto fail; }
+	tb132fu_dip_native_irq = irq;
+	WRITE_ONCE(tb132fu_dip_native_armed, true);
+	dev_notice(dev, "TB132FU native DIP A armed; hardware waits for first open\n");
+	ret = 0;
+	goto out;
+fail:
+	tb132fu_dip_native_cleanup();
+out:
+ return ret;
+}
+
+static int tb132fu_dip_guard_admit(struct pid *owner,
+  struct tb132fu_camera_guard_ticket **ticket)
+{
+ int ret;
+ *ticket = NULL;
+ if (!tb132fu_camera_guard_enabled())
+  return 0;
+ ret = tb132fu_camera_guard_capture_frontend_get(owner, ticket);
+ if (ret)
+  return ret;
+ mutex_lock(&tb132fu_dip_native_lock);
+ ret = tb132fu_dip_native_prepare_locked(tb132fu_dip_passive_misc.parent);
+ if (!ret)
+  tb132fu_dip_native_spent = true;
+ mutex_unlock(&tb132fu_dip_native_lock);
+ ret = ret ?: tb132fu_camera_guard_check(owner);
+ if (ret) {
+  tb132fu_camera_guard_ticket_put(*ticket);
+  *ticket = NULL;
+ }
+ return ret;
+}
+
+static ssize_t native_arm_once_store(struct device *dev,
+  struct device_attribute *attr, const char *buf, size_t count)
+{
+ const char *token;
+ unsigned int i;
+ int ret;
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	if ((count != 32 && count != 33) ||
+	    (count == 33 && buf[32] != '\n'))
+		return -EINVAL;
+	for (i = 0; i < 32; i++)
+		if (!((buf[i] >= '0' && buf[i] <= '9') ||
+		      (buf[i] >= 'a' && buf[i] <= 'f')))
+			return -EINVAL;
+	token = strstr(saved_command_line, "tb132fu_diag.attempt=");
+	if (!token || (token != saved_command_line && token[-1] != ' '))
+		return -EXDEV;
+	token += strlen("tb132fu_diag.attempt=");
+	if (strncmp(token, buf, 32) || (token[32] && token[32] != ' '))
+		return -EXDEV;
+ mutex_lock(&tb132fu_dip_native_lock);
+ if (tb132fu_dip_native_spent)
+  ret = -EALREADY;
+ else {
+  tb132fu_dip_native_spent = true;
+  ret = tb132fu_dip_native_prepare_locked(dev);
+ }
+ mutex_unlock(&tb132fu_dip_native_lock);
+ return ret ? ret : count;
+}
+
+static DEVICE_ATTR_WO(native_arm_once);
+
+static int tb132fu_dip_passive_open(struct inode *inode, struct file *file)
+{
+	unsigned int i;
+	bool first;
+	int ret;
+	struct tb132fu_camera_guard_ticket *ticket = NULL;
+	struct tb132fu_dip_file_session *session;
+	struct pid *owner;
+
+	ret = tb132fu_dip_guard_admit(task_tgid(current), &ticket);
+	if (ret)
+		return ret;
+	session = kzalloc(sizeof(*session), GFP_KERNEL);
+ if (!session) { tb132fu_camera_guard_ticket_put(ticket); return -ENOMEM; }
+ owner = get_pid(task_tgid(current));
+ if (!owner) { kfree(session); tb132fu_camera_guard_ticket_put(ticket); return -ESRCH; }
+ session->file = file;
+ session->owner = owner;
+ mutex_lock(&tb132fu_dip_native_lock);
+ if (tb132fu_camera_guard_enabled()) {
+  ret = tb132fu_camera_guard_check(owner);
+  if (ret)
+   goto out;
+ }
+	if (!tb132fu_dip_native_armed || tb132fu_dip_native_poisoned) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	if (tb132fu_dip_native_owner && tb132fu_dip_native_owner != owner) {
+  ret = -EBUSY;
+  goto out;
+ }
+ first = !tb132fu_dip_native_users;
+	if (first) {
+		ret = mtk_smi_tb132fu_img_hold(tb132fu_dip_native_dev,
+				&tb132fu_dip_native_hold);
+		if (ret) {
+			if (tb132fu_dip_native_hold) {
+				tb132fu_dip_native_poisoned = true;
+				dev_err(tb132fu_dip_native_dev, "native DIP startup retained memory: %d\n", ret);
+			}
+			goto out;
+		}
+		ret = clk_bulk_prepare_enable(ARRAY_SIZE(tb132fu_dip_native_clks),
+				tb132fu_dip_native_clks);
+		if (ret)
+			goto put;
+		ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+				tb132fu_dip_native_hold);
+		if (ret)
+			goto disable;
+		/* CQ base registers follow each donor CQ control word. Never
+		 * enable immediate CQs over a descriptor left by another owner.
+		 */
+		for (i = 0; i < DIP_INIT_ARRAY_COUNT; i++) {
+			if (DIP_INIT_ARY[i].ofset >= 0x1204 &&
+			    DIP_INIT_ARY[i].ofset <= 0x12e8 &&
+			    DIP_INIT_ARY[i].val == 0x11 &&
+			    (readl(DIP_A_BASE + DIP_INIT_ARY[i].ofset + 4) ||
+			     readl(DIP_B_BASE + DIP_INIT_ARY[i].ofset + 4))) {
+				ret = -EBUSY;
+				goto disable;
+			}
+		}
+		WRITE_ONCE(G_u4DipEnClkCnt, 1);
+		DIP_Load_InitialSettings();
+		__pm_stay_awake(isp_mdp_wake_lock);
+	}
+	ret = DIP_open(inode, file);
+	if (ret) {
+		if (first) {
+			__pm_relax(isp_mdp_wake_lock);
+			WRITE_ONCE(G_u4DipEnClkCnt, 0);
+			goto disable;
+		}
+		goto out;
+	}
+	if (!tb132fu_dip_native_owner)
+  tb132fu_dip_native_owner = get_pid(owner);
+ list_add_tail(&session->link, &tb132fu_dip_native_sessions);
+ tb132fu_dip_native_session_count++;
+ session = NULL; /* registry now owns the session and its pid reference */
+ tb132fu_dip_native_users++;
+	if (first) {
+		enable_irq(tb132fu_dip_native_irq);
+		tb132fu_dip_native_irq_enabled = true;
+		dev_notice(tb132fu_dip_native_dev, "TB132FU DIP A initialized, IRQ enabled, memory held\n");
+	}
+	goto out;
+disable:
+	clk_bulk_disable_unprepare(ARRAY_SIZE(tb132fu_dip_native_clks),
+			tb132fu_dip_native_clks);
+put:
+	if (mtk_smi_tb132fu_img_put(tb132fu_dip_native_dev,
+			&tb132fu_dip_native_hold)) {
+		tb132fu_dip_native_poisoned = true;
+		dev_err(tb132fu_dip_native_dev, "native DIP startup retained suppliers\n");
+	}
+out:
+	mutex_unlock(&tb132fu_dip_native_lock);
+ if (session) { put_pid(session->owner); kfree(session); }
+ tb132fu_camera_guard_ticket_put(ticket);
+ return ret;
+}
+
+/* Native mutex retains the handle/session/owner over every retry. Only the
+ * supplier's explicit pre-mutation contention classification may repeat; the
+ * deadline bounds retries, not an already-started real power inverse. */
+int mtk_smi_tb132fu_img_put_classified(struct device *img,
+        struct mtk_smi_tb132fu_img_handle **handle, bool *retryable);
+static int tb132fu_dip_put_suppliers(void)
+{
+ struct mtk_smi_tb132fu_img_handle *expected = tb132fu_dip_native_hold;
+ u64 deadline = ktime_get_ns() + 20 * NSEC_PER_MSEC;
+ bool retryable;
+ int ret;
+
+ lockdep_assert_held(&tb132fu_dip_native_lock);
+ for (;;) {
+  ret = mtk_smi_tb132fu_img_put_classified(tb132fu_dip_native_dev,
+                                        &tb132fu_dip_native_hold, &retryable);
+  if (!ret || ret != -EBUSY || !retryable)
+   return ret;
+  if (tb132fu_dip_native_hold != expected)
+   return -ESTALE;
+  if (ktime_get_ns() >= deadline)
+   return -EBUSY;
+  usleep_range(100, 200);
+  if (ktime_get_ns() >= deadline)
+   return -EBUSY;
+ }
+}
+
+int mtk_smi_tb132fu_img_idle_classified(struct device *img,
+        struct mtk_smi_tb132fu_img_handle *handle, bool *retryable);
+static int tb132fu_dip_idle_before_release(void)
+{
+ struct mtk_smi_tb132fu_img_handle *expected = tb132fu_dip_native_hold;
+ u64 deadline = ktime_get_ns() + 20 * NSEC_PER_MSEC;
+ bool retryable;
+ int ret;
+
+ lockdep_assert_held(&tb132fu_dip_native_lock);
+ for (;;) {
+  ret = mtk_smi_tb132fu_img_idle_classified(tb132fu_dip_native_dev,
+                                         tb132fu_dip_native_hold, &retryable);
+  if (!ret || ret != -EBUSY || !retryable)
+   return ret;
+  if (tb132fu_dip_native_hold != expected)
+   return -ESTALE;
+  if (ktime_get_ns() >= deadline)
+   return -EBUSY;
+  usleep_range(100, 200);
+  if (ktime_get_ns() >= deadline)
+   return -EBUSY;
+ }
+}
+
+static int tb132fu_dip_native_release(struct inode *inode, struct file *file)
+{
+	int ret;
+ struct tb132fu_dip_file_session *session;
+
+	mutex_lock(&tb132fu_dip_native_lock);
+	session = tb132fu_dip_session(file);
+ if (!session || !tb132fu_dip_native_users || !tb132fu_dip_native_hold ||
+     session->owner != tb132fu_dip_native_owner) {
+  tb132fu_dip_native_poisoned = true;
+  if (session)
+   session->file = NULL; /* never match a reused struct file address */
+  ret = -EUCLEAN;
+  goto out; /* retain uncertain supplier and file state */
+ }
+	if (tb132fu_dip_native_users == 1) {
+		disable_irq(tb132fu_dip_native_irq);
+		tb132fu_dip_native_irq_enabled = false;
+		ret = tb132fu_dip_idle_before_release();
+		if (ret) {
+			/* A mapped buffer must retain its donor state on uncertain idle. */
+			tb132fu_dip_native_poisoned = true;
+   session->file = NULL;
+   if (!tb132fu_dip_dma_count) {
+    DIP_release(inode, file); /* preserve R59 empty-lifetime behavior */
+    tb132fu_dip_native_users = 0;
+   }
+			dev_err(tb132fu_dip_native_dev, "native DIP close retained hardware: %d\n", ret);
+			goto out;
+		}
+  ret = tb132fu_dip_dma_drop();
+  if (ret) {
+   tb132fu_dip_native_poisoned = true;
+   session->file = NULL;
+   __pm_stay_awake(isp_mdp_wake_lock);
+   dev_err(tb132fu_dip_native_dev, "native DIP DMA retirement retained: %d\n", ret);
+   goto out;
+  }
+	}
+	ret = DIP_release(inode, file);
+ if (ret) {
+  tb132fu_dip_native_poisoned = true;
+  session->file = NULL;
+  goto out; /* uncertain donor state: retain clocks, map and owner */
+ }
+ if (tb132fu_dip_native_users == 1) {
+  /* Donor private data is retired, but registry/PID/supplier ownership must
+   * survive a failed inverse. Never match the dying file address again. */
+  session->file = NULL;
+  WRITE_ONCE(G_u4DipEnClkCnt, 0);
+  clk_bulk_disable_unprepare(ARRAY_SIZE(tb132fu_dip_native_clks),
+                            tb132fu_dip_native_clks);
+  ret = tb132fu_dip_put_suppliers();
+  if (ret) {
+   tb132fu_dip_native_poisoned = true;
+   __pm_stay_awake(isp_mdp_wake_lock);
+   dev_err(tb132fu_dip_native_dev,
+           "native DIP final close retained supplier/session ownership: %d\n", ret);
+   goto out; /* no fake success; quarantined tombstone and owner remain */
+  }
+ }
+ list_del(&session->link);
+ tb132fu_dip_native_session_count--;
+ put_pid(session->owner);
+ kfree(session);
+ if (!--tb132fu_dip_native_users) {
+  __pm_relax(isp_mdp_wake_lock);
+  put_pid(tb132fu_dip_native_owner);
+  tb132fu_dip_native_owner = NULL;
+ }
+out:
+	mutex_unlock(&tb132fu_dip_native_lock);
+	return ret;
+}
+
+static long tb132fu_dip_passive_ioctl_admitted(struct file *file,
+		unsigned int cmd, unsigned long arg)
+{
+	/* The wrapper admitted the exact file and stable TGID owner; its VFS
+	 * reference retains the session, IMG supplier and clocks until return.
+	 */
+	(void)file;
+	switch (cmd) {
+	case DIP_RESET_BY_HWMODULE: {
+		u32 module;
+
+		/* K52 encodes unsigned long but copies only this first u32.
+		 * The captured HAL leaves nonzero data in the upper four bytes.
+		 */
+		if (copy_from_user(&module, (void __user *)arg, sizeof(module)))
+			return -EFAULT;
+		if (module != DIP_DIP_A_IDX && module != DIP_DIP_B_IDX)
+			return -EOPNOTSUPP;
+		/* Both captured K52 paths have no register/clock reset action.
+		 * In particular, module B acknowledgement does not activate B.
+		 */
+		return 0;
+	}
+	case DIP_SET_MEM_INFO: {
+		struct DIP_MEM_INFO_STRUCT info;
+
+		if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+			return -EFAULT;
+		if (info.MemInfoCmd != DIP_MEMORY_INFO_TPIPE_CMD &&
+		    info.MemInfoCmd != DIP_MEMORY_INFO_CMDQ_CMD)
+			return -EOPNOTSUPP;
+		if (!info.MemVa)
+			return -EFAULT;
+		/* These caller addresses were diagnostic metadata in K52, never
+		 * processing descriptors. Acknowledge the observed setup without
+		 * retaining/following them or changing the native DMA ownership.
+		 * Native legacy dump callbacks remain unregistered.
+		 */
+		return 0;
+	}
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
+static long tb132fu_dip_passive_ioctl(struct file *file,
+  unsigned int cmd, unsigned long arg)
+{
+ long ret;
+ mutex_lock(&tb132fu_dip_native_lock);
+ ret = tb132fu_dip_session_admit(file);
+ mutex_unlock(&tb132fu_dip_native_lock);
+ if (ret)
+  return ret;
+ /* VFS holds this struct file reference until ioctl returns. */
+ return tb132fu_dip_passive_ioctl_admitted(file, cmd, arg);
+}
+#ifdef CONFIG_COMPAT
+static long tb132fu_dip_native_compat_ioctl_admitted(struct file *file,
+  unsigned int cmd, unsigned long arg)
+{
+ (void)file; (void)cmd; (void)arg;
+ return -EOPNOTSUPP;
+}
+
+static long tb132fu_dip_native_compat_ioctl(struct file *file,
+  unsigned int cmd, unsigned long arg)
+{
+ long ret;
+ mutex_lock(&tb132fu_dip_native_lock);
+ ret = tb132fu_dip_session_admit(file);
+ mutex_unlock(&tb132fu_dip_native_lock);
+ if (ret)
+  return ret;
+ /* Compat dispatch holds the same VFS file reference. */
+ return tb132fu_dip_native_compat_ioctl_admitted(file, cmd, arg);
+}
+#endif
+
+static int tb132fu_dip_passive_mmap(struct file *file,
+		struct vm_area_struct *vma)
+{
+	/* K52 does not publish a DIP mmap ABI. */
+	return -EOPNOTSUPP;
+}
+
+static const struct file_operations tb132fu_dip_passive_fops = {
+	.owner = THIS_MODULE,
+	.open = tb132fu_dip_passive_open,
+	.release = tb132fu_dip_native_release,
+	.unlocked_ioctl = tb132fu_dip_passive_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = tb132fu_dip_native_compat_ioctl,
+#endif
+	.mmap = tb132fu_dip_passive_mmap,
+};
+
+static struct miscdevice tb132fu_dip_passive_misc = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = DIP_DEV_NAME,
+	.fops = &tb132fu_dip_passive_fops,
+	.mode = 0660,
+};
+
+static ssize_t tb132fu_dip_idle_once_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	return mtk_smi_tb132fu_dip_idle_show(dev, buf);
+}
+
+static ssize_t tb132fu_dip_idle_once_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	return mtk_smi_tb132fu_dip_idle_store(dev, buf, count);
+}
+
+static DEVICE_ATTR(tb132fu_dip_idle_once, 0600,
+		tb132fu_dip_idle_once_show, tb132fu_dip_idle_once_store);
+
+static ssize_t native_state_show(struct device *dev,
+  struct device_attribute *attr, char *buf)
+{
+ ssize_t n;
+ mutex_lock(&tb132fu_dip_native_lock);
+ n = sysfs_emit(buf,
+  "armed=%u spent=%u owner=%d sessions=%u users=%u hold=%u poison=%u gclk=%u irq=%u irq_enabled=%u\n",
+  tb132fu_dip_native_armed, tb132fu_dip_native_spent,
+  tb132fu_dip_native_owner ? pid_nr(tb132fu_dip_native_owner) : 0,
+  tb132fu_dip_native_session_count, tb132fu_dip_native_users,
+  !!tb132fu_dip_native_hold, tb132fu_dip_native_poisoned,
+  READ_ONCE(G_u4DipEnClkCnt), !!tb132fu_dip_native_irq,
+  tb132fu_dip_native_irq_enabled);
+ mutex_unlock(&tb132fu_dip_native_lock);
+ return n;
+}
+static DEVICE_ATTR(native_state, 0400, native_state_show, NULL);
+
+static int tb132fu_dip_passive_probe(struct platform_device *pdev)
+{
+	struct tb132fu_dip_passive_node *state;
+	unsigned int index;
+	int ret;
+
+	ret = tb132fu_dip_passive_graph(pdev->dev.of_node, &index);
+	if (ret)
+		return ret;
+	state = devm_kzalloc(&pdev->dev, sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return -ENOMEM;
+	state->dev = &pdev->dev;
+	state->index = index;
+	if (!index) {
+		tb132fu_dip_passive_misc.parent = &pdev->dev;
+		ret = misc_register(&tb132fu_dip_passive_misc);
+		if (ret)
+			goto clear_parent;
+		ret = device_create_file(&pdev->dev,
+				&dev_attr_tb132fu_dip_idle_once);
+		if (ret)
+			goto unregister_misc;
+		ret = device_create_file(&pdev->dev, &dev_attr_native_arm_once);
+		if (ret) {
+			device_remove_file(&pdev->dev, &dev_attr_tb132fu_dip_idle_once);
+			goto unregister_misc;
+		}
+		ret = device_create_file(&pdev->dev, &dev_attr_native_state);
+		if (ret) {
+			device_remove_file(&pdev->dev, &dev_attr_native_arm_once);
+			device_remove_file(&pdev->dev, &dev_attr_tb132fu_dip_idle_once);
+			goto unregister_misc;
+		}
+		ret = device_create_file(&pdev->dev, &dev_attr_native_dma_state);
+		if (ret) {
+			device_remove_file(&pdev->dev, &dev_attr_native_state);
+			device_remove_file(&pdev->dev, &dev_attr_native_arm_once);
+			device_remove_file(&pdev->dev, &dev_attr_tb132fu_dip_idle_once);
+			goto unregister_misc;
+		}
+	}
+	platform_set_drvdata(pdev, state);
+	return 0;
+
+unregister_misc:
+	misc_deregister(&tb132fu_dip_passive_misc);
+clear_parent:
+	tb132fu_dip_passive_misc.parent = NULL;
+	return ret;
+}
+
+static void tb132fu_dip_passive_remove(struct platform_device *pdev)
+{
+	struct tb132fu_dip_passive_node *state = platform_get_drvdata(pdev);
+
+	if (state && !state->index) {
+		device_remove_file(&pdev->dev, &dev_attr_native_dma_state);
+		device_remove_file(&pdev->dev, &dev_attr_native_state);
+		device_remove_file(&pdev->dev, &dev_attr_native_arm_once);
+		mutex_lock(&tb132fu_dip_native_lock);
+		if (tb132fu_dip_native_dev)
+			tb132fu_dip_native_cleanup();
+		mutex_unlock(&tb132fu_dip_native_lock);
+		device_remove_file(&pdev->dev, &dev_attr_tb132fu_dip_idle_once);
+		misc_deregister(&tb132fu_dip_passive_misc);
+		tb132fu_dip_passive_misc.parent = NULL;
+	}
+	platform_set_drvdata(pdev, NULL);
+}
+
+static const struct of_device_id tb132fu_dip_passive_of_ids[] = {
+	{ .compatible = "mediatek,imgsys" },
+	{ .compatible = "mediatek,dip1" },
+	{ .compatible = "mediatek,mssdl" },
+	{ .compatible = "mediatek,msfdl" },
+	{ .compatible = "mediatek,imgsys2" },
+	{ .compatible = "mediatek,dip2" },
+	{}
+};
+
+static struct platform_driver tb132fu_dip_passive_driver = {
+	.probe = tb132fu_dip_passive_probe,
+	.remove = tb132fu_dip_passive_remove,
+	.driver = {
+		.name = "tb132fu-dip-passive",
+		.of_match_table = tb132fu_dip_passive_of_ids,
+	},
+};
+#endif
+
 static signed int __init DIP_Init(void)
 {
 	signed int Ret = 0, j;
@@ -8419,6 +10264,18 @@ static signed int __init DIP_Init(void)
 	struct proc_dir_entry *dip_p2_dir;
 
 	int i;
+
+	if (of_machine_is_compatible("lenovo,tb132fu") &&
+	    of_machine_is_compatible("mediatek,MT6893")) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+	IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+		Ret = tb132fu_dip_passive_graph(NULL, NULL);
+		return Ret ? Ret : platform_driver_register(
+			&tb132fu_dip_passive_driver);
+#else
+		return -ENODEV;
+#endif
+	}
 	/*  */
 	LOG_DBG("- E. Magic: %d", DIP_MAGIC);
 	/*  */
@@ -8692,6 +10549,14 @@ static signed int __init DIP_Init(void)
 static void __exit DIP_Exit(void)
 {
 	int i, j;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
+	IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
+	if (tb132fu_dip_passive_board()) {
+		platform_driver_unregister(&tb132fu_dip_passive_driver);
+		return;
+	}
+#endif
 
 	LOG_DBG("- E.");
 	/*  */

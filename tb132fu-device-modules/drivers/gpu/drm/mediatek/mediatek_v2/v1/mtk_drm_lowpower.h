@@ -68,7 +68,21 @@ struct mtk_drm_idlemgr_perf {
 	atomic_t detail;
 };
 
+enum mtk_tb132fu_idle_phase {
+	TB_IDLE_ACTIVE, TB_IDLE_ENTERING, TB_IDLE_ASLEEP,
+	TB_IDLE_LEAVING, TB_IDLE_FAILED,
+};
+
 struct mtk_drm_idlemgr {
+	/* Fitted synchronous idle: the CRTC lock owns operations and retirement.
+	 * A failed packet remains pinned here until actual hardware retirement. */
+	int first_error;
+	int inverse_error;
+	struct cmdq_pkt *failed_packet;
+	unsigned int native_phase;
+	u64 native_entries;
+	u64 native_returns;
+	bool native_ready;
 	struct task_struct *idlemgr_task;
 	struct task_struct *kick_task;
 	struct task_struct *async_vblank_task;
@@ -180,6 +194,11 @@ void mtk_drm_idlemgr_kick(const char *source, struct drm_crtc *crtc,
 bool mtk_drm_is_idle(struct drm_crtc *crtc);
 
 int mtk_drm_idlemgr_init(struct drm_crtc *crtc, int index);
+int mtk_drm_idlemgr_prepare_screen_off(struct drm_crtc *crtc);
+void mtk_drm_idlemgr_doze_update(struct drm_crtc *crtc, bool doze);
+int mtk_drm_idlemgr_publish(struct drm_crtc *crtc);
+int mtk_drm_idlemgr_abandon(struct drm_crtc *crtc);
+void mtk_drm_idlemgr_init_failed(int error);
 unsigned int mtk_drm_set_idlemgr(struct drm_crtc *crtc, unsigned int flag,
 				 bool need_lock);
 unsigned long long

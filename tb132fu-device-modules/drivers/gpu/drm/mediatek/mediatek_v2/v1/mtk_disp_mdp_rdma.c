@@ -343,6 +343,13 @@ static void mtk_mdp_rdma_pattern_config(struct mtk_ddp_comp *comp,
 		mode.pitches[0] = mode.width * Bpp;
 		mtk_gem = mtk_drm_gem_create(
 			crtc->dev, mode.pitches[0] * mode.height, true);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (IS_ERR(mtk_gem)) {
+			DDPPR_ERR("%s, failed to create pattern GEM: %ld\n",
+				__func__, PTR_ERR(mtk_gem));
+			return;
+		}
+#endif
 #ifdef RDMA_PAT_DEBUG
 		for (i = 0; i < mode.height; i++)
 			for (j = 0; j < mode.width; j++) {

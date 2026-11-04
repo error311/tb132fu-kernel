@@ -24,6 +24,19 @@ static LIST_HEAD(panel_ext_list);
 static struct _panel_rst_ctx panel_rst_ctx;
 static enum mtk_lcm_version g_lcm_version;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static void mtk_panel_ext_unpublish(void *data)
+{
+	struct mtk_panel_ctx *ctx = data;
+
+	/* Also valid if action allocation failed before list publication. */
+	mutex_lock(&panel_ext_lock);
+	list_del_init(&ctx->list);
+	ctx->panel = NULL;
+	mutex_unlock(&panel_ext_lock);
+}
+#endif
+
 void mtk_panel_init(struct mtk_panel_ctx *ctx)
 {
 	INIT_LIST_HEAD(&ctx->list);
@@ -104,6 +117,11 @@ int mtk_panel_ext_create(struct device *dev,
 {
 	struct mtk_panel_ctx *ext_ctx;
 	struct mtk_panel_ext *ext;
+	int ret;
+
+	if (IS_ERR_OR_NULL(dev) || IS_ERR_OR_NULL(ext_params) ||
+	    IS_ERR_OR_NULL(ext_funcs) || IS_ERR_OR_NULL(panel))
+		return -EINVAL;
 
 	ext_ctx = devm_kzalloc(dev, sizeof(struct mtk_panel_ctx), GFP_KERNEL);
 	if (!ext_ctx)
@@ -119,8 +137,17 @@ int mtk_panel_ext_create(struct device *dev,
 	ext->is_connected = -1;
 	ext_ctx->ext = ext;
 
+	/* Complete the private context before publishing it under the list lock. */
+	ret = mtk_panel_attach(ext_ctx, panel);
+	if (ret)
+		return ret;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Release the list entry before the earlier managed context allocations. */
+	ret = devm_add_action_or_reset(dev, mtk_panel_ext_unpublish, ext_ctx);
+	if (ret)
+		return ret;
+#endif
 	mtk_panel_add(ext_ctx);
-	mtk_panel_attach(ext_ctx, panel);
 	if (IS_ERR_OR_NULL(ext_funcs->get_lcm_version))
 		g_lcm_version = MTK_LEGACY_LCM_DRV;
 	else

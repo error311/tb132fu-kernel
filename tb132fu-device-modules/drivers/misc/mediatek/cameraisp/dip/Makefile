@@ -18,7 +18,7 @@ $(warning "DIP test")
 $(warning $(CONFIG_MTK_CAMERA_ISPVER))
 $(warning $(CONFIG_ISP_DIP_SUPPORT))
 
-ifeq ($(CONFIG_MTK_CAMERA_DIP_ISP6S),m)
+ifneq ($(filter y m,$(CONFIG_MTK_CAMERA_DIP_ISP6S)),)
 obj-y += $(subst ",,isp_6s)/
 endif
 

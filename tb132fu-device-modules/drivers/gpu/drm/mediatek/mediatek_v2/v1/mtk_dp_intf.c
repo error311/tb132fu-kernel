@@ -5,6 +5,7 @@
 
 #include "mtk_drm_helper.h"
 #include <linux/clk.h>
+#include <linux/mutex.h>
 #include <linux/component.h>
 #include <linux/of_device.h>
 #include <linux/of_address.h>
@@ -27,6 +28,7 @@
 #include "mtk_drm_gem.h"
 #include "mtk_drm_fb.h"
 #include "mtk_dp.h"
+#include <linux/soc/mediatek/mtk_tb132fu_dp.h>
 
 #define DP_EN							0x0000
 	#define DP_CONTROLLER_EN				BIT(0)
@@ -130,7 +132,17 @@ struct mtk_dp_intf {
 	struct drm_display_mode mode;
 	int enable;
 	int res;
+	struct mutex native_clock_lock;
+	struct clk *native_tvdpll;
+	bool native_clock, native_comp_vote, native_tx_vote, native_configured;
+	bool native_mm_vote, native_dp_vote, native_rate_vote, native_irq_on;
+	int native_clock_error;
 };
+static int tb_dpif_clock_prepare(struct mtk_dp_intf *p);
+static void tb_dpif_clock_unprepare(struct mtk_dp_intf *p);
+static int tb_dpif_clock_config(struct mtk_dp_intf *p);
+static int tb_dpif_clock_tx(struct mtk_dp_intf *p, bool enable, int resolution);
+
 
 struct mtk_dp_intf_resolution_cfg {
 	unsigned int clksrc;
@@ -755,6 +767,12 @@ static void mtk_dp_intf_start(struct mtk_ddp_comp *comp,
 	void __iomem *baddr = comp->regs;
 	struct mtk_dp_intf *dp_intf = comp_to_dp_intf(comp);
 
+	if (dp_intf->native_clock && (!READ_ONCE(dp_intf->native_comp_vote) ||
+	    !READ_ONCE(dp_intf->native_configured) || READ_ONCE(dp_intf->native_clock_error))) {
+		dev_err_ratelimited(dp_intf->dev, "DP_INTF start: clock unavailable (%d)\n",
+				    READ_ONCE(dp_intf->native_clock_error));
+		return;
+	}
 	irq_intsa = 0;
 	irq_vdesa = 0;
 	irq_underflowsa = 0;
@@ -768,8 +786,8 @@ static void mtk_dp_intf_start(struct mtk_ddp_comp *comp,
 		DP_RST, CON_FLD_DP_RST, handle);
 #ifndef IF_ZERO
 	mtk_ddp_write_mask(comp,
-			(INT_UNDERFLOW_EN |
-			 INT_VDE_EN | INT_VSYNC_EN),
+			(dp_intf->native_clock ? INT_VSYNC_EN : (INT_UNDERFLOW_EN |
+			 INT_VDE_EN | INT_VSYNC_EN)),
 			DP_INTEN,
 			(INT_UNDERFLOW_EN |
 			 INT_VDE_EN | INT_VSYNC_EN), handle);
@@ -797,6 +815,9 @@ static void mtk_dp_intf_start(struct mtk_ddp_comp *comp,
 
 static void mtk_dp_intf_stop(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 {
+ if (comp_to_dp_intf(comp)->native_clock &&
+     !READ_ONCE(comp_to_dp_intf(comp)->native_comp_vote)) return;
+
 	//mtk_dp_video_trigger(video_mute<<16 | 0);
 	mtk_ddp_write_mask(comp, 0x0, DP_EN, DP_CONTROLLER_EN, handle);
 	irq_intsa = 0;
@@ -816,10 +837,19 @@ static void mtk_dp_intf_prepare(struct mtk_ddp_comp *comp)
 	struct mtk_drm_private *priv;
 
 	DPTXFUNC();
-	mtk_dp_poweron();
-
 	dp_intf = comp_to_dp_intf(comp);
 
+	if (dp_intf->native_clock) {
+  ret = mtk_tb132fu_dp_component(true);
+  if (!ret) ret = tb_dpif_clock_prepare(dp_intf);
+  if (ret) {
+   dp_intf->native_clock_error = ret;
+   mtk_tb132fu_dp_component(false);
+  }
+		if (ret) dev_err(dp_intf->dev, "DP_INTF prepare: %d\n", ret);
+		return;
+	}
+	mtk_dp_poweron();
 	/* Enable dp intf clk */
 	if (dp_intf != NULL) {
 		ret = clk_prepare_enable(dp_intf->hf_fmm_ck);
@@ -903,6 +933,11 @@ static void mtk_dp_intf_unprepare(struct mtk_ddp_comp *comp)
 	DPTXFUNC();
 	dp_intf = comp_to_dp_intf(comp);
 
+	if (dp_intf->native_clock) {
+		tb_dpif_clock_unprepare(dp_intf);
+		mtk_tb132fu_dp_component(false);
+		return;
+	}
 	/* disable dp intf clk */
 	if (dp_intf != NULL) {
 		mtk_crtc = dp_intf->ddp_comp.mtk_crtc;
@@ -933,6 +968,8 @@ static void mtk_dp_intf_unprepare(struct mtk_ddp_comp *comp)
 		DPTXERR("Failed to disable dp_intf clock\n");
 }
 
+#include "tb132fu-dp-clock.inc"
+
 void mtk_dp_inf_video_clock(struct mtk_dp_intf *dp_intf)
 {
 	unsigned int clksrc = TVDPLL_D2;
@@ -949,6 +986,11 @@ void mtk_dp_inf_video_clock(struct mtk_dp_intf *dp_intf)
 		return;
 	}
 
+	if (dp_intf->native_clock) {
+		int ret = tb_dpif_clock_config(dp_intf);
+		if (ret) dev_err_ratelimited(dp_intf->dev, "DP_INTF clock: %d\n", ret);
+		return;
+	}
 	if (dp_intf->res >= SINK_MAX || dp_intf->res < 0) {
 		DPTXERR("%s:input res error: %d\n", __func__, dp_intf->res);
 		dp_intf->res = SINK_1920_1080;
@@ -1099,6 +1141,12 @@ void mhal_DPTx_VideoClock(bool enable, int resolution)
 {
 	struct mtk_drm_crtc *mtk_crtc;
 	struct mtk_drm_private *priv;
+	if (!g_dp_intf) return;
+	if (g_dp_intf->native_clock) {
+		int ret = tb_dpif_clock_tx(g_dp_intf, enable, resolution);
+		if (ret) dev_err_ratelimited(g_dp_intf->dev, "DP_INTF TX clock: %d\n", ret);
+		return;
+	}
 	mtk_crtc = g_dp_intf->ddp_comp.mtk_crtc;
 	priv = mtk_crtc->base.dev->dev_private;
 
@@ -1129,7 +1177,6 @@ static void mtk_dp_intf_config(struct mtk_ddp_comp *comp,
 	unsigned int bg_top = 0, bg_bot = 0;
 	unsigned int rw_times = 0;
 	u32 val = 0, line_time;
-	u32 dp_vfp_mutex = 0;
 
 	DPTXMSG("%s w %d, h, %d, clock %d, fps %d!\n",
 			__func__, cfg->w, cfg->h, cfg->clock, cfg->vrefresh);
@@ -1240,6 +1287,7 @@ static void mtk_dp_intf_config(struct mtk_ddp_comp *comp,
 			__func__, cfg->w, cfg->h, cfg->vrefresh);
 
 	mtk_dp_inf_video_clock(dp_intf);
+	if (dp_intf->native_clock && dp_intf->native_clock_error) return;
 
 	mtk_ddp_write_relaxed(comp, vsize << 16 | hsize,
 			DP_SIZE, handle);
@@ -1271,7 +1319,7 @@ static void mtk_dp_intf_config(struct mtk_ddp_comp *comp,
 			DISP_REG_DSC_SLICE_W, handle);
 	mtk_ddp_write(comp, 0x20000c03, DISP_REG_DSC_PPS6, handle);
 #endif
-
+	if (!dp_intf->native_clock) { /* later-IP buffer/mutex block only */
 	if (hsize & 0x3)
 		rw_times = ((hsize >> 2) + 1) * vsize;
 	else
@@ -1294,7 +1342,7 @@ static void mtk_dp_intf_config(struct mtk_ddp_comp *comp,
 	val = (200 + line_time - 1) / line_time;
 	val = val | MUTEX_VSYNC_SEL;
 	mtk_ddp_write_relaxed(comp, val, DP_MUTEX_VSYNC_SETTING, handle);
-
+	}
 	DPTXMSG("%s config done\n",
 			mtk_dump_comp_str(comp));
 
@@ -1596,6 +1644,19 @@ static int mtk_dp_intf_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	dp_intf->native_clock = of_property_read_bool(dev->of_node, "lenovo,native-dp-1080p60");
+	mutex_init(&dp_intf->native_clock_lock);
+	if (dp_intf->native_clock) {
+		if (!of_machine_is_compatible("lenovo,tb132fu") ||
+		    !of_device_is_compatible(dev->of_node, "mediatek,mt6885-dp-intf") ||
+		    mem->start != 0x14125000 || resource_size(mem) != 0x1000) return -EXDEV;
+		dp_intf->pclk = devm_clk_get(dev, "MUX_DP");
+		if (IS_ERR(dp_intf->pclk)) return PTR_ERR(dp_intf->pclk);
+		dp_intf->native_tvdpll = devm_clk_get(dev, "DPI_CK");
+		if (IS_ERR(dp_intf->native_tvdpll)) return PTR_ERR(dp_intf->native_tvdpll);
+		dp_intf->pclk_src[TVDPLL_D16] = devm_clk_get(dev, "TVDPLL_D16");
+		if (IS_ERR(dp_intf->pclk_src[TVDPLL_D16])) return PTR_ERR(dp_intf->pclk_src[TVDPLL_D16]);
+	} else {
 	if (clk_apmixed_base == NULL) {
 		node = of_find_compatible_node(NULL, NULL,
 			dp_intf->driver_data->video_clock_cfg->compatible);
@@ -1626,6 +1687,8 @@ static int mtk_dp_intf_probe(struct platform_device *pdev)
 			dev_err(dev, "Failed to get pclk andr src clock !!!\n");
 	}
 
+	}
+
 	comp_id = mtk_ddp_comp_get_id(dev->of_node, MTK_DP_INTF);
 	if ((int)comp_id < 0) {
 		dev_err(dev, "Failed to identify by alias: %d\n", comp_id);
@@ -1647,13 +1710,14 @@ static int mtk_dp_intf_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	irq_set_status_flags(dp_intf->irq, IRQ_TYPE_LEVEL_HIGH);
+	if (!dp_intf->native_clock)
+		irq_set_status_flags(dp_intf->irq, IRQ_TYPE_LEVEL_HIGH);
 	ret = devm_request_irq(
 		&pdev->dev, dp_intf->irq, dp_intf->driver_data->irq_handler,
-		IRQF_TRIGGER_NONE | IRQF_SHARED, dev_name(&pdev->dev), dp_intf);
+		dp_intf->native_clock ? IRQF_NO_AUTOEN : IRQF_TRIGGER_NONE | IRQF_SHARED,
+		dev_name(&pdev->dev), dp_intf);
 	if (ret) {
 		dev_err(&pdev->dev, "failed to request mediatek dp intf irq\n");
-		ret = -EPROBE_DEFER;
 		return ret;
 	}
 
@@ -1762,9 +1826,13 @@ static irqreturn_t mtk_dp_intf_irq_status(int irq, void *dev_id)
 	struct mtk_drm_private *priv = NULL;
 	struct mtk_ddp_comp *comp = NULL;
 	int dpintf_opt = 0;
+ irqreturn_t ret = IRQ_NONE;
+ if (dp_intf->native_clock &&
+     (!READ_ONCE(dp_intf->native_irq_on) || !READ_ONCE(dp_intf->native_comp_vote)))
+  return IRQ_NONE;
 	mtk_crtc = dp_intf->ddp_comp.mtk_crtc;
+ if (!mtk_crtc) return IRQ_NONE;
 	priv = mtk_crtc->base.dev->dev_private;
-	irqreturn_t ret = IRQ_NONE;
 	dpintf_opt = mtk_drm_helper_get_opt(priv->helper_opt,
 		MTK_DRM_OPT_DPINTF_UNDERFLOW_AEE);
 
@@ -1801,7 +1869,7 @@ static irqreturn_t mtk_dp_intf_irq_status(int irq, void *dev_id)
 			irq_vdesa++;
 
 		if (status & INTSTA_UNDERFLOW) {
-			DPTXMSG("%s dpintf_underflow!\n", __func__);
+			if (!dp_intf->native_clock) DPTXMSG("%s dpintf_underflow!\n", __func__);
 			irq_underflowsa++;
 		}
 
@@ -1809,7 +1877,9 @@ static irqreturn_t mtk_dp_intf_irq_status(int irq, void *dev_id)
 			irq_tl++;
 	}
 
-	if (dpintf_opt && (status & INTSTA_UNDERFLOW) && (irq_underflowsa == 1)) {
+ if (dp_intf->native_clock && (status & INTSTA_UNDERFLOW) && irq_underflowsa == 1)
+  dev_err_ratelimited(dp_intf->dev, "DP_INTF underflow status=%x\n", status);
+	if (!dp_intf->native_clock && dpintf_opt && (status & INTSTA_UNDERFLOW) && (irq_underflowsa == 1)) {
 #if IS_ENABLED(CONFIG_ARM64)
 		DDPAEE("DPINTF underflow 0x%x. TS: 0x%08llx\n",
 			status, arch_timer_read_counter());

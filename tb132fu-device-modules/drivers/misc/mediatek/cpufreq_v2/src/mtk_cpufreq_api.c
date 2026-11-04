@@ -146,6 +146,59 @@ EXPORT_SYMBOL(is_in_suspend);
 int mt_cpufreq_update_volt(enum mt_cpu_dvfs_id id, unsigned int *volt_tbl,
 	int nr_volt_tbl)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+
+ struct mt_cpu_dvfs *p;
+ struct buck_ctrl_t *buck;
+ unsigned int codes[NR_FREQ], volts[NR_FREQ], i;
+ unsigned long flags;
+ int ret = 0;
+
+ /* Validate the public int before the legacy char-count boundary or any
+  * pointer/table access. Native firmware owns voltage application. */
+ if ((unsigned int)id >= NR_MT_CPU_DVFS || !volt_tbl ||
+     nr_volt_tbl != NR_FREQ)
+  return -EINVAL;
+ if (in_atomic() || irqs_disabled())
+  return -EWOULDBLOCK;
+ cpufreq_lock(flags);
+ p = id_to_cpu_dvfs(id);
+ if (!p || !p->opp_tbl || p->nr_opp_tbl != NR_FREQ ||
+     is_in_suspend()) {
+  ret = -EAGAIN;
+  goto out_factory_voltage;
+ }
+ if ((unsigned int)p->Vproc_buck_id >= NR_MT_BUCK ||
+     !(buck = id_to_buck_ctrl(p->Vproc_buck_id)) ||
+     !buck->buck_ops || !buck->buck_ops->transfer2volt) {
+  ret = -ENODEV;
+  goto out_factory_voltage;
+ }
+ for (i = 0; i < NR_FREQ; i++) {
+  codes[i] = volt_tbl[i];
+  if (codes[i] < 0x58 || codes[i] > 0xb3 ||
+      (i && codes[i] > codes[i - 1])) {
+   ret = -ERANGE;
+   goto out_factory_voltage;
+  }
+  volts[i] = buck->buck_ops->transfer2volt(codes[i]);
+  if (volts[i] != codes[i] * 625) {
+   ret = -EXDEV;
+   goto out_factory_voltage;
+  }
+ }
+ /* Keep the public software table unchanged on every failed handoff.
+  * The CPU lock serializes it with policy changes and other table owners. */
+ ret = cpuhvfs_update_volt(id, codes, NR_FREQ);
+ if (!ret)
+  for (i = 0; i < NR_FREQ; i++)
+   p->opp_tbl[i].cpufreq_volt = volts[i];
+out_factory_voltage:
+ cpufreq_unlock(flags);
+ return ret;
+
+#else
+
 	struct mt_cpu_dvfs *p = id_to_cpu_dvfs(id);
 
 	FUNC_ENTER(FUNC_LV_API);
@@ -160,6 +213,7 @@ int mt_cpufreq_update_volt(enum mt_cpu_dvfs_id id, unsigned int *volt_tbl,
 	FUNC_EXIT(FUNC_LV_API);
 
 	return 0;
+#endif
 }
 EXPORT_SYMBOL(mt_cpufreq_update_volt);
 
@@ -457,12 +511,22 @@ int mt_cpufreq_get_sched_enable(void)
 	return sched_dvfs_enable;
 }
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* The private builtin profile exports a checked query, never an unsigned
+ * errno or fallback level. Any future caller must accept this signature.
+ */
+int mt_cpufreq_get_cpu_level(unsigned int *level)
+{
+	return mt_cpufreq_get_admitted_level(level);
+}
+#else
 unsigned int mt_cpufreq_get_cpu_level(void)
 {
 	unsigned int lv = _mt_cpufreq_get_cpu_level();
 
 	return lv;
 }
+#endif
 EXPORT_SYMBOL(mt_cpufreq_get_cpu_level);
 #ifdef DFD_WORKAROUND
 void dfd_workaround(void)

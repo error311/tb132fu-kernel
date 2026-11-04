@@ -3,6 +3,7 @@
  * Copyright (C) 2011-2015 MediaTek Inc.
  */
 
+#include <linux/errno.h>
 #include <linux/types.h>
 #include <linux/module.h>       /* needed by all modules */
 #include <linux/init.h>         /* needed by module macros */
@@ -13,6 +14,8 @@
 #include <linux/poll.h>         /* needed by poll */
 #include <linux/mutex.h>
 #include <linux/atomic.h>
+#include <linux/workqueue.h>
+#include "sspm_helper.h"
 #include "sspm_define.h"
 #include "sspm_sysfs.h"
 #include "sspm_logger.h"
@@ -34,6 +37,9 @@ static ssize_t sspm_log_if_read(struct file *file, char __user *data,
 {
 	ssize_t ret;
 
+	if (!is_sspm_ready())
+		return -ENODEV;
+
 	/* pr_debug("[SSPM] sspm_log_if_read\n"); */
 
 	ret = 0;
@@ -46,6 +52,9 @@ static ssize_t sspm_log_if_read(struct file *file, char __user *data,
 
 static int sspm_log_if_open(struct inode *inode, struct file *file)
 {
+	if (!is_sspm_ready())
+		return -ENODEV;
+
 	/* pr_debug("[SSPM] sspm_log_if_open\n"); */
 	return nonseekable_open(inode, file);
 }
@@ -53,6 +62,9 @@ static int sspm_log_if_open(struct inode *inode, struct file *file)
 static unsigned int sspm_log_if_poll(struct file *file, poll_table *wait)
 {
 	unsigned int ret = 0;
+
+	if (!is_sspm_ready())
+		return EPOLLERR;
 
 	/* pr_debug("[SSPM] sspm_log_if_poll\n"); */
 
@@ -84,7 +96,7 @@ static struct miscdevice sspm_log_device = {
 	.fops = &sspm_log_file_ops
 };
 
-int __init sspm_sysfs_init(void)
+int sspm_sysfs_init(void)
 {
 	int ret;
 

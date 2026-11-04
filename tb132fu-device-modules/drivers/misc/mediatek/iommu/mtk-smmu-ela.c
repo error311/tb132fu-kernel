@@ -8,6 +8,9 @@
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_ARM_SMMU_V3)
 #define pr_fmt(fmt)    "mtk_smmu: ela " fmt
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../../iommu/mtk_iommu.h"
+#endif
 #include <linux/device.h>
 #include <linux/export.h>
 #include <linux/errno.h>

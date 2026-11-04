@@ -216,10 +216,18 @@ enum scp_ipi_status scp_legacy_ipi_init(void)
 			      (void *)scp_legacy_handler, 0,
 			      scp_ipi_legacy_id[0].msg_1);
 
-	if (ret != IPI_ACTION_DONE)
+	if (ret != IPI_ACTION_DONE) {
+		mtk_ipi_unregister(&scp_ipidev, IPI_IN_SCP_MPOOL_0);
 		return SCP_IPI_ERROR;
+	}
 
 	return SCP_IPI_DONE;
+}
+
+void scp_legacy_ipi_uninit(void)
+{
+	mtk_ipi_unregister(&scp_ipidev, IPI_IN_SCP_MPOOL_1);
+	mtk_ipi_unregister(&scp_ipidev, IPI_IN_SCP_MPOOL_0);
 }
 
 bool mbox_check_send_table(unsigned int id)

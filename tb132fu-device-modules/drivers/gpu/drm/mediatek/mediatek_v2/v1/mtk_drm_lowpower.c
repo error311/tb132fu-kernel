@@ -4,6 +4,11 @@
 */
 
 #include <linux/fs.h>
+#include <linux/of.h>
+#include <linux/moduleparam.h>
+#include <linux/module.h>
+#include <linux/suspend.h>
+#include <linux/soc/mediatek/mtk_tb132fu_pg_idle.h>
 #include <linux/kthread.h>
 #include <linux/wait.h>
 #include <linux/mutex.h>
@@ -34,6 +39,27 @@
 #define MAX_ENTER_IDLE_RSZ_RATIO 300
 #define MTK_DRM_CPU_MAX_COUNT 8
 
+static DEFINE_MUTEX(tb132fu_share_sram_lock);
+static bool tb132fu_share_sram_blocked, tb132fu_share_sram_used;
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int mtk_tb132fu_share_sram_claim(bool blocked)
+{
+	int ret = 0;
+
+	mutex_lock(&tb132fu_share_sram_lock);
+	if (blocked && tb132fu_share_sram_used)
+		ret = -EBUSY;
+	else if (!blocked && mtk_tb132fu_pg_idle_mdp_selected())
+		ret = -EBUSY;
+	else
+		WRITE_ONCE(tb132fu_share_sram_blocked, blocked);
+	mutex_unlock(&tb132fu_share_sram_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_tb132fu_share_sram_claim);
+#endif
+
 #ifdef SHARE_WROT_SRAM
 static int register_share_sram;
 static unsigned int is_wrot_sram_enabled;
@@ -43,13 +69,21 @@ static struct drm_crtc *share_sram_crtc;
 
 unsigned int can_use_wrot_sram(void)
 {
-	return is_wrot_sram_available && is_wrot_sram_enabled;
+	return !READ_ONCE(tb132fu_share_sram_blocked) &&
+		is_wrot_sram_available && is_wrot_sram_enabled;
 }
 
 void set_share_sram(unsigned int share_sram)
 {
+	mutex_lock(&tb132fu_share_sram_lock);
+	if (tb132fu_share_sram_blocked)
+		goto out;
+	if (share_sram)
+		tb132fu_share_sram_used = true;
 	if (is_wrot_sram != share_sram)
 		is_wrot_sram = share_sram;
+out:
+	mutex_unlock(&tb132fu_share_sram_lock);
 }
 
 unsigned int use_wrot_sram(void)
@@ -95,6 +129,8 @@ int32_t _acquire_wrot_resource(enum CMDQ_EVENT_ENUM resourceEvent)
 
 	DDPMSG("%s +\n", __func__);
 	is_wrot_sram_available = 1;
+	if (READ_ONCE(tb132fu_share_sram_blocked))
+		return -EBUSY;
 	if (!share_sram_crtc || !mtk_crtc->enabled
 		|| !(share_sram_crtc->state->active)) {
 		DDPMSG("%s share_sram_crtc is NULL or not enable\n", __func__);
@@ -135,6 +171,8 @@ static int32_t _release_wrot_resource(enum CMDQ_EVENT_ENUM resourceEvent)
 
 	DDPMSG("%s +\n", __func__);
 	is_wrot_sram_available = 0;
+	if (READ_ONCE(tb132fu_share_sram_blocked))
+		return -EBUSY;
 	if (!share_sram_crtc || !mtk_crtc->enabled
 		|| !(share_sram_crtc->state->active)) {
 		DDPMSG("%s share_sram_crtc is NULL or not enable\n", __func__);
@@ -168,6 +206,16 @@ static int32_t _release_wrot_resource(enum CMDQ_EVENT_ENUM resourceEvent)
 
 void mtk_drm_register_share_sram_callback(struct drm_crtc *crtc)
 {
+	mutex_lock(&tb132fu_share_sram_lock);
+	if (tb132fu_share_sram_blocked)
+		goto out;
+	/* This history bit is never cleared by unregister. A delayed resource
+	 * callback or already-emitted packet cannot masquerade as unused SRAM. */
+	tb132fu_share_sram_used = true;
+	/* The resource callback can update golden settings/set_share_sram
+	 * while mdp_resource_mutex is held. Publish permanent history first,
+	 * then leave this lock before entering that callback registry. */
+	mutex_unlock(&tb132fu_share_sram_lock);
 	if (!register_share_sram) {
 		/* 1. register call back first */
 		DDPINFO("%s mdp_set_resource_callback\n", __func__);
@@ -176,6 +224,9 @@ void mtk_drm_register_share_sram_callback(struct drm_crtc *crtc)
 		register_share_sram = 1;
 		is_wrot_sram_available = 1;
 	}
+	return;
+out:
+	mutex_unlock(&tb132fu_share_sram_lock);
 }
 
 void mtk_drm_unregister_share_sram_callback(struct drm_crtc *crtc)
@@ -191,9 +242,16 @@ void mtk_drm_unregister_share_sram_callback(struct drm_crtc *crtc)
 /* vdo mode enter idle enter share sram */
 void mtk_drm_enter_share_sram(struct drm_crtc *crtc, bool first)
 {
+	mutex_lock(&tb132fu_share_sram_lock);
+	if (tb132fu_share_sram_blocked) {
+		mutex_unlock(&tb132fu_share_sram_lock);
+		return;
+	}
+	tb132fu_share_sram_used = true;
 	DDPMSG("%s +\n", __func__);
 	share_sram_crtc = crtc;
 	is_wrot_sram_enabled = 1;
+	mutex_unlock(&tb132fu_share_sram_lock);
 	if (first) {
 		/* 1. register call back first */
 		mtk_drm_register_share_sram_callback(crtc);
@@ -861,6 +919,37 @@ out:
 	DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 }
 
+static bool tb132fu_command_idle_enabled;
+static bool tb132fu_command_idle_requested;
+static bool tb132fu_command_idle_doze_cached;
+static void tb132fu_command_idle_request(struct drm_crtc *crtc);
+static void tb132fu_command_idle_rearm_work(struct work_struct *work);
+static DECLARE_WORK(tb132fu_command_idle_work, tb132fu_command_idle_rearm_work);
+
+static bool tb132fu_idlemgr_target(struct drm_crtc *crtc)
+{
+ return crtc && IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) &&
+  of_machine_is_compatible("lenovo,tb132fu") &&
+  of_machine_is_compatible("mediatek,MT6893") && drm_crtc_index(crtc) == 0;
+}
+
+static bool tb132fu_idlemgr_fitted(struct drm_crtc *crtc)
+{
+ return tb132fu_idlemgr_target(crtc) && mtk_crtc_is_frame_trigger_mode(crtc);
+}
+
+static void tb132fu_idlemgr_fail(struct drm_crtc *crtc, int error)
+{
+ struct mtk_drm_idlemgr *idle = to_mtk_crtc(crtc)->idlemgr;
+ if (!error) return;
+ if (error > 0) error = -EIO;
+ if (!idle->first_error) WRITE_ONCE(idle->first_error, error);
+ atomic_set(&idle->idlemgr_task_active, 0);
+ smp_store_release(&idle->native_phase, TB_IDLE_FAILED);
+ pr_err("TB132FU command idle failed=%d inverse=%d entries=%llu returns=%llu; resources retained\n",
+  idle->first_error, idle->inverse_error, idle->native_entries, idle->native_returns);
+}
+
 static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc);
 static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc);
 
@@ -976,7 +1065,7 @@ static void mtk_drm_cmd_mode_enter_idle(struct drm_crtc *crtc)
 		mtk_drm_adjust_cpu_freq(crtc, true, req, cpus, count);
 
 	mtk_drm_idlemgr_disable_crtc(crtc);
-	lcm_fps_ctx_reset(crtc);
+	if (!mtk_drm_idle_error(crtc)) lcm_fps_ctx_reset(crtc);
 
 	mtk_drm_adjust_cpu_latency(crtc, false);
 	if (count > 0)
@@ -1034,7 +1123,7 @@ static void mtk_drm_cmd_mode_leave_idle(struct drm_crtc *crtc)
 		mtk_drm_adjust_cpu_freq(crtc, true, req, cpus, count);
 
 	mtk_drm_idlemgr_enable_crtc(crtc);
-	lcm_fps_ctx_reset(crtc);
+	if (!mtk_drm_idle_error(crtc)) lcm_fps_ctx_reset(crtc);
 
 	mtk_drm_adjust_cpu_latency(crtc, false);
 	if (count > 0)
@@ -1051,17 +1140,40 @@ static void mtk_drm_idlemgr_enter_idle_nolock(struct drm_crtc *crtc)
 
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 
-	if (!output_comp)
+	if (!output_comp) {
+		if (tb132fu_idlemgr_target(crtc)) tb132fu_idlemgr_fail(crtc, -ENODEV);
 		return;
+	}
+	if (tb132fu_idlemgr_target(crtc) && !tb132fu_idlemgr_fitted(crtc)) {
+		tb132fu_idlemgr_fail(crtc, -EOPNOTSUPP); return;
+	}
 
 	mode = mtk_dsi_is_cmd_mode(output_comp);
 	idle_interval = mtk_drm_get_idle_check_interval(crtc);
 	CRTC_MMP_EVENT_START(index, enter_idle, mode, idle_interval);
 
+	if (tb132fu_idlemgr_fitted(crtc)) {
+		struct mtk_drm_idlemgr *idle = mtk_crtc->idlemgr;
+		if (mtk_drm_idle_error(crtc)) return;
+		if (idle->native_phase != TB_IDLE_ACTIVE ||
+		    mtk_drm_helper_get_opt(
+		     ((struct mtk_drm_private *)crtc->dev->dev_private)->helper_opt,
+		     MTK_DRM_OPT_IDLEMGR_ASYNC)) {
+			tb132fu_idlemgr_fail(crtc, -EOPNOTSUPP); return;
+		}
+		smp_store_release(&idle->native_phase, TB_IDLE_ENTERING);
+	}
 	if (mode)
 		mtk_drm_cmd_mode_enter_idle(crtc);
 	else
 		mtk_drm_vdo_mode_enter_idle(crtc);
+	if (tb132fu_idlemgr_fitted(crtc)) {
+		struct mtk_drm_idlemgr *idle = mtk_crtc->idlemgr;
+		if (mtk_drm_idle_error(crtc)) return;
+		idle->native_entries++;
+		smp_store_release(&idle->native_phase, TB_IDLE_ASLEEP);
+	}
+
 
 	CRTC_MMP_EVENT_END(index, enter_idle, mode, idle_interval);
 }
@@ -1075,18 +1187,35 @@ static void mtk_drm_idlemgr_leave_idle_nolock(struct drm_crtc *crtc)
 
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 
-	if (!output_comp)
+	if (!output_comp) {
+		if (tb132fu_idlemgr_target(crtc)) tb132fu_idlemgr_fail(crtc, -ENODEV);
 		return;
+	}
+	if (tb132fu_idlemgr_target(crtc) && !tb132fu_idlemgr_fitted(crtc)) {
+		tb132fu_idlemgr_fail(crtc, -EOPNOTSUPP); return;
+	}
 
 	mode = mtk_dsi_is_cmd_mode(output_comp);
 	CRTC_MMP_EVENT_START(index, leave_idle, mode, 0);
 	drm_trace_tag_start("Kick idle");
 
 
+	if (tb132fu_idlemgr_fitted(crtc)) {
+		struct mtk_drm_idlemgr *idle = mtk_crtc->idlemgr;
+		if (mtk_drm_idle_error(crtc)) return;
+		smp_store_release(&idle->native_phase, TB_IDLE_LEAVING);
+	}
 	if (mode)
 		mtk_drm_cmd_mode_leave_idle(crtc);
 	else
 		mtk_drm_vdo_mode_leave_idle(crtc);
+	if (tb132fu_idlemgr_fitted(crtc)) {
+		struct mtk_drm_idlemgr *idle = mtk_crtc->idlemgr;
+		if (mtk_drm_idle_error(crtc)) return;
+		idle->native_returns++;
+		smp_store_release(&idle->native_phase, TB_IDLE_ACTIVE);
+	}
+
 
 	CRTC_MMP_EVENT_END(index, leave_idle, mode, 0);
 	drm_trace_tag_end("Kick idle");
@@ -1385,13 +1514,17 @@ void mtk_drm_idlemgr_kick(const char *source, struct drm_crtc *crtc,
 	struct mtk_drm_idlemgr_context *idlemgr_ctx;
 	struct mtk_drm_private *priv = crtc->dev->dev_private;
 
-	if (!mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_IDLE_MGR))
+	/* Retirement is independent of whether future idle entry is allowed. */
+	if (!mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_IDLE_MGR) &&
+	    !tb132fu_idlemgr_target(crtc))
 		return;
 
 	if (!mtk_crtc->idlemgr)
 		return;
 	idlemgr = mtk_crtc->idlemgr;
 	idlemgr_ctx = idlemgr->idlemgr_ctx;
+	tb132fu_command_idle_request(crtc);
+	if (mtk_drm_idle_error(crtc)) return;
 
 	/* get lock to protect idlemgr_last_kick_time and is_idle */
 	if (need_lock)
@@ -1405,6 +1538,11 @@ void mtk_drm_idlemgr_kick(const char *source, struct drm_crtc *crtc,
 			atomic_set(&mtk_crtc->esd_ctx->target_time, 0);
 
 		mtk_drm_idlemgr_leave_idle_nolock(crtc);
+		if (mtk_drm_idle_error(crtc)) {
+			mutex_unlock(&idlemgr_ctx->idle_check_lock);
+			if (need_lock) DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+			return;
+		}
 		mtk_vidle_hint_update(VIDLE_HINT_HSIDLE_LEAVE);
 
 		idlemgr_ctx->is_idle = 0;
@@ -1431,6 +1569,11 @@ unsigned int mtk_drm_set_idlemgr(struct drm_crtc *crtc, unsigned int flag,
 
 	idlemgr->old_flag = atomic_read(&idlemgr->idlemgr_task_active);
 
+	if (flag && tb132fu_idlemgr_fitted(crtc) &&
+	    (!READ_ONCE(tb132fu_command_idle_enabled) || mtk_drm_idle_error(crtc))) {
+		tb132fu_command_idle_request(crtc);
+		return atomic_read(&idlemgr->idlemgr_task_active);
+	}
 	if (flag) {
 		DDPINFO("[LP] enable idlemgr\n");
 		atomic_set(&idlemgr->idlemgr_task_active, 1);
@@ -1674,8 +1817,9 @@ static int mtk_drm_async_kick_idlemgr_thread(void *data)
 	while (!kthread_should_stop()) {
 		ret = wait_event_interruptible(
 			idlemgr->kick_wq,
-			atomic_read(&idlemgr->kick_task_active));
+			kthread_should_stop() || atomic_read(&idlemgr->kick_task_active));
 
+		if (kthread_should_stop()) break;
 		atomic_set(&idlemgr->kick_task_active, 0);
 		mtk_drm_idlemgr_kick(__func__, crtc, true);
 	}
@@ -1696,12 +1840,14 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 	struct drm_vblank_crtc *vblank = NULL;
 	int crtc_id = drm_crtc_index(crtc);
 
-	msleep(16000);
-	while (1) {
+	wait_event_interruptible_timeout(idlemgr->idlemgr_wq,
+		kthread_should_stop(), msecs_to_jiffies(16000));
+	while (!kthread_should_stop()) {
 		ret = wait_event_interruptible(
 			idlemgr->idlemgr_wq,
-			atomic_read(&idlemgr->idlemgr_task_active));
+			kthread_should_stop() || atomic_read(&idlemgr->idlemgr_task_active));
 
+		if (kthread_should_stop()) break;
 		msleep_interruptible(idlemgr_ctx->idle_check_interval);
 
 		mutex_lock(&idlemgr_ctx->idle_check_lock);
@@ -1719,10 +1865,18 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 		mutex_unlock(&idlemgr_ctx->idle_check_lock);
 
 		DDP_MUTEX_LOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+		if (tb132fu_idlemgr_fitted(crtc) &&
+		    (!READ_ONCE(tb132fu_command_idle_enabled) || mtk_drm_idle_error(crtc) ||
+		     !mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_IDLE_MGR))) {
+			atomic_set(&idlemgr->idlemgr_task_active, 0);
+			DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+			continue;
+		}
 
 		if (!mtk_crtc->enabled) {
 			DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
-			mtk_crtc_wait_status(crtc, 1, MAX_SCHEDULE_TIMEOUT);
+			wait_event_interruptible(mtk_crtc->crtc_status_wq,
+				kthread_should_stop() || READ_ONCE(mtk_crtc->enabled));
 			continue;
 		}
 
@@ -1755,6 +1909,11 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 			}
 		}
 
+		if (tb132fu_idlemgr_fitted(crtc) &&
+		    (mtk_crtc->is_mml || kref_read(&mtk_crtc->mml_ir_sram.ref))) {
+			DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+			continue;
+		}
 		if (mtk_crtc_is_dc_mode(crtc)
 			|| mtk_crtc->sec_on
 			|| !priv->already_first_config) {
@@ -1787,6 +1946,11 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 				mtk_vidle_hint_update(VIDLE_HINT_HSIDLE_ENTER);
 				mtk_vidle_config_ff(false);
 				mtk_drm_idlemgr_enter_idle_nolock(crtc);
+				if (mtk_drm_idle_error(crtc)) {
+					mutex_unlock(&idlemgr_ctx->idle_check_lock);
+					DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
+					continue;
+				}
 				idlemgr_ctx->is_idle = 1;
 				idlemgr_ctx->enter_idle_ts = local_clock();
 			} else {
@@ -1799,7 +1963,7 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 		DDP_MUTEX_UNLOCK_CONDITION(&mtk_crtc->lock, __func__, __LINE__, false);
 
 		wait_event_interruptible(idlemgr->idlemgr_wq,
-					 !idlemgr_ctx->is_idle);
+					 kthread_should_stop() || !idlemgr_ctx->is_idle);
 
 		if (kthread_should_stop())
 			break;
@@ -1807,6 +1971,8 @@ static int mtk_drm_idlemgr_monitor_thread(void *data)
 
 	return 0;
 }
+
+#include "tb132fu-display-idle-control.inc"
 
 int mtk_drm_idlemgr_init(struct drm_crtc *crtc, int index)
 {
@@ -1819,6 +1985,10 @@ int mtk_drm_idlemgr_init(struct drm_crtc *crtc, int index)
 	struct mtk_ddp_comp *output_comp = NULL;
 	bool mode = false;
 	char name[LEN] = {0};
+
+	if (IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) &&
+	    of_machine_is_compatible("lenovo,tb132fu"))
+		return tb132fu_idlemgr_init_sync(crtc, index);
 
 	idlemgr = kzalloc(sizeof(*idlemgr), GFP_KERNEL);
 	idlemgr_ctx = kzalloc(sizeof(*idlemgr_ctx), GFP_KERNEL);
@@ -1910,7 +2080,7 @@ static void mtk_drm_idlemgr_poweroff_connector(struct drm_crtc *crtc)
 		mtk_ddp_comp_io_cmd(output_comp, NULL, CONNECTOR_POWEROFF, NULL);
 }
 
-static void mtk_drm_idlemgr_disable_connector(struct drm_crtc *crtc)
+static int mtk_drm_idlemgr_disable_connector(struct drm_crtc *crtc)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *output_comp;
@@ -1919,10 +2089,11 @@ static void mtk_drm_idlemgr_disable_connector(struct drm_crtc *crtc)
 	async = mtk_drm_idlemgr_get_async_status(crtc);
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 	if (output_comp)
-		mtk_ddp_comp_io_cmd(output_comp, NULL, CONNECTOR_DISABLE, &async);
+		return mtk_ddp_comp_io_cmd(output_comp, NULL, CONNECTOR_DISABLE, &async);
+	return -ENODEV;
 }
 
-static void mtk_drm_idlemgr_enable_connector(struct drm_crtc *crtc)
+static int mtk_drm_idlemgr_enable_connector(struct drm_crtc *crtc)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *output_comp;
@@ -1931,7 +2102,8 @@ static void mtk_drm_idlemgr_enable_connector(struct drm_crtc *crtc)
 	async = mtk_drm_idlemgr_get_async_status(crtc);
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
 	if (output_comp)
-		mtk_ddp_comp_io_cmd(output_comp, NULL, CONNECTOR_ENABLE, &async);
+		return mtk_ddp_comp_io_cmd(output_comp, NULL, CONNECTOR_ENABLE, &async);
+	return -ENODEV;
 }
 
 static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
@@ -1949,6 +2121,8 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 	struct mtk_drm_idlemgr_context *idlemgr_ctx = idlemgr->idlemgr_ctx;
 	unsigned long long start, end;
 	char *perf_string = NULL;
+	bool checked = tb132fu_idlemgr_fitted(crtc);
+	int native_ret;
 
 	DDPINFO("%s, crtc%d+\n", __func__, crtc_id);
 
@@ -1988,9 +2162,17 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 		mtk_crtc_pkt_create(&cmdq_handle1, crtc,
 			mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
 
+	if (checked && mtk_crtc->gce_obj.client[CLIENT_DSI_CFG] && IS_ERR_OR_NULL(cmdq_handle1)) {
+		tb132fu_idlemgr_fail(crtc, cmdq_handle1 ? PTR_ERR(cmdq_handle1) : -ENOMEM); kfree(perf_string); return;
+	}
 	if (cmdq_handle1) {
-		cmdq_pkt_flush(cmdq_handle1);
-		cmdq_pkt_destroy(cmdq_handle1);
+		if (checked) {
+			native_ret = mtk_crtc_idle_flush_checked(mtk_crtc, cmdq_handle1);
+			if (native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
+		} else {
+			cmdq_pkt_flush(cmdq_handle1);
+			cmdq_pkt_destroy(cmdq_handle1);
+		}
 		cmdq_handle1 = NULL;
 	}
 
@@ -1998,9 +2180,17 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 		mtk_crtc_pkt_create(&cmdq_handle1, crtc,
 			mtk_crtc->gce_obj.client[CLIENT_CHECK_T]);
 
+	if (checked && mtk_crtc->gce_obj.client[CLIENT_CHECK_T] && IS_ERR_OR_NULL(cmdq_handle1)) {
+		tb132fu_idlemgr_fail(crtc, cmdq_handle1 ? PTR_ERR(cmdq_handle1) : -ENOMEM); kfree(perf_string); return;
+	}
 	if (cmdq_handle1) {
-		cmdq_pkt_flush(cmdq_handle1);
-		cmdq_pkt_destroy(cmdq_handle1);
+		if (checked) {
+			native_ret = mtk_crtc_idle_flush_checked(mtk_crtc, cmdq_handle1);
+			if (native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
+		} else {
+			cmdq_pkt_flush(cmdq_handle1);
+			cmdq_pkt_destroy(cmdq_handle1);
+		}
 		cmdq_handle1 = NULL;
 	}
 
@@ -2009,6 +2199,9 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 
 	mtk_crtc_pkt_create(&cmdq_handle2, crtc, mtk_crtc->gce_obj.client[CLIENT_CFG]);
 
+	if (checked && IS_ERR_OR_NULL(cmdq_handle2)) {
+		tb132fu_idlemgr_fail(crtc, cmdq_handle2 ? PTR_ERR(cmdq_handle2) : -ENOMEM); kfree(perf_string); return;
+	}
 	if (cmdq_handle2) {
 		cmdq_pkt_clear_event(cmdq_handle2,
 				     mtk_crtc->gce_obj.event[EVENT_STREAM_EOF]);
@@ -2017,27 +2210,37 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 		cmdq_pkt_wfe(cmdq_handle2,
 				     mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
 
-		cmdq_pkt_flush(cmdq_handle2);
+		if (checked) {
+			native_ret = mtk_crtc_idle_flush_checked(mtk_crtc, cmdq_handle2);
+			if (native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
+		} else {
+			cmdq_pkt_flush(cmdq_handle2);
+		}
 
 		if (mtk_crtc->is_mml) {
 			mtk_crtc->mml_link_state = MML_IR_IDLE;
 			CRTC_MMP_MARK(0, mml_dbg, (unsigned long)cmdq_handle2, MMP_MML_IDLE);
 		}
 
-		cmdq_pkt_destroy(cmdq_handle2);
+		if (!checked) cmdq_pkt_destroy(cmdq_handle2);
 		cmdq_handle2 = NULL;
 	}
 
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"disable_conn", 3, perf_string, false);
 
-	/* 1. stop connector */
-	mtk_drm_idlemgr_disable_connector(crtc);
+	/* K52 retires the stream and engines before withdrawing the link. */
+	if (checked) {
+		native_ret = mtk_crtc_stop_checked(mtk_crtc, false);
+		if (native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
+	}
+	native_ret = mtk_drm_idlemgr_disable_connector(crtc);
+	if (checked && native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
 
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"crtc_stop", 4, perf_string, false);
 	/* 2. stop CRTC */
-	mtk_crtc_stop(mtk_crtc, false);
+	if (!checked) mtk_crtc_stop(mtk_crtc, false);
 
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"dis_addon", 5, perf_string, false);
@@ -2109,7 +2312,12 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 					"power_off", 14, perf_string, false);
 		/* 8. power off MTCMOS */
 		DDPFENCE("%s:%d power_state = false\n", __func__, __LINE__);
-		mtk_drm_top_clk_disable_unprepare(crtc);
+		if (checked) {
+			native_ret = mtk_drm_idle_top_put(crtc);
+			if (native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
+		} else {
+			mtk_drm_top_clk_disable_unprepare(crtc);
+		}
 	}
 
 	if (idlemgr_ctx->priv.vblank_async == true &&
@@ -2127,7 +2335,8 @@ static void mtk_drm_idlemgr_disable_crtc(struct drm_crtc *crtc)
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"dis_cmdq", 17, perf_string, false);
 	/* 10. CMDQ power off */
-	cmdq_mbox_disable(mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
+	/* Fitted K52 retains the existing CFG/controller lifetime across idle. */
+	if (!checked) cmdq_mbox_disable(mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
 
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"STOP", -1, perf_string, false);
@@ -2179,6 +2388,8 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 	struct mtk_drm_idlemgr_context *idlemgr_ctx = idlemgr->idlemgr_ctx;
 	unsigned long long start, end;
 	char *perf_string = NULL;
+	bool checked = tb132fu_idlemgr_fitted(crtc);
+	int native_ret;
 
 	DDPINFO("crtc%d do %s+\n", crtc_id, __func__);
 
@@ -2221,13 +2432,18 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"enable_cmdq", 1, perf_string, true);
 	/* 0. CMDQ power on */
-	cmdq_mbox_enable(mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
+	if (!checked) cmdq_mbox_enable(mtk_crtc->gce_obj.client[CLIENT_CFG]->chan);
 
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_NORMAL) {
 		mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 					"power_on", 2, perf_string, true);
 		/* 1. power on mtcmos & init apsrc*/
-		mtk_drm_top_clk_prepare_enable(crtc);
+		if (checked) {
+			native_ret = mtk_drm_idle_top_get(crtc, &idlemgr->inverse_error);
+			if (native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
+		} else {
+			mtk_drm_top_clk_prepare_enable(crtc);
+		}
 
 		mtk_crtc_default_path_rst(crtc);
 
@@ -2259,7 +2475,8 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"enable_conn", 5, perf_string, true);
 	/* 3. prepare modules would be used in this CRTC */
-	mtk_drm_idlemgr_enable_connector(crtc);
+	native_ret = mtk_drm_idlemgr_enable_connector(crtc);
+	if (checked && native_ret) { tb132fu_idlemgr_fail(crtc, native_ret); kfree(perf_string); return; }
 
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"start_event_loop", 6, perf_string, true);
@@ -2299,7 +2516,9 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 			mtk_crtc_start_sodi_loop(crtc);
 
 		mtk_crtc_start_trig_loop(crtc);
+	if (checked && mtk_drm_idle_error(crtc)) { kfree(perf_string); return; }
 		mtk_crtc_hw_block_ready(crtc);
+	if (checked && mtk_drm_idle_error(crtc)) { kfree(perf_string); return; }
 	}
 	if (mtk_drm_helper_get_opt(priv->helper_opt, MTK_DRM_OPT_OVL_BW_MONITOR) &&
 		priv->data->mmsys_id == MMSYS_MT6991 && crtc_id == 0)
@@ -2333,6 +2552,7 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 				"config_default_path", 13, perf_string, true);
 	/* 8. config ddp engine & set dirty for cmd mode */
 	mtk_crtc_config_default_path(mtk_crtc);
+	if (checked && mtk_drm_idle_error(crtc)) { kfree(perf_string); return; }
 
 	mtk_drm_idlemgr_perf_detail_check(perf_detail, crtc,
 				"connect_addon", 14, perf_string, true);
@@ -2382,6 +2602,7 @@ static void mtk_drm_idlemgr_enable_crtc(struct drm_crtc *crtc)
 				"restore_plane", 16, perf_string, true);
 	/* 11. restore OVL setting */
 	mtk_crtc_restore_plane_setting(mtk_crtc);
+	if (checked && mtk_drm_idle_error(crtc)) { kfree(perf_string); return; }
 
 	if (priv->data->respective_ostdl) {
 		bw_base = mtk_drm_primary_frame_bw(crtc);

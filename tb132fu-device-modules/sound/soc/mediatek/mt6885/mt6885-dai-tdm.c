@@ -7,6 +7,7 @@
  */
 
 #include <linux/regmap.h>
+#include <linux/soc/mediatek/mtk_tb132fu_dp.h>
 #include <sound/pcm_params.h>
 #include "mt6885-afe-clk.h"
 #include "mt6885-afe-common.h"
@@ -568,6 +569,8 @@ static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 	unsigned int channels = params_channels(params);
 	snd_pcm_format_t format = params_format(params);
 	unsigned int tdm_con = 0;
+	bool tb132fu_cirrus = IS_ENABLED(CONFIG_SND_SOC_CS35L43_TB132FU) &&
+			     tdm_id == MT6885_DAI_TDM;
 
 	/* calculate mclk_rate, if not set explicitly */
 	if (!tdm_priv->mclk_rate) {
@@ -595,13 +598,15 @@ static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 
 	/* set tdm */
 	tdm_con = 1 << BCK_INVERSE_SFT;
-	tdm_con |= 1 << LRCK_INVERSE_SFT;
+	if (!tb132fu_cirrus)
+		tdm_con |= 1 << LRCK_INVERSE_SFT;
 	tdm_con |= 1 << DELAY_DATA_SFT;
 	tdm_con |= 1 << LEFT_ALIGN_SFT;
 	tdm_con |= get_tdm_wlen(format) << WLEN_SFT;
 	tdm_con |= get_tdm_ch(channels) << CHANNEL_NUM_SFT;
 	tdm_con |= get_tdm_channel_bck(format) << CHANNEL_BCK_CYCLES_SFT;
-	tdm_con |= get_tdm_lrck_width(format) << LRCK_TDM_WIDTH_SFT;
+	tdm_con |= (tb132fu_cirrus ? 0 : get_tdm_lrck_width(format)) <<
+		   LRCK_TDM_WIDTH_SFT;
 	regmap_write(afe->regmap, AFE_TDM_CON1, tdm_con);
 
 	/* set dptx */
@@ -629,7 +634,8 @@ static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 		case 3:
 		case 4:
 			tdm_con = TDM_CH_START_O30_O31 << ST_CH_PAIR_SOUT0_SFT;
-			tdm_con |= TDM_CH_START_O32_O33 << ST_CH_PAIR_SOUT1_SFT;
+			tdm_con |= (tb132fu_cirrus ? TDM_CH_ZERO :
+				    TDM_CH_START_O32_O33) << ST_CH_PAIR_SOUT1_SFT;
 			tdm_con |= TDM_CH_ZERO << ST_CH_PAIR_SOUT2_SFT;
 			tdm_con |= TDM_CH_ZERO << ST_CH_PAIR_SOUT3_SFT;
 			break;
@@ -686,9 +692,13 @@ static int mtk_dai_tdm_trigger(struct snd_pcm_substream *substream,
 		/* enable tdm */
 		regmap_update_bits(afe->regmap, AFE_TDM_CON1,
 				   TDM_EN_MASK_SFT, 0x1 << TDM_EN_SFT);
+		if (tdm_id == MT6885_DAI_TDM_DPTX)
+			mtk_tb132fu_dp_pcm(true);
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
+		if (tdm_id == MT6885_DAI_TDM_DPTX)
+			mtk_tb132fu_dp_pcm(false);
 		/* disable tdm */
 		regmap_update_bits(afe->regmap, AFE_TDM_CON1,
 				   TDM_EN_MASK_SFT, 0);

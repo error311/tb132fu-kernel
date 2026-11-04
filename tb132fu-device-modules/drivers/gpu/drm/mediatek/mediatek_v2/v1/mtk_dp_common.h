@@ -346,6 +346,17 @@ struct mtk_dp {
 
 	/* cfg ver for diff platform*/
 	int cfg_ver;
+ /* Fitted MT6893 native runtime-PM and component ownership. */
+ struct mutex native_pm_lock;
+ bool native, native_bound, native_closing, native_powered;
+ bool native_link_ref, native_comp_ref, native_cleanup_done;
+ int native_error, native_link_error, native_first_link_error;
+ bool native_status_created;
+ spinlock_t native_audio_lock;
+ struct delayed_work native_audio_work;
+ u64 native_audio_generation;
+ unsigned long native_audio_deadline;
+ bool native_audio_accept, audio_pcm_running, audio_config_valid;
 };
 
 #endif /*__DRTX_TYPE_H__*/

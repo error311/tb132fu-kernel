@@ -1,3 +1,4 @@
+#include <linux/soc/mediatek/mtk_tb132fu_flash_budget.h>
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (C) 2021 MediaTek Inc.
@@ -26,6 +27,13 @@
 #include <linux/printk.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_domain.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
+static struct mtk_tb132fu_mm_peak *tb132fu_gpu_peak;
+#ifdef MODULE
+#error "Fitted GPU power demand requires its permanent builtin client"
+#endif
+#endif
 #if IS_ENABLED(CONFIG_MTK_DEVINFO)
 #include <linux/nvmem-consumer.h>
 #endif
@@ -35,6 +43,10 @@
 #include <gpuppm_legacy.h>
 #include <gpufreq_common_legacy.h>
 #include <gpufreq_mt6893.h>
+
+#if IS_ENABLED(CONFIG_MTK_STATIC_POWER_LEGACY)
+#include <leakage_table_v2/mtk_static_power.h>
+#endif
 
 #if IS_ENABLED(CONFIG_MTK_BATTERY_OC_POWER_THROTTLING)
 #include <mtk_battery_oc_throttling.h>
@@ -68,7 +80,7 @@ static void __gpufreq_measure_power(void);
 static void __gpufreq_set_springboard(void);
 static void __iomem *__gpufreq_of_ioremap(const char *node_name, int idx);
 static void __gpufreq_interpolate_volt(void);
-static void __gpufreq_apply_aging(unsigned int apply_aging);
+static int __gpufreq_apply_aging(unsigned int apply_aging);
 /* dvfs function */
 static int __gpufreq_custom_commit_gpu(
 	unsigned int target_freq, unsigned int target_volt,
@@ -129,6 +141,7 @@ static struct platform_driver g_gpufreq_pdrv = {
 	.remove = NULL,
 	.driver = {
 		.name = "gpufreq",
+		.suppress_bind_attrs = true, /* Builtin static provider; no unbind devres while leased. */
 		.owner = THIS_MODULE,
 		.of_match_table = g_gpufreq_of_match,
 	},
@@ -157,6 +170,10 @@ static struct mt_gpufreq_power_table_info *g_power_table;
 static int (*mt_gpufreq_wrap_fp)(void);
 static enum gpufreq_dvfs_state g_dvfs_state;
 static DEFINE_MUTEX(gpufreq_lock_gpu);
+static u64 tb132fu_flash_gpu_hw_generation;
+static int tb132fu_flash_gpu_hw_index;
+static u32 tb132fu_flash_gpu_hw_power;
+static bool tb132fu_flash_gpu_hw_power_ref, tb132fu_flash_gpu_hw_poisoned;
 static DEFINE_MUTEX(ptpod_lock);
 // static DEFINE_MUTEX(gpufreq_lock_stack);
 
@@ -743,6 +760,21 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 	GPUFREQ_TRACE_START("power=%d", power);
 
 	mutex_lock(&gpufreq_lock_gpu);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if ((power != GPU_PWR_ON && power != GPU_PWR_OFF) ||
+	    (power == GPU_PWR_OFF && g_gpu.power_count <= 0)) {
+		ret = GPUFREQ_EINVAL;
+		goto done_unlock;
+	}
+	/* Demand precedes even the first buck/clock mutation. A failed get
+	 * changes no GPU count or resource; native PM retains supplier faults.
+	 */
+	if (power == GPU_PWR_ON && !g_gpu.power_count) {
+		ret = mtk_tb132fu_mm_peak_get(TB132FU_MM_GPU, &tb132fu_gpu_peak);
+		if (ret)
+			goto done_unlock;
+	}
+#endif
 
 	GPUFREQ_LOGD("switch power: %s (Power: %d, Buck: %d, MTCMOS: %d, CG: %d)",
 		power ? "On" : "Off",
@@ -820,6 +852,14 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 			goto done_unlock;
 		}
 		__gpufreq_footprint_power_step(0x0B);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		/* Both native power-off and its rail inverse completed. An earlier
+		 * failure keeps this demand, just like its live GPU suppliers.
+		 */
+		ret = mtk_tb132fu_mm_peak_put(&tb132fu_gpu_peak);
+		if (ret)
+			goto done_unlock;
+#endif
 	}
 
 	/* return power count if successfully control power */
@@ -871,6 +911,14 @@ int __gpufreq_generic_commit_gpu(
 		get_random_bytes(&target_oppidx, sizeof(target_oppidx));
 		target_oppidx = target_oppidx < 0 ?
 			(target_oppidx*-1) % opp_num : target_oppidx % opp_num;
+	}
+
+	if (tb132fu_flash_gpu_hw_generation) {
+		if (tb132fu_flash_gpu_hw_poisoned) { ret = -EIO; goto done_unlock; }
+		target_oppidx = max(target_oppidx, tb132fu_flash_gpu_hw_index);
+		if (opp_table[target_oppidx].power > tb132fu_flash_gpu_hw_power) {
+			ret = -ENOSPC; goto done_unlock;
+		}
 	}
 
 	cur_oppidx = g_gpu.cur_oppidx;
@@ -984,6 +1032,10 @@ int __gpufreq_fix_target_oppidx_gpu(int oppidx)
 		__gpufreq_generic_commit_gpu(g_gpu.min_oppidx, DVFS_FIX_OPP);
 	} else if (oppidx >= 0 && oppidx < g_gpu.opp_num) {
 		mutex_lock(&gpufreq_lock_gpu);
+		if (tb132fu_flash_gpu_hw_generation) {
+			mutex_unlock(&gpufreq_lock_gpu);
+			ret = -EBUSY; goto flash_done;
+		}
 		g_dvfs_state |= DVFS_FIX_OPP;
 		mutex_unlock(&gpufreq_lock_gpu);
 
@@ -999,6 +1051,7 @@ int __gpufreq_fix_target_oppidx_gpu(int oppidx)
 		ret = GPUFREQ_EINVAL;
 	}
 
+flash_done:
 	__gpufreq_power_control(GPU_PWR_OFF);
 
 done:
@@ -1031,6 +1084,10 @@ int __gpufreq_fix_custom_freq_volt_gpu(
 		ret = GPUFREQ_EINVAL;
 	} else {
 		mutex_lock(&gpufreq_lock_gpu);
+		if (tb132fu_flash_gpu_hw_generation) {
+			mutex_unlock(&gpufreq_lock_gpu);
+			ret = -EBUSY; goto flash_done;
+		}
 		g_dvfs_state |= DVFS_FIX_FREQ_VOLT;
 		mutex_unlock(&gpufreq_lock_gpu);
 
@@ -1044,6 +1101,7 @@ int __gpufreq_fix_custom_freq_volt_gpu(
 		}
 	}
 
+flash_done:
 	__gpufreq_power_control(GPU_PWR_OFF);
 
 done:
@@ -1519,7 +1577,8 @@ int __gpufreq_set_aging_mode(unsigned int mode)
 {
 	/* prevent from repeatedly applying aging */
 	if (g_aging_enable ^ mode) {
-		__gpufreq_apply_aging(mode);
+		int ret = __gpufreq_apply_aging(mode);
+		if (ret) return ret;
 		g_aging_enable = mode;
 
 		return GPUFREQ_SUCCESS;
@@ -1542,13 +1601,17 @@ static unsigned int __gpufreq_dvfs_enable(void)
 	return GPUFREQ_DVFS_ENABLE;
 }
 
-static void __gpufreq_apply_aging(unsigned int apply_aging)
+static int __gpufreq_apply_aging(unsigned int apply_aging)
 {
 	int i = 0;
 
 	GPUFREQ_TRACE_START("apply_aging=%d", apply_aging);
 
 	mutex_lock(&gpufreq_lock_gpu);
+	if (tb132fu_flash_gpu_hw_generation) {
+		mutex_unlock(&gpufreq_lock_gpu); return -EBUSY;
+	}
+
 
 	for (i = 0; i < g_gpu.opp_num; i++) {
 		if (apply_aging) {
@@ -1574,6 +1637,7 @@ static void __gpufreq_apply_aging(unsigned int apply_aging)
 	mutex_unlock(&gpufreq_lock_gpu);
 
 	GPUFREQ_TRACE_END();
+	return 0;
 }
 
 static int __gpufreq_custom_commit_gpu(
@@ -1589,6 +1653,11 @@ static int __gpufreq_custom_commit_gpu(
 		target_freq, target_volt, key);
 
 	mutex_lock(&gpufreq_lock_gpu);
+	if (tb132fu_flash_gpu_hw_generation) {
+		ret = -EBUSY;
+		goto done_unlock;
+	}
+
 
 	/* check dvfs state */
 	if (g_dvfs_state & ~key) {
@@ -2019,7 +2088,9 @@ static int __gpufreq_volt_scale_gpu(
 		ret = regulator_set_voltage(
 				g_pmic->reg_vgpu,
 				vgpu_new * 10,
-				VGPU_MAX_VOLT * 10 + 125);
+				(tb132fu_flash_gpu_hw_generation ?
+				 g_gpu.working_table[tb132fu_flash_gpu_hw_index].volt * 10 :
+				 VGPU_MAX_VOLT * 10 + 125));
 		if (unlikely(ret)) {
 			__gpufreq_abort("fail to set VGPU (%d)", ret);
 			goto done;
@@ -2036,7 +2107,9 @@ static int __gpufreq_volt_scale_gpu(
 		ret = regulator_set_voltage(
 				g_pmic->reg_vgpu,
 				vgpu_new * 10,
-				VGPU_MAX_VOLT * 10 + 125);
+				(tb132fu_flash_gpu_hw_generation ?
+				 g_gpu.working_table[tb132fu_flash_gpu_hw_index].volt * 10 :
+				 VGPU_MAX_VOLT * 10 + 125));
 		if (unlikely(ret)) {
 			__gpufreq_abort("fail to set VGPU (%d)", ret);
 			goto done;
@@ -2853,78 +2926,111 @@ static int __gpufreq_init_clk(struct platform_device *pdev)
 
 	g_clk->clk_mux = devm_clk_get(&pdev->dev, "clk_mux");
 	if (IS_ERR(g_clk->clk_mux)) {
-		__gpufreq_abort("fail to get clk_mux (%ld)", PTR_ERR(g_clk->clk_mux));
 		ret = PTR_ERR(g_clk->clk_mux);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer clk_mux supplier");
+		else
+			__gpufreq_abort("fail to get clk_mux (%d)", ret);
 		goto done;
 	}
 
 	g_clk->clk_main_parent = devm_clk_get(&pdev->dev, "clk_main_parent");
 	if (IS_ERR(g_clk->clk_main_parent)) {
-		__gpufreq_abort("fail to get clk_main_parent (%ld)", PTR_ERR(g_clk->clk_main_parent));
 		ret = PTR_ERR(g_clk->clk_main_parent);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer clk_main_parent supplier");
+		else
+			__gpufreq_abort("fail to get clk_main_parent (%d)", ret);
 		goto done;
 	}
 
 	g_clk->clk_sub_parent = devm_clk_get(&pdev->dev, "clk_sub_parent");
 	if (IS_ERR(g_clk->clk_sub_parent)) {
-		__gpufreq_abort("fail to get clk_sub_parent (%ld)", PTR_ERR(g_clk->clk_sub_parent));
 		ret = PTR_ERR(g_clk->clk_sub_parent);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer clk_sub_parent supplier");
+		else
+			__gpufreq_abort("fail to get clk_sub_parent (%d)", ret);
 		goto done;
 	}
 
 	g_clk->subsys_mfg_cg = devm_clk_get(&pdev->dev, "subsys_mfg_cg");
 	if (IS_ERR(g_clk->subsys_mfg_cg)) {
-		__gpufreq_abort("fail to get subsys_mfg_cg (%ld)", PTR_ERR(g_clk->subsys_mfg_cg));
 		ret = PTR_ERR(g_clk->subsys_mfg_cg);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer subsys_mfg_cg supplier");
+		else
+			__gpufreq_abort("fail to get subsys_mfg_cg (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg_async = devm_clk_get(&pdev->dev, "mtcmos_mfg_async");
 	if (IS_ERR(g_clk->mtcmos_mfg_async)) {
-		__gpufreq_abort("fail to get mtcmos_mfg_async (%ld)", PTR_ERR(g_clk->mtcmos_mfg_async));
 		ret = PTR_ERR(g_clk->mtcmos_mfg_async);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg_async supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg_async (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg = devm_clk_get(&pdev->dev, "mtcmos_mfg");
 	if (IS_ERR(g_clk->mtcmos_mfg)) {
-		__gpufreq_abort("fail to get mtcmos_mfg (%ld)", PTR_ERR(g_clk->mtcmos_mfg));
 		ret = PTR_ERR(g_clk->mtcmos_mfg);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg_core0 = devm_clk_get(&pdev->dev, "mtcmos_mfg_core0");
 	if (IS_ERR(g_clk->mtcmos_mfg_core0)) {
-		__gpufreq_abort("fail to get mtcmos_mfg_core0 (%ld)", PTR_ERR(g_clk->mtcmos_mfg_core0));
 		ret = PTR_ERR(g_clk->mtcmos_mfg_core0);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg_core0 supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg_core0 (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg_core1_2 = devm_clk_get(&pdev->dev, "mtcmos_mfg_core1_2");
 	if (IS_ERR(g_clk->mtcmos_mfg_core1_2)) {
-		__gpufreq_abort("fail to get mtcmos_mfg_core1_2 (%ld)", PTR_ERR(g_clk->mtcmos_mfg_core1_2));
 		ret = PTR_ERR(g_clk->mtcmos_mfg_core1_2);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg_core1_2 supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg_core1_2 (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg_core3_4 = devm_clk_get(&pdev->dev, "mtcmos_mfg_core3_4");
 	if (IS_ERR(g_clk->mtcmos_mfg_core3_4)) {
-		__gpufreq_abort("fail to get mtcmos_mfg_core3_4 (%ld)", PTR_ERR(g_clk->mtcmos_mfg_core3_4));
 		ret = PTR_ERR(g_clk->mtcmos_mfg_core3_4);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg_core3_4 supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg_core3_4 (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg_core5_6 = devm_clk_get(&pdev->dev, "mtcmos_mfg_core5_6");
 	if (IS_ERR(g_clk->mtcmos_mfg_core5_6)) {
-		__gpufreq_abort("fail to get mtcmos_mfg_core5_6 (%ld)", PTR_ERR(g_clk->mtcmos_mfg_core5_6));
 		ret = PTR_ERR(g_clk->mtcmos_mfg_core5_6);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg_core5_6 supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg_core5_6 (%d)", ret);
 		goto done;
 	}
 
 	g_clk->mtcmos_mfg_core7_8 = devm_clk_get(&pdev->dev, "mtcmos_mfg_core7_8");
 	if (IS_ERR(g_clk->mtcmos_mfg_core7_8)) {
-		__gpufreq_abort("fail to get mtcmos_mfg_core7_8 (%ld)", PTR_ERR(g_clk->mtcmos_mfg_core7_8));
 		ret = PTR_ERR(g_clk->mtcmos_mfg_core7_8);
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer mtcmos_mfg_core7_8 supplier");
+		else
+			__gpufreq_abort("fail to get mtcmos_mfg_core7_8 (%d)", ret);
 		goto done;
 	}
 
@@ -2951,8 +3057,10 @@ static int __gpufreq_init_pmic(struct platform_device *pdev)
 		regulator_get_optional(&pdev->dev, "_vgpu");
 	if (IS_ERR(g_pmic->reg_vgpu)) {
 		ret = PTR_ERR(g_pmic->reg_vgpu);
-		__gpufreq_abort("fail to get VGPU (%ld)",
-			PTR_ERR(g_pmic->reg_vgpu));
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer VGPU supplier");
+		else
+			__gpufreq_abort("fail to get VGPU (%d)", ret);
 		goto done;
 	}
 
@@ -2960,8 +3068,10 @@ static int __gpufreq_init_pmic(struct platform_device *pdev)
 		regulator_get_optional(&pdev->dev, "_vsram_gpu");
 	if (IS_ERR(g_pmic->reg_vsram)) {
 		ret = PTR_ERR(g_pmic->reg_vsram);
-		__gpufreq_abort("fail to get VSRAM (%ld)",
-			PTR_ERR(g_pmic->reg_vsram));
+		if (ret == -EPROBE_DEFER)
+			GPUFREQ_LOGI("defer VSRAM supplier");
+		else
+			__gpufreq_abort("fail to get VSRAM (%d)", ret);
 		goto done;
 	}
 
@@ -3092,6 +3202,39 @@ done:
 	return ret;
 }
 
+/* A failed built-in probe is retried after its suppliers bind. Release the
+ * non-devm state that Lyriq's module-loading order never had to revisit. */
+static void __gpufreq_cleanup_deferred_probe(void)
+{
+	if (g_pmic) {
+		if (!IS_ERR_OR_NULL(g_pmic->reg_vsram))
+			regulator_put(g_pmic->reg_vsram);
+		if (!IS_ERR_OR_NULL(g_pmic->reg_vgpu))
+			regulator_put(g_pmic->reg_vgpu);
+		kfree(g_pmic);
+		g_pmic = NULL;
+	}
+
+	kfree(g_clk);
+	g_clk = NULL;
+
+	if (g_apmixed_base)
+		iounmap(g_apmixed_base);
+	if (g_mfg_base)
+		iounmap(g_mfg_base);
+	if (g_sleep)
+		iounmap(g_sleep);
+	g_apmixed_base = NULL;
+	g_mfg_base = NULL;
+	g_sleep = NULL;
+	g_infracfg_base = NULL;
+	g_infra_bpi_bsi_slv0 = NULL;
+	g_infra_peri_debug1 = NULL;
+	g_infra_peri_debug2 = NULL;
+	g_infra_peri_debug3 = NULL;
+	g_infra_peri_debug4 = NULL;
+}
+
 /* API: gpufreq driver probe */
 static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 {
@@ -3107,7 +3250,7 @@ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 	}
 
 	/* init footprint */
-  	__gpufreq_reset_footprint();
+	__gpufreq_reset_footprint();
 
 	/* init reg base address and flavor config of the platform in both AP and EB mode */
 	ret = __gpufreq_init_platform_info(pdev);
@@ -3174,9 +3317,11 @@ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 	__gpufreq_init_opp_idx();
 
 	/* power off after init first OPP index */
-	if (__gpufreq_power_ctrl_enable())
-		__gpufreq_power_control(GPU_PWR_OFF);
-	else
+	if (__gpufreq_power_ctrl_enable()) {
+		ret = __gpufreq_power_control(GPU_PWR_OFF);
+		if (ret < 0)
+			goto done;
+	} else
 		/* never power off if power control is disabled */
 		GPUFREQ_LOGI("power control always on");
 
@@ -3194,9 +3339,16 @@ register_fp:
 		goto done;
 	}
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* EB/bringup paths do not own the AP operation lifetime above. */
+	if (!g_gpueb_support)
+		mtk_tb132fu_mm_client_ready(TB132FU_MM_GPU);
+#endif
 	GPUFREQ_LOGI("gpufreq platform driver probe done");
 
 done:
+	if (ret == -EPROBE_DEFER)
+		__gpufreq_cleanup_deferred_probe();
 	return ret;
 }
 
@@ -3237,3 +3389,5 @@ module_exit(__gpufreq_exit);
 MODULE_DEVICE_TABLE(of, g_gpufreq_of_match);
 MODULE_DESCRIPTION("MediaTek GPU-DVFS platform driver");
 MODULE_LICENSE("GPL");
+
+#include "tb132fu_flash_gpu_physical.inc"

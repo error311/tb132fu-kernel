@@ -4,9 +4,13 @@
  * Author: Yunfei Wang <yf.wang@mediatek.com>
  */
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../../iommu/mtk_iommu.h"
+#endif
 #include <linux/init.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/tb132fu_native_screen.h>
 #include <linux/spinlock.h>
 
 #include "mtk-iommu-util.h"
@@ -185,7 +189,16 @@ static void __exit mtk_iommu_util_exit(void)
 #endif
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int __init tb132fu_native_register_iommu_util(void)
+{
+	if (!tb132fu_native_screen_registration_allowed(TB132FU_NATIVE_IOMMU_UTIL))
+		return -EPERM;
+	return mtk_iommu_util_init();
+}
+#else
 module_init(mtk_iommu_util_init);
+#endif
 module_exit(mtk_iommu_util_exit);
 
 MODULE_DESCRIPTION("MediaTek IOMMU export API implementations");

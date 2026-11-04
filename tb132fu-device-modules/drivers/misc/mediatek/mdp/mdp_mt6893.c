@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
+#include <linux/soc/mediatek/mtk_tb132fu_pg_idle.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER) && IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI)
+static void tb132fu_mdp_demand_ready(void);
+#endif
 /*
  * Copyright (c) 2015 MediaTek Inc.
  */
 
+#include <linux/atomic.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
@@ -30,6 +36,8 @@
 
 #include "mdp_engine_mt6893.h"
 #include "mdp_base_mt6893.h"
+#include "tb132fu_mdp_lifetime.h"
+#include "tb132fu_mdp_admission.h"
 
 /* iommu larbs */
 struct device *larb2;
@@ -633,6 +641,10 @@ void cmdq_mdp_dump_mmsys_config(const struct cmdqRecStruct *handle)
 		CMDQ_ERR("mmsys not porting\n");
 		return;
 	}
+	if (!mtk_tb132fu_mdp_dump_begin()) {
+		CMDQ_ERR("MDPSYS register observation unavailable during power retirement\n");
+		return;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(configRegisters); i++) {
 		value = CMDQ_REG_GET32(MMSYS_CONFIG_BASE +
@@ -673,6 +685,7 @@ void cmdq_mdp_dump_mmsys_config(const struct cmdqRecStruct *handle)
 	CMDQ_ERR("%s: 0x%08x\n", "MDP_MUTEX7_MOD0", value);
 	value = CMDQ_REG_GET32(MM_MUTEX_BASE + 0x114);
 	CMDQ_ERR("%s: 0x%08x\n", "MDP_MUTEX7_MOD1", value);
+	mtk_tb132fu_mdp_dump_end();
 }
 
 int32_t cmdq_mdp_reset_with_mmsys(const uint64_t engineToResetAgain)
@@ -680,8 +693,8 @@ int32_t cmdq_mdp_reset_with_mmsys(const uint64_t engineToResetAgain)
 	long MMSYS_SW0_RST_B_REG = MMSYS_CONFIG_BASE + (0x700);
 	long MMSYS_SW1_RST_B_REG = MMSYS_CONFIG_BASE + (0x704);
 	int i = 0;
-	uint64_t reset_bits0 = 0ULL;
-	uint64_t reset_bits1 = 0ULL;
+	uint32_t reset_bits0 = 0U;
+	uint32_t reset_bits1 = 0U;
 	int engineResetBit[48] = {
 		CMDQ_ENG_MDP_RDMA0,	/* bit  0 : MDP_RDMA0 */
 		CMDQ_ENG_MDP_FG0,	/* bit  1 : MDP_FG0 */
@@ -738,14 +751,14 @@ int32_t cmdq_mdp_reset_with_mmsys(const uint64_t engineToResetAgain)
 			continue;
 
 		if (engineToResetAgain & (1LL << engineResetBit[i]))
-			reset_bits0 |= (1ULL << i);
+			reset_bits0 |= (1U << i);
 	}
 	for (i = 32; i < 48; ++i) {
 		if (engineResetBit[i] < 0)
 			continue;
 
 		if (engineToResetAgain & (1LL << engineResetBit[i]))
-			reset_bits1 |= (1ULL << i);
+			reset_bits1 |= (1U << (i - 32));
 	}
 
 	if (reset_bits0 != 0) {
@@ -830,75 +843,75 @@ void cmdq_mdp_init_module_base_VA(void)
 	memset(&gCmdqMdpModuleBaseVA, 0, sizeof(struct CmdqMdpModuleBaseVA));
 
 	gCmdqMdpModuleBaseVA.MDP_RDMA0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rdma0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rdma0");
 	gCmdqMdpModuleBaseVA.MDP_RDMA1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rdma1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rdma1");
 	gCmdqMdpModuleBaseVA.MDP_RDMA2 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rdma2");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rdma2");
 	gCmdqMdpModuleBaseVA.MDP_RDMA3 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rdma3");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rdma3");
 	gCmdqMdpModuleBaseVA.MDP_RSZ0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rsz0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rsz0");
 	gCmdqMdpModuleBaseVA.MDP_RSZ1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rsz1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rsz1");
 	gCmdqMdpModuleBaseVA.MDP_RSZ2 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rsz2");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rsz2");
 	gCmdqMdpModuleBaseVA.MDP_RSZ3 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-rsz3");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_rsz3");
 	gCmdqMdpModuleBaseVA.MDP_WROT0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-wrot0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_wrot0");
 	gCmdqMdpModuleBaseVA.MDP_WROT1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-wrot1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_wrot1");
 	gCmdqMdpModuleBaseVA.MDP_WROT2 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-wrot2");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_wrot2");
 	gCmdqMdpModuleBaseVA.MDP_WROT3 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-wrot3");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_wrot3");
 	gCmdqMdpModuleBaseVA.MDP_TDSHP0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tdshp0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tdshp0");
 	gCmdqMdpModuleBaseVA.MDP_TDSHP1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tdshp1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tdshp1");
 	gCmdqMdpModuleBaseVA.MDP_TDSHP2 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tdshp2");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tdshp2");
 	gCmdqMdpModuleBaseVA.MDP_TDSHP3 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tdshp3");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tdshp3");
 	gCmdqMdpModuleBaseVA.MDP_TCC0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tcc0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tcc0");
 	gCmdqMdpModuleBaseVA.MDP_TCC1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tcc1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tcc1");
 	gCmdqMdpModuleBaseVA.MDP_TCC2 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tcc2");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tcc2");
 	gCmdqMdpModuleBaseVA.MDP_TCC3 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-tcc3");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_tcc3");
 	gCmdqMdpModuleBaseVA.MDP_AAL0 =
-		cmdq_dev_alloc_reference_by_name("mdp-aal0",
+		cmdq_dev_alloc_reference_by_name("mdp_aal0",
 		&mdp_module_pa.aal0);
 	gCmdqMdpModuleBaseVA.MDP_AAL1 =
-		cmdq_dev_alloc_reference_by_name("mdp-aal1",
+		cmdq_dev_alloc_reference_by_name("mdp_aal1",
 		&mdp_module_pa.aal1);
 	gCmdqMdpModuleBaseVA.MDP_AAL2 =
-		cmdq_dev_alloc_reference_by_name("mdp-aal2",
+		cmdq_dev_alloc_reference_by_name("mdp_aal2",
 		&mdp_module_pa.aal2);
 	gCmdqMdpModuleBaseVA.MDP_AAL3 =
-		cmdq_dev_alloc_reference_by_name("mdp-aal3",
+		cmdq_dev_alloc_reference_by_name("mdp_aal3",
 		&mdp_module_pa.aal3);
 	gCmdqMdpModuleBaseVA.MDP_COLOR0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-color0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_color0");
 	gCmdqMdpModuleBaseVA.MDP_COLOR1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-color1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_color1");
 	gCmdqMdpModuleBaseVA.MDP_HDR0 =
-		cmdq_dev_alloc_reference_by_name("mdp-hdr0",
+		cmdq_dev_alloc_reference_by_name("mdp_hdr0",
 		&mdp_module_pa.hdr0);
 	gCmdqMdpModuleBaseVA.MDP_HDR1 =
-		cmdq_dev_alloc_reference_by_name("mdp-hdr1",
+		cmdq_dev_alloc_reference_by_name("mdp_hdr1",
 		&mdp_module_pa.hdr1);
 	gCmdqMdpModuleBaseVA.MDP_FG0 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-fg0");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_fg0");
 	gCmdqMdpModuleBaseVA.MDP_FG1 =
-		cmdq_dev_alloc_reference_VA_by_name("mdp-fg1");
+		cmdq_dev_alloc_reference_VA_by_name("mdp_fg1");
 	gCmdqMdpModuleBaseVA.VENC =
 		cmdq_dev_alloc_reference_VA_by_name("venc");
 	gCmdqMdpModuleBaseVA.MM_MUTEX =
-		cmdq_dev_alloc_reference_VA_by_name("mm-mutex");
+		cmdq_dev_alloc_reference_VA_by_name("mm_mutex");
 }
 
 void cmdq_mdp_deinit_module_base_VA(void)
@@ -1137,96 +1150,111 @@ void cmdq_mdp_enable_clock(bool enable, u32 engine)
 /* Common Clock Framework */
 void cmdq_mdp_init_module_clk(void)
 {
-	cmdq_dev_get_module_clock_by_name("mmsys-config", "MDP_APB_BUS",
+	cmdq_dev_get_module_clock_by_name("mmsys_config", "MDP_APB_BUS",
 		&gCmdqMdpModuleClock.clk_APB);
-	cmdq_dev_get_module_clock_by_name("mmsys-config", "MDP_APMCU_GALS",
+	cmdq_dev_get_module_clock_by_name("mmsys_config", "MDP_APMCU_GALS",
 		&gCmdqMdpModuleClock.clk_APMCU_GALS);
-	cmdq_dev_get_module_clock_by_name("mm-mutex", "MDP_MUTEX0",
+	cmdq_dev_get_module_clock_by_name("mm_mutex", "MDP_MUTEX0",
 		&gCmdqMdpModuleClock.clk_MDP_MUTEX0);
-	cmdq_dev_get_module_clock_by_name("mmsys-config", "MDP_IMG_DL_ASYNC0",
+	cmdq_dev_get_module_clock_by_name("mmsys_config", "MDP_IMG_DL_ASYNC0",
 		&gCmdqMdpModuleClock.clk_IMG_DL_ASYNC0);
-	cmdq_dev_get_module_clock_by_name("mmsys-config", "MDP_IMG_DL_ASYNC1",
+	cmdq_dev_get_module_clock_by_name("mmsys_config", "MDP_IMG_DL_ASYNC1",
 		&gCmdqMdpModuleClock.clk_IMG_DL_ASYNC1);
-	cmdq_dev_get_module_clock_by_name("mmsys-config", "MDP_IMG_DL_ASYNC2",
+	cmdq_dev_get_module_clock_by_name("mmsys_config", "MDP_IMG_DL_ASYNC2",
 		&gCmdqMdpModuleClock.clk_IMG_DL_ASYNC2);
-	cmdq_dev_get_module_clock_by_name("mmsys-config",
+	cmdq_dev_get_module_clock_by_name("mmsys_config",
 		"MDP_IMG_DL_ASYNC3", &gCmdqMdpModuleClock.clk_IMG_DL_ASYNC3);
-	cmdq_dev_get_module_clock_by_name("mmsys-config",
+	cmdq_dev_get_module_clock_by_name("mmsys_config",
 		"MDP_IMG0_IMG_DL_ASYNC0",
 		&gCmdqMdpModuleClock.clk_IMG0_IMG_DL_ASYNC0);
-	cmdq_dev_get_module_clock_by_name("mmsys-config",
+	cmdq_dev_get_module_clock_by_name("mmsys_config",
 		"MDP_IMG0_IMG_DL_ASYNC1",
 		&gCmdqMdpModuleClock.clk_IMG0_IMG_DL_ASYNC1);
-	cmdq_dev_get_module_clock_by_name("mmsys-config",
+	cmdq_dev_get_module_clock_by_name("mmsys_config",
 		"MDP_IMG1_IMG_DL_ASYNC2",
 		&gCmdqMdpModuleClock.clk_IMG1_IMG_DL_ASYNC2);
-	cmdq_dev_get_module_clock_by_name("mmsys-config",
+	cmdq_dev_get_module_clock_by_name("mmsys_config",
 		"MDP_IMG1_IMG_DL_ASYNC3",
 		&gCmdqMdpModuleClock.clk_IMG1_IMG_DL_ASYNC3);
-	cmdq_dev_get_module_clock_by_name("mdp-rdma0", "MDP_RDMA0",
+	cmdq_dev_get_module_clock_by_name("mdp_rdma0", "MDP_RDMA0",
 		&gCmdqMdpModuleClock.clk_MDP_RDMA0);
-	cmdq_dev_get_module_clock_by_name("mdp-rdma1", "MDP_RDMA1",
+	cmdq_dev_get_module_clock_by_name("mdp_rdma1", "MDP_RDMA1",
 		&gCmdqMdpModuleClock.clk_MDP_RDMA1);
-	cmdq_dev_get_module_clock_by_name("mdp-rdma2", "MDP_RDMA2",
+	cmdq_dev_get_module_clock_by_name("mdp_rdma2", "MDP_RDMA2",
 		&gCmdqMdpModuleClock.clk_MDP_RDMA2);
-	cmdq_dev_get_module_clock_by_name("mdp-rdma3", "MDP_RDMA3",
+	cmdq_dev_get_module_clock_by_name("mdp_rdma3", "MDP_RDMA3",
 		&gCmdqMdpModuleClock.clk_MDP_RDMA3);
-	cmdq_dev_get_module_clock_by_name("mdp-rsz0", "MDP_RSZ0",
+	cmdq_dev_get_module_clock_by_name("mdp_rsz0", "MDP_RSZ0",
 		&gCmdqMdpModuleClock.clk_MDP_RSZ0);
-	cmdq_dev_get_module_clock_by_name("mdp-rsz1", "MDP_RSZ1",
+	cmdq_dev_get_module_clock_by_name("mdp_rsz1", "MDP_RSZ1",
 		&gCmdqMdpModuleClock.clk_MDP_RSZ1);
-	cmdq_dev_get_module_clock_by_name("mdp-rsz2", "MDP_RSZ2",
+	cmdq_dev_get_module_clock_by_name("mdp_rsz2", "MDP_RSZ2",
 		&gCmdqMdpModuleClock.clk_MDP_RSZ2);
-	cmdq_dev_get_module_clock_by_name("mdp-rsz3", "MDP_RSZ3",
+	cmdq_dev_get_module_clock_by_name("mdp_rsz3", "MDP_RSZ3",
 		&gCmdqMdpModuleClock.clk_MDP_RSZ3);
-	cmdq_dev_get_module_clock_by_name("mdp-wrot0", "MDP_WROT0",
+	cmdq_dev_get_module_clock_by_name("mdp_wrot0", "MDP_WROT0",
 		&gCmdqMdpModuleClock.clk_MDP_WROT0);
-	cmdq_dev_get_module_clock_by_name("mdp-wrot1", "MDP_WROT1",
+	cmdq_dev_get_module_clock_by_name("mdp_wrot1", "MDP_WROT1",
 		&gCmdqMdpModuleClock.clk_MDP_WROT1);
-	cmdq_dev_get_module_clock_by_name("mdp-wrot2", "MDP_WROT2",
+	cmdq_dev_get_module_clock_by_name("mdp_wrot2", "MDP_WROT2",
 		&gCmdqMdpModuleClock.clk_MDP_WROT2);
-	cmdq_dev_get_module_clock_by_name("mdp-wrot3", "MDP_WROT3",
+	cmdq_dev_get_module_clock_by_name("mdp_wrot3", "MDP_WROT3",
 		&gCmdqMdpModuleClock.clk_MDP_WROT3);
-	cmdq_dev_get_module_clock_by_name("mdp-tdshp0", "MDP_TDSHP0",
+	cmdq_dev_get_module_clock_by_name("mdp_tdshp0", "MDP_TDSHP0",
 		&gCmdqMdpModuleClock.clk_MDP_TDSHP0);
-	cmdq_dev_get_module_clock_by_name("mdp-tdshp1", "MDP_TDSHP1",
+	cmdq_dev_get_module_clock_by_name("mdp_tdshp1", "MDP_TDSHP1",
 		&gCmdqMdpModuleClock.clk_MDP_TDSHP1);
-	cmdq_dev_get_module_clock_by_name("mdp-tdshp2", "MDP_TDSHP2",
+	cmdq_dev_get_module_clock_by_name("mdp_tdshp2", "MDP_TDSHP2",
 		&gCmdqMdpModuleClock.clk_MDP_TDSHP2);
-	cmdq_dev_get_module_clock_by_name("mdp-tdshp3", "MDP_TDSHP3",
+	cmdq_dev_get_module_clock_by_name("mdp_tdshp3", "MDP_TDSHP3",
 		&gCmdqMdpModuleClock.clk_MDP_TDSHP3);
-	cmdq_dev_get_module_clock_by_name("mdp-color0", "MDP_COLOR0",
+	cmdq_dev_get_module_clock_by_name("mdp_color0", "MDP_COLOR0",
 		&gCmdqMdpModuleClock.clk_MDP_COLOR0);
-	cmdq_dev_get_module_clock_by_name("mdp-color1", "MDP_COLOR1",
+	cmdq_dev_get_module_clock_by_name("mdp_color1", "MDP_COLOR1",
 		&gCmdqMdpModuleClock.clk_MDP_COLOR1);
-	cmdq_dev_get_module_clock_by_name("mdp-aal0", "MDP_AAL0",
+	cmdq_dev_get_module_clock_by_name("mdp_aal0", "MDP_AAL0",
 		&gCmdqMdpModuleClock.clk_MDP_AAL0);
-	cmdq_dev_get_module_clock_by_name("mdp-aal1", "MDP_AAL1",
+	cmdq_dev_get_module_clock_by_name("mdp_aal1", "MDP_AAL1",
 		&gCmdqMdpModuleClock.clk_MDP_AAL1);
-	cmdq_dev_get_module_clock_by_name("mdp-aal2", "MDP_AAL2",
+	cmdq_dev_get_module_clock_by_name("mdp_aal2", "MDP_AAL2",
 		&gCmdqMdpModuleClock.clk_MDP_AAL2);
-	cmdq_dev_get_module_clock_by_name("mdp-aal3", "MDP_AAL3",
+	cmdq_dev_get_module_clock_by_name("mdp_aal3", "MDP_AAL3",
 		&gCmdqMdpModuleClock.clk_MDP_AAL3);
-	cmdq_dev_get_module_clock_by_name("mdp-hdr0", "MDP_HDR0",
+	cmdq_dev_get_module_clock_by_name("mdp_hdr0", "MDP_HDR0",
 		&gCmdqMdpModuleClock.clk_MDP_HDR0);
-	cmdq_dev_get_module_clock_by_name("mdp-hdr1", "MDP_HDR1",
+	cmdq_dev_get_module_clock_by_name("mdp_hdr1", "MDP_HDR1",
 		&gCmdqMdpModuleClock.clk_MDP_HDR1);
-	cmdq_dev_get_module_clock_by_name("mdp-fg0", "MDP_FG0",
+	cmdq_dev_get_module_clock_by_name("mdp_fg0", "MDP_FG0",
 		&gCmdqMdpModuleClock.clk_MDP_FG0);
-	cmdq_dev_get_module_clock_by_name("mdp-fg1", "MDP_FG1",
+	cmdq_dev_get_module_clock_by_name("mdp_fg1", "MDP_FG1",
 		&gCmdqMdpModuleClock.clk_MDP_FG1);
-	cmdq_dev_get_module_clock_by_name("mdp-tcc0", "MDP_TCC0",
+	cmdq_dev_get_module_clock_by_name("mdp_tcc0", "MDP_TCC0",
 		&gCmdqMdpModuleClock.clk_MDP_TCC0);
-	cmdq_dev_get_module_clock_by_name("mdp-tcc1", "MDP_TCC1",
+	cmdq_dev_get_module_clock_by_name("mdp_tcc1", "MDP_TCC1",
 		&gCmdqMdpModuleClock.clk_MDP_TCC1);
-	cmdq_dev_get_module_clock_by_name("mdp-tcc2", "MDP_TCC2",
+	cmdq_dev_get_module_clock_by_name("mdp_tcc2", "MDP_TCC2",
 		&gCmdqMdpModuleClock.clk_MDP_TCC2);
-	cmdq_dev_get_module_clock_by_name("mdp-tcc3", "MDP_TCC3",
+	cmdq_dev_get_module_clock_by_name("mdp_tcc3", "MDP_TCC3",
 		&gCmdqMdpModuleClock.clk_MDP_TCC3);
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER) && IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI)
+	tb132fu_mdp_demand_ready();
+#endif
 
 }
 /* MDP engine dump */
+static void tb132fu_mdp_dump_rsz_live(const unsigned long base, const char *label);
 void cmdq_mdp_dump_rsz(const unsigned long base, const char *label)
+{
+	if (!mtk_tb132fu_mdp_dump_begin()) {
+		CMDQ_ERR("RSZ register observation unavailable during power retirement\n");
+		return;
+	}
+	tb132fu_mdp_dump_rsz_live(base, label);
+	mtk_tb132fu_mdp_dump_end();
+}
+
+static void tb132fu_mdp_dump_rsz_live(const unsigned long base, const char *label)
 {
 	uint32_t value[38] = { 0 };
 	uint32_t request[4] = { 0 };
@@ -1348,7 +1376,18 @@ void cmdq_mdp_dump_rsz(const unsigned long base, const char *label)
 		request[3], request[2], request[1], request[0],
 		cmdq_mdp_get_rsz_state(state));
 }
+static void tb132fu_mdp_dump_tdshp_live(const unsigned long base, const char *label);
 void cmdq_mdp_dump_tdshp(const unsigned long base, const char *label)
+{
+	if (!mtk_tb132fu_mdp_dump_begin()) {
+		CMDQ_ERR("TDSHP register observation unavailable during power retirement\n");
+		return;
+	}
+	tb132fu_mdp_dump_tdshp_live(base, label);
+	mtk_tb132fu_mdp_dump_end();
+}
+
+static void tb132fu_mdp_dump_tdshp_live(const unsigned long base, const char *label)
 {
 	uint32_t value[10] = { 0 };
 
@@ -1509,40 +1548,65 @@ int32_t cmdqMdpClockOn(uint64_t engineFlag)
 {
 	CMDQ_MSG("Enable MDP(0x%llx) clock begin\n", engineFlag);
 #ifdef CMDQ_PWR_AWARE
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_CAMIN);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_CAMIN2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_CAMIN3);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_CAMIN4);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RDMA0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RDMA1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RDMA2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RDMA3);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RSZ0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RSZ1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RSZ2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_RSZ3);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_AAL0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_AAL1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_AAL2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_AAL3);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TCC0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TCC1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TCC2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TCC3);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TDSHP0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TDSHP1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TDSHP2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_TDSHP3);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_COLOR0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_COLOR1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_HDR0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_HDR1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_FG0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_FG1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_WROT0);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_WROT1);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_WROT2);
-	cmdq_mdp_enable(engineFlag, CMDQ_ENG_MDP_WROT3);
+	/* One step per acquired clock, including both clocks for each CAMIN. */
+#define MDP_CLOCK_STEP(eng, clk) { CMDQ_ENG_MDP_##eng, cmdq_mdp_enable_clock_##clk }
+	static const struct {
+		u32 engine;
+		u32 (*set)(bool enable);
+	} steps[] = {
+		MDP_CLOCK_STEP(CAMIN, IMG_DL_ASYNC0),
+		MDP_CLOCK_STEP(CAMIN, IMG0_IMG_DL_ASYNC0),
+		MDP_CLOCK_STEP(CAMIN2, IMG_DL_ASYNC1),
+		MDP_CLOCK_STEP(CAMIN2, IMG0_IMG_DL_ASYNC1),
+		MDP_CLOCK_STEP(CAMIN3, IMG_DL_ASYNC2),
+		MDP_CLOCK_STEP(CAMIN3, IMG1_IMG_DL_ASYNC2),
+		MDP_CLOCK_STEP(CAMIN4, IMG_DL_ASYNC3),
+		MDP_CLOCK_STEP(CAMIN4, IMG1_IMG_DL_ASYNC3),
+		MDP_CLOCK_STEP(RDMA0, MDP_RDMA0),
+		MDP_CLOCK_STEP(RDMA1, MDP_RDMA1),
+		MDP_CLOCK_STEP(RDMA2, MDP_RDMA2),
+		MDP_CLOCK_STEP(RDMA3, MDP_RDMA3),
+		MDP_CLOCK_STEP(RSZ0, MDP_RSZ0),
+		MDP_CLOCK_STEP(RSZ1, MDP_RSZ1),
+		MDP_CLOCK_STEP(RSZ2, MDP_RSZ2),
+		MDP_CLOCK_STEP(RSZ3, MDP_RSZ3),
+		MDP_CLOCK_STEP(AAL0, MDP_AAL0),
+		MDP_CLOCK_STEP(AAL1, MDP_AAL1),
+		MDP_CLOCK_STEP(AAL2, MDP_AAL2),
+		MDP_CLOCK_STEP(AAL3, MDP_AAL3),
+		MDP_CLOCK_STEP(TCC0, MDP_TCC0),
+		MDP_CLOCK_STEP(TCC1, MDP_TCC1),
+		MDP_CLOCK_STEP(TCC2, MDP_TCC2),
+		MDP_CLOCK_STEP(TCC3, MDP_TCC3),
+		MDP_CLOCK_STEP(TDSHP0, MDP_TDSHP0),
+		MDP_CLOCK_STEP(TDSHP1, MDP_TDSHP1),
+		MDP_CLOCK_STEP(TDSHP2, MDP_TDSHP2),
+		MDP_CLOCK_STEP(TDSHP3, MDP_TDSHP3),
+		MDP_CLOCK_STEP(COLOR0, MDP_COLOR0),
+		MDP_CLOCK_STEP(COLOR1, MDP_COLOR1),
+		MDP_CLOCK_STEP(HDR0, MDP_HDR0),
+		MDP_CLOCK_STEP(HDR1, MDP_HDR1),
+		MDP_CLOCK_STEP(FG0, MDP_FG0),
+		MDP_CLOCK_STEP(FG1, MDP_FG1),
+		MDP_CLOCK_STEP(WROT0, MDP_WROT0),
+		MDP_CLOCK_STEP(WROT1, MDP_WROT1),
+		MDP_CLOCK_STEP(WROT2, MDP_WROT2),
+		MDP_CLOCK_STEP(WROT3, MDP_WROT3),
+	};
+#undef MDP_CLOCK_STEP
+	u64 acquired = 0;
+	s32 ret;
+	int i;
+
+	BUILD_BUG_ON(ARRAY_SIZE(steps) > 64);
+	for (i = 0; i < ARRAY_SIZE(steps); i++) {
+		if (!(engineFlag & BIT_ULL(steps[i].engine)))
+			continue;
+		ret = (s32)steps[i].set(true);
+		if (ret)
+			goto unwind_clocks;
+		acquired |= BIT_ULL(i);
+	}
 #else
 	CMDQ_MSG("Force MDP clock all on\n");
 
@@ -1554,6 +1618,138 @@ int32_t cmdqMdpClockOn(uint64_t engineFlag)
 
 	CMDQ_MSG("Enable MDP(0x%llx) clock end\n", engineFlag);
 	return 0;
+#ifdef CMDQ_PWR_AWARE
+unwind_clocks:
+	CMDQ_ERR("MDP clock enable failed for engine %u: %d\n",
+		steps[i].engine, ret);
+	while (--i >= 0)
+		if (acquired & BIT_ULL(i))
+			steps[i].set(false);
+	return ret;
+#endif
+}
+
+int cmdq_mdp_camera_clock_on(u64 engineFlag)
+{
+#ifdef CMDQ_PWR_AWARE
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG_DL_ASYNC0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG0_IMG_DL_ASYNC0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG_DL_ASYNC1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG0_IMG_DL_ASYNC1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG_DL_ASYNC2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG1_IMG_DL_ASYNC2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN4)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG_DL_ASYNC3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_CAMIN4)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_IMG1_IMG_DL_ASYNC3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RDMA0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RDMA0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RDMA1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RDMA1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RDMA2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RDMA2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RDMA3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RDMA3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RSZ0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RSZ0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RSZ1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RSZ1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RSZ2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RSZ2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_RSZ3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_RSZ3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_AAL0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_AAL0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_AAL1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_AAL1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_AAL2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_AAL2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_AAL3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_AAL3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TCC0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TCC0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TCC1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TCC1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TCC2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TCC2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TCC3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TCC3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TDSHP0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TDSHP0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TDSHP1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TDSHP1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TDSHP2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TDSHP2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_TDSHP3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_TDSHP3))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_COLOR0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_COLOR0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_COLOR1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_COLOR1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_HDR0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_HDR0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_HDR1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_HDR1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_FG0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_FG0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_FG1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_FG1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_WROT0)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_WROT0))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_WROT1)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_WROT1))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_WROT2)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_WROT2))
+  return -ENODEV;
+ if ((engineFlag & BIT_ULL(CMDQ_ENG_MDP_WROT3)) &&
+     IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_WROT3))
+  return -ENODEV;
+ return cmdqMdpClockOn(engineFlag);
+#else
+ return -EOPNOTSUPP;
+#endif
 }
 
 struct MODULE_BASE {
@@ -1567,6 +1763,10 @@ struct MODULE_BASE {
 
 int32_t cmdqMdpDumpInfo(uint64_t engineFlag, int logLevel)
 {
+	if (!mtk_tb132fu_mdp_dump_begin()) {
+		CMDQ_ERR("MDP engine register observation unavailable during power retirement\n");
+		return 0; /* Optional observation, no hardware/reset success claim. */
+	}
 	if (engineFlag & (1LL << CMDQ_ENG_MDP_RDMA0))
 		cmdq_mdp_dump_rdma(MDP_RDMA0_BASE, "RDMA0");
 
@@ -1708,6 +1908,7 @@ int32_t cmdqMdpDumpInfo(uint64_t engineFlag, int logLevel)
 		}
 	}
 
+	mtk_tb132fu_mdp_dump_end();
 	return 0;
 }
 
@@ -1729,6 +1930,7 @@ int32_t cmdqMdpResetEng(uint64_t engineFlag)
 #ifndef CMDQ_PWR_AWARE
 	return 0;
 #else
+	static atomic_t tb132fu_first_transfer_dumped = ATOMIC_INIT(0);
 	int status = 0;
 	int64_t engineToResetAgain = 0LL;
 	uint32_t mout_bits_old = 0L;
@@ -1738,6 +1940,18 @@ int32_t cmdqMdpResetEng(uint64_t engineFlag)
 
 	CMDQ_PROF_START(0, "MDP_Rst");
 	CMDQ_VERBOSE("Reset MDP(0x%llx) begin\n", engineFlag);
+	/* A timeout normally resets RDMA before its status is printed. Capture
+	 * the first RDMA0/WROT0 failure once, while both engines are still live.
+	 */
+	if ((engineFlag & ((1LL << CMDQ_ENG_MDP_RDMA0) |
+			   (1LL << CMDQ_ENG_MDP_WROT0))) ==
+		((1LL << CMDQ_ENG_MDP_RDMA0) |
+		 (1LL << CMDQ_ENG_MDP_WROT0)) &&
+	    atomic_cmpxchg(&tb132fu_first_transfer_dumped, 0, 1) == 0) {
+		CMDQ_ERR("tb132fu_v93_mdp_prereset engine:0x%llx\n", engineFlag);
+		cmdqMdpDumpInfo((1LL << CMDQ_ENG_MDP_RDMA0) |
+				   (1LL << CMDQ_ENG_MDP_WROT0), 0);
+	}
 
 	/* After resetting each component, */
 	/* we need also reset corresponding MOUT config. */
@@ -2218,6 +2432,329 @@ int32_t cmdqMdpClockOff(uint64_t engineFlag)
 	return 0;
 }
 
+int cmdq_mdp_camera_clock_off(u64 engineFlag)
+{
+#ifdef CMDQ_PWR_AWARE
+ int ret;
+
+	CMDQ_MSG("Disable MDP(0x%llx) clock begin\n", engineFlag);
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_WROT0)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_WROT0,
+			MDP_WROT0_BASE + 0X010, MDP_WROT0_BASE + 0X014,
+			0x1, 0x1, true)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_WROT1)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_WROT1,
+			MDP_WROT1_BASE + 0X010, MDP_WROT1_BASE + 0X014,
+			0x1, 0x1, true)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_WROT2)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_WROT2,
+			MDP_WROT2_BASE + 0X010, MDP_WROT2_BASE + 0X014,
+			0x1, 0x1, true)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_WROT3)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_WROT3,
+			MDP_WROT3_BASE + 0X010, MDP_WROT3_BASE + 0X014,
+			0x1, 0x1, true)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TDSHP0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TDSHP0)) {
+			CMDQ_REG_SET32(MDP_TDSHP0_BASE + 0x100, 0x0);
+			CMDQ_REG_SET32(MDP_TDSHP0_BASE + 0x100, 0x2);
+			CMDQ_REG_SET32(MDP_TDSHP0_BASE + 0x100, 0x0);
+			CMDQ_MSG("Disable MDP_TDSHP0 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TDSHP0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TDSHP1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TDSHP1)) {
+			CMDQ_REG_SET32(MDP_TDSHP1_BASE + 0x100, 0x0);
+			CMDQ_REG_SET32(MDP_TDSHP1_BASE + 0x100, 0x2);
+			CMDQ_REG_SET32(MDP_TDSHP1_BASE + 0x100, 0x0);
+			CMDQ_MSG("Disable MDP_TDSHP1 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TDSHP1);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TDSHP2)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TDSHP2)) {
+			CMDQ_REG_SET32(MDP_TDSHP2_BASE + 0x100, 0x0);
+			CMDQ_REG_SET32(MDP_TDSHP2_BASE + 0x100, 0x2);
+			CMDQ_REG_SET32(MDP_TDSHP2_BASE + 0x100, 0x0);
+			CMDQ_MSG("Disable MDP_TDSHP2 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TDSHP2);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TDSHP3)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TDSHP3)) {
+			CMDQ_REG_SET32(MDP_TDSHP3_BASE + 0x100, 0x0);
+			CMDQ_REG_SET32(MDP_TDSHP3_BASE + 0x100, 0x2);
+			CMDQ_REG_SET32(MDP_TDSHP3_BASE + 0x100, 0x0);
+			CMDQ_MSG("Disable MDP_TDSHP3 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TDSHP3);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RSZ0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_RSZ0)) {
+			CMDQ_REG_SET32(MDP_RSZ0_BASE, 0x0);
+			CMDQ_REG_SET32(MDP_RSZ0_BASE, 0x10000);
+			CMDQ_REG_SET32(MDP_RSZ0_BASE, 0x0);
+
+			CMDQ_MSG("Disable MDP_RSZ0 clock\n");
+
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_RSZ0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RSZ1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_RSZ1)) {
+			CMDQ_REG_SET32(MDP_RSZ1_BASE, 0x0);
+			CMDQ_REG_SET32(MDP_RSZ1_BASE, 0x10000);
+			CMDQ_REG_SET32(MDP_RSZ1_BASE, 0x0);
+
+			CMDQ_MSG("Disable MDP_RSZ1 clock\n");
+
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_RSZ1);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RSZ2)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_RSZ2)) {
+			CMDQ_REG_SET32(MDP_RSZ2_BASE, 0x0);
+			CMDQ_REG_SET32(MDP_RSZ2_BASE, 0x10000);
+			CMDQ_REG_SET32(MDP_RSZ2_BASE, 0x0);
+
+			CMDQ_MSG("Disable MDP_RSZ2 clock\n");
+
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_RSZ2);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RSZ3)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_RSZ3)) {
+			CMDQ_REG_SET32(MDP_RSZ3_BASE, 0x0);
+			CMDQ_REG_SET32(MDP_RSZ3_BASE, 0x10000);
+			CMDQ_REG_SET32(MDP_RSZ3_BASE, 0x0);
+
+			CMDQ_MSG("Disable MDP_RSZ3 clock\n");
+
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_RSZ3);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RDMA0)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_RDMA0, MDP_RDMA0_BASE + 0x008,
+			MDP_RDMA0_BASE + 0x408, 0x7FF00, 0x100, false)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RDMA1)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_RDMA1, MDP_RDMA1_BASE + 0x008,
+			MDP_RDMA1_BASE + 0x408, 0x7FF00, 0x100, false)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RDMA2)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_RDMA2, MDP_RDMA2_BASE + 0x008,
+			MDP_RDMA2_BASE + 0x408, 0x7FF00, 0x100, false)))
+   return ret;
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_RDMA3)) {
+		if ((ret = cmdq_mdp_camera_loop_off(CMDQ_ENG_MDP_RDMA3, MDP_RDMA3_BASE + 0x008,
+			MDP_RDMA3_BASE + 0x408, 0x7FF00, 0x100, false)))
+   return ret;
+	}
+
+	/* Keep K52/Lenovo/Lyriq ordinary link-retirement behavior. Their u64
+	 * bank-1 mask uses bits 37/38/39/41 and is truncated by the 32-bit
+	 * write: both writes deassert reset. Asserting only the MDP end here
+	 * can disturb a DIP-to-MDP asynchronous link between frame jobs. The
+	 * WROT checked reset above still retires the DMA master; the DIP lease,
+	 * completion, clocks, engine accounting and failure quarantine remain
+	 * owned. Keep correctly encoded whole-engine recovery resets separate.
+	 */
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_CAMIN)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_CAMIN)) {
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_MSG("Disable MDP_CAMIN clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_CAMIN);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_CAMIN2)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_CAMIN2)) {
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_MSG("Disable MDP_CAMIN2 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_CAMIN2);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_CAMIN3)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_CAMIN3)) {
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_MSG("Disable MDP_CAMIN3 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_CAMIN3);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_CAMIN4)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_CAMIN4)) {
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_REG_SET32(MMSYS_CONFIG_BASE + 0x704, U32_MAX);
+			CMDQ_MSG("Disable MDP_CAMIN4 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_CAMIN4);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_COLOR0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_COLOR0)) {
+			CMDQ_MSG("Disable MDP_COLOR0 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_COLOR0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_COLOR1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_COLOR1)) {
+			CMDQ_MSG("Disable MDP_COLOR1 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_COLOR1);
+		}
+	}
+
+	/* AAL */
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_AAL0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_AAL0)) {
+			CMDQ_MSG("Disable MDP_AAL0 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_AAL0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_AAL1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_AAL1)) {
+			CMDQ_MSG("Disable MDP_AAL1 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_AAL1);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_AAL2)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_AAL2)) {
+			CMDQ_MSG("Disable MDP_AAL2 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_AAL2);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_AAL3)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_AAL3)) {
+			CMDQ_MSG("Disable MDP_AAL3 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_AAL3);
+		}
+	}
+	/* HDR */
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_HDR0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_HDR0)) {
+			CMDQ_MSG("Disable MDP_HDR0 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_HDR0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_HDR1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_HDR1)) {
+			CMDQ_MSG("Disable MDP_HDR1 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_HDR1);
+		}
+	}
+
+	/* TCC */
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TCC0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TCC0)) {
+			CMDQ_MSG("Disable MDP_TCC0 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TCC0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TCC1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TCC1)) {
+			CMDQ_MSG("Disable MDP_TCC1 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TCC1);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TCC2)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TCC2)) {
+			CMDQ_MSG("Disable MDP_TCC2 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TCC2);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_TCC3)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_TCC3)) {
+			CMDQ_MSG("Disable MDP_TCC3 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_TCC3);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_FG0)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_FG0)) {
+			CMDQ_MSG("Disable MDP_FG0 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_FG0);
+		}
+	}
+
+	if (engineFlag & (1LL << CMDQ_ENG_MDP_FG1)) {
+		if (cmdq_mdp_get_func()->mdpClockIsOn(CMDQ_ENG_MDP_FG1)) {
+			CMDQ_MSG("Disable MDP_FG1 clock\n");
+			cmdq_mdp_get_func()->enableMdpClock(false,
+				CMDQ_ENG_MDP_FG1);
+		}
+	}
+
+	CMDQ_MSG("Disable MDP(0x%llx) clock end\n", engineFlag);
+#endif				/* #ifdef CMDQ_PWR_AWARE */
+
+	return 0;
+}
+
 static s32 mdp_is_mod_suspend(struct EngineStruct *engine_list)
 {
 	s32 status = 0;
@@ -2361,6 +2898,9 @@ void cmdqMdpInitialSetting(struct platform_device *pdev)
 	/* must porting in dts */
 	larb2 = mdp_init_larb(pdev, 0);
 	larb3 = mdp_init_larb(pdev, 1);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER) && IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI)
+	tb132fu_mdp_demand_ready();
+#endif
 }
 
 uint32_t cmdq_mdp_get_larb_count(void)
@@ -2454,41 +2994,164 @@ struct device *cmdq_mdp_get_larb_device(void)
 	return larb2;
 }
 
-static void mdp_enable_larb(bool enable, struct device *larb)
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER) && IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI)
+#include "tb132fu-mdp-demand.inc"
+#else
+static s32 mdp_enable_larb(bool enable, struct device *larb)
 {
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI)
+	s32 ret;
+
 	if (!larb) {
 		CMDQ_ERR("%s smi larb not support\n", __func__);
-		return;
+		return -ENODEV;
 	}
+	/* The qualified MDP suppliers use SMI_CTRL, not runtime-PM domains. */
+	if (!dev_get_drvdata(larb))
+		return -ENODEV;
+	if (mtk_smi_ctrl_type(larb) != SMI_CTRL)
+		return -EINVAL;
 
 	if (enable) {
-		int ret = pm_runtime_resume_and_get(larb);
-
-		cmdq_mdp_enable_clock_APB(enable);
-		cmdq_mdp_enable_clock_APMCU_GALS(enable);
-		cmdq_mdp_enable_clock_MDP_MUTEX0(enable);
-
+		ret = mtk_smi_larb_enable(larb);
 		if (ret)
-			CMDQ_ERR("%s enable fail ret:%d\n",
-				__func__, ret);
+			return ret;
+		ret = (s32)cmdq_mdp_enable_clock_APB(true);
+		if (ret)
+			goto disable_larb;
+		ret = (s32)cmdq_mdp_enable_clock_APMCU_GALS(true);
+		if (ret)
+			goto disable_apb;
+		ret = (s32)cmdq_mdp_enable_clock_MDP_MUTEX0(true);
+		if (ret)
+			goto disable_gals;
 	} else {
-		/* disable, reverse the sequence */
-		cmdq_mdp_enable_clock_MDP_MUTEX0(enable);
-		cmdq_mdp_enable_clock_APB(enable);
-		cmdq_mdp_enable_clock_APMCU_GALS(enable);
-		pm_runtime_put_sync(larb);
+		cmdq_mdp_enable_clock_MDP_MUTEX0(false);
+		cmdq_mdp_enable_clock_APMCU_GALS(false);
+		cmdq_mdp_enable_clock_APB(false);
+		return mtk_smi_larb_disable(larb);
 	}
+	return 0;
+
+disable_gals:
+	cmdq_mdp_enable_clock_APMCU_GALS(false);
+disable_apb:
+	cmdq_mdp_enable_clock_APB(false);
+disable_larb:
+	mtk_smi_larb_disable(larb);
+	CMDQ_ERR("%s acquisition failed: %d\n", __func__, ret);
+	return ret;
+#else
+	return -EOPNOTSUPP;
 #endif
 }
+#endif
 
 static s32 cmdq_mdp_enable_common_clock(bool enable, u64 engine_flag)
 {
-	if (engine_flag & MDP_ENG_LARB2)
-		mdp_enable_larb(enable, larb2);
-	if (engine_flag & MDP_ENG_LARB3)
-		mdp_enable_larb(enable, larb3);
+	bool use_larb2 = engine_flag & MDP_ENG_LARB2;
+	bool use_larb3 = engine_flag & MDP_ENG_LARB3;
+	s32 ret, unwind;
+
+	/* Both suppliers can occur in one job; release every acquired hold. */
+	if (!enable) {
+		ret = use_larb3 ? mdp_enable_larb(false, larb3) : 0;
+		unwind = use_larb2 ? mdp_enable_larb(false, larb2) : 0;
+		return ret ? ret : unwind;
+	}
+	if (use_larb2) {
+		ret = mdp_enable_larb(true, larb2);
+		if (ret)
+			return ret;
+	}
+	if (use_larb3) {
+		ret = mdp_enable_larb(true, larb3);
+		if (ret) {
+			if (use_larb2) {
+				unwind = mdp_enable_larb(false, larb2);
+				if (unwind) {
+					CMDQ_ERR("LARB2 unwind failed after LARB3 acquisition: %d\n", unwind);
+					return -EUCLEAN;
+				}
+			}
+			return ret;
+		}
+	}
 	return 0;
+}
+
+extern int mtk_smi_tb132fu_camera_larb_enable(struct device *larb);
+extern int mtk_smi_tb132fu_camera_larb_disable(struct device *larb);
+
+int cmdq_mdp_camera_common_clock(struct cmdqRecStruct *handle, bool enable)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
+ static u32 (*const clocks[])(bool) = {
+  cmdq_mdp_enable_clock_APB,
+  cmdq_mdp_enable_clock_APMCU_GALS,
+  cmdq_mdp_enable_clock_MDP_MUTEX0,
+ };
+ struct device *larbs[] = { larb2, larb3 };
+ u32 use = (handle->engineFlag & MDP_ENG_LARB2 ? BIT(0) : 0) |
+           (handle->engineFlag & MDP_ENG_LARB3 ? BIT(1) : 0);
+ int i, j, ret;
+
+ if (!use) {
+  /* This exact pure-ISP task owns no MDP common-clock or larb vote.
+   * Its retained native DIP file owns IMG power, clocks, IRQ and maps.
+   * Validate the same lease on acquisition and inverse; poison retains it.
+   */
+  if (!cmdq_mdp_camera_front_supported(handle) ||
+      !cmdq_mdp_camera_packet_supported(handle))
+   return -EOPNOTSUPP;
+  if (handle->camera_larbs || handle->camera_common_clocks)
+   return -EUCLEAN;
+  return tb132fu_mdp_lifetime_check_dip(handle->camera_life);
+ }
+ if (enable) {
+  if (IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_APB) ||
+      IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_APMCU_GALS) ||
+      IS_ERR_OR_NULL(gCmdqMdpModuleClock.clk_MDP_MUTEX0))
+   return -ENODEV;
+  for (i = 0; i < ARRAY_SIZE(larbs); i++) {
+   if (!(use & BIT(i)))
+    continue;
+   ret = mtk_smi_tb132fu_camera_larb_enable(larbs[i]);
+   if (ret)
+    return ret; /* retained partial transaction is poison, never blind put */
+   handle->camera_larbs |= BIT(i);
+   for (j = 0; j < ARRAY_SIZE(clocks); j++) {
+    ret = (s32)clocks[j](true);
+    if (ret)
+     return ret;
+    handle->camera_common_clocks |= BIT(i * ARRAY_SIZE(clocks) + j);
+   }
+  }
+  return 0;
+ }
+ for (i = ARRAY_SIZE(larbs) - 1; i >= 0; i--) {
+  if (!(handle->camera_larbs & BIT(i)))
+   continue;
+  /* Refusal leaves this larb and its common clocks owned. */
+  ret = mtk_smi_tb132fu_camera_larb_disable(larbs[i]);
+  if (ret)
+   return ret;
+  handle->camera_larbs &= ~BIT(i);
+  for (j = ARRAY_SIZE(clocks) - 1; j >= 0; j--) {
+   u32 bit = BIT(i * ARRAY_SIZE(clocks) + j);
+
+   if (!(handle->camera_common_clocks & bit))
+    continue;
+   ret = (s32)clocks[j](false);
+   if (ret)
+    return ret;
+   handle->camera_common_clocks &= ~bit;
+  }
+ }
+ return 0;
+#else
+ return -EOPNOTSUPP;
+#endif
 }
 
 static void cmdq_mdp_check_hw_status(struct cmdqRecStruct *handle)
@@ -3048,4 +3711,3 @@ void cmdq_mdp_platform_function_setting(void)
 }
 
 MODULE_LICENSE("GPL");
-

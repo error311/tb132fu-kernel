@@ -72,8 +72,13 @@ extern void mt_cpufreq_setvolt_ocp_registerCB(cpuVoltsampler_func pCB);
 extern unsigned int mt_cpufreq_find_Vboot_idx(unsigned int cluster_id);
 
 /* Upower */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+extern int mt_cpufreq_get_cpu_level(unsigned int *level);
+extern int mt_cpufreq_get_admitted_level(unsigned int *level);
+#else
 extern unsigned int mt_cpufreq_get_cpu_level(void);
 extern unsigned int _mt_cpufreq_get_cpu_level(void);
+#endif
 
 /* CPI */
 extern unsigned int mt_cpufreq_get_cur_freq_idx(unsigned int cluster_id);

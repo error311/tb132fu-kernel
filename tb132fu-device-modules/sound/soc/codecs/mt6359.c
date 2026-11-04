@@ -15,6 +15,7 @@
 #include <linux/nvmem-consumer.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/mediatek/pmic_wrap.h>
 #include <sound/tlv.h>
 #include <sound/soc.h>
 #include <sound/core.h>
@@ -24,7 +25,7 @@
 #elif IS_ENABLED(CONFIG_DEVICE_MODULES_SND_SOC_MT6359)
 #include "mt6359.h"
 #endif
-#if IS_ENABLED(CONFIG_SND_SOC_MT6359P_ACCDET)
+#if IS_REACHABLE(CONFIG_SND_SOC_MT6359P_ACCDET)
 #include "mt6359p-accdet.h"
 #endif
 
@@ -1400,7 +1401,7 @@ static int mtk_hp_impedance_disable(struct mt6359_priv *priv)
 	/* Disable AUD_ZCD */
 	zcd_enable(priv, false, DEVICE_HP);
 
-#if IS_ENABLED(CONFIG_SND_SOC_MT6359P_ACCDET)
+#if IS_REACHABLE(CONFIG_SND_SOC_MT6359P_ACCDET)
 	/* from accdet request */
 	accdet_modify_vref_volt();
 #endif
@@ -4776,7 +4777,7 @@ static int dc_trim_thread(void *arg)
 
 	get_hp_trim_offset(priv, false);
 
-#if IS_ENABLED(CONFIG_SND_SOC_MT6359P_ACCDET)
+#if IS_REACHABLE(CONFIG_SND_SOC_MT6359P_ACCDET)
 	accdet_late_init(0);
 #endif
 	mic_type_default_init(priv);
@@ -5086,6 +5087,9 @@ static int get_hp_current_calibrate_val(struct mt6359_priv *priv)
 	int ret = 0;
 	unsigned short efuse_val = 0;
 	int value, sign;
+
+	if (IS_ERR_OR_NULL(priv->hp_efuse))
+		return 0;
 
 	/* set eFuse register index */
 	/* HPDET_COMP[6:0] @ efuse bit 1792 ~ 1798 */
@@ -5519,6 +5523,10 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 	struct snd_card *card = sndcard->snd_card;
 	int ret = 0;
 
+	if (!priv || IS_ERR_OR_NULL(priv->regmap))
+		return dev_err_probe(cmpnt->dev, -ENODEV,
+				     "MT6359 private regmap is unavailable\n");
+
 	codec_dev_attr_reg.private = priv;
 	ret = snd_card_add_dev_attr(card, &codec_bin_attr_group);
 	if (ret)
@@ -5534,6 +5542,12 @@ static int mt6359_codec_probe(struct snd_soc_component *cmpnt)
 	snd_soc_add_component_controls(cmpnt,
 				       mt6359_snd_vow_controls,
 				       ARRAY_SIZE(mt6359_snd_vow_controls));
+	/* Card rebind has been observed with the device's drvdata cleared after
+	 * control registration. Restore the platform probe's private state before
+	 * calibration and subsequent component callbacks use it again.
+	 */
+	if (snd_soc_component_get_drvdata(cmpnt) != priv)
+		snd_soc_component_set_drvdata(cmpnt, priv);
 
 	priv->hp_current_calibrate_val = get_hp_current_calibrate_val(priv);
 
@@ -6664,8 +6678,12 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
 	unsigned int mic_type_mux[3];
 	struct device *dev = priv->dev;
 	struct device_node *np;
+	bool pwrap_phandle;
 
-	np = of_get_child_by_name(dev->parent->of_node, "mt6359codec");
+	pwrap_phandle = of_find_property(dev->of_node,
+					"mediatek,pwrap-regmap", NULL);
+	np = pwrap_phandle ? dev->of_node :
+		of_get_child_by_name(dev->parent->of_node, "mt6359codec");
 	if (!np)
 		return -EINVAL;
 
@@ -6689,6 +6707,8 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
 		for (i = MUX_MIC_TYPE_0; i <= MUX_MIC_TYPE_2; ++i)
 			priv->mux_select[i] = mic_type_mux[i];
 	}
+	if (!pwrap_phandle)
+		of_node_put(np);
 
 	ret = of_property_read_bool(dev->of_node, "vow_dmic_lp");
 	if (ret) {
@@ -6697,6 +6717,16 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
 		dev_info(dev, "%s() vow_dmic_lp node not exist, default off.\n",
 			 __func__);
 		priv->vow_dmic_lp = 0;
+	}
+
+	/* The Lenovo root codec node uses PMIC register access and has none of
+	 * the donor's separate IIO, efuse, or vaud18 supplier properties.
+	 */
+	if (pwrap_phandle) {
+		priv->hpofs_cal_auxadc = ERR_PTR(-ENODEV);
+		priv->hp_efuse = ERR_PTR(-ENODEV);
+		priv->reg_vaud18 = ERR_PTR(-ENODEV);
+		return 0;
 	}
 
 	/* get auxadc channel */
@@ -6743,8 +6773,9 @@ static int mt6359_parse_dt(struct mt6359_priv *priv)
 static int mt6359_platform_driver_probe(struct platform_device *pdev)
 {
 	struct mt6359_priv *priv;
+	struct device_node *pwrap_node;
+	struct mt6397_chip *mt6397;
 	int ret;
-	struct mt6397_chip *mt6397 = dev_get_drvdata(pdev->dev.parent);
 
 	dev_info(&pdev->dev, "%s(), dev name %s\n",
 		 __func__, dev_name(&pdev->dev));
@@ -6753,9 +6784,24 @@ static int mt6359_platform_driver_probe(struct platform_device *pdev)
 	if (!priv)
 		return -ENOMEM;
 
-	priv->regmap = mt6397->regmap;
+	/* Lenovo places this codec outside the PMIC MFD and names its regmap. */
+	pwrap_node = of_parse_phandle(pdev->dev.of_node,
+				     "mediatek,pwrap-regmap", 0);
+	if (pwrap_node) {
+		priv->regmap = pwrap_node_to_regmap(pwrap_node);
+		of_node_put(pwrap_node);
+	} else {
+		mt6397 = dev_get_drvdata(pdev->dev.parent);
+		if (!mt6397)
+			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+					     "PMIC parent is not ready\n");
+		priv->regmap = mt6397->regmap;
+	}
 	if (IS_ERR(priv->regmap))
 		return PTR_ERR(priv->regmap);
+	if (!priv->regmap)
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+				     "PMIC regmap is not ready\n");
 
 	dev_set_drvdata(&pdev->dev, priv);
 	priv->dev = &pdev->dev;

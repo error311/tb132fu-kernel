@@ -3,6 +3,8 @@
 // Copyright (c) 2020 MediaTek Inc.
 
 #include <linux/platform_device.h>
+#include <linux/interrupt.h>
+#include <linux/atomic.h>
 #include <linux/mfd/mt6359p/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
@@ -31,6 +33,7 @@
  */
 struct mt6359p_regulator_info {
 	struct regulator_desc desc;
+	atomic_t vibr_oc_fault;
 	u32 status_reg;
 	u32 qi;
 	u32 da_vsel_reg;
@@ -206,6 +209,19 @@ static const struct linear_range mt_volt_range7[] = {
 
 static const struct linear_range mt_volt_range8[] = {
 	REGULATOR_LINEAR_RANGE(506250, 0, 0x7f, 6250),
+};
+
+/* The fitted SCP route lacks a VCORE_SSHUB child. Supply constraints for
+ * that exact board/PMIC/descriptor combination without changing boot state.
+ */
+static const struct regulator_init_data mt6359p_tb132fu_sshub_init_data = {
+	.constraints = {
+		.name = "VCORE_SSHUB",
+		.min_uV = 400000,
+		.max_uV = 1193750,
+		.valid_ops_mask = REGULATOR_CHANGE_VOLTAGE |
+				      REGULATOR_CHANGE_STATUS,
+	},
 };
 
 static const u32 vsim1_voltages[] = {
@@ -488,13 +504,23 @@ static const struct regulator_ops mt6359p_volt_range_ops = {
 	.get_mode = mt6359p_regulator_get_mode,
 };
 
+/* A latched VIBR overcurrent cannot be erased by a late client enable. */
+static int mt6359p_vibr_guarded_enable(struct regulator_dev *rdev)
+{
+ struct mt6359p_regulator_info *info = rdev_get_drvdata(rdev);
+ if (rdev_get_id(rdev) == MT6359P_ID_VIBR &&
+     atomic_read(&info->vibr_oc_fault))
+  return -EIO;
+ return regulator_enable_regmap(rdev);
+}
+
 static const struct regulator_ops mt6359p_volt_table_ops = {
 	.list_voltage = regulator_list_voltage_table,
 	.map_voltage = regulator_map_voltage_iterate,
 	.set_voltage_sel = regulator_set_voltage_sel_regmap,
 	.get_voltage_sel = regulator_get_voltage_sel_regmap,
 	.set_voltage_time_sel = regulator_set_voltage_time_sel,
-	.enable = regulator_enable_regmap,
+	.enable = mt6359p_vibr_guarded_enable,
 	.disable = regulator_disable_regmap,
 	.is_enabled = regulator_is_enabled_regmap,
 	.get_status = mt6359p_get_status,
@@ -877,14 +903,252 @@ static struct mt6359p_regulator_info mt6359p_regulators[] = {
 	}
 };
 
+struct mt6359p_vibr_oc {
+ struct regulator_dev *rdev;
+ int irq;
+};
+
+static void mt6359p_vibr_oc_stop(void *data)
+{
+ struct mt6359p_vibr_oc *oc = data;
+ /* Added after rdev registration: synchronize before its devres release. */
+ disable_irq(oc->irq);
+ synchronize_irq(oc->irq);
+}
+
+static irqreturn_t mt6359p_vibr_oc_irq(int irq, void *data)
+{
+ struct mt6359p_vibr_oc *oc = data;
+ struct mt6359p_regulator_info *info;
+ if (!oc->rdev)
+  return IRQ_NONE;
+ info = rdev_get_drvdata(oc->rdev);
+ /* Latched until reboot; do not continuously retrigger a persistent fault. */
+ disable_irq_nosync(irq);
+ atomic_set(&info->vibr_oc_fault, 1);
+ ww_mutex_lock(&oc->rdev->mutex, NULL);
+ regulator_notifier_call_chain(oc->rdev, REGULATOR_EVENT_OVER_CURRENT, NULL);
+ ww_mutex_unlock(&oc->rdev->mutex);
+ return IRQ_HANDLED;
+}
+
+static bool mt6359p_tb132fu_sshub_child(const struct device_node *child)
+{
+	const char *compatible;
+	bool child_match, property_match = false;
+
+	child_match = !strcmp(child->name, "buck-vcore-sshub") ||
+		      !strcmp(child->name, "buck_vcore_sshub");
+	if (!of_property_read_string(child, "regulator-compatible", &compatible))
+		property_match = !strcmp(compatible, "buck-vcore-sshub") ||
+				 !strcmp(compatible, "buck_vcore_sshub");
+	return child_match || property_match;
+}
+
+static int mt6359p_tb132fu_sshub_fallback(struct platform_device *pdev,
+					  struct mt6397_chip *mt6397,
+					  struct mt6359p_regulator_info *info,
+					  const struct regulator_init_data **init_data)
+{
+	struct device_node *container, *pmic, *child;
+	const struct linear_range *range;
+	bool present = false;
+	int ret = 0;
+
+	*init_data = NULL;
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893"))
+		return 0;
+
+	container = of_find_node_by_path("/pwrap@10026000/mt6359-pmic/mt6359regulator");
+	if (!container)
+		return -ENODEV;
+	pmic = of_get_parent(container);
+	if (pdev->dev.of_node != container || !pmic ||
+	    !of_device_is_compatible(pmic, "mediatek,mt6359-pmic") ||
+	    mt6397->chip_id != MT6359P_CHIP_ID) {
+		ret = -EXDEV;
+		goto out;
+	}
+
+	if (info->desc.id != MT6359P_ID_VCORE_SSHUB ||
+	    strcmp(info->desc.name, "VCORE_SSHUB") ||
+	    !info->desc.of_match ||
+	    strcmp(info->desc.of_match, "buck-vcore-sshub") ||
+	    info->desc.vsel_reg != 0x15aa ||
+	    info->desc.vsel_mask != GENMASK(10, 4) ||
+	    info->desc.n_voltages != 0x80 ||
+	    info->desc.n_linear_ranges != 1 ||
+	    info->desc.linear_ranges != mt_volt_range2) {
+		ret = -EXDEV;
+		goto out;
+	}
+	range = &info->desc.linear_ranges[0];
+	if (range->min != 400000 || range->min_sel != 0 ||
+	    range->max_sel != 0x7f || range->step != 6250) {
+		ret = -EXDEV;
+		goto out;
+	}
+
+	/* Include unavailable and malformed children.  Their presence belongs to
+	 * DT and must never be hidden by this fitted fallback.
+	 */
+	for_each_child_of_node(container, child) {
+		if (mt6359p_tb132fu_sshub_child(child)) {
+			present = true;
+			of_node_put(child);
+			break;
+		}
+	}
+	if (!present)
+		*init_data = &mt6359p_tb132fu_sshub_init_data;
+out:
+	of_node_put(pmic);
+	of_node_put(container);
+	return ret;
+}
+
+struct mt6359p_tb132fu_sshub_deferred {
+	struct platform_device *pdev;
+	struct mt6397_chip *chip;
+	bool prepared;
+	bool attempted;
+	bool registered;
+	int error;
+};
+
+static DEFINE_MUTEX(mt6359p_tb132fu_sshub_lock);
+static struct mt6359p_tb132fu_sshub_deferred mt6359p_tb132fu_sshub;
+
+static void mt6359p_tb132fu_sshub_release(void *data)
+{
+	mutex_lock(&mt6359p_tb132fu_sshub_lock);
+	if (mt6359p_tb132fu_sshub.pdev == data)
+		memset(&mt6359p_tb132fu_sshub, 0,
+		       sizeof(mt6359p_tb132fu_sshub));
+	mutex_unlock(&mt6359p_tb132fu_sshub_lock);
+}
+
+int mt6359p_tb132fu_register_sshub(struct device *consumer)
+{
+	struct mt6359p_tb132fu_sshub_deferred *deferred =
+		&mt6359p_tb132fu_sshub;
+	const struct regulator_init_data *init_data;
+	struct regulator_config config = {};
+	struct mt6359p_regulator_info *info =
+		&mt6359p_regulators[MT6359P_ID_VCORE_SSHUB];
+	struct device_node *canonical;
+	struct regulator_dev *rdev;
+	int ret;
+
+	if (!consumer)
+		return -EINVAL;
+	canonical = of_find_node_by_path("/scp_dvfs");
+	if (!canonical)
+		return -ENODEV;
+	if (canonical != consumer->of_node ||
+	    !of_device_is_available(canonical) ||
+	    !of_device_is_compatible(canonical, "mediatek,scp_dvfs")) {
+		ret = -EXDEV;
+		goto node_out;
+	}
+	mutex_lock(&mt6359p_tb132fu_sshub_lock);
+	if (!deferred->prepared || !deferred->pdev || !deferred->chip) {
+		ret = -EPROBE_DEFER;
+		goto unlock;
+	}
+	if (deferred->registered) {
+		ret = 0;
+		goto unlock;
+	}
+	if (deferred->attempted) {
+		ret = deferred->error ?: -EALREADY;
+		goto unlock;
+	}
+	deferred->attempted = true;
+	ret = mt6359p_tb132fu_sshub_fallback(deferred->pdev,
+					     deferred->chip, info,
+					     &init_data);
+	if (ret)
+		goto failed;
+	/* A DT-owned descriptor must have been registered during provider probe.
+	 * The runtime path exists only for the authenticated missing child.
+	 */
+	if (init_data != &mt6359p_tb132fu_sshub_init_data) {
+		ret = -EXDEV;
+		goto failed;
+	}
+	config.dev = &deferred->pdev->dev;
+	config.driver_data = info;
+	config.regmap = deferred->chip->regmap;
+	config.init_data = init_data;
+	rdev = devm_regulator_register(&deferred->pdev->dev, &info->desc,
+				       &config);
+	if (IS_ERR(rdev)) {
+		ret = PTR_ERR(rdev);
+		goto failed;
+	}
+	deferred->registered = true;
+	deferred->error = 0;
+	ret = 0;
+	goto unlock;
+failed:
+	deferred->error = ret;
+unlock:
+	mutex_unlock(&mt6359p_tb132fu_sshub_lock);
+node_out:
+	of_node_put(canonical);
+	return ret;
+}
+
 static int mt6359p_regulator_probe(struct platform_device *pdev)
 {
 	struct mt6397_chip *mt6397 = dev_get_drvdata(pdev->dev.parent);
 	struct regulator_config config = {};
 	struct regulator_dev *rdev;
-	int i;
+	const struct regulator_init_data *init_data;
+	struct mt6359p_vibr_oc *oc;
+	bool defer_sshub = false;
+	int i, irq, ret;
+
+	/* Resolve the newly used rail's deferred IRQ before publication. */
+	irq = platform_get_irq_byname(pdev, "VIBR");
+	if (irq == -EPROBE_DEFER)
+		return irq;
+	oc = devm_kzalloc(&pdev->dev, sizeof(*oc), GFP_KERNEL);
+	if (!oc)
+		return -ENOMEM;
+	if (irq >= 0) {
+		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
+			mt6359p_vibr_oc_irq,
+			IRQF_TRIGGER_HIGH | IRQF_ONESHOT | IRQF_NO_AUTOEN,
+			"mt6359p-vibr-oc", oc);
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		if (ret)
+			irq = ret;
+	}
+	if (irq < 0)
+		dev_err(&pdev->dev,
+			"VIBR unavailable: OC IRQ %d; other rails retained\n",
+			irq);
+
 
 	for (i = 0; i < MT6359P_MAX_REGULATOR; i++) {
+		if (i == MT6359P_ID_VIBR && irq < 0)
+			continue;
+		config.init_data = NULL;
+		if (i == MT6359P_ID_VCORE_SSHUB) {
+			ret = mt6359p_tb132fu_sshub_fallback(pdev, mt6397,
+							     &mt6359p_regulators[i],
+							     &init_data);
+			if (ret)
+				return ret;
+			if (init_data == &mt6359p_tb132fu_sshub_init_data) {
+				defer_sshub = true;
+				continue;
+			}
+		}
 		config.dev = &pdev->dev;
 		config.driver_data = &mt6359p_regulators[i];
 		config.regmap = mt6397->regmap;
@@ -897,6 +1161,31 @@ static int mt6359p_regulator_probe(struct platform_device *pdev)
 				mt6359p_regulators[i].desc.name);
 			return PTR_ERR(rdev);
 		}
+		if (i == MT6359P_ID_VIBR) {
+			oc->rdev = rdev;
+			oc->irq = irq;
+			ret = devm_add_action_or_reset(&pdev->dev,
+						       mt6359p_vibr_oc_stop, oc);
+			if (ret)
+				return ret;
+			enable_irq(irq);
+		}
+	}
+	if (defer_sshub) {
+		ret = devm_add_action_or_reset(&pdev->dev,
+					       mt6359p_tb132fu_sshub_release,
+					       pdev);
+		if (ret)
+			return ret;
+		mutex_lock(&mt6359p_tb132fu_sshub_lock);
+		if (mt6359p_tb132fu_sshub.prepared) {
+			mutex_unlock(&mt6359p_tb132fu_sshub_lock);
+			return -EBUSY;
+		}
+		mt6359p_tb132fu_sshub.pdev = pdev;
+		mt6359p_tb132fu_sshub.chip = mt6397;
+		mt6359p_tb132fu_sshub.prepared = true;
+		mutex_unlock(&mt6359p_tb132fu_sshub_lock);
 	}
 
 	return 0;

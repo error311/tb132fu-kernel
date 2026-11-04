@@ -16,6 +16,10 @@
 #include "mtk_eem_internal_ap.h"
 #include "mtk_eem_internal.h"
 #include "mtk_cpufreq_api.h"
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+extern int eem_native_detector_id(struct eem_det *det);
+extern int eem_native_validate_apply(struct eem_det *det);
+#endif
 
 #ifdef CORN_LOAD
 #include "vpu_dvfs.h"
@@ -47,7 +51,14 @@ struct eem_det_ops cpu_det_ops = {
 unsigned int detid_to_dvfsid(struct eem_det *det)
 {
 	unsigned int cpudvfsindex;
-	enum eem_det_id detid = det_to_id(det);
+	enum eem_det_id detid;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ int native_id = eem_native_detector_id(det);
+ if (native_id < 0) return NR_MT_CPU_DVFS;
+ detid = native_id;
+#else
+ detid = det_to_id(det);
+#endif
 
 	if (detid == EEM_DET_L)
 		cpudvfsindex = MT_CPU_DVFS_LL;
@@ -84,11 +95,31 @@ int get_volt_cpu(struct eem_det *det)
 /* volt_tbl_pmic is convert from 10uV */
 int set_volt_cpu(struct eem_det *det)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ int ret, id, i;
+ ret = eem_native_validate_apply(det);
+ if (ret) return ret;
+ id = eem_native_detector_id(det);
+ if (id < 0) return id;
+ mutex_lock(&record_mutex);
+ for (i = 0; i < NR_FREQ; i++) record_tbl_locked[i] = det->volt_tbl_pmic[i];
+ if (record_tbl_locked[0] < det->volt_tbl_orig[NR_FREQ - 1])
+  ret = -ERANGE;
+ else
+  ret = mt_cpufreq_update_volt(id, record_tbl_locked, NR_FREQ);
+ mutex_unlock(&record_mutex);
+ return ret;
+#else
+
 	int value = 0;
 	int errcheck = 0;
 	enum eem_det_id cpudvfsindex;
 
 	FUNC_ENTER(FUNC_LV_HELP);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ value = eem_native_validate_apply(det);
+ if (value) return value;
+#endif
 
 	mutex_lock(&record_mutex);
 
@@ -137,6 +168,7 @@ int set_volt_cpu(struct eem_det *det)
 
 	return value;
 
+#endif
 }
 
 void restore_default_volt_cpu(struct eem_det *det)

@@ -193,6 +193,10 @@ int mtk_mipi_tx_dphy_lane_config(struct phy *phy,
 	struct mtk_panel_ext *mtk_panel, bool is_master);
 int mtk_mipi_tx_cphy_lane_config(struct phy *phy,
 	struct mtk_panel_ext *mtk_panel, bool is_master);
+int mtk_mipi_tx_dphy_lane_config_mt6858(struct phy *phy,
+	struct mtk_panel_ext *mtk_panel, bool is_master, struct mtk_drm_crtc *mtk_crtc);
+int mtk_mipi_tx_cphy_lane_config_mt6858(struct phy *phy,
+	struct mtk_panel_ext *mtk_panel, bool is_master, struct mtk_drm_crtc *mtk_crtc);
 int mtk_mipi_tx_dphy_lane_config_mt6983(struct phy *phy,
 	struct mtk_panel_ext *mtk_panel, bool is_master);
 int mtk_mipi_tx_cphy_lane_config_mt6983(struct phy *phy,

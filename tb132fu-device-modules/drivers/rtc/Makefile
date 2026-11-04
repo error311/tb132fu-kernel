@@ -10,3 +10,5 @@ ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include/
 
 #obj-$(CONFIG_DEVICE_MODULES_RTC_DRV_MT6397)	+= rtc-mt6397.o
 #obj-$(CONFIG_RTC_DRV_MT6685)	+= rtc-mt6685.o
+
+obj-$(CONFIG_RTC_DRV_TB132FU_MT6359P) += rtc-tb132fu-mt6359p.o

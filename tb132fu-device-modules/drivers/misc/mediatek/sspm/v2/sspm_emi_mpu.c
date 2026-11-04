@@ -1,42 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * Copyright (C) 2011-2015 MediaTek Inc.
- */
-
-#include <linux/module.h>       /* needed by all modules */
+/* Checked synchronous K52 policy, implemented by the genuine EMI provider. */
+#include <linux/device.h>
+#include <linux/platform_device.h>
+#include <linux/errno.h>
+#include <soc/mediatek/mt6893_sspm_owner.h>
 #include "sspm_define.h"
+#include "sspm_reservedmem.h"
 
-
-#if SSPM_EMI_PROTECTION_SUPPORT
-#include <memory/mediatek/emi.h>
-
-static unsigned long long sspm_start;
-static unsigned long long sspm_end;
-
-void __init sspm_set_emi_mpu(phys_addr_t base, phys_addr_t size)
-{
-	sspm_start = base;
-	sspm_end = base + size - 1;
-}
-
-static int __init post_sspm_set_emi_mpu(void)
-{
-	struct emimpu_region_t rg_info;
-
-	mtk_emimpu_init_region(&rg_info, SSPM_MPU_REGION_ID);
-
-	mtk_emimpu_set_addr(&rg_info, sspm_start, sspm_end);
-
-	mtk_emimpu_set_apc(&rg_info, 0, MTK_EMIMPU_NO_PROTECTION);
-	mtk_emimpu_set_apc(&rg_info, 8, MTK_EMIMPU_NO_PROTECTION);
-
-	mtk_emimpu_set_protection(&rg_info);
-
-	mtk_emimpu_free_region(&rg_info);
-
-	return 0;
-}
-
-late_initcall(post_sspm_set_emi_mpu);
-
+#if !SSPM_EMI_PROTECTION_SUPPORT
+#error "SSPM protected owner cannot be built with its protection path disabled"
 #endif
+
+int sspm_set_emi_mpu(phys_addr_t base, phys_addr_t size)
+{
+	if (!sspm_pdev)
+		return -ENODEV;
+	/* Firmware initialization must be complete and the lifetime guard live.
+	 * The provider still validates/programs the same exact K52 policy.
+	 */
+	return mtk_emimpu_protect_sspm(&sspm_pdev->dev, base, size,
+				       mt6893_sspm_owner_begin_protection);
+}

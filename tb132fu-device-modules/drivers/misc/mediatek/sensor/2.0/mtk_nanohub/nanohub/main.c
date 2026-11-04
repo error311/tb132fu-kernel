@@ -131,6 +131,13 @@ nanohub_probe(struct device *dev, struct nanohub_device *nano_dev)
 	return nano_dev;
 }
 
+void nanohub_remove(struct nanohub_device *nano_dev)
+{
+	if (g_nanohub_data_p && nano_dev &&
+	    g_nanohub_data_p == nano_dev->drv_data)
+		g_nanohub_data_p = NULL;
+}
+
 int nanohub_suspend(struct nanohub_device *nano_dev)
 {
 	struct nanohub_data *data = nano_dev->drv_data;
@@ -163,6 +170,13 @@ int nanohub_init(void)
 		ret = nanohub_ipi_init();
 #endif
 	return ret;
+}
+
+void nanohub_exit(void)
+{
+#ifdef CONFIG_NANOHUB_MTK_IPI
+	nanohub_ipi_exit();
+#endif
 }
 
 MODULE_AUTHOR("Ben Fennema");

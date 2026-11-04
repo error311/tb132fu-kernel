@@ -79,6 +79,8 @@ void mtk_smi_check_comm_ref_cnt(struct device *dev);
 void mtk_smi_check_larb_ref_cnt(struct device *dev);
 int mtk_smi_larb_ultra_dis(struct device *larbdev, bool is_dis);
 int mtk_smi_larb_enable(struct device *larbdev);
+/* Fitted builtin caller: report failed-enable supplier inverse separately. */
+int mtk_smi_tb132fu_larb_enable_checked(struct device *larbdev, int *inverse_error);
 int mtk_smi_larb_disable(struct device *larbdev);
 int mtk_smi_ctrl_type(struct device *dev);
 int mtk_smi_get_if_in_use(struct device *dev);
@@ -245,6 +247,15 @@ int mtk_smi_dump_all_setting(struct device *dev, bool is_larb)
 	return 0;
 }
 
+#endif
+
+/* Paired checked camera MDP ownership; unsupported builds never fake success. */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_ENABLED(CONFIG_DEVICE_MODULES_MTK_SMI) && IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int mtk_smi_tb132fu_camera_larb_enable(struct device *dev);
+int mtk_smi_tb132fu_camera_larb_disable(struct device *dev);
+#else
+static inline int mtk_smi_tb132fu_camera_larb_enable(struct device *dev) { return -EOPNOTSUPP; }
+static inline int mtk_smi_tb132fu_camera_larb_disable(struct device *dev) { return -EOPNOTSUPP; }
 #endif
 
 #endif

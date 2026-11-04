@@ -3,6 +3,12 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+/* Match the vendor SMI/IOMMU providers before any transitive core SMI include. */
+#include "../../../../../../include/dt-bindings/memory/mtk-memory-port.h"
+#include "../../../../../../include/soc/mediatek/smi.h"
+#endif
+
 #include <linux/clk.h>
 #include <linux/iopoll.h>
 #include <linux/of.h>
@@ -18,7 +24,7 @@
 #endif
 
 #include <soc/mediatek/smi.h>
-#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG)
+#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG) && !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 #include "iommu_debug.h"
 #endif
 #include <dt-bindings/memory/mtk-memory-port.h>
@@ -26,6 +32,10 @@
 #include "mtk_drm_drv.h"
 #include "mtk_drm_plane.h"
 #include "mtk_drm_ddp_comp.h"
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include <linux/iommu.h>
+#include "../../../../../iommu/mtk_iommu_ext.h"
+#endif
 #include "mtk_drm_crtc.h"
 #include "mtk_drm_gem.h"
 #include "mtk_drm_mmp.h"
@@ -1935,8 +1945,14 @@ unsigned int mtk_drm_find_possible_crtc_by_comp(struct drm_device *drm,
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG)
+#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG) && \
+	!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static enum mtk_iommu_callback_ret_t
+mtk_ddp_iommu_callback(int port, unsigned long mva, void *data)
+#else
 static int mtk_ddp_iommu_callback(int port, dma_addr_t mva, void *data)
+#endif
 {
 	struct mtk_ddp_comp *comp = (struct mtk_ddp_comp *)data;
 
@@ -1977,7 +1993,11 @@ static int mtk_ddp_iommu_callback(int port, dma_addr_t mva, void *data)
 	} else
 		DRM_MMP_EVENT_END(iova_tf, 0, 0);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	return MTK_IOMMU_CALLBACK_HANDLED;
+#else
 	return 0;
+#endif
 }
 
 static void mtk_ddp_comp_iommu_register(struct mtk_ddp_comp *comp)
@@ -1994,9 +2014,14 @@ static void mtk_ddp_comp_iommu_register(struct mtk_ddp_comp *comp)
 			break;
 		if (disp_helper_get_stage() ==
 			DISP_HELPER_STAGE_NORMAL)
-			mtk_iommu_register_fault_callback(
+			#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+mtk_iommu_register_fault_callback(
+						port, mtk_ddp_iommu_callback, comp);
+#else
+mtk_iommu_register_fault_callback(
 						port, mtk_ddp_iommu_callback,
 						comp, false);
+#endif
 		DDPINFO("%s, id:%s, register the %d port:0x%x\n",
 			__func__, mtk_dump_comp_str_id(comp->id), index, port);
 		index++;
@@ -2017,9 +2042,14 @@ static void mtk_ddp_ovl_iommu_register(struct mtk_ddp_comp *comp)
 			break;
 		if (disp_helper_get_stage() ==
 			DISP_HELPER_STAGE_NORMAL)
-			mtk_iommu_register_fault_callback(
+			#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+mtk_iommu_register_fault_callback(
+						port, mtk_ddp_iommu_callback, comp);
+#else
+mtk_iommu_register_fault_callback(
 						port, mtk_ddp_iommu_callback,
 						comp, false);
+#endif
 
 		DDPINFO("%s, id:%s, register the %d port:0x%x\n",
 			__func__, mtk_dump_comp_str_id(comp->id), index, port);
@@ -2108,7 +2138,8 @@ int mtk_ddp_comp_init(struct device *dev, struct device_node *node,
 	/* handle larb resources */
 	mtk_ddp_comp_set_larb(dev, node, comp);
 
-#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG)
+#if IS_ENABLED(CONFIG_MTK_IOMMU_MISC_DBG) && \
+	!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	mtk_ddp_comp_iommu_register(comp);
 	if (mtk_ddp_comp_get_type(comp->id) == MTK_DISP_OVL)
 		mtk_ddp_ovl_iommu_register(comp);
@@ -2263,6 +2294,131 @@ void mtk_ddp_comp_clk_unprepare(struct mtk_ddp_comp *comp)
 		index = drm_crtc_index(&comp->mtk_crtc->base);
 	CRTC_MMP_MARK((int) index, ddp_clk, comp->id, 0);
 }
+
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* Caller holds the prepared current path's clocks and component resources. */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static bool mtk_ddp_comp_native_rdma_direct(const struct mtk_ddp_comp *comp)
+{
+	/* K52 and Lyriq/selected RDMA: GLOBAL_CON 0x10, memory-mode BIT(1). */
+	return !(readl(comp->regs + 0x10) & BIT(1));
+}
+
+static bool mtk_ddp_comp_native_postmask_safe(const struct mtk_ddp_comp *comp)
+{
+	/* K52/Lyriq POSTMASK: EN 0x0 bit0; CFG 0x20 relay bit0. */
+	return !(readl(comp->regs) & BIT(0)) ||
+		(readl(comp->regs + 0x20) & BIT(0));
+}
+
+int mtk_ddp_comp_native_iommu(struct mtk_ddp_comp *comp,
+				     struct cmdq_pkt *handle)
+{
+	struct of_phandle_args args;
+	struct iommu_fwspec *fwspec;
+	struct device *larb;
+	struct resource res;
+	dma_addr_t port_reg[32];
+	u32 port, larb_id;
+	int i, count, ret, type;
+
+	if (!comp)
+		return -EINVAL;
+	type = mtk_ddp_comp_get_type(comp->id);
+	/* Virtual path vertices deliberately have neither a device nor registers. */
+	if (type == MTK_DISP_VIRTUAL)
+		return 0;
+	if (!comp->dev || !comp->dev->of_node)
+		return -ENODEV;
+	/* No unknown DMA-bearing component may silently skip port admission. */
+	switch (comp->id) {
+	case DDP_COMPONENT_OVL0:
+	case DDP_COMPONENT_OVL0_2L:
+	case DDP_COMPONENT_OVL1:
+	case DDP_COMPONENT_OVL1_2L:
+		/* Buffer bounds are checked by the separate OVL transaction preflight. */
+		break;
+	case DDP_COMPONENT_RDMA0:
+	case DDP_COMPONENT_RDMA1:
+		if (!comp->regs || !comp->comp_mode ||
+		    *(bool *)comp->comp_mode || !mtk_ddp_comp_native_rdma_direct(comp))
+			return -EBUSY;
+		break;
+	case DDP_COMPONENT_WDMA0:
+		return -EOPNOTSUPP;
+	case DDP_COMPONENT_POSTMASK0:
+	case DDP_COMPONENT_POSTMASK1:
+		if (!comp->regs || !mtk_ddp_comp_native_postmask_safe(comp))
+			return -EBUSY;
+		break;
+	default:
+		return of_property_present(comp->dev->of_node, "iommus") ? -EOPNOTSUPP : 0;
+	}
+	/* One bridge admission is owned by the caller; never repeat it per port. */
+	if (!comp->mtk_crtc || !comp->mtk_crtc->base.dev)
+		return -ENODEV;
+	ret = mtk_iommu_k52_first_panel_dma_ready(comp->dev);
+	if (ret)
+		return ret;
+	if (!comp->dev->dma_iommu)
+		return -ENODEV;
+	fwspec = dev_iommu_fwspec_get(comp->dev);
+	count = of_count_phandle_with_args(comp->dev->of_node, "iommus", "#iommu-cells");
+	if (!fwspec || count <= 0 || count > ARRAY_SIZE(port_reg) ||
+	    fwspec->num_ids != count)
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		ret = of_parse_phandle_with_args(comp->dev->of_node, "iommus",
+					"#iommu-cells", i, &args);
+		if (ret)
+			return ret;
+		if (args.args_count != 1) {
+			of_node_put(args.np);
+			return -EINVAL;
+		}
+		port = args.args[0];
+		if (!of_device_is_compatible(args.np,
+			"lenovo,tb132fu-k52-mm0-first-panel") ||
+		    fwspec->iommu_fwnode != of_fwnode_handle(args.np) ||
+		    fwspec->ids[i] != port || (port & ~0x3ffU) ||
+		    MTK_M4U_TO_LARB(port) > 1 || MTK_M4U_TO_PORT(port) >= 15) {
+			of_node_put(args.np);
+			return -EXDEV;
+		}
+		of_node_put(args.np);
+		larb = comp->larb_dev;
+		if (comp->larb_devs) {
+			int n;
+			larb = NULL;
+			for (n = 0; n < comp->larb_num; n++) {
+				if (IS_ERR_OR_NULL(comp->larb_devs[n]))
+					return -ENODEV;
+				if (!of_property_read_u32(comp->larb_devs[n]->of_node,
+					"mediatek,larb-id", &larb_id) &&
+				    larb_id == MTK_M4U_TO_LARB(port)) {
+					larb = comp->larb_devs[n];
+					break;
+				}
+			}
+		}
+		if (IS_ERR_OR_NULL(larb) || of_property_read_u32(larb->of_node,
+			"mediatek,larb-id", &larb_id) || larb_id != MTK_M4U_TO_LARB(port) ||
+		    of_address_to_resource(larb->of_node, 0, &res) ||
+		    res.start != 0x14118000ULL + larb_id * SZ_4K ||
+		    resource_size(&res) != SZ_4K)
+			return -EXDEV;
+		port_reg[i] = res.start + SMI_LARB_NON_SEC_CON + MTK_M4U_TO_PORT(port) * 4;
+	}
+	if (!handle)
+		return 0;
+	for (i = 0; i < count; i++) {
+		ret = cmdq_pkt_write(handle, NULL, port_reg[i], 1, 1);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+#endif
 
 void mtk_ddp_comp_iommu_enable(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle)
 {
@@ -3936,7 +4092,7 @@ void mt6993_mtk_sodi_config(struct drm_device *drm, enum mtk_ddp_comp_id id,
 	struct mtk_drm_private *priv = drm->dev_private;
 	unsigned int sodi_req_val = 0, sodi_req_mask = 0;
 	unsigned int emi_req_val = 0, emi_req_mask = 0;
-	unsigned int val, val_mask;
+	unsigned int val, val_mask = 0;
 	bool en = *((bool *)data);
 
 	if (id == DDP_COMPONENT_ID_MAX) { /* config when top clk on */

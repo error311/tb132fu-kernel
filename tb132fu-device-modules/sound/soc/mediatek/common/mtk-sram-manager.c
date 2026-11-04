@@ -183,13 +183,20 @@ int mtk_audio_sram_init(struct device *dev,
 
 	/* get prefer sram mode, mode size */
 	ret = of_property_read_u32(sram_node,
-				   "prefer-mode", &sram->prefer_mode);
+				   "prefer_mode", &sram->prefer_mode);
+	if (ret)
+		ret = of_property_read_u32(sram_node,
+					   "prefer-mode", &sram->prefer_mode);
 	if (ret) {
 		dev_err(sram->dev, "%s(), get prefer-mode fail\n", __func__);
 		goto of_error;
 	}
 
-	ret = of_property_read_u32_array(sram_node, "mode-size",
+	ret = of_property_read_u32_array(sram_node, "mode_size",
+					 sram->mode_size,
+					 MTK_AUDIO_SRAM_MODE_NUM);
+	if (ret)
+		ret = of_property_read_u32_array(sram_node, "mode-size",
 					 sram->mode_size,
 					 MTK_AUDIO_SRAM_MODE_NUM);
 	if (ret) {
@@ -201,7 +208,10 @@ int mtk_audio_sram_init(struct device *dev,
 
 	/* get block size */
 	ret = of_property_read_u32(sram_node,
-				   "block-size", &sram->block_size);
+				   "block_size", &sram->block_size);
+	if (ret)
+		ret = of_property_read_u32(sram_node,
+					   "block-size", &sram->block_size);
 	if (ret) {
 		dev_err(sram->dev, "%s(), get block-size fail\n", __func__);
 		goto of_error;
@@ -360,4 +370,3 @@ EXPORT_SYMBOL_GPL(mtk_audio_sram_get_size);
 MODULE_DESCRIPTION("Mediatek sram manager");
 MODULE_AUTHOR("Kai Chieh Chuang <kaichieh.chuang@mediatek.com>");
 MODULE_LICENSE("GPL v2");
-

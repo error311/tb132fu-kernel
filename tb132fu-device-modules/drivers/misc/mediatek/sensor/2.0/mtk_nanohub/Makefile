@@ -11,3 +11,6 @@ nanohub-objs += sensor_list.o
 nanohub-$(CONFIG_NANOHUB) += nanohub/main.o
 nanohub-$(CONFIG_NANOHUB) += nanohub/comms.o
 nanohub-$(CONFIG_NANOHUB_MTK_IPI) += nanohub/nanohub-mtk.o
+
+# SCP public include chain consumes the selected device-module IPI ABI.
+ccflags-y += -I$(DEVICE_MODULES_PATH)/include

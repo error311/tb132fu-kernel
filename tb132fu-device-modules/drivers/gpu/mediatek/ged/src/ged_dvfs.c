@@ -2878,17 +2878,17 @@ void set_api_sync_flag(int flag)
 	} else if ((flag & 0xFFF00000) == 0x55600000) {
 		// pre-throttle cases
 		if ((flag & 0x0000FFFF) == 0xFFFF) {
-			set_gpu_pre_throttle(0x27BC86AA, (flag & 0x000F0000) >> 16);
-			set_gpu_pre_throttle_opp(0x27BC86AA, (flag & 0x000F0000) >> 16);
+			/* Lyriq normal profile: thermal pre-throttle provider is absent. */
+			/* Preserve hint recognition without an unowned provider call. */
 		} else {
 			if ((flag & 0x0000FF00) > 0) {
 				// set preferred temp.
-				set_gpu_pre_throttle(((flag & 0x0000FF00)>>8)*1000, (flag & 0x000F0000) >> 16);
+				/* Thermal pre-throttle programming is not selected. */
 			}
 
 			if ((flag & 0x000000FF) > 0) {
 				// set preferred opp.
-				set_gpu_pre_throttle_opp((flag & 0x000000FF)-1, (flag & 0x000F0000) >> 16);
+				/* Thermal pre-throttle programming is not selected. */
 			}
 		}
 		GED_LOGI("GPT: 0x%08x", (flag & 0x000FFFFF));

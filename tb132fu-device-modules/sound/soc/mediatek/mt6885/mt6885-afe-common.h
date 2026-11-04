@@ -10,6 +10,7 @@
 #define _MT_6885_AFE_COMMON_H_
 #include <sound/soc.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <mt-plat/aee.h>
 #include "mt6885-reg.h"
@@ -164,6 +165,8 @@ struct mt6885_afe_private {
 	struct regmap *topckgen;
 	struct regmap *apmixed;
 	struct regmap *infracfg;
+	struct regmap *audio_spm;
+	bool audio_domain_clocks_held;
 	int irq_cnt[MT6885_MEMIF_NUM];
 	int stf_positive_gain_db;
 	int dram_resource_counter;
@@ -223,6 +226,15 @@ struct mt6885_afe_private {
 	int speech_md_headversion;
 	int speech_md_version;
 	int speech_cust_param_init;
+
+	/* Fitted audio domain ownership; keep existing member offsets intact. */
+	struct mutex audio_power_lock;
+	int audio_power_error;
+	unsigned int audio_power_phase;
+	u64 audio_power_ons;
+	u64 audio_power_offs;
+	int audio_probe_error;
+	bool audio_probe_quarantined;
 };
 
 int mt6885_dai_adda_register(struct mtk_base_afe *afe);

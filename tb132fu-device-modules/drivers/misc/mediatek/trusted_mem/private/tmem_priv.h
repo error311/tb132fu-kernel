@@ -24,8 +24,13 @@ struct region_mgr_desc *
 create_reg_mgr_desc(enum TRUSTED_MEM_TYPE register_type,
 		    struct trusted_mem_device *mem_device);
 
-void regmgr_region_ref_inc(struct region_mgr_desc *mgr_desc,
-			   enum TRUSTED_MEM_TYPE try_mem_type);
+/* Internal paired allocation accounting; public allocation ABI unchanged. */
+int regmgr_alloc_begin(struct region_mgr_desc *mgr_desc,
+		       enum TRUSTED_MEM_TYPE mem_type);
+void regmgr_alloc_finish(struct region_mgr_desc *mgr_desc,
+			 enum TRUSTED_MEM_TYPE mem_type, bool allocated);
+void regmgr_alloc_indeterminate(struct region_mgr_desc *mgr_desc,
+				  enum TRUSTED_MEM_TYPE mem_type);
 void regmgr_region_ref_dec(struct region_mgr_desc *mgr_desc);
 bool is_regmgr_region_on(struct region_mgr_desc *mgr_desc);
 u64 get_regmgr_region_online_cnt(struct region_mgr_desc *mgr_desc);

@@ -224,6 +224,7 @@ int seninf_clk_set(
 	struct SENINF_CLK *pclk, struct ACDK_SENSOR_MCLK_STRUCT *pmclk);
 int seninf_sys_clk_set(
 	struct SENINF_CLK *pclk, struct ACDK_SENSOR_SENINF_CLK_STRUCT *pseninfclk);
+int seninf_clk_open_checked(struct SENINF_CLK *pclk);
 void seninf_clk_open(struct SENINF_CLK *pclk);
 void seninf_clk_release(struct SENINF_CLK *pclk);
 unsigned int seninf_clk_get_meter(struct SENINF_CLK *pclk, unsigned int clk);

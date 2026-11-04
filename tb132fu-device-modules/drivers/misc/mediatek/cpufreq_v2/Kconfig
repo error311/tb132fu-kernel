@@ -70,3 +70,16 @@ config MTK_CPU_DVFS_ENG_DEBUG
 	 specifically for engineering builds.
 	 Select "y" to enable these debug nodes.
 	 Select "n" if you are unsure or do not need these additional debug features.
+
+config MTK_TB132FU_MCUPM_OWNER
+	bool "TB132FU native CPU power owner"
+	depends on (MEDIATEK_CPU_DVFS = y) && (MTK_PLAT_POWER_6893 = y)
+	depends on (MTK_TINYSYS_MCUPM_SUPPORT = y) && (MTK_MBOX = y) && (MTK_IPI = y)
+	select MTK_TIMER
+	default n
+	help
+	  Select the TB132FU permanent MCUPM owner and the native MediaTek
+	  broadcast clockevent. The fitted SYSTIMER lets all CPUs enter
+	  timer-stop states while the clockevent core retains wake deadlines.
+	  Firmware readiness, finite idle leases, owned CPU limits and thermal
+	  admission remain separately enforced by the native power controls.

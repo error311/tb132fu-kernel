@@ -746,8 +746,7 @@ s32 cmdq_driver_ioctl_async_job_exec(struct file *pf,
 			"CMDQ_IOCTL_ASYNC_JOB_EXEC flush task fail status:%d\n",
 			status);
 		if (handle) {
-			if (handle->thread != CMDQ_INVALID_THREAD)
-				cmdq_mdp_unlock_thread(handle);
+			/* The failed submission already unwound any acquired thread. */
 			cmdq_task_destroy(handle);
 		}
 
@@ -1333,7 +1332,16 @@ static void __exit cmdq_exit(void)
 	CMDQ_LOG("MDP driver exit end\n");
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/*
+ * The TB132FU native display cohort registers the CMDQ mailbox provider from
+ * the EMIMPU late initcall.  Register MDP after that synchronous launch so its
+ * mailbox consumers do not all fail with -EPROBE_DEFER during device init.
+ */
+late_initcall_sync(cmdq_init);
+#else
 module_init(cmdq_init);
+#endif
 module_exit(cmdq_exit);
 
 MODULE_DESCRIPTION("MTK CMDQ driver");

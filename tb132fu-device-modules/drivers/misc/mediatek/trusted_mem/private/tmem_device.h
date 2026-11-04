@@ -68,12 +68,27 @@ enum REGMGR_REGION_STATE {
 	REGMGR_REGION_STATE_ON = 1
 };
 
+enum TMEM_PEER_FAILED_OPERATION {
+	TMEM_PEER_FAULT_NONE = 0,
+	TMEM_PEER_FAULT_ALLOC,
+	TMEM_PEER_FAULT_FREE,
+	TMEM_PEER_FAULT_GRANT,
+	TMEM_PEER_FAULT_RECLAIM,
+	TMEM_PEER_FAULT_OPEN,
+	TMEM_PEER_FAULT_CLOSE,
+	TMEM_PEER_FAULT_COMMAND
+};
+
 struct trusted_peer_session {
 	phys_addr_t mem_pa_start;
 	u32 mem_size;
 	u32 mem_size_runtime;
 	u64 ref_chunks; /* chunks that are not freed yet! */
 	bool opened;
+	/* Lock-protected callback failure evidence; never an automatic retry. */
+	bool transaction_fault;
+	enum TMEM_PEER_FAILED_OPERATION failed_operation;
+	int failed_status;
 	struct mutex lock;
 	void *peer_data;
 };
@@ -139,6 +154,16 @@ struct peer_mgr_desc {
 struct region_mgr_work_data {
 };
 
+enum REGMGR_TRANSITION_STAGE {
+	REGMGR_TRANS_IDLE = 0,
+	REGMGR_TRANS_SSMR_OFFLINE,
+	REGMGR_TRANS_SESSION_OPEN,
+	REGMGR_TRANS_MEMORY_GRANT,
+	REGMGR_TRANS_MEMORY_RECLAIM,
+	REGMGR_TRANS_SESSION_CLOSE,
+	REGMGR_TRANS_SSMR_ONLINE
+};
+
 struct region_mgr_desc {
 	struct workqueue_struct *defer_off_wq;
 	struct delayed_work defer_off_work;
@@ -146,6 +171,17 @@ struct region_mgr_desc {
 
 	u64 online_acc_count;
 	u32 valid_ref_count;
+	u32 pending_alloc_count;
+	bool alloc_accounting_fault;
+	/* Protected by lock. Evidence of the actual REGION transition, not a
+	 * supplier reference, active-region publication, or recovery command.
+	 */
+	enum REGMGR_TRANSITION_STAGE transition_stage;
+	int transition_status;
+	enum TRUSTED_MEM_TYPE transition_mem_type;
+	u32 transition_ssmr_feature_id;
+	u64 transition_pa;
+	u32 transition_size;
 	u32 defer_off_delay_ms;
 	enum REGMGR_REGION_STATE state;
 	void *mem_device;

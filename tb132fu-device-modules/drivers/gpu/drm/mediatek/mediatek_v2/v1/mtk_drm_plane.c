@@ -3,6 +3,9 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#include <linux/buildid.h>
+#include <linux/init.h>
+#include <linux/string.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
@@ -11,6 +14,8 @@
 #include <drm/drm_plane_helper.h>
 #include <drm/drm_fourcc.h>
 #include <linux/mailbox_controller.h>
+#include <linux/pstore_ram.h>
+#include <linux/ratelimit.h>
 
 #include "mtk_drm_crtc.h"
 #include "mtk_drm_ddp_comp.h"
@@ -22,6 +27,34 @@
 
 #include "slbc_ops.h"
 #include "../mml/mtk-mml.h"
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static const char *tb132fu_alpha_boot_attempt(void)
+{
+	const char *attempt = strstr(saved_command_line, "tb132fu_diag.attempt=");
+
+	return attempt ? attempt + sizeof("tb132fu_diag.attempt=") - 1 : "unbound";
+}
+
+/* Native printk_once is best effort; identity work occurs only when printing. */
+#define TB132FU_ALPHA_BOOT_MARK(phase, fmt, ...) \
+	pr_notice_once("TB132FU_ALPHA_BOOT phase=" phase \
+		" attempt=%.32s build=%20phN " fmt "\n", \
+		tb132fu_alpha_boot_attempt(), vmlinux_build_id, ##__VA_ARGS__)
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+bool mtk_tb132fu_native_handoff_done(struct drm_crtc *crtc);
+
+/*
+ * V56 deliberately retains one diagnostic XB24 framebuffer until reboot.
+ * V43 proved that leaving OVL on an address after normal framebuffer cleanup
+ * unmaps the IOVA underneath the reader.  There is no timer or speculative
+ * release path here; a later trial may add release only after a successful
+ * CMDQ callback and dual-OVL address readback prove hardware replacement.
+ */
+static struct drm_framebuffer *tb132fu_xb24_held_fb;
+#endif
 
 #define MTK_DRM_PLANE_SCALING_MIN 16
 #define MTK_DRM_PLANE_SCALING_MAX (1 << 16)
@@ -40,6 +73,27 @@ static const u32 formats[] = {
 	DRM_FORMAT_NV21,
 	DRM_FORMAT_Y410,
 };
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* Exact legacy HWC token observed on XBGR8888, ABGR8888, C8 and YUYV. */
+#define TB132FU_V84_XBGR_MODIFIER 0x0a00000000000001ULL
+
+static const u64 tb132fu_v84_plane_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	TB132FU_V84_XBGR_MODIFIER,
+	DRM_FORMAT_MOD_INVALID,
+};
+
+static bool tb132fu_v84_format_mod_supported(struct drm_plane *plane,
+					    u32 format, u64 modifier)
+{
+	return modifier == DRM_FORMAT_MOD_LINEAR ||
+		((format == DRM_FORMAT_XBGR8888 ||
+		  format == DRM_FORMAT_ABGR8888 ||
+		  format == DRM_FORMAT_C8 || format == DRM_FORMAT_YUYV) &&
+		 modifier == TB132FU_V84_XBGR_MODIFIER);
+}
+#endif
 
 #if !IS_ENABLED(CONFIG_DRM_MEDIATEK_AUTO_YCT)
 unsigned int to_crtc_plane_index(unsigned int plane_index)
@@ -178,6 +232,56 @@ static struct mtk_drm_property mtk_plane_property[PLANE_PROP_MAX] = {
 	{DRM_MODE_PROP_ATOMIC, "MODE", 0, UINT_MAX, 0},
 };
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#define TB132FU_LEGACY_ALPHA_CON "PLANE_PROP_ALPHA_CON"
+#define TB132FU_LEGACY_PLANE_ALPHA "PLANE_PROP_PLANE_ALPHA"
+
+static int tb132fu_plane_add_legacy_alpha(struct drm_plane *plane)
+{
+	struct drm_property *enable, *alpha;
+
+	enable = drm_property_create_range(plane->dev, DRM_MODE_PROP_ATOMIC,
+					   TB132FU_LEGACY_ALPHA_CON, 0, 1);
+	if (!enable)
+		return -ENOMEM;
+	alpha = drm_property_create_range(plane->dev, DRM_MODE_PROP_ATOMIC,
+					  TB132FU_LEGACY_PLANE_ALPHA, 0, 255);
+	if (!alpha) {
+		drm_property_destroy(plane->dev, enable);
+		return -ENOMEM;
+	}
+	/* The DRM device owns attached properties through mode-config cleanup.
+	 * Publish neither half of the legacy pair until both allocations succeed.
+	 */
+	drm_object_attach_property(&plane->base, enable, 1);
+	drm_object_attach_property(&plane->base, alpha, 255);
+	TB132FU_ALPHA_BOOT_MARK("attach-pair", "");
+	return 0;
+}
+
+static void tb132fu_plane_resolve_legacy_blend(struct mtk_plane_state *state)
+{
+	struct drm_framebuffer *fb = state->base.fb;
+
+	TB132FU_ALPHA_BOOT_MARK("resolve-enter", "");
+	if (!state->tb132fu_resolve_legacy_blend)
+		return;
+	TB132FU_ALPHA_BOOT_MARK("resolve-before-format", "");
+	/* FB_ID and the legacy controls can appear in either request order.
+	 * Resolve only after the complete new atomic state is available.
+	 */
+	if (state->tb132fu_legacy_alpha_disabled || !fb ||
+	    !fb->format->has_alpha)
+		state->base.pixel_blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
+	else if (fb->modifier == 0x0a00000000000001ULL)
+		state->base.pixel_blend_mode = DRM_MODE_BLEND_PREMULTI;
+	else
+		state->base.pixel_blend_mode = DRM_MODE_BLEND_COVERAGE;
+	TB132FU_ALPHA_BOOT_MARK("resolve-done", "blend=%u",
+			       state->base.pixel_blend_mode);
+}
+#endif
+
 static void mtk_plane_reset(struct drm_plane *plane)
 {
 	struct mtk_plane_state *state;
@@ -235,6 +339,14 @@ mtk_plane_duplicate_state(struct drm_plane *plane)
 	}
 
 	state->base.alpha = old_state->base.alpha;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	state->tb132fu_legacy_alpha_disabled =
+		old_state->tb132fu_legacy_alpha_disabled;
+	/* A subsequent standard DRM blend write must remain authoritative.
+	 * The fitted HWC resubmits its legacy control on each updated plane.
+	 */
+	state->tb132fu_resolve_legacy_blend = false;
+#endif
 
 	state->prop_val[PLANE_PROP_OVL_CSC_SET_BRIGHTNESS] =
 		old_state->prop_val[PLANE_PROP_OVL_CSC_SET_BRIGHTNESS];
@@ -272,6 +384,31 @@ static int mtk_plane_atomic_set_property(struct drm_plane *plane,
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* The atomic core authenticates attachment before forwarding private
+	 * properties here. These immutable names belong to the per-plane pair.
+	 */
+	if (!strcmp(property->name, TB132FU_LEGACY_ALPHA_CON)) {
+		if (val > 1)
+			return -EINVAL;
+		TB132FU_ALPHA_BOOT_MARK("set-con-enter", "value=%llu",
+				       (unsigned long long)val);
+		plane_state->tb132fu_legacy_alpha_disabled = !val;
+		plane_state->tb132fu_resolve_legacy_blend = true;
+		TB132FU_ALPHA_BOOT_MARK("set-con-done", "");
+		return 0;
+	}
+	if (!strcmp(property->name, TB132FU_LEGACY_PLANE_ALPHA)) {
+		if (val > 255)
+			return -EINVAL;
+		/* Keep the standard sixteen-bit alpha as the only opacity value. */
+		TB132FU_ALPHA_BOOT_MARK("set-alpha-enter", "value=%llu",
+				       (unsigned long long)val);
+		plane_state->base.alpha = val * 257;
+		TB132FU_ALPHA_BOOT_MARK("set-alpha-done", "");
+		return 0;
+	}
+#endif
 	for (i = 0; i < PLANE_PROP_MAX; i++) {
 		if (mtk_plane->plane_property[i] == property) {
 			plane_state->prop_val[i] = val;
@@ -300,6 +437,22 @@ static int mtk_plane_atomic_get_property(struct drm_plane *plane,
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (!strcmp(property->name, TB132FU_LEGACY_ALPHA_CON)) {
+		TB132FU_ALPHA_BOOT_MARK("get-con-enter", "");
+		*val = !plane_state->tb132fu_legacy_alpha_disabled;
+		TB132FU_ALPHA_BOOT_MARK("get-con-done", "value=%llu",
+				       (unsigned long long)*val);
+		return 0;
+	}
+	if (!strcmp(property->name, TB132FU_LEGACY_PLANE_ALPHA)) {
+		TB132FU_ALPHA_BOOT_MARK("get-alpha-enter", "");
+		*val = plane_state->base.alpha >> 8;
+		TB132FU_ALPHA_BOOT_MARK("get-alpha-done", "value=%llu",
+				       (unsigned long long)*val);
+		return 0;
+	}
+#endif
 	for (i = 0; i < PLANE_PROP_MAX; i++) {
 		if (mtk_plane->plane_property[i] == property) {
 			*val = plane_state->prop_val[i];
@@ -323,6 +476,9 @@ static const struct drm_plane_funcs mtk_plane_funcs = {
 	.atomic_destroy_state = mtk_drm_plane_destroy_state,
 	.atomic_set_property = mtk_plane_atomic_set_property,
 	.atomic_get_property = mtk_plane_atomic_get_property,
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	.format_mod_supported = tb132fu_v84_format_mod_supported,
+#endif
 };
 
 static int mtk_plane_atomic_check(struct drm_plane *plane,
@@ -334,7 +490,11 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 	struct drm_crtc_state *crtc_state;
 	struct mtk_drm_private *private = plane->dev->dev_private;
 	struct mtk_drm_crtc *mtk_crtc;
+	int v79_ret;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	tb132fu_plane_resolve_legacy_blend(to_mtk_plane_state(new_plane_state));
+#endif
 	if (!fb)
 		return 0;
 
@@ -381,13 +541,20 @@ static int mtk_plane_atomic_check(struct drm_plane *plane,
 	}
 
 	if (mtk_drm_helper_get_opt(private->helper_opt, MTK_DRM_OPT_RPO))
-		return drm_atomic_helper_check_plane_state(
+		v79_ret = drm_atomic_helper_check_plane_state(
 			new_plane_state, crtc_state, MTK_DRM_PLANE_SCALING_MIN,
 			MTK_DRM_PLANE_SCALING_MAX, true, true);
 	else
-		return drm_atomic_helper_check_plane_state(
+		v79_ret = drm_atomic_helper_check_plane_state(
 			new_plane_state, crtc_state, DRM_PLANE_NO_SCALING,
 			DRM_PLANE_NO_SCALING, true, true);
+	if (v79_ret)
+		pr_info_ratelimited("tb132fu_v79_drm plane_check ret=%d plane=%u fb=%u src=%ux%u dst=%ux%u crtc=%u\n",
+			v79_ret, plane->base.id, fb->base.id,
+			new_plane_state->src_w, new_plane_state->src_h,
+			new_plane_state->crtc_w, new_plane_state->crtc_h,
+			new_plane_state->crtc->base.id);
+	return v79_ret;
 }
 
 #ifdef MTK_DRM_ADVANCE
@@ -447,6 +614,8 @@ void mtk_plane_get_comp_state(struct drm_plane *plane,
 static void mtk_plane_atomic_update(struct drm_plane *plane,
 				    struct drm_atomic_state *state)
 {
+	static atomic_t tb132fu_plane_sequence = ATOMIC_INIT(0);
+	static atomic_t tb132fu_post_repaint_plane_sequence = ATOMIC_INIT(0);
 	struct mtk_plane_state *mtk_plane_state = to_mtk_plane_state(plane->state);
 	struct drm_crtc *crtc = plane->state->crtc;
 	struct mtk_drm_private *priv;
@@ -464,6 +633,9 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 
 	if (!crtc)
 		return;
+	if (mtk_drm_idle_error(crtc))
+		return;
+
 
 	crtc_state = to_mtk_crtc_state(crtc->state);
 	mtk_crtc = to_mtk_crtc(crtc);
@@ -718,10 +890,260 @@ static void mtk_plane_atomic_update(struct drm_plane *plane,
 		}
 	}
 	/* workaround for skip plane update when hwc set crtc */
-	if (skip_update == 0)
+	if (skip_update == 0) {
+		bool tb132fu_record = crtc_index == 0 &&
+			mtk_plane_state->pending.enable &&
+			atomic_inc_return(&tb132fu_plane_sequence) <= 8;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		u32 tb132fu_repaint_sequence = 0;
+		u32 tb132fu_repaint_mask = 0;
+
+		if (crtc_index == 0 && mtk_tb132fu_repaint_probe_active() &&
+		    atomic_inc_return(&tb132fu_post_repaint_plane_sequence) <= 8) {
+			if (crtc_index == 0)
+				tb132fu_repaint_mask |= BIT(0);
+			if (plane->index == 0)
+				tb132fu_repaint_mask |= BIT(1);
+			if (plane_index == 0)
+				tb132fu_repaint_mask |= BIT(2);
+			if (plane_visible)
+				tb132fu_repaint_mask |= BIT(3);
+			if (mtk_plane_state->pending.enable)
+				tb132fu_repaint_mask |= BIT(4);
+			if (mtk_plane_state->pending.addr)
+				tb132fu_repaint_mask |= BIT(5);
+			if (!mtk_plane_state->pending.is_sec)
+				tb132fu_repaint_mask |= BIT(6);
+			if (!mtk_plane_state->pending.src_x)
+				tb132fu_repaint_mask |= BIT(7);
+			if (!mtk_plane_state->pending.src_y)
+				tb132fu_repaint_mask |= BIT(8);
+			if (!mtk_plane_state->pending.dst_x)
+				tb132fu_repaint_mask |= BIT(9);
+			if (!mtk_plane_state->pending.dst_y)
+				tb132fu_repaint_mask |= BIT(10);
+			if (mtk_plane_state->pending.width == 2560)
+				tb132fu_repaint_mask |= BIT(11);
+			if (mtk_plane_state->pending.height == 1536)
+				tb132fu_repaint_mask |= BIT(12);
+			if (!plane->state->src.x1 && !plane->state->src.y1)
+				tb132fu_repaint_mask |= BIT(13);
+			if (!plane->state->dst.x1 && !plane->state->dst.y1)
+				tb132fu_repaint_mask |= BIT(14);
+			if (drm_rect_width(&plane->state->src) == (2560 << 16) &&
+			    drm_rect_height(&plane->state->src) == (1536 << 16))
+				tb132fu_repaint_mask |= BIT(15);
+			if (drm_rect_width(&plane->state->dst) == 2560 &&
+			    drm_rect_height(&plane->state->dst) == 1536)
+				tb132fu_repaint_mask |= BIT(16);
+			if (mtk_plane_state->comp_state.comp_id == 0)
+				tb132fu_repaint_mask |= BIT(17);
+			if (mtk_plane_state->comp_state.lye_id == 0)
+				tb132fu_repaint_mask |= BIT(18);
+			if (mtk_plane_state->comp_state.ext_lye_id == LYE_NORMAL)
+				tb132fu_repaint_mask |= BIT(19);
+			if (mtk_plane_state->pending.format == DRM_FORMAT_ABGR2101010 ||
+			    mtk_plane_state->pending.format == DRM_FORMAT_XBGR8888)
+				tb132fu_repaint_mask |= BIT(20);
+			tb132fu_diag_event(TB132FU_DIAG_POST_REPAINT_PLANE,
+				mtk_plane_state->pending.addr,
+				((u64)tb132fu_repaint_mask << 32) |
+				mtk_plane_state->pending.format);
+		}
+
+		if (crtc_index == 0 && plane->index == 0 && plane_index == 0 &&
+		    plane_visible && mtk_plane_state->pending.enable &&
+		    mtk_plane_state->pending.addr &&
+		    !mtk_plane_state->pending.is_sec &&
+		    !mtk_plane_state->pending.src_x &&
+		    !mtk_plane_state->pending.src_y &&
+		    !mtk_plane_state->pending.dst_x &&
+		    !mtk_plane_state->pending.dst_y &&
+		    mtk_plane_state->pending.width == 2560 &&
+		    mtk_plane_state->pending.height == 1536 &&
+		    plane->state->src.x1 == 0 && plane->state->src.y1 == 0 &&
+		    plane->state->dst.x1 == 0 && plane->state->dst.y1 == 0 &&
+		    drm_rect_width(&plane->state->src) == (2560 << 16) &&
+		    drm_rect_height(&plane->state->src) == (1536 << 16) &&
+		    drm_rect_width(&plane->state->dst) == 2560 &&
+		    drm_rect_height(&plane->state->dst) == 1536 &&
+		    mtk_plane_state->comp_state.comp_id == 0 &&
+		    mtk_plane_state->comp_state.lye_id == 0 &&
+		    mtk_plane_state->comp_state.ext_lye_id == LYE_NORMAL &&
+		    (mtk_plane_state->pending.format == DRM_FORMAT_ABGR2101010 ||
+		     mtk_plane_state->pending.format == DRM_FORMAT_XBGR8888))
+			tb132fu_repaint_sequence =
+				mtk_tb132fu_repaint_claim_plane(
+					crtc, mtk_plane_state->pending.format);
+		if (tb132fu_repaint_sequence)
+			tb132fu_diag_event(TB132FU_DIAG_NEXT_PLANE_SUBMIT,
+				mtk_plane_state->pending.addr,
+				((u64)tb132fu_repaint_sequence << 32) |
+				mtk_plane_state->pending.format);
+#endif
+
+		if (tb132fu_record)
+			tb132fu_diag_event(
+				TB132FU_DIAG_PLANE_SUBMIT_BASE +
+				(plane_index & 0x1f),
+				mtk_plane_state->pending.addr,
+				((u64)mtk_plane_state->pending.format << 32) |
+				mtk_plane_state->pending.pitch);
 		mtk_drm_crtc_plane_update(crtc, plane, mtk_plane_state);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (tb132fu_repaint_sequence)
+			tb132fu_diag_event(TB132FU_DIAG_NEXT_PLANE_RETURN,
+				((u64)mtk_plane_state->pending.width << 32) |
+				mtk_plane_state->pending.height,
+				((u64)mtk_plane_state->pending.pitch << 32) |
+				mtk_plane_state->pending.size);
+#endif
+		if (tb132fu_record)
+			tb132fu_diag_event(
+				TB132FU_DIAG_PLANE_RETURN_BASE +
+				(plane_index & 0x1f),
+				((u64)mtk_plane_state->pending.width << 32) |
+				mtk_plane_state->pending.height,
+				((u64)mtk_plane_state->pending.size << 1) |
+				mtk_plane_state->pending.enable);
+	}
 }
 
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static bool tb132fu_plane_retire_to_constant(struct drm_plane *plane,
+		struct drm_plane_state *old_state,
+		struct mtk_plane_state *new_mtk_state)
+{
+	static atomic_t ab30_retired = ATOMIC_INIT(0);
+	static atomic_t xb24_retired = ATOMIC_INIT(0);
+	struct mtk_plane_state *old_mtk_state;
+	struct mtk_plane_state constant = {0};
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_drm_private *priv;
+	struct mtk_ddp_comp *left;
+	struct mtk_ddp_comp *right;
+	atomic_t *format_retired;
+	struct drm_crtc *crtc;
+	u32 width, height, format;
+
+	if (!old_state || !old_state->crtc || !old_state->fb ||
+	    !old_state->visible || new_mtk_state->crtc || plane->index != 0)
+		return false;
+	crtc = old_state->crtc;
+	if (!mtk_tb132fu_native_handoff_done(crtc))
+		return false;
+	mtk_crtc = to_mtk_crtc(crtc);
+	priv = crtc->dev ? crtc->dev->dev_private : NULL;
+	if (!priv || mtk_crtc->sec_on)
+		return false;
+	left = priv->ddp_comp[DDP_COMPONENT_OVL0_2L];
+	right = priv->ddp_comp[DDP_COMPONENT_OVL1_2L];
+	if (!left || !right || left->id != DDP_COMPONENT_OVL0_2L ||
+	    right->id != DDP_COMPONENT_OVL1_2L ||
+	    left->mtk_crtc != mtk_crtc || right->mtk_crtc != mtk_crtc ||
+	    !left->funcs || !right->funcs || !left->funcs->layer_config ||
+	    !right->funcs->layer_config || left->blank_mode || right->blank_mode)
+		return false;
+
+	old_mtk_state = to_mtk_plane_state(old_state);
+	width = drm_rect_width(&old_state->dst);
+	height = drm_rect_height(&old_state->dst);
+	format = old_state->fb->format->format;
+	if (!old_mtk_state->pending.enable || !old_mtk_state->pending.addr ||
+	    old_mtk_state->pending.is_sec ||
+	    old_mtk_state->pending.format != format ||
+	    old_mtk_state->pending.width != width ||
+	    old_mtk_state->pending.height != height ||
+	    new_mtk_state->base.crtc || new_mtk_state->base.fb ||
+	    new_mtk_state->pending.enable ||
+	    old_state->src.x1 || old_state->src.y1 ||
+	    old_state->dst.x1 || old_state->dst.y1 || width != 2560 ||
+	    height != 1536 ||
+	    drm_rect_width(&old_state->src) != (width << 16) ||
+	    drm_rect_height(&old_state->src) != (height << 16) ||
+	    (format != DRM_FORMAT_ABGR2101010 &&
+	     format != DRM_FORMAT_XBGR8888) ||
+	    old_mtk_state->comp_state.comp_id != 0 ||
+	    old_mtk_state->comp_state.lye_id != 0 ||
+	    old_mtk_state->comp_state.ext_lye_id != LYE_NORMAL ||
+	    new_mtk_state->comp_state.comp_id != 0 ||
+	    new_mtk_state->comp_state.lye_id != 0 ||
+	    new_mtk_state->comp_state.ext_lye_id != LYE_NORMAL)
+		return false;
+	format_retired = format == DRM_FORMAT_ABGR2101010 ?
+			 &ab30_retired : &xb24_retired;
+	if (atomic_cmpxchg(format_retired, 0, 1) != 0)
+		return false;
+
+	/*
+	 * V55 proved that Android's full-screen XB24 plane completed successfully
+	 * and was then retired 85.807 ms later with no subsequent ordinary CRTC0
+	 * plane update.  Keep that exact framebuffer and its imported mapping alive,
+	 * and leave both OVL halves scanning it.  The bounded diagnostic capture
+	 * reboots the tablet, which is the only release boundary for this trial.
+	 */
+	if (format == DRM_FORMAT_XBGR8888) {
+		if (READ_ONCE(tb132fu_xb24_held_fb))
+			return false;
+		drm_framebuffer_get(old_state->fb);
+		WRITE_ONCE(tb132fu_xb24_held_fb, old_state->fb);
+		tb132fu_diag_event(TB132FU_DIAG_XB24_FB_HELD,
+			old_mtk_state->pending.addr,
+			((u64)old_state->fb->base.id << 32) | format);
+		DDPMSG("TB132FU holding retired XB24 framebuffer id=%u addr=%pad refs=%u until reboot\n",
+			old_state->fb->base.id, &old_mtk_state->pending.addr,
+			drm_framebuffer_read_refcount(old_state->fb));
+		return true;
+	}
+
+	/*
+	 * Keep both halves of the dual OVL supplied while the old framebuffer
+	 * retires.  addr == 0 selects the OVL constant-color source, so the CMDQ
+	 * packet atomically stops all DMA reads without creating an empty pipe.
+	 */
+	constant.base.plane = plane;
+	constant.base.crtc = crtc;
+	constant.base.alpha = DRM_BLEND_ALPHA_OPAQUE;
+	constant.base.pixel_blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
+	constant.base.src.x2 = width << 16;
+	constant.base.src.y2 = height << 16;
+	constant.base.dst.x2 = width;
+	constant.base.dst.y2 = height;
+	constant.comp_state.comp_id = DDP_COMPONENT_OVL0_2L;
+	constant.comp_state.lye_id = 0;
+	constant.comp_state.ext_lye_id = LYE_NORMAL;
+	constant.pending.config = true;
+	constant.pending.enable = true;
+	constant.pending.dirty = true;
+	constant.pending.addr = 0;
+	constant.pending.size = 0;
+	constant.pending.pitch = width;
+	constant.pending.format = DRM_FORMAT_C8;
+	constant.pending.width = width;
+	constant.pending.height = height;
+	constant.pending.mml_mode = MML_MODE_UNKNOWN;
+	constant.pending.prop_val[PLANE_PROP_COMPRESS] = 0;
+	constant.pending.prop_val[PLANE_PROP_DIM_COLOR] = 0xffffffff;
+	constant.pending.prop_val[PLANE_PROP_VPITCH] = height;
+
+	mtk_drm_crtc_plane_disable(crtc, plane, &constant);
+	mtk_tb132fu_constant_commit_tag(crtc, format);
+	tb132fu_diag_event(TB132FU_DIAG_EMPTY_PLANE_CONSTANT,
+		((u64)(plane->index & 0xff) << 56) |
+		((u64)(DDP_COMPONENT_OVL0_2L & 0xff) << 48) |
+		((u64)(DDP_COMPONENT_OVL1_2L & 0xff) << 40) |
+		((u64)(constant.comp_state.lye_id & 0xff) << 32) |
+		format,
+		((u64)(width & 0xffff) << 48) |
+		((u64)(height & 0xffff) << 32) | DRM_FORMAT_C8);
+	DDPMSG("TB132FU empty plane replaced by dual constant source plane=%u old=%u/%u/%u format=%#x size=%ux%u\n",
+		plane->index, old_mtk_state->comp_state.comp_id,
+		old_mtk_state->comp_state.lye_id,
+		old_mtk_state->comp_state.ext_lye_id, format, width, height);
+	return true;
+}
+#endif
 
 static void mtk_plane_atomic_disable(struct drm_plane *plane,
 					struct drm_atomic_state *state)
@@ -733,6 +1155,9 @@ static void mtk_plane_atomic_disable(struct drm_plane *plane,
 	struct drm_crtc *crtc = (old_state && old_state->crtc) ?
 		old_state->crtc : NULL;
 	unsigned int crtc_index;
+
+	if (mtk_drm_idle_error(crtc) || mtk_drm_idle_error(mtk_plane_state->crtc))
+		return;
 
 	mtk_plane_state->pending.enable = false;
 	wmb(); /* Make sure the above parameter is set before update */
@@ -749,6 +1174,11 @@ static void mtk_plane_atomic_disable(struct drm_plane *plane,
 	}
 	if (!mtk_plane_state->crtc) {
 		DDPPR_ERR("%s, empty crtc state\n", __func__);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (tb132fu_plane_retire_to_constant(plane, old_state,
+						      mtk_plane_state))
+			return;
+#endif
 		if (old_state && old_state->crtc)
 			mtk_drm_crtc_plane_disable(old_state->crtc, plane, mtk_plane_state);
 	} else
@@ -818,10 +1248,15 @@ int mtk_plane_init(struct drm_device *dev, struct mtk_drm_plane *plane,
 		   enum drm_plane_type type)
 {
 	int err;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	const u64 *format_modifiers = tb132fu_v84_plane_modifiers;
+#else
+	const u64 *format_modifiers = NULL;
+#endif
 
 	err = drm_universal_plane_init(dev, &plane->base, possible_crtcs,
 				       &mtk_plane_funcs, formats,
-				       ARRAY_SIZE(formats), NULL,
+				       ARRAY_SIZE(formats), format_modifiers,
 				       type, NULL);
 	if (err) {
 		DRM_ERROR("%s:%d failed to initialize plane\n", __func__,
@@ -850,5 +1285,10 @@ int mtk_plane_init(struct drm_device *dev, struct mtk_drm_plane *plane,
 
 	mtk_plane_attach_property(plane);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	err = tb132fu_plane_add_legacy_alpha(&plane->base);
+	if (err)
+		return err;
+#endif
 	return 0;
 }

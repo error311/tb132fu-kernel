@@ -16,6 +16,23 @@
  */
 #include "goodix_ts_core.h"
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* No update machinery or writable updater sysfs exists in this build mode. */
+int goodix_do_fw_update(struct goodix_ic_config *ic_config, int mode)
+{
+	return -EOPNOTSUPP;
+}
+
+int goodix_fw_update_init(struct goodix_ts_core *core_data)
+{
+	return -EOPNOTSUPP;
+}
+
+void goodix_fw_update_uninit(void)
+{
+}
+#else
+
 #define BUS_TYPE_SPI					1
 #define BUS_TYPE_I2C					0
 
@@ -1361,3 +1378,4 @@ void goodix_fw_update_uninit(void)
 	mutex_unlock(&goodix_fw_update_ctrl.mutex);
 	mutex_destroy(&goodix_fw_update_ctrl.mutex);
 }
+#endif /* !CONFIG_TB132FU_GOODIX_READ_EXISTING_FW */

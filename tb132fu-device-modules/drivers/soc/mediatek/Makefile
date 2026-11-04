@@ -11,7 +11,7 @@ ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/smi/
 ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/iommu/arm/arm-smmu-v3/
 ccflags-y += -I$(srctree)/drivers/soc/mediatek/
 obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
-#obj-$(CONFIG_DEVICE_MODULES_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+obj-$(CONFIG_DEVICE_MODULES_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
 ifneq ($(wildcard $(src)/mtk-scpsys-mt6991-ivi.c),)
 obj-$(CONFIG_DEVICE_MODULES_MTK_SCPSYS_IVI) += mtk-scpsys-mt6991-ivi.o
 endif
@@ -23,3 +23,14 @@ obj-$(CONFIG_DEVICE_MODULES_MTK_DEVAPC) += devapc/
 # obj-$(CONFIG_MTK_DEVMPU) += devmpu/
 obj-$(CONFIG_MTK_MMDVFS) += mmdvfs/
 obj-$(CONFIG_DEVICE_MODULES_MTK_MMSYS_MUTEX) += mtk-mutex.o
+
+# Native counterparts of the genuine mailbox and IPI DDK target owners.
+obj-$(CONFIG_MTK_MBOX) += mtk-mbox.o
+obj-$(CONFIG_MTK_IPI) += mtk_tinysys_ipi.o
+
+# Only these genuine transport objects need the device-module public headers.
+CFLAGS_mtk-mbox.o += -I$(DEVICE_MODULES_PATH)/include
+CFLAGS_mtk_tinysys_ipi.o += -I$(DEVICE_MODULES_PATH)/include
+
+obj-$(CONFIG_TB132FU_MT6893_DDR_CAMERA_OWNED) += mtk-tb132fu-dvfsrc.o
+CFLAGS_mtk-tb132fu-dvfsrc.o += -I$(DEVICE_MODULES_PATH)/include

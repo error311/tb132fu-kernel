@@ -6,6 +6,15 @@
 
 #ifndef _MTK_IOMMU_H_
 #define _MTK_IOMMU_H_
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../include/dt-bindings/memory/mtk-memory-port.h"
+#include <linux/build_bug.h>
+#include "../../include/soc/mediatek/smi.h"
+#if MTK_LARB_NR_MAX != 64 || MTK_M4U_DOM_NR_MAX != 16 || MTK_M4U_TAB_NR_MAX != 3
+#error "TB132FU modern IOMMU requires the genuine vendor memory-port owner"
+#endif
+static_assert(sizeof(((struct mtk_smi_larb_iommu *)0)->bank) == 64);
+#endif
 
 #include <linux/clk.h>
 #include <linux/component.h>
@@ -232,7 +241,7 @@ static inline int dev_is_normal_region(struct device *dev)
 	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
 	int domid;
 
-	if (!data || !fwspec) {
+	if (!data || !fwspec || !fwspec->num_ids) {
 		pr_info("%s err, dev(%s) is not iommu-dev\n", __func__, dev_name(dev));
 		return 0;
 	}

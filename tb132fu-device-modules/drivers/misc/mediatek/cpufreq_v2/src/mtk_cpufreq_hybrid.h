@@ -38,7 +38,11 @@ enum cpu_dvfs_ipi_type {
 	IPI_DVFS_INIT_PTBL,
 	IPI_DVFS_INIT,
 	IPI_SET_CLUSTER_ON_OFF,
-#if IS_ENABLED(CONFIG_MTK_CPU_MSSV)
+/* MT6893 firmware reserves these four opcode slots even when the host does
+ * not build the MSSV command handlers. Keep the K52 wire numbering intact.
+ */
+#if IS_ENABLED(CONFIG_MTK_CPU_MSSV) || \
+	IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	IPI_SET_VOLT,
 	IPI_SET_FREQ,
 	IPI_GET_VOLT,

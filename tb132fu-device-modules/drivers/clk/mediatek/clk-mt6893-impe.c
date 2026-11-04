@@ -12,6 +12,12 @@
 
 #include <dt-bindings/clock/mt6893-clk.h>
 
+extern struct clk_onecell_data *tb132fu6893_mtk_alloc_clk_data(unsigned int clk_num);
+extern int tb132fu6893_mtk_clk_register_gates_with_dev(
+	struct device_node *node, const struct mtk_gate *clks, int num,
+	struct clk_onecell_data *clk_data, struct device *dev);
+extern const struct clk_ops tb132fu6893_mtk_clk_gate_ops_setclr;
+
 #define MT_CLKMGR_MODULE_INIT	0
 
 #define MT_CCF_BRINGUP		1
@@ -30,7 +36,7 @@ static const struct mtk_gate_regs impe_cg_regs = {
 		.parent_name = _parent,			\
 		.regs = &impe_cg_regs,			\
 		.shift = _shift,			\
-		.ops = &mtk_clk_gate_ops_setclr,	\
+		.ops = &tb132fu6893_mtk_clk_gate_ops_setclr, \
 	}
 
 static const struct mtk_gate impe_clks[] = {
@@ -50,10 +56,14 @@ static int clk_mt6893_impe_probe(struct platform_device *pdev)
 	pr_notice("%s init begin\n", __func__);
 #endif
 
-	clk_data = mtk_alloc_clk_data(CLK_IMPE_NR_CLK);
+	clk_data = tb132fu6893_mtk_alloc_clk_data(CLK_IMPE_NR_CLK);
+	if (!clk_data)
+		return -ENOMEM;
 
-	mtk_clk_register_gates(node, impe_clks, ARRAY_SIZE(impe_clks),
-			clk_data);
+	r = tb132fu6893_mtk_clk_register_gates_with_dev(node, impe_clks,
+			ARRAY_SIZE(impe_clks), clk_data, &pdev->dev);
+	if (r)
+		return r;
 
 	r = of_clk_add_provider(node, of_clk_src_onecell_get, clk_data);
 

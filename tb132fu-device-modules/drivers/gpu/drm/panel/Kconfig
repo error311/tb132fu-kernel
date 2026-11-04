@@ -892,3 +892,22 @@ config DRM_PANEL_TXD_ILI7807S_650_FHDP_DPHY_VDO_120HZ_HBL
          Say Y here if you want to enable support for DRM_PANEL_TXD_ILI7807S_650_FHDP_DPHY_VDO_120HZ_HBL
          panel. It provides a MIPI DSI interface to host.
 
+
+# Exact retained panel, inactive native source cohort only.
+config DRM_PANEL_RM692H0_WQXGA_DSI_VDO_EDO
+	bool "Lenovo TB132FU EDO RM6920H WQXGA DSI panel (native cohort)"
+	default n
+	depends on MTK_TB132FU_DRM_V1_COHORT = y
+	depends on OF = y
+	depends on DRM_MIPI_DSI = y
+	depends on DRM_PANEL = y
+	depends on BACKLIGHT_CLASS_DEVICE = y
+	depends on REGULATOR = y
+	depends on GPIOLIB = y
+	depends on SYSFS = y
+	help
+	  Build the retained RM6920H driver against the one genuine vendor V1
+	  cohort and its four-check ESD header. Preserve actual dual-port
+	  commands, timings, regulator consumers and GPIO/sysfs ownership.
+	  This selects source, not panel/firmware readiness or permission to
+	  activate DT nodes. Native/provider/device qualification is separate.

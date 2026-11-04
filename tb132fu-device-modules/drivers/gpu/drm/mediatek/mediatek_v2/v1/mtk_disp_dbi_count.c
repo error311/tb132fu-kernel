@@ -101,8 +101,6 @@ err:
 void mtk_crtc_release_dbi_count_fence_by_idx(
 	struct drm_crtc *crtc, int session_id, unsigned int fence_idx)
 {
-	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
 
 	if (fence_idx && fence_idx != -1) {
 		DDPINFO("output fence_idx:%d\n", fence_idx);
@@ -115,15 +113,12 @@ void mtk_crtc_dbi_count_cfg(struct mtk_drm_crtc *mtk_crtc, struct mtk_crtc_state
 {
 	unsigned int slice_num = crtc_state->prop_val[CRTC_PROP_DBI_COUNT_SLICE_NUM];
 	unsigned int slice_size = crtc_state->prop_val[CRTC_PROP_DBI_COUNT_SLICE_SIZE];
-	unsigned int block_h = crtc_state->prop_val[CRTC_PROP_DBI_COUNT_BLOCK_H];
-	unsigned int block_v = crtc_state->prop_val[CRTC_PROP_DBI_COUNT_BLOCK_V];
 	unsigned int enable = crtc_state->prop_val[CRTC_PROP_DBI_COUNT_ENABLE];
 	unsigned int fence = crtc_state->prop_val[CRTC_PROP_DBI_COUNT_FENCE_IDX];
-	unsigned int out = crtc_state->prop_val[CRTC_PROP_OUTPUT_ENABLE];
 	int session_id = 0;
 	struct mtk_dbi_timer *dbi_timer;
 	int sec;
-	unsigned int flags;
+	unsigned long flags;
 
 	if (!mtk_crtc->dbi_data.support)
 		return;
@@ -191,7 +186,7 @@ void mtk_crtc_dbi_count_release_fence(struct mtk_drm_crtc *mtk_crtc)
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	int session_id = 0;
 	struct mtk_dbi_event *dbi_event;
-	unsigned int flags;
+	unsigned long flags;
 
 	session_id = mtk_get_session_id(crtc);
 
@@ -240,7 +235,7 @@ int mtk_dbi_count_wait_event(struct drm_crtc *crtc, void *data)
 	int ret = 0;
 	unsigned int *event = data;
 	struct mtk_dbi_event *dbi_event = &mtk_crtc->dbi_data.dbi_event;
-	unsigned int flags_event;
+	unsigned long flags_event;
 
 	wait_event_interruptible_timeout(dbi_event->event_wq,
 		dbi_event->event, msecs_to_jiffies(10000));
@@ -262,7 +257,7 @@ int mtk_dbi_count_clear_event(struct drm_crtc *crtc, void *data)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int ret = 0;
 	struct mtk_dbi_event *dbi_event = &mtk_crtc->dbi_data.dbi_event;
-	unsigned int flags_event;
+	unsigned long flags_event;
 
 	DBI_SPIN_LOCK(&dbi_event->lock, __func__, __LINE__, flags_event);
 	dbi_event->event = 0;
@@ -275,7 +270,6 @@ int mtk_dbi_count_clear_event(struct drm_crtc *crtc, void *data)
 int mtk_dbi_count_wait_new_frame(struct drm_crtc *crtc, void *data)
 {
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
-	int ret = 0;
 	unsigned int *event = data;
 
 	wait_event_interruptible_timeout(mtk_crtc->dbi_data.new_frame_wq,
@@ -291,9 +285,9 @@ void mtk_dbi_count_timer_callback( struct timer_list *timer)
 {
 	struct mtk_dbi_timer *dbi_timer;
 	struct mtk_drm_crtc *mtk_crtc;
-	unsigned int flags;
+	unsigned long flags;
 	struct mtk_dbi_event *dbi_event;
-	unsigned int flags_event;
+	unsigned long flags_event;
 
 	dbi_timer = to_dbi_timer(timer);
 	mtk_crtc = dbi_timer->mtk_crtc;
@@ -319,9 +313,9 @@ int mtk_dbi_count_create_timer(struct drm_crtc *crtc, void *data, bool need_lock
 	unsigned int sec;
 	struct timer_list *timer = &mtk_crtc->dbi_data.dbi_timer.base;
 	struct mtk_dbi_timer *dbi_timer =  &mtk_crtc->dbi_data.dbi_timer;
-	unsigned int flags;
+	unsigned long flags;
 	struct mtk_dbi_event *dbi_event = &mtk_crtc->dbi_data.dbi_event;
-	unsigned int flags_event;
+	unsigned long flags_event;
 
 	DBI_COUNT_INFO("+++\n");
 
@@ -354,7 +348,7 @@ int mtk_dbi_count_delete_timer(struct drm_crtc *crtc, bool need_lock, bool mark_
 	int ret = 0;
 	struct timer_list *timer = &mtk_crtc->dbi_data.dbi_timer.base;
 	struct mtk_dbi_timer *dbi_timer =  &mtk_crtc->dbi_data.dbi_timer;
-	unsigned int flags;
+	unsigned long flags;
 
 	DBI_COUNT_INFO(" +++\n");
 
@@ -380,7 +374,7 @@ int mtk_dbi_count_timer_disable(struct drm_crtc *crtc)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int ret = 0;
 	struct mtk_dbi_timer *dbi_timer = &mtk_crtc->dbi_data.dbi_timer;
-	unsigned int flags;
+	unsigned long flags;
 	unsigned int crtc_id = drm_crtc_index(crtc);
 	struct mtk_crtc_state *mtk_state = to_mtk_crtc_state(crtc->state);
 
@@ -405,7 +399,7 @@ int mtk_dbi_count_timer_enable(struct drm_crtc *crtc)
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	int ret = 0;
 	struct mtk_dbi_timer *dbi_timer = &mtk_crtc->dbi_data.dbi_timer;
-	unsigned int flags;
+	unsigned long flags;
 	struct mtk_crtc_state *mtk_state = to_mtk_crtc_state(crtc->state);
 	unsigned int crtc_id = drm_crtc_index(crtc);
 

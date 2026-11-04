@@ -15,6 +15,7 @@
 struct ipi_hw_master {
 	spinlock_t lock;
 	bool running;
+	bool online;
 	struct list_head head;
 	struct workqueue_struct *workqueue;
 	struct work_struct work;
@@ -42,6 +43,13 @@ static int ipi_txrx_bufs(struct ipi_transfer *t)
 	unsigned long flags;
 	struct ipi_hw_transfer *hw = &hw_transfer;
 
+	spin_lock_irqsave(&hw_master.lock, flags);
+	if (!hw_master.online) {
+		spin_unlock_irqrestore(&hw_master.lock, flags);
+		return -ESHUTDOWN;
+	}
+	spin_unlock_irqrestore(&hw_master.lock, flags);
+
 	spin_lock_irqsave(&hw_transfer_lock, flags);
 	hw->tx = t->tx_buf;
 	hw->rx = t->rx_buf;
@@ -56,12 +64,14 @@ static int ipi_txrx_bufs(struct ipi_transfer *t)
 			(unsigned char *)hw->tx, hw->tx_len, 0, SCP_A_ID);
 		if (status == SCP_IPI_ERROR) {
 			pr_err("IPI_SENSOR send fail\n");
-			return -1;
+			status = -EREMOTEIO;
+			goto out_retire;
 		}
 		if (status == SCP_IPI_BUSY) {
 			if (retry++ == 1000) {
 				pr_err("IPI_SENSOR send retry fail\n");
-				return -1;
+				status = -ETIMEDOUT;
+				goto out_retire;
 			}
 			if (retry % 100 == 0)
 				usleep_range(1000, 2000);
@@ -81,6 +91,13 @@ static int ipi_txrx_bufs(struct ipi_transfer *t)
 	hw->context = NULL;
 	spin_unlock_irqrestore(&hw_transfer_lock, flags);
 	return hw->count;
+
+out_retire:
+	spin_lock_irqsave(&hw_transfer_lock, flags);
+	hw->count = status;
+	hw->context = NULL;
+	spin_unlock_irqrestore(&hw_transfer_lock, flags);
+	return status;
 }
 
 static void ipi_complete(void *arg)
@@ -96,7 +113,8 @@ static void ipi_transfer_messages(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&hw_master.lock, flags);
-	if (list_empty(&hw_master.head) || hw_master.running)
+	if (list_empty(&hw_master.head) || hw_master.running ||
+	    !hw_master.online)
 		goto out;
 	hw_master.running = true;
 	while (!list_empty(&hw_master.head)) {
@@ -132,11 +150,6 @@ out:
 	spin_unlock_irqrestore(&hw_master.lock, flags);
 }
 
-static void ipi_prefetch_messages(void)
-{
-	ipi_transfer_messages();
-}
-
 static void ipi_work(struct work_struct *work)
 {
 	ipi_transfer_messages();
@@ -149,6 +162,10 @@ static int __ipi_transfer(struct ipi_message *m)
 	m->status = -EINPROGRESS;
 
 	spin_lock_irqsave(&hw_master.lock, flags);
+	if (!hw_master.online) {
+		spin_unlock_irqrestore(&hw_master.lock, flags);
+		return -ESHUTDOWN;
+	}
 	list_add_tail(&m->list, &hw_master.head);
 	queue_work(hw_master.workqueue, &hw_master.work);
 	spin_unlock_irqrestore(&hw_master.lock, flags);
@@ -166,7 +183,6 @@ static int __ipi_xfer(struct ipi_message *message)
 	status = __ipi_transfer(message);
 
 	if (status == 0) {
-		ipi_prefetch_messages();
 		wait_for_completion(&done);
 		status = message->status;
 	}
@@ -215,6 +231,11 @@ void mtk_nanohub_ipi_complete(unsigned char *buffer, unsigned int len)
 		pr_err("after ipi timeout ack occur then dropped this\n");
 		goto out;
 	}
+	if (len < hw->rx_len) {
+		hw->count = -EMSGSIZE;
+		complete(hw->context);
+		goto out;
+	}
 	/* only copy hw->rx_len bytes to hw->rx to avoid memory corruption */
 	memcpy(hw->rx, buffer, hw->rx_len);
 	/* hw->count give real len */
@@ -230,6 +251,7 @@ int mtk_nanohub_ipi_init(void)
 	INIT_WORK(&hw_master.work, ipi_work);
 	INIT_LIST_HEAD(&hw_master.head);
 	spin_lock_init(&hw_master.lock);
+	hw_master.online = false;
 	hw_master.workqueue = create_singlethread_workqueue("ipi_master");
 	if (hw_master.workqueue == NULL) {
 		pr_err("workqueue fail\n");
@@ -237,6 +259,54 @@ int mtk_nanohub_ipi_init(void)
 	}
 
 	return 0;
+}
+
+void mtk_nanohub_ipi_start(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hw_master.lock, flags);
+	hw_master.online = true;
+	spin_unlock_irqrestore(&hw_master.lock, flags);
+}
+
+void mtk_nanohub_ipi_stop(void)
+{
+	LIST_HEAD(aborted);
+	struct ipi_message *message, *tmp;
+	struct completion *done = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&hw_master.lock, flags);
+	hw_master.online = false;
+	list_splice_init(&hw_master.head, &aborted);
+	spin_unlock_irqrestore(&hw_master.lock, flags);
+
+	spin_lock_irqsave(&hw_transfer_lock, flags);
+	if (hw_transfer.context) {
+		hw_transfer.count = -ESHUTDOWN;
+		done = hw_transfer.context;
+		hw_transfer.context = NULL;
+	}
+	spin_unlock_irqrestore(&hw_transfer_lock, flags);
+	if (done)
+		complete(done);
+
+	list_for_each_entry_safe(message, tmp, &aborted, list) {
+		list_del_init(&message->list);
+		message->status = -ESHUTDOWN;
+		message->complete(message->context);
+	}
+	cancel_work_sync(&hw_master.work);
+}
+
+void mtk_nanohub_ipi_exit(void)
+{
+	mtk_nanohub_ipi_stop();
+	if (hw_master.workqueue) {
+		destroy_workqueue(hw_master.workqueue);
+		hw_master.workqueue = NULL;
+	}
 }
 
 MODULE_AUTHOR("Mediatek");

@@ -14,3 +14,12 @@ ifneq ($(CONFIG_MICROTRUST_TEE_SUPPORT),)
 $(info "CONFIG_MICROTRUST_TEE_VERSION=$(CONFIG_MICROTRUST_TEE_VERSION)")
 #obj-$(CONFIG_MICROTRUST_TEE_SUPPORT) += $(subst ",,$(CONFIG_MICROTRUST_TEE_VERSION))/
 endif
+
+# The default donor 520 target is deliberately not used for the Lenovo path.
+ifeq ($(CONFIG_TB132FU_MICROTRUST400),y)
+# Kbuild consumes unquoted string values from generated include/config/auto.conf.
+ifneq ($(CONFIG_MICROTRUST_TEE_VERSION),400)
+$(error TB132FU Microtrust target requires CONFIG_MICROTRUST_TEE_VERSION=400 in generated auto.conf)
+endif
+obj-y += 400/
+endif

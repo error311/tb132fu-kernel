@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0
+config MTK_TB132FU_K52_VENC_COHORT
+	bool "Private TB132FU K52 VCU and V4L2 encoder cohort"
+	depends on ARM64 && COMPAT && ARCH_MEDIATEK
+	depends on VIDEO_DEV && V4L2_MEM2MEM_DEV && VIDEOBUF2_DMA_CONTIG
+	depends on MTK_CMDQ_MBOX_EXT && MTK_SMI
+	default n
+	help
+	  Private builtin-only Lenovo firmware/UAPI encoder cohort. This does
+	  not select decoder, JPEG, legacy Vcodec, or alter global V4L2 UAPI.
+	  Hardware submission remains refused until exact native supplier,
+	  authenticated daemon, DMA and retirement contracts are integrated.
+
+config MTK_TB132FU_VENC_CLOCK_DIAGNOSTIC
+	bool "Private TB132FU VENC clock publication diagnostic"
+	depends on ARM64 && ARCH_MEDIATEK && OF
+	depends on TB132FU_MT6893_CLOCK_BUILTIN = y
+	depends on MTK_TB132FU_DRM_V1_COHORT = y
+	depends on !MTK_TB132FU_K52_VENC_COHORT
+	default n
+	help
+	  Publish the existing VENC0/C1 clock and power providers through the
+	  private permanent board owner, for a bounded startup diagnostic.
+	  This selects no VCU, encoder, SMI, IOMMU or native control cohort.
+	  It does not authorize power preparation, DMA, or a camera/native job.
+
+config MTK_TB132FU_VENC_MEMORY_DIAGNOSTIC
+	bool "Private TB132FU VENC memory supplier diagnostic"
+	depends on MTK_TB132FU_VENC_CLOCK_DIAGNOSTIC = y
+	depends on MTK_SMI = y && DEVICE_MODULES_MTK_SMI = y
+	depends on MTK_IOMMU_V2 = y && DEVICE_MODULES_MTK_IOMMU = y
+	depends on !MTK_TB132FU_K52_VENC_COHORT
+	default n
+	help
+	  Admit only the exact physical L7/MM0 and L8/MM1 SMI suppliers
+	  into the existing immutable IOMMU rosters and component masters.
+	  Requires the active R104 supplier and pseudo-node metadata with
+	  VCU and encoder nodes disabled. Probe maps resources and acquires
+	  clock handles; it does not enable VENC power, clocks or port MMIO.
+	  Native staging, leases, DMA and CPU control remain unselected.
+
+config MTK_TB132FU_K52_VDEC_COHORT
+	bool "Private fitted TB132FU K52 stateful V4L2 decoder transaction"
+	depends on ARM64 && COMPAT && ARCH_MEDIATEK && OF && HAS_IOMEM
+	depends on ION=y && MTK_ION=y
+	depends on MTK_TB132FU_K52_VENC_COHORT=y
+	depends on MTK_VIDEOCODEC_DRIVER=n
+	depends on MTK_TB132FU_VENC_CPU_CONTROL=y
+	depends on MTK_TB132FU_NATIVE_GUARDIAN=y
+	depends on VIDEO_DEV=y && V4L2_MEM2MEM_DEV=y && VIDEOBUF2_DMA_CONTIG=y
+	depends on MTK_CMDQ_MBOX_EXT=y
+	depends on MTK_SMI=y && DEVICE_MODULES_MTK_SMI=y
+	depends on MTK_IOMMU_V2=y && DEVICE_MODULES_MTK_IOMMU=y
+	depends on IOMMU_DMA=y && OF_IOMMU=y
+	depends on ION=y && MTK_ION=y && MTK_PSEUDO_M4U=y
+	depends on MTK_IOMMU_PGTABLE_EXT=34
+	depends on TB132FU_MT6893_CLOCK_BUILTIN=y && MTK_TB132FU_DRM_V1_COHORT=y
+	depends on TB132FU_MT6893_DDR_CAMERA_OWNED=y
+	default n
+	help
+	  Builtin-only fitted MT6885 firmware/UAPI decoder, alongside the retained
+	  encoder/shared VCU/session cohort. Selects all seven original decoder
+	  units plus native context, buffer retirement, retained DMA map, FD,
+	  shared-clock and resource ownership. Does not enable a generic VPU/SCP decoder ABI,
+	  fake capability or successful QoS stub, nor duplicate common objects.
+	  The shared guardian/provider implementations are prerequisites; actual
+	  decoder-role admission never impersonates camera or encoder ownership.
+	  Matching complete DT, native backend and real floor/SMI/IOMMU/clock,
+	  IRQ/completion/failure-inverse/teardown must be integrated and qualified
+	  together. Probe/registration must fail until those routes are ready.
+	  Keep this disabled until the coherent backend is complete; enabling
+	  passive nodes alone is not a runtime-ready or first-enumeration image.

@@ -270,4 +270,11 @@ config SND_SOC_AW87XXX
 	help
 	  This option enables support for AW87XXX Smart K PA.
 
+config SND_SOC_CS35L43_TB132FU
+	tristate "TB132FU Cirrus CS35L43 speaker amplifiers"
+	depends on I2C && SND_SOC
+	select REGMAP_I2C
+	help
+	  Drive the four CS35L43 amplifiers on the TB132FU speaker buses.
+
 endmenu

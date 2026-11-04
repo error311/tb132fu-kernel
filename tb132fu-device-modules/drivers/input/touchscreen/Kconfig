@@ -47,4 +47,18 @@ source "$(KCONFIG_EXT_PREFIX)drivers/input/touchscreen/ILITEK/Kconfig"
 # source "$(KCONFIG_EXT_PREFIX)drivers/input/touchscreen/NT36532/Kconfig"
 source "$(KCONFIG_EXT_PREFIX)drivers/input/touchscreen/moto/Kconfig"
 
+config TB132FU_GOODIX_READ_EXISTING_FW
+       bool "TB132FU GT9966: use validated installed firmware only"
+       depends on ARM64 && OF && SPI
+       depends on SPI_MT65XX=y && MTK_TB132FU_PINCTRL_K52
+       depends on DEVICE_MODULES_DRM_MEDIATEK=y && DRM_MEDIATEK_V2
+       depends on TOUCHSCREEN_MTK_TOUCH = "GT9966"
+       depends on !TOUCHSCREEN_GOODIX_BRL
+       default n
+       help
+         Private TB132FU Berlin-B input bring-up. Built-in SPI driver using
+         only the existing checksum-validated controller firmware/config.
+         Firmware/config updates, tools, inspection, gesture and ESD recovery
+         interfaces are unavailable. Probe rejects other boards and pinouts.
+
 endif

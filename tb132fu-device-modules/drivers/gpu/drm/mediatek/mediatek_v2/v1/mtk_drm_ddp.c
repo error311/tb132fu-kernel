@@ -672,6 +672,7 @@
 	#define DISP_OVL3_2L_OUT0_MOUT_TO_DISP_WDMA1		0x2
 #define MT6885_DSI1_SEL_IN		0xFF0
 	#define DSI1_SEL_IN_FROM_DISP_DITHER1_MOUT	0x1
+	#define DSI1_SEL_IN_FROM_DSC_WRAP0		0x3
 #define MT6885_DISP_WDMA1_SEL_IN	0xFF4
 	#define MT6885_WDMA1_SEL_IN_FROM_DISP_DITHER1_MOUT	0x0
 	#define MT6885_WDMA1_SEL_IN_FROM_DISP_TOVL1_OUT0_MOUT	0x2
@@ -2467,9 +2468,6 @@
 
 #define MT6993_DISP_REG_OVLSYS_SMI_LARB0_GREQ 0x330
 #define MT6993_DISP_REG_OVLSYS_SMI_LARB1_GREQ 0x334
-
-#define DISP_REG_CONFIG_MMSYS_CG_CON0_MT6993 0xA60
-#define DISP_REG_CONFIG_MMSYS_CG_CON1_MT6993 0xA6C
 
 #define MT6993_DISP_REG_CONFIG_DL_VALID_0 0xA38
 #define MT6993_DISP_REG_CONFIG_DL_VALID_1 0xA3C
@@ -9752,7 +9750,7 @@ const struct mtk_disp_ddp_data mt6768_ddp_driver_data = {
 const struct mtk_disp_ddp_data mt6761_ddp_driver_data = {
 	.mutex_mod = mt6761_mutex_mod,
 	.mutex_sof = mt6761_mutex_sof,
-	.mutex_mod_reg = MT6761_DISP_MUTEX0_MOD0,
+	.mutex_mod_reg = {MT6761_DISP_MUTEX0_MOD0},
 	.mutex_sof_reg = MT6761_DISP_MUTEX0_SOF,
 	.disp_mutex_total = DISP_MUTEX_TOTAL,
 };
@@ -9760,7 +9758,7 @@ const struct mtk_disp_ddp_data mt6761_ddp_driver_data = {
 const struct mtk_disp_ddp_data mt6765_ddp_driver_data = {
 	.mutex_mod = mt6765_mutex_mod,
 	.mutex_sof = mt6765_mutex_sof,
-	.mutex_mod_reg = MT6765_DISP_MUTEX0_MOD0,
+	.mutex_mod_reg = {MT6765_DISP_MUTEX0_MOD0},
 	.mutex_sof_reg = MT6765_DISP_MUTEX0_SOF,
 	.disp_mutex_total = DISP_MUTEX_TOTAL,
 };
@@ -9912,7 +9910,7 @@ static const struct mtk_disp_ddp_data mt6877_ddp_driver_data = {
 static const struct mtk_disp_ddp_data mt6781_ddp_driver_data = {
 	.mutex_mod = mt6781_mutex_mod,
 	.mutex_sof = mt6781_mutex_sof,
-	.mutex_mod_reg = MT6781_DISP_MUTEX0_MOD0,
+	.mutex_mod_reg = {MT6781_DISP_MUTEX0_MOD0},
 	.mutex_sof_reg = MT6781_DISP_MUTEX0_SOF,
 	.disp_mutex_total = DISP_MUTEX_TOTAL,
 };
@@ -15020,7 +15018,7 @@ static char *ddp_signal_0_mt6781(int bit)
 	}
 }
 
-static char *ddp_signal_1_mt6781(int bit)
+static __maybe_unused char *ddp_signal_1_mt6781(int bit)
 {
 	switch (bit) {
 	case 0:
@@ -28116,6 +28114,7 @@ static int mtk_ddp_disp0_disp_mdp_rsz0_mout_sel_MT6993(enum mtk_ddp_comp_id cur,
 	case DDP_COMPONENT_PQ0_OUT_CB2:
 	case DDP_COMPONENT_SYS_B_PQ0_OUT_CB2:
 		value = MT6993_DISP_MDP_RSZ0_TO_PQ_OUT_CB_in2;
+		fallthrough;
 	default:
 		value = -1;
 		return value;
@@ -35463,6 +35462,8 @@ void mtk_ddp_remove_dsc_prim_MT6873(struct mtk_drm_crtc *mtk_crtc,
 void mtk_ddp_insert_dsc_prim_MT6885(struct mtk_drm_crtc *mtk_crtc,
 	struct cmdq_pkt *handle)
 {
+	struct mtk_panel_params *panel_ext =
+		mtk_drm_get_lcm_ext_params(&mtk_crtc->base);
 	unsigned int addr, value;
 
 	/* remove DISP_DITHER0_MOUT -> DSI0_SEL*/
@@ -35506,6 +35507,14 @@ void mtk_ddp_insert_dsc_prim_MT6885(struct mtk_drm_crtc *mtk_crtc,
 	if (!mtk_crtc->is_dual_pipe)
 		return;
 
+	/* K52 routes the shared DSC output to the second physical DSI port. */
+	if (panel_ext && panel_ext->output_mode == MTK_PANEL_DUAL_PORT) {
+		addr = MT6885_DSI1_SEL_IN;
+		value = DSI1_SEL_IN_FROM_DSC_WRAP0;
+		cmdq_pkt_write(handle, mtk_crtc->gce_obj.base,
+			       mtk_crtc->config_regs_pa + addr, value, ~0);
+	}
+
 	/* remove MT6885_DISP_DITHER1_MOUT_EN -> DSI1_SEL*/
 	addr = MT6885_DISP_DITHER1_MOUT_EN;
 	value = DISP_DITHER1_MOUT_EN_TO_DSI1_SEL;
@@ -35533,6 +35542,8 @@ void mtk_ddp_insert_dsc_prim_MT6885(struct mtk_drm_crtc *mtk_crtc,
 void mtk_ddp_remove_dsc_prim_MT6885(struct mtk_drm_crtc *mtk_crtc,
 	struct cmdq_pkt *handle)
 {
+	struct mtk_panel_params *panel_ext =
+		mtk_drm_get_lcm_ext_params(&mtk_crtc->base);
 	unsigned int addr, value;
 
 	/* DISP_DITHER0_MOUT -> DISP_PQ0_SOUT */
@@ -35571,6 +35582,13 @@ void mtk_ddp_remove_dsc_prim_MT6885(struct mtk_drm_crtc *mtk_crtc,
 
 	if (!mtk_crtc->is_dual_pipe)
 		return;
+
+	if (panel_ext && panel_ext->output_mode == MTK_PANEL_DUAL_PORT) {
+		addr = MT6885_DSI1_SEL_IN;
+		value = 0;
+		cmdq_pkt_write(handle, mtk_crtc->gce_obj.base,
+			       mtk_crtc->config_regs_pa + addr, value, ~0);
+	}
 
 	/* MT6885_DISP_DITHER1_MOUT_EN -> PQ1_SOUT */
 	addr = MT6885_DISP_DITHER1_MOUT_EN;
@@ -37939,7 +37957,6 @@ void mtk_disp_mutex_src_set(struct mtk_drm_crtc *mtk_crtc, bool is_cmd_mode)
 		}
 		return;
 	}
-
 	id = DDP_COMPONENT_DSI0;
 	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
 		id = comp->id;
@@ -37956,7 +37973,8 @@ void mtk_disp_mutex_src_set(struct mtk_drm_crtc *mtk_crtc, bool is_cmd_mode)
 		val = DDP_MUTEX_SOF_DSI2;
 	else if ((id == DDP_COMPONENT_DPI0) ||
 		(id == DDP_COMPONENT_DP_INTF0)) {
-		if (priv->data->mmsys_id == MMSYS_MT6985 ||
+		if (priv->data->mmsys_id == MMSYS_MT6885 ||
+			priv->data->mmsys_id == MMSYS_MT6985 ||
 			priv->data->mmsys_id == MMSYS_MT6897 ||
 			priv->data->mmsys_id == MMSYS_MT6989 ||
 			priv->data->mmsys_id == MMSYS_MT6991)

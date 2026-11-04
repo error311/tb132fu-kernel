@@ -3,11 +3,20 @@
  * Copyright (c) 2021 MediaTek Inc.
  */
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+/* Match the vendor SMI/IOMMU providers before any transitive core SMI include. */
+#include "../../../../../../include/dt-bindings/memory/mtk-memory-port.h"
+#include "../../../../../../include/soc/mediatek/smi.h"
+#endif
+
 #include <drm/drm_gem.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <uapi/drm/mediatek_drm.h>
 #include <linux/iommu.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include "../../../../../iommu/mtk_iommu_ext.h"
+#endif
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_prime.h>
 #include <linux/kmemleak.h>
@@ -15,13 +24,14 @@
 #include <uapi/linux/dma-heap.h>
 #include <linux/dma-direction.h>
 #include <linux/scatterlist.h>
+#include <linux/pstore_ram.h>
 
 #include "mtk_drm_drv.h"
 #include "mtk_drm_gem.h"
 #include "mtk_fence.h"
 #include "mtk_drm_session.h"
 #include "mtk_drm_mmp.h"
-#include "iommu_debug.h"
+#include "../../../../../iommu/arm/arm-smmu-v3/mtk-smmu-v3.h"
 #include <soc/mediatek/smi.h>
 #include "slbc_ops.h"
 #include "mtk_heap.h"
@@ -73,16 +83,26 @@ static struct sg_table *mtk_gem_vmap_pa(struct mtk_drm_gem_obj *mtk_gem,
 					dma_addr_t *fb_pa)
 {
 	phys_addr_t pa_align;
-	//phys_addr_t addr;
 	uint size, sz_align, npages, i;
 	struct page **pages;
+	struct scatterlist *sg;
 	pgprot_t pgprot;
 	void *va_align;
 	struct sg_table *sgt = NULL;
-	int ret = 0;
+	struct device *dma_dev;
+	dma_addr_t expected;
+	size_t mapped_size = 0;
+	int mapped_nents, orig_nents, ret = 0;
 	unsigned long attrs;
 
 	size = mtk_gem->size;
+	if (!size || !PAGE_ALIGNED(pa))
+		return ERR_PTR(-EINVAL);
+
+	dma_dev = mtk_smmu_get_shared_device(dev);
+	if (!dma_dev)
+		return ERR_PTR(-ENODEV);
+
 	pa_align = round_down(pa, PAGE_SIZE);
 	sz_align = ALIGN(pa + size - pa_align, PAGE_SIZE);
 	npages = sz_align / PAGE_SIZE;
@@ -90,7 +110,7 @@ static struct sg_table *mtk_gem_vmap_pa(struct mtk_drm_gem_obj *mtk_gem,
 	pages = kmalloc_array(npages, sizeof(struct page *), GFP_KERNEL);
 	if (!pages) {
 		DDPPR_ERR("pages creation failed\n");
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 	}
 
 	pgprot = cached ? PAGE_KERNEL : pgprot_writecombine(PAGE_KERNEL);
@@ -98,26 +118,56 @@ static struct sg_table *mtk_gem_vmap_pa(struct mtk_drm_gem_obj *mtk_gem,
 		pages[i] = phys_to_page(pa_align + i * PAGE_SIZE);
 
 	va_align = vmap(pages, npages, VM_MAP, pgprot);
+	if (!va_align) {
+		DDPPR_ERR("framebuffer vmap failed\n");
+		ret = -ENOMEM;
+		goto free_pages;
+	}
 
 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 	if (!sgt) {
-		kfree(pages);
-		vunmap(va_align);
 		DDPPR_ERR("sgt creation failed\n");
-		return NULL;
+		ret = -ENOMEM;
+		goto unmap_va;
 	}
 
 	ret = sg_alloc_table_from_pages(sgt, pages, npages, 0, size, GFP_KERNEL);
 
 	if (ret < 0) {
 		DDPPR_ERR("sg_alloc_table_from_pages failed with ret %d\n", ret);
-		kfree(pages);
-		kfree(sgt);
-		vunmap(va_align);
-		return NULL;
+		goto free_sgt;
 	}
 	attrs = DMA_ATTR_SKIP_CPU_SYNC;
-	dma_map_sg_attrs(mtk_smmu_get_shared_device(dev), sgt->sgl, sgt->nents, 0, attrs);
+	orig_nents = sgt->nents;
+	mapped_nents = dma_map_sg_attrs(dma_dev, sgt->sgl, orig_nents,
+					DMA_BIDIRECTIONAL, attrs);
+	if (!mapped_nents) {
+		DDPPR_ERR("framebuffer DMA map failed\n");
+		ret = -EIO;
+		goto free_sg_table;
+	}
+	expected = sg_dma_address(sgt->sgl);
+	if (!expected) {
+		DDPPR_ERR("framebuffer DMA map returned IOVA zero\n");
+		ret = -ERANGE;
+		goto unmap_sg;
+	}
+	for_each_sg(sgt->sgl, sg, mapped_nents, i) {
+		if (sg_dma_address(sg) != expected + mapped_size) {
+			DDPPR_ERR("non-contiguous framebuffer DMA map\n");
+			ret = -ERANGE;
+			goto unmap_sg;
+		}
+		mapped_size += sg_dma_len(sg);
+	}
+	if (mapped_size < size) {
+		DDPPR_ERR("short framebuffer DMA map: %zu < %u\n",
+			  mapped_size, size);
+		ret = -ERANGE;
+		goto unmap_sg;
+	}
+	sgt->orig_nents = orig_nents;
+	sgt->nents = mapped_nents;
 	*fb_pa = sg_dma_address(sgt->sgl);
 
 	mtk_gem->cookie = va_align;
@@ -125,6 +175,19 @@ static struct sg_table *mtk_gem_vmap_pa(struct mtk_drm_gem_obj *mtk_gem,
 	kfree(pages);
 
 	return sgt;
+
+unmap_sg:
+	dma_unmap_sg_attrs(dma_dev, sgt->sgl, orig_nents,
+			   DMA_BIDIRECTIONAL, attrs);
+free_sg_table:
+	sg_free_table(sgt);
+free_sgt:
+	kfree(sgt);
+unmap_va:
+	vunmap(va_align);
+free_pages:
+	kfree(pages);
+	return ERR_PTR(ret);
 }
 
 static inline void *mtk_gem_dma_alloc(struct device *dev, size_t size,
@@ -184,6 +247,13 @@ struct mtk_drm_gem_obj *mtk_drm_fb_gem_insert(struct drm_device *dev,
 	mtk_gem->dma_attrs = DMA_ATTR_WRITE_COMBINE;
 
 	sgt = mtk_gem_vmap_pa(mtk_gem, fb_base, 0, dev->dev, &fb_pa);
+	if (IS_ERR(sgt)) {
+		int ret = PTR_ERR(sgt);
+
+		drm_gem_object_release(obj);
+		kfree(mtk_gem);
+		return ERR_PTR(ret);
+	}
 
 	mtk_gem->sec = false;
 
@@ -206,9 +276,21 @@ void mtk_drm_fb_gem_release(struct drm_device *dev)
 {
 	struct mtk_drm_private *priv = dev->dev_private;
 	struct mtk_drm_gem_obj *mtk_gem = priv->fb_info.fb_gem;
-	struct sg_table *sg = mtk_gem->sg;
+	struct sg_table *sg;
 
-	dma_unmap_sg_attrs(mtk_smmu_get_shared_device(dev->dev), sg->sgl, sg->nents,
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (mtk_gem)
+		panic("TB132FU native held scanout release without quiescence");
+	return;
+#endif
+	if (!mtk_gem)
+		return;
+	sg = mtk_gem->sg;
+	if (!sg)
+		return;
+
+	dma_unmap_sg_attrs(mtk_smmu_get_shared_device(dev->dev), sg->sgl,
+			sg->orig_nents,
 			DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
 	sg_free_table(sg);
 	vunmap(mtk_gem->kvaddr);
@@ -226,6 +308,12 @@ struct mtk_drm_gem_obj *mtk_drm_gem_create(struct drm_device *dev, size_t size,
 	struct mtk_drm_gem_obj *mtk_gem;
 	struct drm_gem_object *obj;
 	int ret;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = mtk_iommu_k52_first_panel_dma_ready(priv->dma_dev);
+	if (ret)
+		return ERR_PTR(ret);
+#endif
 
 	mtk_gem = mtk_drm_gem_init(dev, size);
 	if (IS_ERR(mtk_gem))
@@ -275,6 +363,12 @@ struct mtk_drm_gem_obj *mtk_drm_gem_create_from_heap(struct drm_device *dev,
 	struct sg_table *sgt;
 	struct iosys_map map = {};
 	int ret;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	ret = mtk_iommu_k52_first_panel_dma_ready(priv->dma_dev);
+	if (ret)
+		return ERR_PTR(ret);
+#endif
 
 	mtk_gem = mtk_drm_gem_init(dev, size);
 	if (IS_ERR(mtk_gem))
@@ -331,10 +425,47 @@ err_gem_free:
 	return NULL;
 }
 
+static atomic_t tb132fu_v79_gem_import_count = ATOMIC_INIT(0);
+static atomic_t tb132fu_v79_gem_free_count = ATOMIC_INIT(0);
+
+static void tb132fu_v79_gem_log(const char *phase, atomic_t *count,
+				struct mtk_drm_gem_obj *mtk_gem)
+{
+	struct sg_table *sgt = mtk_gem->sg;
+	struct scatterlist *entry;
+	dma_addr_t first = 0, last = 0;
+	unsigned int first_len = 0, last_len = 0, i;
+	int seq;
+
+	/* The ~15 MiB scanout import is the only target of this bounded trace. */
+	if (!sgt || !sgt->sgl || !sgt->nents ||
+	    mtk_gem->size < 0xe00000 || mtk_gem->size > 0x1000000)
+		return;
+	seq = atomic_inc_return(count);
+	if (seq > 32)
+		return;
+
+	for_each_sg(sgt->sgl, entry, sgt->nents, i) {
+		if (!i) {
+			first = sg_dma_address(entry);
+			first_len = sg_dma_len(entry);
+		}
+		last = sg_dma_address(entry);
+		last_len = sg_dma_len(entry);
+	}
+	pr_info("tb132fu_v79_display gem_%s seq=%d iova=%pad size=%zu nents=%u orig_nents=%u sg_first=%pad+%u sg_last=%pad+%u\n",
+		phase, seq, &mtk_gem->dma_addr, mtk_gem->size,
+		sgt->nents, sgt->orig_nents,
+		&first, first_len, &last, last_len);
+}
+
 void mtk_drm_gem_free_object(struct drm_gem_object *obj)
 {
 	struct mtk_drm_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
 	struct mtk_drm_private *priv = obj->dev->dev_private;
+
+	tb132fu_v79_gem_log("free", &tb132fu_v79_gem_free_count,
+			    mtk_gem);
 	DRM_MMP_MARK(ion_import_free,
 		(unsigned long)mtk_gem->dma_addr,
 		(unsigned long)((unsigned long long)(mtk_gem->dma_addr >> 4 & 0x030000000ul)
@@ -459,6 +590,9 @@ int mtk_drm_gem_mmap(struct file *filp, struct vm_area_struct *vma)
 	return mtk_drm_gem_object_mmap(obj, vma);
 }
 
+#if !IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) || \
+	(IS_REACHABLE(CONFIG_MTK_SLBC) && \
+	 IS_REACHABLE(CONFIG_DEVICE_MODULES_DMABUF_HEAPS_SYSTEM))
 void mtk_drm_invalidate_slc(struct dma_buf *buf_hnd)
 {
 	int gid;
@@ -487,6 +621,7 @@ void mtk_drm_validate_slc(struct dma_buf *buf_hnd)
 	slbc_gid_request(ID_OVL_R, &gid, &slbc_data);
 	slbc_validate(ID_OVL_R, gid);
 }
+#endif
 
 void mtk_drm_gem_ion_free_handle(struct dma_buf *buf_hnd,
 				const char *name, int line)
@@ -569,8 +704,35 @@ struct sg_table *mtk_gem_prime_get_sg_table(struct drm_gem_object *obj)
 struct drm_gem_object *mtk_gem_prime_import(struct drm_device *dev,
 					    struct dma_buf *dma_buf)
 {
-	return drm_gem_prime_import_dev(dev, dma_buf,
-		mtk_smmu_get_shared_device(dev->dev));
+	static atomic_t tb132fu_gem_import_sequence = ATOMIC_INIT(0);
+	struct drm_gem_object *object;
+	int tb132fu_sequence = atomic_inc_return(&tb132fu_gem_import_sequence);
+	bool tb132fu_record = tb132fu_sequence <= 8;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct mtk_drm_private *priv = dev->dev_private;
+	int ret;
+
+	ret = mtk_iommu_k52_first_panel_dma_ready(priv->dma_dev);
+	if (tb132fu_record)
+		tb132fu_diag_event(TB132FU_DIAG_GEM_READY,
+				   (u64)(s64)ret,
+				   dma_buf ? dma_buf->size : 0);
+	if (ret)
+		return ERR_PTR(ret);
+#endif
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	object = drm_gem_prime_import_dev(dev, dma_buf, priv->dma_dev);
+#else
+	object = drm_gem_prime_import_dev(dev, dma_buf,
+					  mtk_smmu_get_shared_device(dev->dev));
+#endif
+	if (tb132fu_record)
+		tb132fu_diag_event(TB132FU_DIAG_GEM_IMPORT_RESULT,
+				   IS_ERR(object) ?
+				   (u64)(s64)PTR_ERR(object) : 0,
+				   dma_buf ? dma_buf->size : 0);
+	return object;
 }
 
 struct drm_gem_object *
@@ -578,6 +740,7 @@ mtk_gem_prime_import_sg_table(struct drm_device *dev,
 			      struct dma_buf_attachment *attach,
 			      struct sg_table *sg)
 {
+	static atomic_t tb132fu_gem_sg_sequence = ATOMIC_INIT(0);
 	struct mtk_drm_gem_obj *mtk_gem = NULL;
 #ifdef IF_ZERO
 	int ret;
@@ -635,6 +798,13 @@ mtk_gem_prime_import_sg_table(struct drm_device *dev,
 	mtk_gem->dma_addr = sg_dma_address(sg->sgl);
 	mtk_gem->size = attach->dmabuf->size;
 	mtk_gem->sg = sg;
+	tb132fu_v79_gem_log("import", &tb132fu_v79_gem_import_count,
+			    mtk_gem);
+	if (atomic_inc_return(&tb132fu_gem_sg_sequence) <= 8)
+		tb132fu_diag_event(TB132FU_DIAG_GEM_SG_READY,
+				   mtk_gem->dma_addr,
+				   ((u64)sg->nents << 32) |
+				   min_t(u64, mtk_gem->size, U32_MAX));
 	DRM_MMP_MARK(ion_import_dma,
 		(unsigned long)mtk_gem->dma_addr,
 		(unsigned long)((unsigned long long)(mtk_gem->dma_addr >> 4 & 0x030000000ul)
@@ -740,7 +910,6 @@ int mtk_gem_submit_ioctl(struct drm_device *dev, void *data,
 	int ret = 0;
 	struct drm_mtk_gem_submit *args = data;
 	struct mtk_fence_buf_info *buf, *buf2 = NULL;
-	struct mtk_drm_private *priv = dev->dev_private;
 
 	if (args->type == MTK_SUBMIT_OUT_FENCE)
 		args->layer_id = mtk_fence_get_output_timeline_id();
@@ -891,6 +1060,9 @@ void print_mml_submit(struct mml_submit *args)
 int mtk_drm_ioctl_mml_gem_submit(struct drm_device *dev, void *data,
 			 struct drm_file *file_priv)
 {
+#if !IS_ENABLED(CONFIG_MTK_MML) && !IS_ENABLED(CONFIG_MTK_MML_LEGACY)
+	return -EOPNOTSUPP;
+#else
 	int ret = 0;
 	int i = 0;
 	struct mml_submit *submit_user = (struct mml_submit *)data;
@@ -1055,6 +1227,7 @@ err_handle_create:
 	DDPINFO("%s:%d -\n", __func__, __LINE__);
 
 	return ret;
+#endif
 }
 
 /*for mtee architecture of svp*/

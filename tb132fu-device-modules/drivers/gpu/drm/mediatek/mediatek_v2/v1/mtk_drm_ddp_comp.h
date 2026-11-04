@@ -1313,6 +1313,7 @@ enum mtk_ddp_io_cmd {
 	PMQOS_UPDATE_BW,
 	PMQOS_GET_LARB_PORT_HRT_BW,
 	OVL_REPLACE_BOOTUP_MVA,
+	OVL_TB132FU_WHITE_STATUS,
 	BACKUP_INFO_CMP,
 	LCM_RESET,
 	LCM_CUST_FUNC,
@@ -1416,6 +1417,45 @@ enum mtk_ddp_io_cmd {
 	DSI_PANEL_FEATURE_SET,
 	DSI_PANEL_FEATURE_GET,
 	PANEL_HBM_WAITFOR_FPS_VALID,
+	OVL_TB132FU_CONSTANT_L0_STATUS,
+};
+
+/* Snapshot or verify physical layer one for the checked TB132FU handoff. */
+struct mtk_tb132fu_ovl_status {
+	bool verify;
+	dma_addr_t expected_addr;
+	dma_addr_t observed_addr;
+	u32 en;
+	u32 roi_size;
+	u32 src_con;
+	u32 con;
+	u32 src_size;
+	u32 offset;
+	u32 pitch_msb;
+	u32 pitch;
+	u32 clip;
+	u32 rdma_ctrl;
+	u32 datapath_con;
+	u32 datapath_ext_con;
+	u32 clrfmt_ext;
+	u32 sysram_cfg;
+	u32 sysram_buf0;
+	u32 sysram_buf1;
+	u32 secure;
+	u32 domain;
+};
+
+/* Raw physical layer-zero state for the TB132FU dual constant source. */
+struct mtk_tb132fu_ovl_l0_status {
+	dma_addr_t addr;
+	u32 en;
+	u32 roi_size;
+	u32 src_con;
+	u32 con;
+	u32 src_size;
+	u32 offset;
+	u32 rdma_ctrl;
+	u32 clr;
 };
 
 enum mtk_ddp_comp_apsrc_crtc_id {
@@ -1848,11 +1888,16 @@ mtk_ddp_comp_dump(struct mtk_ddp_comp *comp)
 		comp->funcs->dump(comp);
 }
 
+int mtk_drm_comp_idle_error(struct mtk_ddp_comp *comp);
+
 static inline int mtk_ddp_comp_io_cmd(struct mtk_ddp_comp *comp,
 				      struct cmdq_pkt *handle,
 				      enum mtk_ddp_io_cmd io_cmd, void *params)
 {
-	int ret = -EINVAL;
+	int ret = mtk_drm_comp_idle_error(comp);
+	if (ret)
+		return ret;
+	ret = -EINVAL;
 
 	if (comp && comp->funcs && comp->funcs->io_cmd && !comp->blank_mode)
 		ret = comp->funcs->io_cmd(comp, handle, io_cmd, params);
@@ -1982,6 +2027,10 @@ void mtk_ddp_comp_clk_prepare(struct mtk_ddp_comp *comp);
 void mtk_ddp_comp_clk_unprepare(struct mtk_ddp_comp *comp);
 void mtk_ddp_comp_iommu_enable(struct mtk_ddp_comp *comp,
 			       struct cmdq_pkt *handle);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int mtk_ddp_comp_native_iommu(struct mtk_ddp_comp *comp,
+			     struct cmdq_pkt *handle);
+#endif
 void mt6779_mtk_sodi_config(struct drm_device *drm, enum mtk_ddp_comp_id id,
 			    struct cmdq_pkt *handle, void *data);
 void mt6885_mtk_sodi_config(struct drm_device *drm, enum mtk_ddp_comp_id id,

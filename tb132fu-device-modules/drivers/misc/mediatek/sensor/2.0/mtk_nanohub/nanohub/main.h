@@ -82,6 +82,7 @@ int nanohub_wait_for_interrupt(struct nanohub_data *data);
 int nanohub_wakeup_eom(struct nanohub_data *data, bool repeat);
 struct nanohub_device *
 nanohub_probe(struct device *dev, struct nanohub_device *nano_dev);
+void nanohub_remove(struct nanohub_device *nano_dev);
 int nanohub_suspend(struct nanohub_device *nano_dev);
 int nanohub_resume(struct nanohub_device *nano_dev);
 

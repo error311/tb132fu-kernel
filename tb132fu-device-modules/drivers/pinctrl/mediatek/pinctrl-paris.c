@@ -13,11 +13,14 @@
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/of_address.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+#include <linux/of_irq.h>
+#endif
 #include <linux/regmap.h>
 
 #include <linux/pinctrl/consumer.h>
 
-#include <dt-bindings/pinctrl/mt65xx.h>
+#include "mt65xx-donor-bindings.h"
 
 #include "pinctrl-paris.h"
 
@@ -906,6 +909,14 @@ static int mtk_gpio_to_irq(struct gpio_chip *chip, unsigned int offset)
 	struct mtk_pinctrl *hw = gpiochip_get_data(chip);
 	const struct mtk_pin_desc *desc;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	if (hw->k52_resources) {
+		if (offset >= hw->soc->npins || hw->soc->pins[offset].eint.eint_n >= 223)
+			return -EINVAL;
+		if (!hw->eint || !smp_load_acquire(&hw->eint->k52_ready))
+			return -EPROBE_DEFER;
+	}
+#endif
 	if (!hw->eint)
 		return -ENOTSUPP;
 
@@ -992,6 +1003,8 @@ static int mtk_pctrl_build_state(struct platform_device *pdev)
 	return 0;
 }
 
+#include "pinctrl-k52-resources.inc"
+
 int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -1012,6 +1025,11 @@ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
 		return -ENOENT;
 
 	hw->dev = &pdev->dev;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+	/* This diagnostic must never fall through to the modern DT parser. */
+	if (hw->soc->k52_resources)
+		return mtk_k52_pinctrl_setup(pdev, hw);
+#endif
 
 	prop = of_find_property(np, "reg", NULL);
 	if (!prop)

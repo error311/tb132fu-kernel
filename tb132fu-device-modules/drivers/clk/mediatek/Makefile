@@ -101,6 +101,9 @@ endif
 #obj-$(CONFIG_COMMON_CLK_MT6893_APU_MDLA0) += clk-mt6893-apum0.o
 #obj-$(CONFIG_COMMON_CLK_MT6893_APU_MDLA1) += clk-mt6893-apum1.o
 #obj-$(CONFIG_COMMON_CLK_MT6893_AUDIOSYS) += clk-mt6893-audsys.o
+obj-$(CONFIG_TB132FU_MT6893_AUDIOSYS) += clk-mt6893-audsys-tb132fu.o
+CFLAGS_clk-mt6893-audsys-tb132fu.o += -I$(srctree)/drivers/clk/mediatek -I$(DEVICE_MODULES_PATH)/include
+obj-$(CONFIG_TB132FU_MT6893_IMPE) += clk-mt6893-impe.o
 #obj-$(CONFIG_COMMON_CLK_MT6893_CAMSYS_MAIN) += clk-mt6893-cam_m.o
 #obj-$(CONFIG_COMMON_CLK_MT6893_CAMSYS_RAWA) += clk-mt6893-cam_ra.o
 #obj-$(CONFIG_COMMON_CLK_MT6893_CAMSYS_RAWB) += clk-mt6893-cam_rb.o
@@ -402,3 +405,7 @@ endif
 #clk-dbg-mt6899-$(CONFIG_COMMON_CLK_MT6899) += clkdbg-mt6899.o
 #endif
 #endif
+
+# Fitted SCP ULPOSC-v1 measurement; no vendor clock-controller selection.
+obj-$(CONFIG_MTK_TINYSYS_SCP_SUPPORT) += clk-fmeter.o clk-fmeter-tb132fu.o
+CFLAGS_clk-fmeter-tb132fu.o += -I$(DEVICE_MODULES_PATH)/include

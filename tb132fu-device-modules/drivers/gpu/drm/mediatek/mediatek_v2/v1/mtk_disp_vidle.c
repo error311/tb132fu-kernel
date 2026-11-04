@@ -116,7 +116,7 @@ static unsigned int mtk_vidle_check(unsigned int vidle_item)
 	return mtk_disp_vidle_flag.vidle_en & vidle_item;
 }
 
-static void mtk_vidle_dt_enable(unsigned int en)
+static void __maybe_unused mtk_vidle_dt_enable(unsigned int en)
 {
 	if (disp_dpc_driver.dpc_group_enable == NULL)
 		return;

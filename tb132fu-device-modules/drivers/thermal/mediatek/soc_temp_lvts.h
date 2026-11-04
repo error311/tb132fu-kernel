@@ -121,6 +121,8 @@ enum calibration_mode {
  * Data structure
  *==================================================
  */
+struct mtk_tb132fu_thermal_reset;
+struct device_node;
 struct lvts_data;
 
 struct speed_settings {
@@ -191,6 +193,19 @@ struct sensor_cal_data {
 };
 
 struct platform_ops {
+	/* MT6893 requires errno-returning hardware phases. A future lifecycle
+	 * must check all these results; the legacy void hooks are not a fallback.
+	 */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	int (*init_protection_checked)(struct lvts_data *lvts_data);
+#endif
+	int (*device_identification_checked)(struct lvts_data *lvts_data);
+	int (*device_enable_and_init_checked)(struct lvts_data *lvts_data);
+	int (*init_controller_checked)(struct lvts_data *lvts_data);
+	/* Sleepable, exclusive MT6893 lifecycle phases; no implicit caller. */
+	int (*quiesce_checked)(struct lvts_data *lvts_data);
+	int (*disable_sensing_checked)(struct lvts_data *lvts_data);
+	int (*enable_sensing_checked)(struct lvts_data *lvts_data);
 	void (*device_identification)(struct lvts_data *lvts_data);
 	void (*efuse_to_cal_data)(struct lvts_data *lvts_data);
 	void (*device_enable_and_init)(struct lvts_data *lvts_data);
@@ -200,6 +215,8 @@ struct platform_ops {
 	void (*init_controller)(struct lvts_data *lvts_data);
 	int (*lvts_raw_to_temp)(struct formula_coeff *co, unsigned int id, unsigned int msr_raw);
 	unsigned int (*lvts_temp_to_raw)(struct formula_coeff *co, unsigned int id, int temp);
+	/* Reject incomplete calibration before any fallback checker. */
+	int (*validate_cal_data)(struct lvts_data *lvts_data);
 	void (*check_cal_data)(struct lvts_data *lvts_data);
 	void (*update_coef_data)(struct lvts_data *lvts_data);
 	bool (*read_apu_temp_in_csram)(struct lvts_data *lvts_data,
@@ -239,6 +256,36 @@ struct lvts_data {
 	unsigned int *efuse;
 	unsigned int num_efuse_block;	/* Number of contiguous efuse indexes */
 	struct sensor_cal_data cal_data;
+	/* MT6893 requires complete real calibration and valid samples. */
+	bool require_valid_data;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	struct mutex mt6893_lifecycle_lock;
+ u32 mt6893_pm_phase;
+ int mt6893_pm_first_error;
+ bool mt6893_pm_readers_closed;
+ bool mt6893_pm_irqs_disabled;
+ bool mt6893_pm_sspm_acked;
+ u64 mt6893_pm_until;
+ u32 mt6893_pm_saved_interrupts[7];
+	struct mtk_tb132fu_thermal_reset *mt6893_reset;
+	bool mt6893_startup_started;
+	bool mt6893_source_clock_enabled;
+	bool mt6893_startup_ready;
+	bool mt6893_irqs_claimed;
+	bool mt6893_protection_inputs_ready;
+	bool mt6893_protection_ready;
+	bool mt6893_protection_failed;
+	bool mt6893_protection_started;
+	bool mt6893_protection_guard_installed;
+	/* A retained OF identity, never a consumer-owned thermal-zone pointer. */
+	struct device_node *mt6893_gpu_reader_provider;
+	bool mt6893_gpu_reader_published;
+#endif
+	/* Internal board opt-in; suppress calibration/raw diagnostics. */
+	bool k52_devinfo_calibration;
+	/* Device-managed RCK backing; publish calibration only on success. */
+	unsigned int *mt6893_rck_storage;
+	bool mt6893_rck_valid;
 	bool init_done; /*lvts driver init finish*/
 	unsigned int *irq_bitmap;
 	int enable_dump_log;

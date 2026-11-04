@@ -24,7 +24,9 @@ ifeq ($(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT), m)
 		obj-$(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT) += isp_6s/
 	endif
 else ifeq ($(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT), y)
-# No isp6s driver is built-in.
+ifeq ($(CONFIG_MTK_CAMERA_ISP_VER),isp6s)
+	obj-y += isp_6s/
+endif
 	obj-$(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT_ISP4_T) += isp_4/
 	obj-$(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT_ISP4_C) += isp_4/
 	obj-$(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT_ISP3_M) += isp_3/

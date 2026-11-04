@@ -4,6 +4,7 @@
  * Author: Xudong Chen <xudong.chen@mediatek.com>
  */
 
+#include <linux/arm-smccc.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
@@ -24,6 +25,8 @@
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
+#include <linux/pm_qos.h>
 #include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -31,6 +34,10 @@
 #include <linux/sched/clock.h>
 
 #define I2C_CONFERR			(1 << 9)
+#define I2C_BUS_ERR			(1 << 8)
+#define I2C_IBI				(1 << 7)
+#define I2C_DMAERR			(1 << 6)
+#define I2C_TIMEOUT			(1 << 5)
 #define I2C_RS_TRANSFER			(1 << 4)
 #define I2C_ARB_LOST			(1 << 3)
 #define I2C_HS_NACKERR			(1 << 2)
@@ -385,6 +392,7 @@ struct mtk_i2c {
 
 	u32 irq_stat;			/* interrupt status */
 	unsigned int clk_src_div;
+	bool tb132fu_camera_clock_div;
 	unsigned int speed_hz;		/* The speed in transfer */
 	unsigned int clk_src_in_hz;
 	unsigned int ch_offset_i2c;
@@ -418,6 +426,24 @@ struct mtk_i2c {
 	void __iomem *clk_base;		/* i2c clk base addr */
 	struct mtk_i2c_clk_reg  clk_info;
 #endif
+	/* Append private fitted-board state: existing consumers retain offsets. */
+	bool tb132fu_k52_io;
+	bool tb132fu_dma_quarantined;
+	struct wakeup_source *tb132fu_dma_wake;
+	u8 *tb132fu_dma_tx_buf;
+	u8 *tb132fu_dma_rx_buf;
+	dma_addr_t tb132fu_dma_tx_addr;
+	dma_addr_t tb132fu_dma_rx_addr;
+	u32 tb132fu_dma_tx_len;
+	u32 tb132fu_dma_rx_len;
+	int tb132fu_dma_first_error;
+	int tb132fu_irq;
+	bool tb132fu_retiring;
+	bool tb132fu_ctn730_bus;
+	struct pm_qos_request *tb132fu_xfer_qos;
+	bool tb132fu_fifo_comp_only;
+	bool tb132fu_first_irq_valid;
+	u32 tb132fu_first_irq;
 };
 
 /**
@@ -757,6 +783,7 @@ static const struct of_device_id mtk_i2c_of_match[] = {
 	{ .compatible = "mediatek,mt6577-i2c", .data = &mt6577_compat },
 	{ .compatible = "mediatek,mt6589-i2c", .data = &mt6589_compat },
 	{ .compatible = "mediatek,mt6873-i2c", .data = &mt6873_compat },
+	{ .compatible = "mediatek,i2c", .data = &mt6873_compat },
 	{ .compatible = "mediatek,mt6879-i2c", .data = &mt6879_compat },
 	{ .compatible = "mediatek,mt6983-i2c", .data = &mt6983_compat },
 	{ .compatible = "mediatek,mt7622-i2c", .data = &mt7622_compat },
@@ -925,6 +952,9 @@ static int mtk_i2c_clock_enable(struct mtk_i2c *i2c)
 {
 	int ret;
 
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return -ESHUTDOWN;
+
 	if (i2c->ch_offset_i2c == i2c->i2c_offset_ap)
 		i2c->clk_flag = 1;
 
@@ -966,6 +996,9 @@ err_main:
 
 static void mtk_i2c_clock_disable(struct mtk_i2c *i2c)
 {
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return;
+
 	if (i2c->clk_arb)
 		clk_disable_unprepare(i2c->clk_arb);
 
@@ -1024,6 +1057,10 @@ int mtk_i2c_clock_disable_ex(struct i2c_adapter *adap)
 		ret = -EINVAL;
 		goto err;
 	}
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined)) {
+		ret = -ESHUTDOWN;
+		goto err;
+	}
 
 	mtk_i2c_clock_disable(i2c);
 
@@ -1039,6 +1076,9 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
 	u32 intr_stat_reg_scp;
 	u32 intr_stat_reg_ccu;
 	unsigned long flags;
+
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return;
 
 	if (i2c->ch_offset_i2c == i2c->i2c_offset_ap) {
 		spin_lock_irqsave(&i2c->multi_host_lock, flags);
@@ -1654,12 +1694,27 @@ static int mtk_i2c_set_speed(struct mtk_i2c *i2c, unsigned int parent_clk)
 		break;
 	}
 
+	/* K52's set_dt_div applies to the fitted controller IP, not just camera. */
+	if (i2c->tb132fu_k52_io || i2c->tb132fu_camera_clock_div) {
+		if (clk_div > MAX_CLOCK_DIV_5BITS / i2c->clk_src_div)
+			return -EINVAL;
+		clk_div *= i2c->clk_src_div;
+	}
 	i2c->ac_timing.inter_clk_div = ((clk_div - 1) << 8) | (clk_div - 1);
 
 	return 0;
 }
 
 #ifndef CONFIG_FPGA_EARLY_PORTING
+#if IS_ENABLED(CONFIG_MTK_TB132FU_PINCTRL_K52)
+static void mtk_i2c_gpio_dump(struct mtk_i2c *i2c)
+{
+	/* The K52 diagnostic pinctrl excludes the optional raw debug driver. */
+	dev_info(i2c->dev,
+		 "GPIO SCL=%d SDA=%d: raw pin dump unavailable with K52 diagnostic pinctrl\n",
+		 i2c->scl_gpio_id, i2c->sda_gpio_id);
+}
+#else
 extern void gpio_dump_regs_range(int start, int end);
 static void mtk_i2c_gpio_dump(struct mtk_i2c *i2c)
 {
@@ -1670,6 +1725,7 @@ static void mtk_i2c_gpio_dump(struct mtk_i2c *i2c)
 	end = i2c->scl_gpio_id < i2c->sda_gpio_id ? i2c->sda_gpio_id : i2c->scl_gpio_id;
 	gpio_dump_regs_range(start, end);
 }
+#endif
 #endif
 
 static void mtk_i2c_dump_reg(struct mtk_i2c *i2c)
@@ -1906,6 +1962,129 @@ err:
 }
 EXPORT_SYMBOL(scp_wake_release);
 
+/* K52 400 kHz camera tables use STOP between equal three-byte writes. */
+static bool tb132fu_camera_table_stop(struct mtk_i2c *i2c,
+                                     struct i2c_msg *msgs, int num, int left_num)
+{
+	return i2c->tb132fu_camera_clock_div &&
+	       i2c->ch_offset_i2c == I2C_OFFSET_AP &&
+	       i2c->ch_offset_i2c == i2c->i2c_offset_ap &&
+	       !i2c->ch_offset_dma && i2c->speed_hz == 400000 &&
+	       i2c->op == I2C_MASTER_CONTINUOUS_WR && !left_num &&
+	       num > 1 && num <= 255 && !msgs->flags &&
+	       msgs->len == num * 3 && msgs->len > i2c->dev_comp->fifo_size;
+}
+
+static u32 tb132fu_i2c_errors(struct mtk_i2c *i2c)
+{
+	if (!i2c->tb132fu_k52_io)
+		return 0;
+	return I2C_BUS_ERR | I2C_IBI | I2C_DMAERR | I2C_TIMEOUT | I2C_CONFERR | I2C_ARB_LOST |
+	       I2C_HS_NACKERR | I2C_ACKERR;
+}
+
+static bool tb132fu_fifo_comp_scope(struct mtk_i2c *i2c, bool is_dma,
+				   bool polling, int num)
+{
+	return i2c->tb132fu_k52_io && !is_dma && !polling && num == 1 &&
+	       !i2c->auto_restart && i2c->ch_offset_i2c == I2C_OFFSET_AP &&
+	       i2c->ch_offset_i2c == i2c->i2c_offset_ap;
+}
+
+static bool tb132fu_i2c_error_ready(struct mtk_i2c *i2c)
+{
+	u32 error = i2c->irq_stat & tb132fu_i2c_errors(i2c);
+	u32 nack = I2C_HS_NACKERR | I2C_ACKERR;
+
+	return error && (!READ_ONCE(i2c->tb132fu_fifo_comp_only) ||
+			(i2c->irq_stat & I2C_TRANSAC_COMP) || (error & ~nack));
+}
+
+/* K52 leaves a completed multi-channel NACK alone after clearing the FIFO.
+ * Resetting/kicking shared arbitration here can strand the following HID
+ * wake retry. Only the fitted AP FIFO path with this exact completed status
+ * uses that inverse; DMA and serious/incomplete failures keep their reset.
+ */
+static bool tb132fu_i2c_completed_fifo_nack(struct mtk_i2c *i2c, bool is_dma)
+{
+	u32 status = i2c->irq_stat;
+	u32 nack = I2C_HS_NACKERR | I2C_ACKERR;
+
+	return i2c->tb132fu_k52_io && !is_dma &&
+	       i2c->ch_offset_i2c == I2C_OFFSET_AP &&
+	       i2c->ch_offset_i2c == i2c->i2c_offset_ap &&
+	       (status & I2C_TRANSAC_COMP) && (status & nack) &&
+	       !(status & ~(I2C_TRANSAC_COMP | nack));
+}
+
+/* Fitted DMA owns its backing even when the caller supplied DMA_SAFE memory.
+ * This allows an uncertain channel to retain its mapping and return an error
+ * without leaving hardware pointing at the caller's now-reusable buffer.
+ */
+static u8 *tb132fu_i2c_dma_get(struct mtk_i2c *i2c, struct i2c_msg *msg)
+{
+	if (!i2c->tb132fu_k52_io)
+		return i2c_get_dma_safe_msg_buf(msg, 1);
+	if (msg->flags & I2C_M_RD)
+		return kzalloc(msg->len, GFP_KERNEL);
+	return kmemdup(msg->buf, msg->len, GFP_KERNEL);
+}
+
+static void tb132fu_i2c_dma_put(struct mtk_i2c *i2c, u8 *buf,
+			      struct i2c_msg *msg, bool success)
+{
+	if (!i2c->tb132fu_k52_io) {
+		i2c_put_dma_safe_msg_buf(buf, msg, success);
+		return;
+	}
+	if (success && (msg->flags & I2C_M_RD))
+		memcpy(msg->buf, buf, msg->len);
+	kfree(buf);
+}
+
+static void tb132fu_i2c_quarantine(struct mtk_i2c *i2c,
+				 u8 *tx, dma_addr_t ta, u32 tl,
+				 u8 *rx, dma_addr_t ra, u32 rl,
+				 int first_error, u32 en)
+{
+	/* The adapter lock serializes admission. Publish only complete ownership.
+ * Its master_xfer caller retains this transaction's runtime-PM reference.
+ */
+	i2c->tb132fu_dma_tx_buf = tx;
+	i2c->tb132fu_dma_rx_buf = rx;
+	i2c->tb132fu_dma_tx_addr = ta;
+	i2c->tb132fu_dma_rx_addr = ra;
+	i2c->tb132fu_dma_tx_len = tl;
+	i2c->tb132fu_dma_rx_len = rl;
+	i2c->tb132fu_dma_first_error = first_error;
+	__pm_stay_awake(i2c->tb132fu_dma_wake);
+	WRITE_ONCE(i2c->tb132fu_dma_quarantined, true);
+	dev_err(i2c->dev,
+		"TB132FU DMA quarantined irq=%#x en=%#x first_error=%d; buffers, clocks and PM retained\n",
+		i2c->irq_stat, en, first_error);
+}
+
+/* Only the authenticated fitted NXP endpoint uses this explicit NACK
+ * contract. Other fitted clients keep their existing error observations.
+ * Arbitration, bus, DMA, timeout and configuration failures are not NACKs.
+ */
+static bool tb132fu_ctn730_pure_nack(struct mtk_i2c *i2c, u16 address, u32 status)
+{
+ u32 nack = I2C_HS_NACKERR | I2C_ACKERR;
+ u32 serious = tb132fu_i2c_errors(i2c) & ~nack;
+ return i2c->tb132fu_k52_io && i2c->tb132fu_ctn730_bus && address == 0x28 &&
+  (status & nack) && !(status & serious);
+}
+
+/* A quarantined channel is never a retryable NACK, even when NACK was
+ * the first interrupt cause. Its owned backing and wake hold stay retained.
+ */
+static int tb132fu_ctn730_quarantine_result(struct mtk_i2c *i2c,u16 address,int error)
+{
+ return i2c->tb132fu_k52_io && i2c->tb132fu_ctn730_bus &&
+  address==0x28 && error==-ENXIO ? -ESHUTDOWN : error;
+}
+
 static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			       int num, int left_num)
 {
@@ -1913,6 +2092,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	u32 start_reg;
 	u32 control_reg;
 	u32 restart_flag = 0;
+	u32 fitted_errors = tb132fu_i2c_errors(i2c);
 	u16 data_size = 0;
 	u32 fifo_data_len = 0;
 	u32 reg_4g_mode;
@@ -1923,16 +2103,24 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	dma_addr_t rpaddr = 0;
 	dma_addr_t wpaddr = 0;
 	bool isDMA = false;
+	bool camera_table = tb132fu_camera_table_stop(i2c, msgs, num, left_num);
+	u32 camera_dma_en;
+	int camera_idle_ret;
 	int i = 0;
 	int ret;
 	u32 intr_stata;
 	u32 intr_mask;
+	u32 programmed_irq_mask = 0;
 	u32 intr_statb;
 	u32 intr_stat_reg_chn;
 	bool poll_en = false;
 	u64 cur_time = 0;
 
 	i2c->irq_stat = 0;
+	WRITE_ONCE(i2c->tb132fu_fifo_comp_only, false);
+	WRITE_ONCE(i2c->tb132fu_first_irq_valid, false);
+	WRITE_ONCE(i2c->tb132fu_first_irq, 0);
+	WRITE_ONCE(i2c->tb132fu_retiring, false);
 
 	if (i2c->auto_restart)
 		restart_flag = I2C_RS_TRANSFER;
@@ -2007,7 +2195,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			control_reg |= I2C_CONTROL_RS;
 	} else {
 		if ((i2c->speed_hz > I2C_MAX_FAST_MODE_PLUS_FREQ) || (left_num >= 1) ||
-			(i2c->op == I2C_MASTER_CONTINUOUS_WR))
+			(i2c->op == I2C_MASTER_CONTINUOUS_WR && !camera_table))
 			control_reg |= I2C_CONTROL_RS;
 	}
 
@@ -2029,11 +2217,12 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		mtk_i2c_write(i2c, addr_reg, OFFSET_SLAVE_ADDR);
 
 	/* Clear interrupt status */
-	mtk_i2c_write(i2c, restart_flag | I2C_CONFERR | I2C_HS_NACKERR | I2C_ACKERR |
+	mtk_i2c_write(i2c, fitted_errors | restart_flag | I2C_CONFERR | I2C_HS_NACKERR | I2C_ACKERR |
 			    I2C_ARB_LOST | I2C_TRANSAC_COMP, OFFSET_INTR_STAT);
 
 	if (i2c->ch_offset_i2c)
-		mtk_i2c_write(i2c, I2C_FIFO_ADDR_CLR_MCH, OFFSET_FIFO_ADDR_CLR);
+		mtk_i2c_write(i2c, I2C_FIFO_ADDR_CLR_MCH | I2C_FIFO_ADDR_CLR,
+				OFFSET_FIFO_ADDR_CLR);
 	if ((i2c->speed_hz > I2C_MAX_FAST_MODE_PLUS_FREQ) &&
 		(mtk_i2c_read(i2c, OFFSET_DMA_FSM_DEBUG) & I2C_I3C_EN)) {
 		mtk_i2c_write(i2c, I2C_HFIFO_ADDR_CLR | I2C_FIFO_ADDR_CLR,
@@ -2043,7 +2232,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			mtk_i2c_write(i2c, I2C_HFIFO_UNLOCK | I2C_HFIFO_NINTH_BIT |
 						I2C_HFIFO_MASTER_CODE, OFFSET_HFIFO_DATA);
 		}
-	} else {
+	} else if (!i2c->ch_offset_i2c) {
 		mtk_i2c_write(i2c, I2C_FIFO_ADDR_CLR, OFFSET_FIFO_ADDR_CLR);
 	}
 
@@ -2051,12 +2240,14 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		poll_en = true;
 	else
 		poll_en = false;
+	WRITE_ONCE(i2c->tb132fu_fifo_comp_only,
+		   tb132fu_fifo_comp_scope(i2c, isDMA, poll_en, num));
 
 	/* Enable interrupt */
-	if (poll_en)
+	if (poll_en || i2c->tb132fu_k52_io)
 		mtk_i2c_write(i2c, 0, OFFSET_INTR_MASK);
 	else
-		mtk_i2c_write(i2c, restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
+		mtk_i2c_write(i2c, fitted_errors | restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
 			I2C_ARB_LOST | I2C_TRANSAC_COMP, OFFSET_INTR_MASK);
 
 	/* Set transfer and transaction len */
@@ -2090,14 +2281,14 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 					I2C_DMA_ASYNC_MODE,
 						i2c->pdmabase + OFFSET_CON);
 
-			dma_rd_buf = i2c_get_dma_safe_msg_buf(msgs, 1);
+			dma_rd_buf = tb132fu_i2c_dma_get(i2c, msgs);
 			if (!dma_rd_buf)
 				return -ENOMEM;
 
 			rpaddr = dma_map_single(i2c->dev, dma_rd_buf,
 						msgs->len, DMA_FROM_DEVICE);
 			if (dma_mapping_error(i2c->dev, rpaddr)) {
-				i2c_put_dma_safe_msg_buf(dma_rd_buf, msgs, false);
+				tb132fu_i2c_dma_put(i2c, dma_rd_buf, msgs, false);
 
 				return -ENOMEM;
 			}
@@ -2118,14 +2309,14 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 						I2C_DMA_ASYNC_MODE,
 							i2c->pdmabase + OFFSET_CON);
 
-			dma_wr_buf = i2c_get_dma_safe_msg_buf(msgs, 1);
+			dma_wr_buf = tb132fu_i2c_dma_get(i2c, msgs);
 			if (!dma_wr_buf)
 				return -ENOMEM;
 
 			wpaddr = dma_map_single(i2c->dev, dma_wr_buf,
 						msgs->len, DMA_TO_DEVICE);
 			if (dma_mapping_error(i2c->dev, wpaddr)) {
-				i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
+				tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, false);
 
 				return -ENOMEM;
 			}
@@ -2170,24 +2361,24 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 					I2C_DMA_ASYNC_MODE | I2C_DMA_DIR_CHANGE,
 					i2c->pdmabase + OFFSET_CON);
 
-			dma_wr_buf = i2c_get_dma_safe_msg_buf(msgs, 1);
+			dma_wr_buf = tb132fu_i2c_dma_get(i2c, msgs);
 			if (!dma_wr_buf)
 				return -ENOMEM;
 
 			wpaddr = dma_map_single(i2c->dev, dma_wr_buf,
 						msgs->len, DMA_TO_DEVICE);
 			if (dma_mapping_error(i2c->dev, wpaddr)) {
-				i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
+				tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, false);
 
 				return -ENOMEM;
 			}
 
-			dma_rd_buf = i2c_get_dma_safe_msg_buf((msgs + 1), 1);
+			dma_rd_buf = tb132fu_i2c_dma_get(i2c, msgs + 1);
 			if (!dma_rd_buf) {
 				dma_unmap_single(i2c->dev, wpaddr,
 						msgs->len, DMA_TO_DEVICE);
 
-				i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
+				tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, false);
 
 				return -ENOMEM;
 			}
@@ -2199,8 +2390,8 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 				dma_unmap_single(i2c->dev, wpaddr,
 						msgs->len, DMA_TO_DEVICE);
 
-				i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
-				i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), false);
+				tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, false);
+				tb132fu_i2c_dma_put(i2c, dma_rd_buf, (msgs + 1), false);
 
 				return -ENOMEM;
 			}
@@ -2253,7 +2444,29 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			dev_info(i2c->dev, "I2C fifo status: 0x%x maybe not ready!\n",
 				fifo_data_len);
 	}
+	/* K52 restores the AP interrupt destination before every START. */
+	if (i2c->tb132fu_k52_io &&
+	    i2c->ch_offset_i2c == i2c->i2c_offset_ap)
+		mtk_i2c_write(i2c, I2C_MCU_INTR_EN, OFFSET_MCU_INTR);
+	/* Allocation/map failures above have not admitted IRQs or START. */
+	if (i2c->tb132fu_k52_io && !poll_en) {
+		programmed_irq_mask = fitted_errors | restart_flag | I2C_TRANSAC_COMP;
+		/* K52 masks NACK notification on the AP multi-channel path and
+		 * waits for COMP. Preserve status for the caller's real error.
+		 * Other native serious-error notifications remain enabled.
+		 */
+		if (READ_ONCE(i2c->tb132fu_fifo_comp_only))
+			programmed_irq_mask &= ~(I2C_HS_NACKERR | I2C_ACKERR);
+		mtk_i2c_write(i2c, programmed_irq_mask, OFFSET_INTR_MASK);
+	}
+	if (i2c->tb132fu_k52_io)
+		mb(); /* K52 final MCU destination/mask -> START ordering. */
 	mtk_i2c_write(i2c, start_reg, OFFSET_START);
+	if (camera_table)
+		dev_notice(i2c->dev,
+			   "TB132FU camera table start addr=0x%x programmed_control=0x%x programmed_start=0x%x auto=%u count=%d len=%u\n",
+			   msgs->addr, control_reg, start_reg,
+			   i2c->auto_restart, num, msgs->len);
 
 	if (poll_en) {
 		cur_time = ktime_get_ns();
@@ -2273,21 +2486,33 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		ret = wait_for_completion_timeout(&i2c->msg_complete,
 				i2c->adap.timeout);
 			/* Clear interrupt mask */
-		mtk_i2c_write(i2c, ~(restart_flag | I2C_CONFERR | I2C_HS_NACKERR | I2C_ACKERR |
+		mtk_i2c_write(i2c, i2c->tb132fu_k52_io ? 0 : ~(restart_flag | I2C_CONFERR | I2C_HS_NACKERR | I2C_ACKERR |
 			I2C_ARB_LOST | I2C_TRANSAC_COMP), OFFSET_INTR_MASK);
 	}
 
-	if (isDMA == true) {
+	if (i2c->tb132fu_k52_io) {
+		/* Stop every in-flight restart writer before the hardware inverse.
+		 * A late IRQ may preserve status, but cannot issue another START.
+		 */
+		WRITE_ONCE(i2c->tb132fu_retiring, true);
+		mtk_i2c_write(i2c, 0, OFFSET_INTR_MASK);
+		synchronize_irq(i2c->tb132fu_irq);
+		intr_stata = mtk_i2c_read(i2c, OFFSET_INTR_STAT);
+		i2c->irq_stat |= intr_stata;
+		mtk_i2c_write(i2c, intr_stata, OFFSET_INTR_STAT);
+	}
+
+	if (isDMA == true && !camera_table && !i2c->tb132fu_k52_io) {
 		if (i2c->op == I2C_MASTER_WR) {
 			dma_unmap_single(i2c->dev, wpaddr,
 					 msgs->len, DMA_TO_DEVICE);
 
-			i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, true);
+			tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, true);
 		} else if (i2c->op == I2C_MASTER_RD) {
 			dma_unmap_single(i2c->dev, rpaddr,
 					 msgs->len, DMA_FROM_DEVICE);
 
-			i2c_put_dma_safe_msg_buf(dma_rd_buf, msgs, true);
+			tb132fu_i2c_dma_put(i2c, dma_rd_buf, msgs, true);
 		} else if (i2c->op == I2C_MASTER_CONTINUOUS_WR) {
 			dma_unmap_single(i2c->dev, wpaddr,
 					 msgs->len, DMA_TO_DEVICE);
@@ -2297,12 +2522,12 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 			dma_unmap_single(i2c->dev, rpaddr, (msgs + 1)->len,
 					 DMA_FROM_DEVICE);
 
-			i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, true);
-			i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), true);
+			tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, true);
+			tb132fu_i2c_dma_put(i2c, dma_rd_buf, (msgs + 1), true);
 		}
 	}
 
-	if (i2c->op == I2C_MASTER_CONTINUOUS_WR) {
+	if (i2c->op == I2C_MASTER_CONTINUOUS_WR && !camera_table && !i2c->tb132fu_k52_io) {
 		kfree(msgs->buf);
 	}
 
@@ -2343,8 +2568,49 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		dev_info(i2c->dev, "intr_stata=0x%x, intr_mask=0x%x, intr_statb=0x%x,last_addr=0x%x,poll_en=%d\n",
 			intr_stata, intr_mask, intr_statb, i2c->last_addr, poll_en);
 
+		if (camera_table || i2c->tb132fu_k52_io) {
+			ret = -ETIMEDOUT;
+			goto camera_retire;
+		}
 		return -ETIMEDOUT;
 
+	}
+
+	if (i2c->irq_stat & fitted_errors) {
+		bool pen_nack = tb132fu_ctn730_pure_nack(i2c, msgs->addr, i2c->irq_stat);
+
+		if (pen_nack)
+			dev_dbg(i2c->dev, "pen NACK irq=%#x\n", i2c->irq_stat);
+		else
+			dev_err(i2c->dev,
+				"addr: %x, fitted transfer error irq=%#x dma=%u num=%d left=%d auto=%u start=%#x control=%#x channel=%#x\n",
+				msgs->addr, i2c->irq_stat, (unsigned int)isDMA,
+				num, left_num, (unsigned int)i2c->auto_restart,
+				start_reg, control_reg, i2c->ch_offset_i2c);
+		if (tb132fu_i2c_completed_fifo_nack(i2c, isDMA)) {
+			mtk_i2c_write(i2c, I2C_FIFO_ADDR_CLR_MCH | I2C_FIFO_ADDR_CLR,
+				      OFFSET_FIFO_ADDR_CLR);
+			if (READ_ONCE(i2c->tb132fu_fifo_comp_only)) {
+				u32 post_start = mtk_i2c_read(i2c, OFFSET_START);
+				u32 post_fifo = mtk_i2c_read(i2c, OFFSET_FIFO_STAT);
+				u32 post_debug = mtk_i2c_read(i2c, OFFSET_DEBUGSTAT);
+
+				/* Bounded observations under the still-owned clocks;
+				 * none of these diagnostic values admits success/idle.
+				 */
+				dev_info(i2c->dev,
+					 "FIFO NACK completion first_valid=%u first_irq=%#x status=%#x programmed_mask=%#x post_start=%#x post_fifo=%#x post_debug=%#x\n",
+					 (unsigned int)READ_ONCE(i2c->tb132fu_first_irq_valid),
+					 READ_ONCE(i2c->tb132fu_first_irq), i2c->irq_stat,
+					 programmed_irq_mask, post_start, post_fifo, post_debug);
+			}
+		} else {
+			mtk_i2c_init_hw(i2c);
+			if (i2c->ch_offset_i2c)
+				mtk_i2c_write_shadow(i2c, I2C_RESUME_ARBIT, OFFSET_START);
+		}
+		ret = pen_nack ? -ENXIO : -EREMOTEIO;
+		goto camera_retire;
 	}
 
 	if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR)) {
@@ -2354,6 +2620,10 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		if (i2c->ch_offset_i2c) {
 			mtk_i2c_write_shadow(i2c, I2C_RESUME_ARBIT, OFFSET_START);
 			dev_info(i2c->dev, "bus channel transferred\n");
+		}
+		if (camera_table) {
+			ret = -ENXIO;
+			goto camera_retire;
 		}
 		return -ENXIO;
 	}
@@ -2379,7 +2649,82 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 
 	i2c->last_addr = mtk_i2c_read(i2c, OFFSET_SLAVE_ADDR1);
 
-	return 0;
+	if (!camera_table && !i2c->tb132fu_k52_io)
+		return 0;
+	ret = 0;
+
+
+/* Fitted FIFO reads reach this point only after successful classification. */
+camera_retire:
+	if (!isDMA) {
+		if (i2c->op == I2C_MASTER_CONTINUOUS_WR)
+			kfree(msgs->buf);
+		return ret;
+	}
+	/* Classify and execute the error inverse before touching streaming maps.
+	 * A full zero EN, not a completion interrupt, proves DMA retirement.
+	 */
+	camera_idle_ret = readl_poll_timeout(i2c->pdmabase + OFFSET_EN,
+					   camera_dma_en, camera_dma_en == 0,
+					   1, 100);
+	if (camera_idle_ret && !ret) {
+		mtk_i2c_init_hw(i2c);
+		if (i2c->ch_offset_i2c)
+			mtk_i2c_write_shadow(i2c, I2C_RESUME_ARBIT, OFFSET_START);
+		ret = -EIO;
+		camera_idle_ret = readl_poll_timeout(i2c->pdmabase + OFFSET_EN,
+						   camera_dma_en, camera_dma_en == 0,
+						   1, 100);
+	}
+	if (camera_idle_ret) {
+		if (i2c->op == I2C_MASTER_CONTINUOUS_WR)
+			dma_wr_buf = msgs->buf;
+		tb132fu_i2c_quarantine(i2c, dma_wr_buf, wpaddr,
+				dma_wr_buf ? msgs->len : 0,
+				dma_rd_buf, rpaddr, dma_rd_buf ?
+				(i2c->op == I2C_MASTER_WRRD ? (msgs + 1)->len : msgs->len) : 0,
+				ret, camera_dma_en);
+		return tb132fu_ctn730_quarantine_result(i2c, msgs->addr, ret);
+	}
+	if (i2c->op == I2C_MASTER_WR || i2c->op == I2C_MASTER_WRRD) {
+		dma_unmap_single(i2c->dev, wpaddr, msgs->len, DMA_TO_DEVICE);
+		tb132fu_i2c_dma_put(i2c, dma_wr_buf, msgs, !ret);
+	} else if (i2c->op == I2C_MASTER_CONTINUOUS_WR) {
+		dma_unmap_single(i2c->dev, wpaddr, msgs->len, DMA_TO_DEVICE);
+		kfree(msgs->buf);
+	}
+	if (i2c->op == I2C_MASTER_RD || i2c->op == I2C_MASTER_WRRD) {
+		struct i2c_msg *rx_msg = i2c->op == I2C_MASTER_WRRD ? msgs + 1 : msgs;
+
+		dma_unmap_single(i2c->dev, rpaddr, rx_msg->len, DMA_FROM_DEVICE);
+		tb132fu_i2c_dma_put(i2c, dma_rd_buf, rx_msg, !ret);
+	}
+	return ret;
+}
+
+/* Same-board OFF/MCUSYS/OFF and MCUSYS/QoS0/MCUSYS observations locate
+ * 50–230ms successful FIFO read stalls to deep CPU idle during a live transfer.
+ * Use native6.12 CPU-latency QoS only across the actual bus operation, as native
+ * I2C drivers do for hardware that cannot tolerate CPU-off during ownership.
+ * No persistent idle veto: verified IRQ/DMA retirement releases the request.
+ */
+static int tb132fu_i2c_latency_begin(struct mtk_i2c *i2c)
+{
+ if (!i2c->tb132fu_k52_io)
+  return 0;
+ if (!i2c->tb132fu_xfer_qos ||
+     !cpu_latency_qos_request_active(i2c->tb132fu_xfer_qos))
+  return -ENODEV;
+ cpu_latency_qos_update_request(i2c->tb132fu_xfer_qos, 0);
+ return 0;
+}
+
+static void tb132fu_i2c_latency_end(struct mtk_i2c *i2c)
+{
+ if (i2c->tb132fu_k52_io && i2c->tb132fu_xfer_qos &&
+     !READ_ONCE(i2c->tb132fu_dma_quarantined))
+  cpu_latency_qos_update_request(i2c->tb132fu_xfer_qos,
+                                 PM_QOS_DEFAULT_VALUE);
 }
 
 static int mtk_i2c_transfer(struct i2c_adapter *adap,
@@ -2393,13 +2738,19 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 	struct i2c_msg multi_msg[1];
 	struct mtk_i2c *i2c = i2c_get_adapdata(adap);
 
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return -ESHUTDOWN;
+	ret = tb132fu_i2c_latency_begin(i2c);
+	if (ret)
+		return ret;
+
 	if (i2c->wake_scp_check_en) {
 		if (scp_wake.count == 0)
 			dev_dbg(i2c->dev, "[Error]:user no wake before use\n");
 		ret = scp_wake_request(adap);
 		if (ret) {
 			dev_info(i2c->dev, "%s: scp_wake_request error\n", __func__);
-			return ret;
+			goto err_latency;
 		}
 	}
 
@@ -2426,6 +2777,13 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 
 	i2c->master_code_sended = false;
 	i2c->auto_restart = i2c->dev_comp->auto_restart;
+	/* K52 starts each fitted single-message transaction with START alone.
+	 * RS_MUL_TRIG belongs to a multi-message sequence; do not leave a lone
+	 * HID power command in that sequence across its NACK/wakeup retry.
+	 * Retain the existing WRRD and coalesced-camera selection below.
+	 */
+	if (i2c->tb132fu_k52_io && num == 1)
+		i2c->auto_restart = false;
 
 	/* checking if we can skip restart and optimize using WRRD mode */
 	if (i2c->auto_restart && num == 2) {
@@ -2464,6 +2822,8 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 				}
 
 			i2c->ignore_restart_irq = false;
+			if (tb132fu_camera_table_stop(i2c, multi_msg, num, 0))
+				i2c->auto_restart = 0;
 			ret = mtk_i2c_do_transfer(i2c, multi_msg, num, 0);
 			if (ret < 0)
 				goto err_exit;
@@ -2502,7 +2862,7 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 			}
 		}
 
-		/* always use DMA mode. */
+		/* Small operations use FIFO; larger operations use owned DMA. */
 		ret = mtk_i2c_do_transfer(i2c, msgs, num, left_num);
 		if (ret < 0)
 			goto err_exit;
@@ -2513,6 +2873,15 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
 	ret = num;
 
 err_exit:
+	/* Uncertain DMA owns this exact PM reference, not an extra reference. */
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return ret;
+	/* Allocation/validation errors can return before the post-START inverse. */
+	if (i2c->tb132fu_k52_io) {
+		WRITE_ONCE(i2c->tb132fu_retiring, true);
+		mtk_i2c_write(i2c, 0, OFFSET_INTR_MASK);
+		synchronize_irq(i2c->tb132fu_irq);
+	}
 	pm_runtime_mark_last_busy(i2c->dev);
 	pm_runtime_put_autosuspend(i2c->dev);
 
@@ -2522,6 +2891,8 @@ err_clk:
 		if (result)
 			dev_info(i2c->dev, "%s: scp_wake_release error\n", __func__);
 	}
+err_latency:
+	tb132fu_i2c_latency_end(i2c);
 	return ret;
 }
 
@@ -2531,11 +2902,21 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
 	u32 restart_flag = 0;
 	u32 intr_stat;
 
+	/* A pending GIC delivery may arrive after runtime clocks were retired. */
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined) ||
+	    READ_ONCE(i2c->tb132fu_retiring))
+		return IRQ_HANDLED;
+
 	if (i2c->auto_restart)
 		restart_flag = I2C_RS_TRANSFER;
 
 	intr_stat = mtk_i2c_read(i2c, OFFSET_INTR_STAT);
 	mtk_i2c_write(i2c, intr_stat, OFFSET_INTR_STAT);
+	if (READ_ONCE(i2c->tb132fu_fifo_comp_only) &&
+	    !READ_ONCE(i2c->tb132fu_first_irq_valid)) {
+		WRITE_ONCE(i2c->tb132fu_first_irq, intr_stat);
+		WRITE_ONCE(i2c->tb132fu_first_irq_valid, true);
+	}
 
 	if (i2c->ch_offset_i2c == i2c->i2c_offset_ap) {
 		if ((i2c->timeout_flag == 2) || (i2c->complete_flag == 3)) {
@@ -2552,7 +2933,15 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
 	 */
 	i2c->irq_stat |= intr_stat;
 
-	if (i2c->ignore_restart_irq && (i2c->irq_stat & restart_flag)) {
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined) ||
+	    READ_ONCE(i2c->tb132fu_retiring))
+		return IRQ_HANDLED;
+
+	if (i2c->irq_stat & tb132fu_i2c_errors(i2c)) {
+		/* Errors must not be erased by the high-speed restart handshake. */
+		if (tb132fu_i2c_error_ready(i2c))
+			complete(&i2c->msg_complete);
+	} else if (i2c->ignore_restart_irq && (i2c->irq_stat & restart_flag)) {
 		i2c->ignore_restart_irq = false;
 		i2c->irq_stat = 0;
 		mtk_i2c_write(i2c, I2C_RS_MUL_CNFG | I2C_RS_MUL_TRIG |
@@ -2579,6 +2968,35 @@ static const struct i2c_algorithm mtk_i2c_algorithm = {
 	.functionality = mtk_i2c_functionality,
 };
 
+static bool tb132fu_amp_i2c_fast_mode_plus(struct mtk_i2c *i2c,
+		struct device_node *np)
+{
+	struct device_node *expected;
+	struct resource *res;
+	const char *path;
+	u32 id, divisor;
+	bool matched;
+
+	if (!i2c->tb132fu_k52_io || !i2c->dev || !np ||
+	    i2c->speed_hz != I2C_MAX_FAST_MODE_PLUS_FREQ ||
+	    !of_device_is_compatible(np, "mediatek,i2c") ||
+	    of_property_read_u32(np, "id", &id) ||
+	    of_property_read_u32(np, "clock-div", &divisor) || divisor != 5)
+		return false;
+	res = platform_get_resource(to_platform_device(i2c->dev), IORESOURCE_MEM, 0);
+	if (!res || resource_size(res) != 0x1000)
+		return false;
+	if (id == 3 && res->start == 0x11cb0000)
+		path = "/i2c3@11CB0000";
+	else
+		return false;
+	expected = of_find_node_by_path(path);
+	matched = expected && expected == np && np->parent == of_root &&
+		!of_node_check_flag(np, OF_DYNAMIC) && of_device_is_available(np);
+	of_node_put(expected);
+	return matched;
+}
+
 static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
 {
 	int ret;
@@ -2592,6 +3010,13 @@ static int mtk_i2c_parse_dt(struct device_node *np, struct mtk_i2c *i2c)
 	ret = of_property_read_u32(np, "clock-frequency", &i2c->speed_hz);
 	if (ret < 0)
 		i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
+	/* Only the dedicated I2C3 amp bus keeps the1MHz optimization. I2C6
+	 * also carries the fitted DP switch; retain its qualified400kHz profile.
+	 * Timing calculation and all IRQ/DMA retirement remain unchanged.
+	 */
+	if (of_device_is_compatible(np, "mediatek,i2c") &&
+	    !tb132fu_amp_i2c_fast_mode_plus(i2c, np))
+		i2c->speed_hz = I2C_MAX_FAST_MODE_FREQ;
 
 	ret = of_property_read_u32(np, "clock-div", &i2c->clk_src_div);
 	if (ret < 0)
@@ -2765,6 +3190,9 @@ static int mtk_i2c_runtime_suspend(struct device *dev)
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
 	int ret = 0;
 
+	if (i2c && READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return -EBUSY;
+
 	if (!i2c || atomic_read(&i2c->clk_count) <= 0) {
 		pr_info("%s, I2C[%d], i2c->clk_count <=0 [%d]\n",
 			__func__, i2c ? i2c->adap.nr : -1, i2c ? atomic_read(&i2c->clk_count) : -1);
@@ -2793,6 +3221,9 @@ static int mtk_i2c_runtime_resume(struct device *dev)
 	int ret = 0;
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
 
+	if (i2c && READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return -ESHUTDOWN;
+
 	if (!i2c || atomic_read(&i2c->clk_count) > 0) {
 		pr_info("%s, I2C[%d], i2c->clk_count > 0 [%d]\n",
 			__func__, i2c ? i2c->adap.nr : -1, i2c ? atomic_read(&i2c->clk_count) : -1);
@@ -2808,13 +3239,76 @@ static int mtk_i2c_runtime_resume(struct device *dev)
 	return ret;
 }
 
+static void tb132fu_i2c_wake_unregister(void *wake)
+{
+	wakeup_source_unregister(wake);
+}
+
+static void tb132fu_i2c_latency_remove(void *data)
+{
+ struct mtk_i2c *i2c = data;
+
+ /* A terminal DMA transaction retains its original PM/wake/backing. Its
+  * independently allocated QoS request must also remain valid and asserted
+  * until deliberate recovery, even if a teardown is attempted. Selected
+  * product remains static OF/builtin/no-unbind, as required by that backing.
+  */
+ if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+  return;
+ cpu_latency_qos_remove_request(i2c->tb132fu_xfer_qos);
+ kfree(i2c->tb132fu_xfer_qos);
+ i2c->tb132fu_xfer_qos = NULL;
+}
+
+/* Existing MT6873 IP transaction, extended only to fitted accessory ports. */
+static bool tb132fu_accessory_i2c_route(struct platform_device *pdev,
+                                      struct resource *res, u32 id)
+{
+ static const struct { u32 id; resource_size_t base; const char *path; } routes[] = {
+  { 0, 0x11015000, "/i2c0@11015000" },
+  { 7, 0x11d03000, "/i2c7@11D03000" },
+  { 9, 0x11cb1000, "/i2c9@11CB1000" },
+ };
+ struct device_node *node;
+ unsigned int i;
+ bool match;
+
+ if (!res || resource_size(res) != 0x1000 ||
+     !of_machine_is_compatible("lenovo,tb132fu") ||
+     !of_machine_is_compatible("mediatek,MT6893"))
+  return false;
+ for (i = 0; i < ARRAY_SIZE(routes); i++) {
+  if (id != routes[i].id || res->start != routes[i].base)
+   continue;
+  node = of_find_node_by_path(routes[i].path);
+  match = node && node == pdev->dev.of_node && of_device_is_available(node);
+  of_node_put(node);
+  return match;
+ }
+ return false;
+}
+
 static int mtk_i2c_probe(struct platform_device *pdev)
 {
 	int ret = 0;
 	struct mtk_i2c *i2c;
 	struct clk *clk;
 	struct resource *res;
+	struct resource *i2c_mem;
 	int irq;
+	u32 id;
+
+	/* Admit only exact fitted speaker, camera and accessory controllers. */
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,i2c")) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		if (!res || of_property_read_u32(pdev->dev.of_node, "id", &id) ||
+		    !(tb132fu_accessory_i2c_route(pdev, res, id) ||
+		      (id == 2 && res->start == 0x11d01000) ||
+		      (id == 3 && res->start == 0x11cb0000) ||
+		      (id == 4 && res->start == 0x11d02000) ||
+		      (id == 6 && res->start == 0x11f01000)))
+			return -ENODEV;
+	}
 
 	i2c = devm_kzalloc(&pdev->dev, sizeof(*i2c), GFP_KERNEL);
 	if (!i2c)
@@ -2833,6 +3327,7 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
 		return irq;
+	i2c->tb132fu_irq = irq;
 
 	init_completion(&i2c->msg_complete);
 
@@ -2841,6 +3336,34 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	atomic_set(&i2c->suspend_clk_state, 0);
 
 	i2c->dev_comp = of_device_get_match_data(&pdev->dev);
+	i2c->tb132fu_k52_io =
+		of_machine_is_compatible("lenovo,tb132fu") &&
+		of_machine_is_compatible("mediatek,MT6893") &&
+		i2c->dev_comp == &mt6873_compat;
+	if (i2c->tb132fu_k52_io) {
+		/* A quarantined mapping must outlive all returning I2C clients.
+		 * Selected product: builtin driver and static OF, no driver unbind.
+		 */
+		if (IS_ENABLED(CONFIG_OF_DYNAMIC) || IS_ENABLED(CONFIG_OF_OVERLAY) ||
+		    IS_ENABLED(MODULE))
+			return -EOPNOTSUPP;
+		i2c->tb132fu_dma_wake = wakeup_source_register(&pdev->dev,
+							   dev_name(&pdev->dev));
+		if (!i2c->tb132fu_dma_wake)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(&pdev->dev,
+				tb132fu_i2c_wake_unregister, i2c->tb132fu_dma_wake);
+		if (ret)
+			return ret;
+		i2c->tb132fu_xfer_qos = kzalloc(sizeof(*i2c->tb132fu_xfer_qos), GFP_KERNEL);
+		if (!i2c->tb132fu_xfer_qos)
+			return -ENOMEM;
+		cpu_latency_qos_add_request(i2c->tb132fu_xfer_qos, PM_QOS_DEFAULT_VALUE);
+		ret = devm_add_action_or_reset(&pdev->dev,
+				tb132fu_i2c_latency_remove, i2c);
+		if (ret)
+			return ret;
+	}
 	i2c->adap.dev.of_node = pdev->dev.of_node;
 	i2c->dev = &pdev->dev;
 	i2c->adap.dev.parent = &pdev->dev;
@@ -2867,6 +3390,37 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	ret = mtk_i2c_parse_dt(pdev->dev.of_node, i2c);
 	if (ret)
 		return -EINVAL;
+
+	/* The qualified TB132FU camera DT names the AP channel differently. */
+	if (of_device_is_compatible(pdev->dev.of_node, "mediatek,i2c") &&
+	    (id == 2 || id == 4 || id == 9)) {
+		if (!i2c->ch_offset_i2c &&
+		    of_property_read_u32(pdev->dev.of_node, "ch_offset_default",
+					 &i2c->ch_offset_i2c))
+			return -EINVAL;
+		if (i2c->ch_offset_i2c != I2C_OFFSET_AP ||
+		    i2c->clk_src_div != 5)
+			return -EINVAL;
+		i2c->tb132fu_camera_clock_div = true;
+		dev_notice(&pdev->dev, "TB132FU multichannel I2C%u AP channel 0x%x, hardware clock divisor 5\n",
+			   id, i2c->ch_offset_i2c);
+	}
+
+	/* The installed DTBO reinstates a 3.4 MHz I2C5 request. Use the
+	 * K52 timing only for this board, controller and original DT profile.
+	 */
+	i2c_mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	i2c->tb132fu_ctn730_bus = i2c->tb132fu_k52_io &&
+		!of_property_read_u32(pdev->dev.of_node, "id", &id) && id == 7 &&
+		tb132fu_accessory_i2c_route(pdev, i2c_mem, id);
+	if (of_machine_is_compatible("lenovo,tb132fu") && i2c_mem &&
+	    i2c_mem->start == 0x11f00000 && resource_size(i2c_mem) == 0x1000 &&
+	    of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6873-i2c") &&
+	    i2c->speed_hz == 3400000 && i2c->clk_src_div == 1) {
+		i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
+		i2c->clk_src_div = 5;
+		dev_notice(&pdev->dev, "TB132FU I2C5 timing: 100 kHz, divider 5\n");
+	}
 #ifdef CONFIG_FPGA_EARLY_PORTING
 	if (i2c->ch_offset_i2c == i2c->i2c_offset_scp) {
 		dev_info(&pdev->dev, "scp i2c probe end in fpga!\n");
@@ -2948,6 +3502,8 @@ static int mtk_i2c_probe(struct platform_device *pdev)
 	}
 	mtk_i2c_init_hw(i2c);
 #ifndef CONFIG_MTK_SENTRY_MODE
+	if (i2c->tb132fu_k52_io)
+		WRITE_ONCE(i2c->tb132fu_retiring, true);
 	mtk_i2c_clock_disable(i2c);
 #endif
 	platform_set_drvdata(pdev, i2c);
@@ -3003,10 +3559,69 @@ static void mtk_i2c_remove(struct platform_device *pdev)
 }
 
 #ifdef CONFIG_PM_SLEEP
+/* Lenovo's deployed firmware owns the secure multi-channel control. K52
+ * restores it on every system resume, independently of AP TIMING retention.
+ * Keep the newer driver for other hardware; this fixed operation authenticates
+ * the fitted controller rather than using Linux's possibly renumbered adapter.
+ */
+static int tb132fu_i2c_restore_secure_shadow(struct mtk_i2c *i2c)
+{
+	static const struct {
+		resource_size_t base;
+		u32 id;
+	} controllers[] = {
+		{ 0x11d01000, 2 },
+		{ 0x11d02000, 4 },
+		{ 0x11d04000, 8 },
+		{ 0x11cb1000, 9 },
+	};
+	struct platform_device *pdev = to_platform_device(i2c->dev);
+	struct arm_smccc_res result;
+	struct resource *res;
+	unsigned int index;
+	u32 id;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893") ||
+	    i2c->dev_comp != &mt6873_compat)
+		return 0;
+
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (!res)
+		return -EXDEV;
+	for (index = 0; index < ARRAY_SIZE(controllers); index++)
+		if (res->start == controllers[index].base)
+			break;
+	if (index == ARRAY_SIZE(controllers))
+		return 0;
+	if (resource_size(res) != 0x1000 ||
+	    of_property_read_u32(i2c->dev->of_node, "id", &id) ||
+	    id != controllers[index].id ||
+	    i2c->ch_offset_i2c != I2C_OFFSET_AP ||
+	    i2c->i2c_offset_ap != I2C_OFFSET_AP)
+		return -EXDEV;
+
+	/* Verified deployed ABI: fixed offset/value, STRH 2, then return zero.
+	 * Unsupported returns include zero-extended 0xffffffff; none is success.
+	 */
+	arm_smccc_smc(ARM_SMCCC_CALL_VAL(ARM_SMCCC_FAST_CALL, ARM_SMCCC_SMC_64,
+				      ARM_SMCCC_OWNER_SIP, 0x2a0),
+		      id, 0xf8c, SHADOW_REG_MODE, 0, 0, 0, 0, &result);
+	if (result.a0) {
+		dev_err(i2c->dev, "TB132FU I2C%u secure shadow restore failed: %#lx\n",
+			id, result.a0);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int mtk_i2c_suspend_noirq(struct device *dev)
 {
 	int ret = 0;
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return -EBUSY;
 
 	if (i2c->ch_offset_i2c != i2c->i2c_offset_scp) {
 		i2c_mark_adapter_suspended(&i2c->adap);
@@ -3026,15 +3641,29 @@ static int mtk_i2c_resume_noirq(struct device *dev)
 	int ret = 0;
 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
 
+	if (READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return -ESHUTDOWN;
+
 	if (i2c->ch_offset_i2c != i2c->i2c_offset_scp) {
 		if (!pm_runtime_suspended(i2c->dev)
 			&& atomic_read(&i2c->suspend_clk_state)) {
 			ret = mtk_i2c_runtime_resume(i2c->dev);
+			if (ret)
+				return ret;
 			atomic_set(&i2c->suspend_clk_state, 0);
 		}
 		ret = mtk_i2c_clock_enable(i2c);
 		if (ret) {
 			dev_info(dev, "clock enable failed!\n");
+			return ret;
+		}
+		/* This temporary reference is separate from any restored runtime
+		 * reference. A failed restore keeps the adapter closed, preserving
+		 * that accounted runtime ownership without an anonymous extra hold.
+		 */
+		ret = tb132fu_i2c_restore_secure_shadow(i2c);
+		if (ret) {
+			mtk_i2c_clock_disable(i2c);
 			return ret;
 		}
 		mtk_i2c_init_hw(i2c);
@@ -3060,6 +3689,7 @@ static struct platform_driver mtk_i2c_driver = {
 		.name = I2C_DRV_NAME,
 		.pm = &mtk_i2c_pm,
 		.of_match_table = of_match_ptr(mtk_i2c_of_match),
+		.suppress_bind_attrs = true,
 	},
 };
 

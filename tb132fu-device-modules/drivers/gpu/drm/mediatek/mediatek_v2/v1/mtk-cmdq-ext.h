@@ -465,7 +465,9 @@ u32 cmdq_pkt_flush_async(struct cmdq_pkt *pkt,
 
 int cmdq_pkt_wait_complete(struct cmdq_pkt *pkt);
 
-u32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
+s32 cmdq_pkt_flush_threaded_admitted(struct cmdq_pkt *pkt,
+	cmdq_async_flush_cb cb, void *data, bool *admitted);
+s32 cmdq_pkt_flush_threaded(struct cmdq_pkt *pkt,
 	cmdq_async_flush_cb cb, void *data);
 
 /**

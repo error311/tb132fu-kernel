@@ -38,6 +38,13 @@
 #include <linux/unistd.h>
 #include <linux/rtc.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/clk.h>
+#include <linux/pm.h>
+#include <linux/irq.h>
+#include <linux/thermal.h>
+#include <linux/mtk_tb132fu_lvts.h>
+#include "tb132fu-eem-native-declarations.h"
 #if IS_ENABLED(CONFIG_OF)
 	#include <linux/cpu.h>
 	#include <linux/of_platform.h>
@@ -90,7 +97,7 @@ static unsigned long long eem_pTime_us, eem_cTime_us, eem_diff_us;
 struct clk *eem_therm_main;		/* main clock for Thermal */
 #endif
 #endif
-static int create_procfs(void);
+static __maybe_unused int create_procfs(struct device *dev);
 static void eem_set_eem_volt(struct eem_det *det);
 static void eem_restore_eem_volt(struct eem_det *det);
 static unsigned int interpolate(unsigned int y1, unsigned int y0,
@@ -190,6 +197,7 @@ static int eem_printf(int id, char *writebuf, int len)
 	return 0;
 }
 #endif
+#if UPDATE_TO_UPOWER
 static int eem_aee_log_cur_volt(struct eem_det *det)
 {
 #if EN_PI_VOLT_LOG
@@ -216,7 +224,7 @@ static int eem_aee_log_cur_volt(struct eem_det *det)
 	/* fill data to aee_log_buf */
 	if ((str_len > 0) &&
 		((cur_oft + str_len) < PTP_MEM_SIZE) &&
-		det->ctrl_id >= 0 && det->ctrl_id < NR_EEM_DET) {
+		det->ctrl_id >= 0 && (unsigned int)det->ctrl_id < (unsigned int)NR_EEM_DET) {
 		memcpy(aee_volt->aee_v_det[det->ctrl_id].dumpbuf +
 			cur_oft, aee_log_buf, str_len + 1);
 		cur_oft += str_len;
@@ -248,7 +256,7 @@ static int eem_aee_log_cur_volt(struct eem_det *det)
 		/* fill data to aee_log_buf */
 		if ((str_len > 0) &&
 			((cur_oft + str_len) < PTP_MEM_SIZE) &&
-			det->ctrl_id >= 0 && det->ctrl_id < NR_EEM_DET) {
+			det->ctrl_id >= 0 && (unsigned int)det->ctrl_id < (unsigned int)NR_EEM_DET) {
 			memcpy(aee_volt->aee_v_det[det->ctrl_id].dumpbuf +
 			cur_oft, aee_log_buf, str_len + 1);
 			cur_oft += str_len;
@@ -257,32 +265,48 @@ static int eem_aee_log_cur_volt(struct eem_det *det)
 #endif
 	return 0;
 }
-static unsigned int read_efuse_by_offset(__u32 offset)
+#endif
+/* Consumer-owned, checked read: never decode a failed/short fuse read. */
+static int read_efuse_by_offset(struct device *dev, u32 offset, u32 *value)
 {
-	__u32 value;
-	struct platform_device *pdev;
-	struct nvmem_device *nvmem_dev;
-	struct device_node *node;
+ struct nvmem_device *nvmem;
+ u32 word;
+ int ret;
+ if (!dev || !value || (offset & 3))
+  return -EINVAL;
+ nvmem = nvmem_device_get(dev, "mtk_efuse");
+ if (IS_ERR(nvmem))
+  return PTR_ERR(nvmem);
+ ret = nvmem_device_read(nvmem, offset, sizeof(word), &word);
+ nvmem_device_put(nvmem);
+ if (ret != (int)sizeof(word))
+  return ret < 0 ? ret : -EIO;
+ *value = word;
+ return 0;
+}
 
-	node = of_find_node_by_name(NULL, "eem-fsm");
-	if (node == NULL) {
-		eem_error("%s fail to get device node\n", __func__);
-		return -1;
-	}
-	pdev = of_find_device_by_node(node);
-	if (pdev == NULL) {
-		eem_error("%s failed to get pdev\n", __func__);
-		return -1;
-	}
-	nvmem_dev = nvmem_device_get(&pdev->dev, "mtk_efuse");
-	if (IS_ERR(nvmem_dev))
-		eem_error("%s ptpod failed to get mtk_efuse device\n",__func__);
-	nvmem_device_read(nvmem_dev, offset, sizeof(__u32), &value);
-	eem_error("[EEM_DEBUG] offset= %d, value=%d", offset, value);
-	return value;
+/* Publish no calibration bytes until the complete bank and segment read pass. */
+static int eem_read_devinfo_words(struct device *dev, u32 *words, u32 *segment)
+{
+ u32 bank[NR_HW_RES_FOR_BANK], seg;
+ unsigned int i;
+ int ret;
+ if (!words || !segment)
+  return -EINVAL;
+ for (i = 0; i < NR_HW_RES_FOR_BANK; i++) {
+  ret = read_efuse_by_offset(dev, DEVINFO_IDX_0 + i * sizeof(u32), &bank[i]);
+  if (ret)
+   return ret;
+ }
+ ret = read_efuse_by_offset(dev, DEVINFO_SEG_IDX, &seg);
+ if (ret)
+  return ret;
+ memcpy(words, bank, sizeof(bank));
+ *segment = seg;
+ return 0;
 }
 #ifndef MC50_LOAD
-#if SUPPORT_PICACHU
+#if SUPPORT_PICACHU && !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static void get_picachu_efuse(void)
 {
 	int *val;
@@ -335,7 +359,7 @@ static void get_picachu_efuse(void)
 }
 #endif
 #endif
-static int get_devinfo(void)
+static int get_devinfo(struct device *dev)
 {
 	/*
 	 * struct eem_det *det;
@@ -347,6 +371,8 @@ static int get_devinfo(void)
 	 */
 	int ret = 0, i = 0;
 	int *val;
+ struct eem_devinfo candidate = { };
+ u32 segment;
 	unsigned int safeEfuse = 0;
 
 	FUNC_ENTER(FUNC_LV_HELP);
@@ -360,22 +386,12 @@ static int get_devinfo(void)
 	 * } else
 	 * pr_info("[systimer] rtc_class_open rtc_dev fail\n");
 	 */
-	val = (int *)&eem_devinfo;
+ BUILD_BUG_ON(sizeof(candidate) != NR_HW_RES_FOR_BANK * sizeof(u32));
+ val = (int *)&candidate;
+ ret = eem_read_devinfo_words(dev, (u32 *)&candidate, &segment);
+ if (ret)
+  return ret;
 	/* FTPGM */
-	val[0] = read_efuse_by_offset(DEVINFO_IDX_0);
-	val[1] = read_efuse_by_offset(DEVINFO_IDX_1);
-	val[2] = read_efuse_by_offset(DEVINFO_IDX_2);
-	val[3] = read_efuse_by_offset(DEVINFO_IDX_3);
-	val[4] = read_efuse_by_offset(DEVINFO_IDX_4);
-	val[5] = read_efuse_by_offset(DEVINFO_IDX_5);
-	val[6] = read_efuse_by_offset(DEVINFO_IDX_6);
-	val[7] = read_efuse_by_offset(DEVINFO_IDX_7);
-	val[8] = read_efuse_by_offset(DEVINFO_IDX_8);
-	val[9] = read_efuse_by_offset(DEVINFO_IDX_9);
-	val[10] = read_efuse_by_offset(DEVINFO_IDX_10);
-	val[11] = read_efuse_by_offset(DEVINFO_IDX_11);
-	val[12] = read_efuse_by_offset(DEVINFO_IDX_12);
-	val[13] = read_efuse_by_offset(DEVINFO_IDX_13);
 	/*
 	 * efuse_val = get_devinfo_with_index(DEVINFO_TIME_IDX);
 	 * year = ((efuse_val >> 4) & 0xf) + 2018;
@@ -454,9 +470,8 @@ static int get_devinfo(void)
 		val[12] = DEVINFO_12;
 		val[13] = DEVINFO_13;
 	}
-	if ((read_efuse_by_offset(DEVINFO_SEG_IDX)
-				& 0xFF) == 0x40)
-		support_seg40 = 1;
+ eem_devinfo = candidate;
+ support_seg40 = (segment & 0xff) == 0x40;
 	eem_error("support_seg40 : %d", support_seg40);
 	FUNC_EXIT(FUNC_LV_HELP);
 	return ret;
@@ -514,7 +529,9 @@ void base_ops_switch_bank(struct eem_det *det, enum eem_phase phase)
 	/* 003f0000 + det->ctrl_id = disable ctrl's swcg clock */
 	/* bug: when system resume, need to restore coresel value */
 	coresel |= CORESEL_INIT2_VAL;
-#if defined(CFG_THERM_LVTS) && CFG_LVTS_DOMINATOR
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ coresel = (coresel & 0x0fffffff) | BIT(8); /* fitted LVTS, AUXADC is bit8=0 */
+#elif defined(CFG_THERM_LVTS) && CFG_LVTS_DOMINATOR
 	coresel &= 0x0fffffff;
 #else
 	coresel &= 0x0ffffeff;  /* get temp from AUXADC */
@@ -630,7 +647,9 @@ int base_ops_mon_mode(struct eem_det *det)
 		FUNC_EXIT(FUNC_LV_HELP);
 		return -2;
 	}
-#if !IS_ENABLED(CONFIG_MTK_LEGACY_THERMAL)
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ { int ret = eem_native_monitor_coefficients(det); if (ret) return ret; }
+#elif !IS_ENABLED(CONFIG_MTK_LEGACY_THERMAL)
 	det->MTS = MTS_VAL;
 	det->BTS = BTS_VAL;
 #else
@@ -862,6 +881,10 @@ void base_ops_set_phase(struct eem_det *det, enum eem_phase phase)
 }
 int base_ops_get_temp(struct eem_det *det)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ return eem_native_get_temperature(det);
+#else
+
 #if IS_ENABLED(CONFIG_MTK_LEGACY_THERMAL)
 	int maxtemp;
 #if EN_READ_SSPM_THER
@@ -913,6 +936,7 @@ int base_ops_get_temp(struct eem_det *det)
 #endif
 #else
 	return 0;
+#endif
 #endif
 }
 int base_ops_get_volt(struct eem_det *det)
@@ -1136,7 +1160,7 @@ static void eem_save_final_volt_aee(struct eem_det *ndet)
  *#endif
  */
 }
-static void get_volt_table_in_thread(struct eem_det *det)
+static int get_volt_table_in_thread(struct eem_det *det)
 {
 	struct eem_det *ndet = det;
 	unsigned int i;
@@ -1148,7 +1172,7 @@ static void get_volt_table_in_thread(struct eem_det *det)
 	int str_len;
 #endif
 	if (det == NULL)
-		return;
+		return -EINVAL;
 	eem_debug("@@! In %s\n", __func__);
 	for (i = 0; i < NR_FREQ; i++) {
 /*#if IS_ENABLED(CONFIG_EEM_AEE_RR_REC)
@@ -1255,8 +1279,9 @@ static void get_volt_table_in_thread(struct eem_det *det)
 	/* Check Temperature */
 	ndet->temp = ndet->ops->get_temp(det);
 
-	if(eem_fake_temp)
-		ndet->temp = eem_fake_temp;
+	#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ if(eem_fake_temp) ndet->temp = eem_fake_temp;
+#endif
 
 #if UPDATE_TO_UPOWER
 	upower_update_degree_by_eem
@@ -1371,13 +1396,18 @@ static void get_volt_table_in_thread(struct eem_det *det)
 	}
 #endif
 	if (0 == (ndet->disabled % 2))
-		ndet->ops->set_volt(ndet);
+  return ndet->ops->set_volt(ndet);
+ return 0;
 }
 /*
  * Thread for voltage setting
  */
 static int eem_volt_thread_handler(void *data)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ return eem_native_voltage_worker(data);
+#else
+
 	struct eem_ctrl *ctrl = (struct eem_ctrl *)data;
 	struct eem_det *det;
 /*#if IS_ENABLED(CONFIG_EEM_AEE_RR_REC)
@@ -1446,6 +1476,7 @@ static int eem_volt_thread_handler(void *data)
 	} while (!kthread_should_stop());
 	FUNC_EXIT(FUNC_LV_HELP);
 	return 0;
+#endif
 }
 static void inherit_base_det(struct eem_det *det)
 {
@@ -1478,8 +1509,12 @@ static void inherit_base_det(struct eem_det *det)
 	INIT_OP(det->ops, eem_2_pmic);
 	FUNC_EXIT(FUNC_LV_HELP);
 }
-static void eem_init_ctrl(struct eem_ctrl *ctrl)
+static int eem_init_ctrl(struct eem_ctrl *ctrl)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ return eem_native_worker_start(ctrl);
+#else
+
 	FUNC_ENTER(FUNC_LV_HELP);
 	if (1) {
 		init_waitqueue_head(&ctrl->wq);
@@ -1490,6 +1525,9 @@ static void eem_init_ctrl(struct eem_ctrl *ctrl)
 					ctrl->name, PTR_ERR(ctrl->thread));
 	}
 	FUNC_EXIT(FUNC_LV_HELP);
+
+ return IS_ERR(ctrl->thread) ? PTR_ERR(ctrl->thread) : 0;
+#endif
 }
 static void eem_init_det(struct eem_det *det, struct eem_devinfo *devinfo)
 {
@@ -1739,6 +1777,10 @@ static void eem_update_init2_volt_to_upower
 #endif
 static void eem_set_eem_volt(struct eem_det *det)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ eem_native_enqueue(det, EEM_VOLT_UPDATE);
+#else
+
 #if SET_PMIC_VOLT
 	struct eem_ctrl *ctrl = id_to_eem_ctrl(det->ctrl_id);
 
@@ -1751,9 +1793,14 @@ static void eem_set_eem_volt(struct eem_det *det)
 	wake_up_interruptible(&ctrl->wq);
 #endif
 	FUNC_EXIT(FUNC_LV_HELP);
+#endif
 }
 static void eem_restore_eem_volt(struct eem_det *det)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ eem_native_enqueue(det, EEM_VOLT_RESTORE);
+#else
+
 #if SET_PMIC_VOLT
 	struct eem_ctrl *ctrl = id_to_eem_ctrl(det->ctrl_id);
 
@@ -1762,6 +1809,7 @@ static void eem_restore_eem_volt(struct eem_det *det)
 	ctrl->volt_update |= EEM_VOLT_RESTORE;
 	dsb(sy);
 	wake_up_interruptible(&ctrl->wq);
+#endif
 #endif
 }
 /*
@@ -2401,9 +2449,11 @@ static void eem_dconfig_set_det(struct eem_det *det, struct device_node *node)
 			det->features = doe_initmon;
 			eem_error("[DCONFIG] feature modified by DT(0x%x)\n",
 				doe_initmon);
+#if UPDATE_TO_UPOWER
 			if (HAS_FEATURE(det, FEA_INIT020) == 0)
 				eem_update_init2_volt_to_upower
 				(det, det->volt_tbl_orig);
+#endif
 		}
 	}
 	if (!rc2)
@@ -2427,8 +2477,17 @@ int eem_thermal_clock_on(void)
 	return ret;
 }
 #endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include "tb132fu-eem-native-worker.inc"
+#include "tb132fu-eem-native-owner.inc"
+#endif
+
 static int eem_probe(struct platform_device *pdev)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ return eem_native_probe(pdev);
+#else
+
 	int ret;
 	struct eem_det *det;
 	struct eem_ctrl *ctrl;
@@ -2469,6 +2528,11 @@ static int eem_probe(struct platform_device *pdev)
 		FUNC_EXIT(FUNC_LV_MODULE);
 		return 0;
 	}
+ ret = get_devinfo(&pdev->dev);
+ if (ret < 0)
+  return dev_err_probe(&pdev->dev, ret, "EEM calibration read failed\n");
+ if (!eem_checkEfuse)
+  return -ENODEV;
 	/* Setup IO addresses */
 	eem_base = of_iomap(node, 0);
 	eem_debug("[EEM] eem_base = 0x%p\n", eem_base);
@@ -2518,7 +2582,7 @@ static int eem_probe(struct platform_device *pdev)
 	eem_thermal_clock_on();
 #endif
 #endif
-	create_procfs();
+	create_procfs(&pdev->dev);
 	informEEMisReady = 1;
 	/* set EEM IRQ */
 	ret = request_irq(eem_irq_number, eem_isr,
@@ -2566,7 +2630,9 @@ static int eem_probe(struct platform_device *pdev)
 	eem_debug("%s ok\n", __func__);
 	FUNC_EXIT(FUNC_LV_MODULE);
 	return 0;
+#endif
 }
+#if !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static int eem_suspend(void)
 {
 	struct eem_det *det;
@@ -2601,6 +2667,7 @@ static int eem_resume(void)
 	}
 	return 0;
 }
+#endif
 #if IS_ENABLED(CONFIG_OF)
 static const struct of_device_id mt_eem_of_match[] = {
 	{ .compatible = "mediatek,eem_fsm", },
@@ -2615,6 +2682,10 @@ static struct platform_driver eem_driver = {
 	.resume	 = NULL,
 	.driver	 = {
 	.name   = "mt-eem",
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ .pm = &eem_native_pm_ops,
+#endif
+  .suppress_bind_attrs = true,
 #if IS_ENABLED(CONFIG_OF)
 	.of_match_table = mt_eem_of_match,
 #endif
@@ -2909,11 +2980,17 @@ static int eem_dump_proc_show(struct seq_file *m, void *v)
 static int eem_hrid_proc_show(struct seq_file *m, void *v)
 {
 	unsigned int i;
+ u32 word;
+ int ret;
 
 	FUNC_ENTER(FUNC_LV_HELP);
-	for (i = 0; i < 4; i++)
-		seq_printf(m, "%s[HRID][%d]: 0x%08X\n", EEM_TAG, i,
-			read_efuse_by_offset(DEVINFO_HRID_0 + i*4));
+	for (i = 0; i < 4; i++) {
+  ret = read_efuse_by_offset(m->private, DEVINFO_HRID_0 + i*4, &word);
+  if (ret)
+   return ret;
+  seq_printf(m, "%s[HRID][%d]: 0x%08X\n", EEM_TAG, i,
+   word);
+ }
 	FUNC_EXIT(FUNC_LV_HELP);
 	return 0;
 }
@@ -2921,19 +2998,29 @@ static int eem_efuse_proc_show(struct seq_file *m, void *v)
 {
 	int *val = (int *)&eem_devinfo;
 	unsigned int i;
+ u32 word;
+ int ret;
 
 	FUNC_ENTER(FUNC_LV_HELP);
-	for (i = 0; i < 24; i++)
-		seq_printf(m, "%s[PTP_DUMP] ORIG_RES%d: 0x%08X\n", EEM_TAG, i,
-			read_efuse_by_offset(DEVINFO_IDX_0 + i*4));
+	for (i = 0; i < 24; i++) {
+  ret = read_efuse_by_offset(m->private, DEVINFO_IDX_0 + i*4, &word);
+  if (ret)
+   return ret;
+  seq_printf(m, "%s[PTP_DUMP] ORIG_RES%d: 0x%08X\n", EEM_TAG, i,
+   word);
+ }
 	/* Depend on EFUSE location */
 	for (i = 0; i < sizeof(struct eem_devinfo) / sizeof(unsigned int);
 		i++)
 		seq_printf(m, "%s[PTP_DUMP] RES%d: 0x%08X\n", EEM_TAG, i,
 			val[i]);
-	for (i = NR_HW_RES_FOR_BANK; i <= 24; i++)
-		seq_printf(m, "%s[PTP_DUMP] RES%d: 0x%08X\n", EEM_TAG, i,
-			read_efuse_by_offset(DEVINFO_IDX_0 + i*4));
+	for (i = NR_HW_RES_FOR_BANK; i <= 24; i++) {
+  ret = read_efuse_by_offset(m->private, DEVINFO_IDX_0 + i*4, &word);
+  if (ret)
+   return ret;
+  seq_printf(m, "%s[PTP_DUMP] RES%d: 0x%08X\n", EEM_TAG, i,
+   word);
+ }
 	FUNC_EXIT(FUNC_LV_HELP);
 	return 0;
 }
@@ -3280,7 +3367,7 @@ PROC_FOPS_RW(eem_setmargin);
 #if ENABLE_INIT1_STRESS
 PROC_FOPS_RW(eem_init1stress_en);
 #endif
-static int create_procfs(void)
+static __maybe_unused int create_procfs(struct device *dev)
 {
 	struct proc_dir_entry *eem_dir = NULL;
 	struct proc_dir_entry *det_dir = NULL;
@@ -3323,8 +3410,8 @@ static int create_procfs(void)
 	 */
 	if (ctrl_EEM_Enable != 0 && eem_checkEfuse == 1) {
 		for (i = 0; i < ARRAY_SIZE(eem_entries); i++) {
-			if (!proc_create(eem_entries[i].name, 0664,
-						eem_dir, eem_entries[i].fops)) {
+			if (!proc_create_data(eem_entries[i].name, 0664,
+						eem_dir, eem_entries[i].fops, dev)) {
 				eem_error("[%s]: create /proc/eem/%s failed\n",
 						__func__,
 						eem_entries[i].name);
@@ -3364,7 +3451,7 @@ unsigned int get_efuse_status(void)
 {
 	return eem_checkEfuse;
 }
-#if IS_ENABLED(CONFIG_PM)
+#if IS_ENABLED(CONFIG_PM) && !IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 static int eem_pm_event(struct notifier_block *notifier, unsigned long pm_event,
 			void *unused)
 {
@@ -3388,22 +3475,19 @@ static struct notifier_block eem_pm_notifier_func = {
  */
 static int __init eem_init(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+ return eem_native_driver_init();
+#else
+
 	int err = 0;
-	struct eem_det *det;
+
 
 #ifdef EEM_NOT_READY
 	return 0;
 #endif
 
 	eem_debug("[EEM] ctrl_EEM_Enable=%d\n", ctrl_EEM_Enable);
-	get_devinfo();
-	/* move to eem_probe */
-	/* create_procfs(); */
-	if (eem_checkEfuse == 0) {
-		eem_error("eem_checkEfuse = 0\n");
-		FUNC_EXIT(FUNC_LV_MODULE);
-		return 0;
-	}
+	/* Fitted calibration is acquired by the owned probe, including defer. */
 	/* init timer for log / volt */
 	hrtimer_init(&eem_log_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	eem_log_timer.function = eem_log_timer_func;
@@ -3424,6 +3508,8 @@ static int __init eem_init(void)
 	}
 #endif /* CONFIG_PM */
 
+#if UPDATE_TO_UPOWER
+ struct eem_det *det;
 	for_each_det(det) {
 		if(HAS_FEATURE(det, FEA_MON))
 			while (!det->set_volt_to_upower) {
@@ -3434,7 +3520,9 @@ static int __init eem_init(void)
 	}
 
 	upower_update_tables_by_eem();
+#endif
 	return 0;
+#endif
 }
 static void __exit eem_exit(void)
 {
@@ -3443,7 +3531,9 @@ static void __exit eem_exit(void)
 	FUNC_EXIT(FUNC_LV_MODULE);
 }
 #endif /* EN_EEM */
-#if IS_BUILTIN(CONFIG_MTK_PTPOD_LEGACY)
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+late_initcall_sync(eem_init);
+#elif IS_BUILTIN(CONFIG_MTK_PTPOD_LEGACY)
 late_initcall(eem_init);
 #else
 module_init(eem_init);

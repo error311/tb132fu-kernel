@@ -19,9 +19,13 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
+#include <linux/mtk_drm_doze.h>
+#include <linux/input/tb132fu-pen.h>
 
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
+#if !IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
 #include "mtk_panel_ext.h"
+#endif
 #include "mtk_disp_notify.h"
 #endif
 
@@ -41,6 +45,175 @@ struct goodix_module goodix_modules;
 int core_module_prob_sate = CORE_MODULE_UNPROBED;
 
 static int goodix_send_ic_config(struct goodix_ts_core *cd, int type);
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+static int goodix_tb132fu_pen_apply(struct goodix_ts_core *cd)
+{
+	struct goodix_ts_cmd cmd = { 0 };
+	bool enabled;
+	int ret;
+
+	lockdep_assert_held(&cd->pen_mode_lock);
+	if (cd->pen_retired || !cd->board_data.pen_enable ||
+	    cd->init_stage != CORE_INIT_STAGE2 ||
+	    atomic_read(&cd->suspended) || !cd->power_on ||
+	    atomic_read(&cd->drm_doze_active))
+		return 0; /* Desired policy is replayed after the real display resume. */
+	enabled = cd->pen_user_enabled &&
+		READ_ONCE(cd->pen_dock_state) != TB132FU_PEN_ATTACHED;
+	cd->pen_applied_valid = false;
+	if (cd->power_fault) {
+		ret = -EIO;
+		goto result;
+	}
+	/* Lenovo 4.14/K52 pen scanning: ON=0x14, OFF=0x15, length4.
+	 * A previous ACK does not survive cold reset; replay on resume.
+	 */
+	cmd.len = 4;
+	cmd.cmd = enabled ? 0x14 : 0x15;
+	cd->pen_mode_commands++;
+	ret = cd->hw_ops->send_cmd(cd, &cmd);
+result:
+	cd->pen_mode_error = ret;
+	if (ret) {
+		if (!cd->pen_mode_first_error)
+			cd->pen_mode_first_error = ret;
+		return ret;
+	}
+	cd->pen_applied = enabled;
+	cd->pen_applied_valid = true;
+	return 0;
+}
+
+static void goodix_tb132fu_pen_work(struct work_struct *work)
+{
+	struct goodix_ts_core *cd = container_of(work, struct goodix_ts_core,
+						pen_mode_work);
+
+	mutex_lock(&cd->pen_mode_lock);
+	goodix_tb132fu_pen_apply(cd);
+	mutex_unlock(&cd->pen_mode_lock);
+}
+
+static int goodix_tb132fu_pen_dock(struct notifier_block *nb,
+				 unsigned long state, void *unused)
+{
+	struct goodix_ts_core *cd = container_of(nb, struct goodix_ts_core,
+						pen_dock_notifier);
+
+	if (state > TB132FU_PEN_DOCK_UNKNOWN)
+		return NOTIFY_DONE;
+	/* No consumer lock here: a producer never waits on touchscreen SPI. */
+	WRITE_ONCE(cd->pen_dock_state, state);
+	if (!READ_ONCE(cd->pen_retired) && !atomic_read(&cd->suspended))
+		queue_work(system_freezable_wq, &cd->pen_mode_work);
+	return NOTIFY_OK;
+}
+
+static ssize_t support_pen_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+	bool enabled;
+
+	mutex_lock(&cd->pen_mode_lock);
+	enabled = cd->pen_user_enabled;
+	mutex_unlock(&cd->pen_mode_lock);
+	return sysfs_emit(buf, "state:%s\n", enabled ? "enabled" : "disabled");
+}
+
+static ssize_t support_pen_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+	bool enabled;
+	int ret = kstrtobool(buf, &enabled);
+
+	if (ret)
+		return ret;
+	mutex_lock(&cd->pen_mode_lock);
+	if (cd->pen_retired)
+		ret = -ENODEV;
+	else {
+		cd->pen_user_enabled = enabled;
+		cd->pen_applied_valid = false;
+		ret = goodix_tb132fu_pen_apply(cd);
+	}
+	mutex_unlock(&cd->pen_mode_lock);
+	if (ret)
+		return ret;
+	return count;
+}
+static DEVICE_ATTR(support_pen, 0664, support_pen_show, support_pen_store);
+
+static ssize_t native_pen_state_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct goodix_ts_core *cd = dev_get_drvdata(dev);
+	ssize_t ret;
+	unsigned long dock;
+	bool mode_current;
+
+	mutex_lock(&cd->pen_mode_lock);
+	dock = READ_ONCE(cd->pen_dock_state);
+	mode_current = cd->pen_applied_valid && cd->pen_applied ==
+		(cd->pen_user_enabled && dock != TB132FU_PEN_ATTACHED);
+	ret = sysfs_emit(buf, "version=1 available=%u requested=%u dock_state=%lu provider_registered=%u suspended=%u powered=%u applied_valid=%u applied=%u commands=%llu error=%d first_error=%d\n",
+		!cd->pen_retired, cd->pen_user_enabled, dock,
+		cd->pen_dock_registered, atomic_read(&cd->suspended), cd->power_on,
+		mode_current, cd->pen_applied,
+		(unsigned long long)cd->pen_mode_commands,
+		cd->pen_mode_error, cd->pen_mode_first_error);
+	mutex_unlock(&cd->pen_mode_lock);
+	return ret;
+}
+static DEVICE_ATTR_RO(native_pen_state);
+
+static struct attribute *goodix_tb132fu_pen_attrs[] = {
+	&dev_attr_support_pen.attr, &dev_attr_native_pen_state.attr, NULL,
+};
+static const struct attribute_group goodix_tb132fu_pen_group = {
+	.attrs = goodix_tb132fu_pen_attrs,
+};
+
+static void goodix_tb132fu_pen_start(struct goodix_ts_core *cd)
+{
+	int ret;
+
+	if (!cd->board_data.pen_enable)
+		return;
+	cd->pen_dock_notifier.notifier_call = goodix_tb132fu_pen_dock;
+	/* Registration replays cached dock state; no consumer lock held. */
+	ret = tb132fu_pen_dock_register(&cd->pen_dock_notifier);
+	cd->pen_dock_registered = !ret;
+	if (ret) {
+		mutex_lock(&cd->pen_mode_lock);
+		goodix_tb132fu_pen_apply(cd); /* Unknown dock: keep pen usable. */
+		mutex_unlock(&cd->pen_mode_lock);
+	}
+	ret = sysfs_create_group(&cd->pdev->dev.kobj, &goodix_tb132fu_pen_group);
+	cd->pen_sysfs_registered = !ret;
+	if (ret)
+		ts_err("pen controls unavailable: %d", ret);
+}
+
+static void goodix_tb132fu_pen_stop(struct goodix_ts_core *cd)
+{
+	if (cd->pen_sysfs_registered) {
+		sysfs_remove_group(&cd->pdev->dev.kobj, &goodix_tb132fu_pen_group);
+		cd->pen_sysfs_registered = false;
+	}
+	mutex_lock(&cd->pen_mode_lock);
+	WRITE_ONCE(cd->pen_retired, true);
+	cd->pen_applied_valid = false;
+	mutex_unlock(&cd->pen_mode_lock);
+	if (cd->pen_dock_registered) {
+		tb132fu_pen_dock_unregister(&cd->pen_dock_notifier);
+		cd->pen_dock_registered = false;
+	}
+	cancel_work_sync(&cd->pen_mode_work);
+}
+#endif
 /**
  * __do_register_ext_module - register external module
  * to register into touch core modules structure
@@ -971,6 +1144,48 @@ static int goodix_parse_dt_resolution(struct device_node *node,
  * @board_data: pointer to board data structure
  * return: 0 - no error, <0 error
  */
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+/* Validate offsets, not global GPIO numbers; the gpiochip base may change. */
+static int goodix_tb132fu_dt_admit(struct device_node *node)
+{
+	static const char * const names[] = {
+		"goodix,avdd-gpio", "goodix,reset-gpio", "goodix,irq-gpio",
+	};
+	static const u32 pins[] = {184, 20, 21};
+	struct of_phandle_args args;
+	struct device_node *provider = NULL;
+	int i, ret = 0;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893") ||
+	    !of_device_is_compatible(node, "goodix,gt9966") ||
+	    of_find_property(node, "goodix,avdd-evt-gpio", NULL) ||
+	    of_find_property(node, "goodix,iovdd-gpio", NULL) ||
+	    of_find_property(node, "goodix,avdd-name", NULL) ||
+	    of_find_property(node, "goodix,iovdd-name", NULL) ||
+	    of_property_read_bool(node, "goodix,sleep-enable"))
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		ret = of_parse_phandle_with_args(node, names[i], "#gpio-cells",
+						0, &args);
+		if (ret)
+			break;
+		if (args.args_count != 2 || args.args[0] != pins[i] ||
+		    args.args[1] != 0 ||
+		    !of_device_is_compatible(args.np, "mediatek,mt6885-pinctrl") ||
+		    (provider && provider != args.np))
+			ret = -EINVAL;
+		if (!provider)
+			provider = of_node_get(args.np);
+		of_node_put(args.np);
+		if (ret)
+			break;
+	}
+	of_node_put(provider);
+	return ret;
+}
+#endif
+
 static int goodix_parse_dt(struct device_node *node,
 	struct goodix_ts_board_data *board_data)
 {
@@ -982,7 +1197,14 @@ static int goodix_parse_dt(struct device_node *node,
 		return -EINVAL;
 	}
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	r = goodix_tb132fu_dt_admit(node);
+	if (r)
+		return r;
+#endif
 	r = of_get_named_gpio(node, "goodix,avdd-gpio", 0);
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) && r < 0)
+		return r;
 	if (r < 0) {
 		ts_info("can't find avdd-gpio, use other power supply");
 		board_data->avdd_gpio = 0;
@@ -1011,6 +1233,8 @@ static int goodix_parse_dt(struct device_node *node,
 
 	r = of_get_named_gpio(node, "goodix,reset-gpio", 0);
 	if (r < 0) {
+		if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+			return r;
 		ts_err("invalid reset-gpio in dt: %d", r);//serdes touch panel not used reset pin, not need.
 		//return -EINVAL;
 	}
@@ -1020,7 +1244,7 @@ static int goodix_parse_dt(struct device_node *node,
 	r = of_get_named_gpio(node, "goodix,irq-gpio", 0);
 	if (r < 0) {
 		ts_err("invalid irq-gpio in dt: %d", r);
-		return -EINVAL;
+		return IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) ? r : -EINVAL;
 	}
 	ts_info("get irq-gpio[%d] from dt", r);
 	board_data->irq_gpio = r;
@@ -1093,6 +1317,11 @@ static int goodix_parse_dt(struct device_node *node,
 		return r;
 	}
 
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) &&
+	    (board_data->panel_max_x != 1536 || board_data->panel_max_y != 2560 ||
+	     board_data->panel_max_w != 256 || board_data->panel_max_p != 4096 ||
+	     board_data->irq_flags != IRQF_TRIGGER_FALLING))
+		return -EINVAL;
 	/* get sleep mode flag */
 	board_data->sleep_enable = of_property_read_bool(node,
 			"goodix,sleep-enable");
@@ -1274,20 +1503,22 @@ static int goodix_ts_irq_setup(struct goodix_ts_core *core_data)
 	core_data->irq = gpio_to_irq(ts_bdata->irq_gpio);
 	if (core_data->irq < 0) {
 		ts_err("failed get irq num %d", core_data->irq);
-		return -EINVAL;
+		return IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) ? core_data->irq : -EINVAL;
 	}
 
 	ts_info("IRQ:%u,flags:%d", core_data->irq, (int)ts_bdata->irq_flags);
 	ret = devm_request_threaded_irq(&core_data->pdev->dev,
 				      core_data->irq, NULL,
 				      goodix_ts_threadirq_func,
-				      ts_bdata->irq_flags | IRQF_ONESHOT,
+				      ts_bdata->irq_flags | IRQF_ONESHOT |
+				      (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) ? IRQF_NO_AUTOEN : 0),
 				      GOODIX_CORE_DRIVER_NAME,
 				      core_data);
 	if (ret < 0)
 		ts_err("Failed to requeset threaded irq:%d", ret);
 	else
-		atomic_set(&core_data->irq_enabled, 1);
+		atomic_set(&core_data->irq_enabled,
+			   !IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW));
 
 	return ret;
 }
@@ -1342,6 +1573,8 @@ int goodix_ts_power_on(struct goodix_ts_core *cd)
 	int ret = 0;
 
 	ts_info("Device power on");
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) && cd->power_fault)
+		return -EIO;
 	if (cd->power_on)
 		return 0;
 
@@ -1369,8 +1602,11 @@ int goodix_ts_power_off(struct goodix_ts_core *cd)
 	ret = cd->hw_ops->power_on(cd, false);
 	if (!ret)
 		cd->power_on = 0;
-	else
+	else {
+		if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+			cd->power_fault = true;
 		ts_err("failed power off, %d", ret);
+	}
 
 	return ret;
 }
@@ -1417,7 +1653,8 @@ static int goodix_ts_gpio_setup(struct goodix_ts_core *core_data)
 				GPIOF_OUT_INIT_LOW, "ts_avdd_gpio");
 		if (r < 0) {
 			ts_err("Failed to request avdd-gpio, r:%d", r);
-			//return r;
+			if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+				return r;
 		}
 	}
 
@@ -1486,8 +1723,12 @@ static int goodix_ts_input_dev_config(struct goodix_ts_core *core_data)
 			     0, ts_bdata->panel_max_w, 0, 0);
 #ifdef INPUT_TYPE_B_PROTOCOL
 #if LINUX_VERSION_CODE > KERNEL_VERSION(3, 7, 0)
-	input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH,
-			    INPUT_MT_DIRECT);
+	r = input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH, INPUT_MT_DIRECT);
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) && r) {
+		input_free_device(input_dev);
+		core_data->input_dev = NULL;
+		return r;
+	}
 #else
 	input_mt_init_slots(input_dev, GOODIX_MAX_TOUCH);
 #endif
@@ -1501,6 +1742,7 @@ static int goodix_ts_input_dev_config(struct goodix_ts_core *core_data)
 	if (r < 0) {
 		ts_err("Unable to register input device");
 		input_free_device(input_dev);
+		core_data->input_dev = NULL;
 		return r;
 	}
 
@@ -1551,6 +1793,7 @@ static int goodix_ts_pen_dev_config(struct goodix_ts_core *core_data)
 	if (r < 0) {
 		ts_err("Unable to register pen device");
 		input_free_device(pen_dev);
+		core_data->pen_dev = NULL;
 		return r;
 	}
 
@@ -1562,7 +1805,8 @@ void goodix_ts_input_dev_remove(struct goodix_ts_core *core_data)
 	if (!core_data->input_dev)
 		return;
 	input_unregister_device(core_data->input_dev);
-	input_free_device(core_data->input_dev);
+	if (!IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		input_free_device(core_data->input_dev);
 	core_data->input_dev = NULL;
 }
 
@@ -1571,7 +1815,8 @@ void goodix_ts_pen_dev_remove(struct goodix_ts_core *core_data)
 	if (!core_data->pen_dev)
 		return;
 	input_unregister_device(core_data->pen_dev);
-	input_free_device(core_data->pen_dev);
+	if (!IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		input_free_device(core_data->pen_dev);
 	core_data->pen_dev = NULL;
 }
 
@@ -1730,7 +1975,7 @@ static void goodix_ts_release_connects(struct goodix_ts_core *core_data)
  * goodix_ts_suspend - Touchscreen suspend function
  * Called by PM/FB/EARLYSUSPEN module to put the device to sleep
  */
-static int goodix_ts_suspend(struct goodix_ts_core *core_data)
+static int goodix_ts_suspend_locked(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
@@ -1771,6 +2016,11 @@ static int goodix_ts_suspend(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)) {
+		ret = goodix_ts_power_off(core_data);
+		goodix_ts_release_connects(core_data);
+		return ret;
+	}
 	/* enter sleep mode or power off */
 	if (core_data->board_data.sleep_enable)
 		hw_ops->suspend(core_data);
@@ -1803,11 +2053,26 @@ out:
 	return 0;
 }
 
+static int goodix_ts_suspend(struct goodix_ts_core *cd)
+{
+	int ret;
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	mutex_lock(&cd->pen_mode_lock);
+#endif
+	ret = goodix_ts_suspend_locked(cd);
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	if (atomic_read(&cd->suspended))
+		cd->pen_applied_valid = false;
+	mutex_unlock(&cd->pen_mode_lock);
+#endif
+	return ret;
+}
+
 /**
  * goodix_ts_resume - Touchscreen resume function
  * Called by PM/FB/EARLYSUSPEN module to wakeup device
  */
-static int goodix_ts_resume(struct goodix_ts_core *core_data)
+static int goodix_ts_resume_locked(struct goodix_ts_core *core_data)
 {
 	struct goodix_ext_module *ext_module, *next;
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
@@ -1829,7 +2094,14 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 				continue;
 
 			ret = ext_module->funcs->before_resume(core_data,
-					ext_module);
+								ext_module);
+			if (ret < 0 &&
+			    IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)) {
+				mutex_unlock(&goodix_modules.mutex);
+				atomic_set(&core_data->suspended, 1);
+				ts_err("gesture resume failed: %d", ret);
+				return ret;
+			}
 			if (ret == EVT_CANCEL_RESUME) {
 				mutex_unlock(&goodix_modules.mutex);
 				ts_info("Canceled by module:%s",
@@ -1840,6 +2112,15 @@ static int goodix_ts_resume(struct goodix_ts_core *core_data)
 	}
 	mutex_unlock(&goodix_modules.mutex);
 
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)) {
+		ret = goodix_ts_power_on(core_data);
+		if (ret) {
+			atomic_set(&core_data->suspended, 1);
+			return ret;
+		}
+		hw_ops->irq_enable(core_data, true);
+		return 0;
+	}
 	/* reset device or power on*/
 	if (core_data->board_data.sleep_enable)
 		hw_ops->resume(core_data);
@@ -1874,6 +2155,24 @@ out:
 	return 0;
 }
 
+static int goodix_ts_resume(struct goodix_ts_core *cd)
+{
+	int ret;
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	bool was_suspended;
+
+	mutex_lock(&cd->pen_mode_lock);
+	was_suspended = atomic_read(&cd->suspended);
+#endif
+	ret = goodix_ts_resume_locked(cd);
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	if (!ret && was_suspended)
+		ret = goodix_tb132fu_pen_apply(cd);
+	mutex_unlock(&cd->pen_mode_lock);
+#endif
+	return ret;
+}
+
 #if IS_ENABLED(CONFIG_FB)
 /**
  * goodix_ts_fb_notifier_callback - Framebuffer notifier callback
@@ -1906,8 +2205,48 @@ static void goodix_resume_work(struct work_struct *work)
         struct goodix_ts_core *core_data = container_of(work, struct goodix_ts_core,
                 resume_work);
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	/* A queued ordinary unblank must not undo a later AOD gesture entry. */
+	if (atomic_read(&core_data->drm_doze_active))
+		return;
+#endif
         goodix_ts_resume(core_data);
 }
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+static int goodix_ts_drm_doze_notifier_callback(struct notifier_block *self,
+					      unsigned long event, void *data)
+{
+	struct goodix_ts_core *cd = container_of(self, struct goodix_ts_core,
+					       drm_doze_notifier);
+	const struct mtk_drm_doze_state *state = data;
+	int ret = 0;
+
+	if (!state || state->crtc_index != 0)
+		return NOTIFY_DONE;
+	if (event == MTK_DRM_DOZE_ENTER) {
+		atomic_set(&cd->drm_doze_active, 1);
+		if (cd->ts_workqueue)
+			cancel_work_sync(&cd->resume_work);
+		ret = goodix_ts_suspend(cd);
+	} else if (event == MTK_DRM_DOZE_EXIT) {
+		atomic_set(&cd->drm_doze_active, 0);
+		if (state->active) {
+			if (cd->ts_workqueue)
+				queue_work(cd->ts_workqueue, &cd->resume_work);
+			else
+				ret = goodix_ts_resume(cd);
+		} else {
+			if (cd->ts_workqueue)
+				cancel_work_sync(&cd->resume_work);
+			ret = goodix_ts_suspend(cd);
+		}
+	} else {
+		return NOTIFY_DONE;
+	}
+	return ret < 0 ? NOTIFY_BAD : NOTIFY_OK;
+}
+#endif
 
 #if IS_ENABLED(CONFIG_DEVICE_MODULES_DRM_MEDIATEK)
 int goodix_ts_disp_notifier_callback(struct notifier_block *self,
@@ -1928,6 +2267,11 @@ int goodix_ts_disp_notifier_callback(struct notifier_block *self,
 			}
 		} else if (event == MTK_DISP_EVENT_BLANK &&
 				*disp_status == MTK_DISP_BLANK_UNBLANK) {
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+			/* Scanning an ambient frame does not make Android interactive. */
+			if (atomic_read(&core_data->drm_doze_active))
+				return 0;
+#endif
 			if (core_data->ts_workqueue)
 				queue_work(core_data->ts_workqueue,
 						&core_data->resume_work);
@@ -2002,10 +2346,85 @@ static int goodix_generic_noti_callback(struct notifier_block *self,
 	return 0;
 }
 
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+static int goodix_tb132fu_stage2_init(struct goodix_ts_core *cd)
+{
+	int ret;
+
+	ret = goodix_ts_input_dev_config(cd);
+	if (ret)
+		return ret;
+	if (cd->board_data.pen_enable) {
+		ret = goodix_ts_pen_dev_config(cd);
+		if (ret)
+			goto err_input;
+	}
+	cd->ts_workqueue = create_singlethread_workqueue("ts_resume");
+	if (!cd->ts_workqueue) {
+		ret = -ENOMEM;
+		goto err_pen;
+	}
+	INIT_WORK(&cd->resume_work, goodix_resume_work);
+	/* Admit IRQ before publishing either the gesture control or notifier. */
+	ret = goodix_ts_irq_setup(cd);
+	if (ret)
+		goto err_work;
+	ret = cd->hw_ops->irq_enable(cd, true);
+	if (ret || !atomic_read(&cd->irq_enabled)) {
+		if (!ret)
+			ret = -EIO;
+		goto err_irq;
+	}
+	ret = gesture_module_init();
+	if (ret)
+		ts_err("TB132FU DT2W unavailable: %d; keeping normal touch", ret);
+	cd->init_stage = CORE_INIT_STAGE2;
+	cd->fb_notifier.notifier_call = goodix_ts_disp_notifier_callback;
+	ret = mtk_disp_notifier_register("goodix_ts", &cd->fb_notifier);
+	if (ret)
+		goto err_gesture;
+	cd->display_notifier_registered = true;
+	cd->drm_doze_notifier.notifier_call =
+		goodix_ts_drm_doze_notifier_callback;
+	ret = mtk_drm_doze_register_client(&cd->drm_doze_notifier);
+	if (ret)
+		goto err_display_notifier;
+	cd->drm_doze_registered = true;
+	return 0;
+
+err_display_notifier:
+	mtk_disp_notifier_unregister(&cd->fb_notifier);
+	cd->display_notifier_registered = false;
+	/* The ordinary chain could have queued a resume before registration
+	 * of the second chain failed. Drain it before removing gesture state.
+	 */
+	cancel_work_sync(&cd->resume_work);
+err_gesture:
+	cd->init_stage = CORE_INIT_STAGE1;
+	gesture_module_exit();
+	cd->hw_ops->irq_enable(cd, false);
+err_irq:
+	devm_free_irq(&cd->pdev->dev, cd->irq, cd);
+err_work:
+	cancel_work_sync(&cd->resume_work);
+	destroy_workqueue(cd->ts_workqueue);
+	cd->ts_workqueue = NULL;
+err_pen:
+	goodix_ts_pen_dev_remove(cd);
+err_input:
+	goodix_ts_input_dev_remove(cd);
+	return ret;
+}
+#endif
+
 int goodix_ts_stage2_init(struct goodix_ts_core *cd)
 {
 	int ret;
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	return goodix_tb132fu_stage2_init(cd);
+#endif
 	/* alloc/config/register input device */
 	ret = goodix_ts_input_dev_config(cd);
 	if (ret < 0) {
@@ -2072,6 +2491,9 @@ static int goodix_send_ic_config(struct goodix_ts_core *cd, int type)
 {
 	u32 config_id;
 	struct goodix_ic_config *cfg;
+
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		return -EOPNOTSUPP;
 
 	if (type >= GOODIX_MAX_CONFIG_GROUP) {
 		ts_err("unsupproted config type %d", type);
@@ -2180,9 +2602,37 @@ err_out:
 	return ret;
 }
 
+
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+static int goodix_tb132fu_read_existing(struct goodix_ts_core *cd)
+{
+	int ret;
+
+	ret = cd->hw_ops->read_version(cd, &cd->fw_version);
+	if (ret)
+		goto fail;
+	ret = cd->hw_ops->get_ic_info(cd, &cd->ic_info);
+	if (ret)
+		goto fail;
+	ret = goodix_ts_stage2_init(cd);
+	if (ret)
+		goto fail;
+	cd->init_stage = CORE_INIT_STAGE2;
+	goodix_tb132fu_pen_start(cd);
+	return 0;
+fail:
+	cd->init_stage = CORE_INIT_FAIL;
+	return ret;
+}
+#endif
+
 static int goodix_start_later_init(struct goodix_ts_core *ts_core)
 {
 	struct task_struct *init_thrd;
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	/* Synchronous: no init task can outlive failed probe or removal. */
+	return goodix_tb132fu_read_existing(ts_core);
+#endif
 	/* create and run update thread */
 	init_thrd = kthread_run(goodix_later_init_thread,
 				ts_core, "goodix_init_thread");
@@ -2237,7 +2687,7 @@ static int goodix_ts_probe(struct platform_device *pdev)
 					&core_data->board_data);
 		if (ret) {
 			ts_err("failed parse device info form dts, %d", ret);
-			return -EINVAL;
+			return IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) ? ret : -EINVAL;
 		}
 	} else {
 		ts_err("no valid device tree node found");
@@ -2250,12 +2700,24 @@ static int goodix_ts_probe(struct platform_device *pdev)
 		core_module_prob_sate = CORE_MODULE_PROB_FAILED;
 		return -EINVAL;
 	}
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	mutex_init(&core_data->pen_mode_lock);
+	INIT_WORK(&core_data->pen_mode_work, goodix_tb132fu_pen_work);
+	core_data->pen_user_enabled = true;
+	core_data->pen_dock_state = TB132FU_PEN_DOCK_UNKNOWN;
+#endif
 	goodix_core_module_init();
 	/* touch core layer is a platform driver */
 	core_data->pdev = pdev;
 	core_data->bus = bus_interface;
 	platform_set_drvdata(pdev, core_data);
 
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)) {
+		/* Admit EINT before requesting any output GPIO. */
+		ret = gpio_to_irq(core_data->board_data.irq_gpio);
+		if (ret < 0)
+			goto err_out;
+	}
 	/* get GPIO resource */
 	ret = goodix_ts_gpio_setup(core_data);
 	if (ret) {
@@ -2275,12 +2737,12 @@ static int goodix_ts_probe(struct platform_device *pdev)
 		goto err_out;
 	}
 
-	/* generic notifier callback */
-	core_data->ts_notifier.notifier_call = goodix_generic_noti_callback;
-	goodix_ts_register_notifier(&core_data->ts_notifier);
-
-	/* debug node init */
-	goodix_tools_init();
+	if (!IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)) {
+		/* Firmware notifier and writable tools are normal-mode only. */
+		core_data->ts_notifier.notifier_call = goodix_generic_noti_callback;
+		goodix_ts_register_notifier(&core_data->ts_notifier);
+		goodix_tools_init();
+	}
 
 	/* goodix fb test */
 	// fb_firefly_register(test_suspend, test_resume);
@@ -2290,11 +2752,16 @@ static int goodix_ts_probe(struct platform_device *pdev)
 	core_module_prob_sate = CORE_MODULE_PROB_SUCCESS;
 
 	/* Try start a thread to get config-bin info */
-	goodix_start_later_init(core_data);
+	ret = goodix_start_later_init(core_data);
+	if (IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW) && ret)
+		goto err_power;
 
 	ts_info("goodix_ts_core probe success");
 	return 0;
 
+err_power:
+	goodix_ts_power_off(core_data);
+	goodix_modules.core_data = NULL;
 err_out:
 	core_data->init_stage = CORE_INIT_FAIL;
 	core_module_prob_sate = CORE_MODULE_PROB_FAILED;
@@ -2308,6 +2775,34 @@ static void goodix_ts_remove(struct platform_device *pdev)
 	struct goodix_ts_hw_ops *hw_ops = core_data->hw_ops;
 	struct goodix_ts_esd *ts_esd = &core_data->ts_esd;
 
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	if (core_data->drm_doze_registered) {
+		mtk_drm_doze_unregister_client(&core_data->drm_doze_notifier);
+		core_data->drm_doze_registered = false;
+	}
+	if (core_data->display_notifier_registered) {
+		mtk_disp_notifier_unregister(&core_data->fb_notifier);
+		core_data->display_notifier_registered = false;
+	}
+	goodix_tb132fu_pen_stop(core_data);
+	if (core_data->ts_workqueue) {
+		cancel_work_sync(&core_data->resume_work);
+		destroy_workqueue(core_data->ts_workqueue);
+		core_data->ts_workqueue = NULL;
+	}
+	if (core_data->init_stage == CORE_INIT_STAGE2) {
+		hw_ops->irq_enable(core_data, false);
+		gesture_module_exit();
+		devm_free_irq(&pdev->dev, core_data->irq, core_data);
+		goodix_ts_input_dev_remove(core_data);
+		goodix_ts_pen_dev_remove(core_data);
+	}
+	goodix_ts_power_off(core_data);
+	core_data->init_stage = CORE_INIT_FAIL;
+	goodix_modules.core_data = NULL;
+	core_module_prob_sate = CORE_MODULE_REMOVED;
+	return;
+#endif
 	goodix_ts_unregister_notifier(&core_data->ts_notifier);
 	goodix_tools_exit();
 
@@ -2365,6 +2860,10 @@ static struct platform_driver goodix_ts_driver = {
 	},
 	.probe = goodix_ts_probe,
 	.remove = goodix_ts_remove,
+#if IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW)
+	/* Retire new dock work before the parent SPI device shuts down. */
+	.shutdown = goodix_ts_remove,
+#endif
 	.id_table = ts_core_ids,
 };
 
@@ -2382,7 +2881,10 @@ static int __init goodix_ts_core_init(void)
 		ts_err("failed add bus driver");
 		return ret;
 	}
-	return platform_driver_register(&goodix_ts_driver);
+	ret = platform_driver_register(&goodix_ts_driver);
+	if (ret && IS_ENABLED(CONFIG_TB132FU_GOODIX_READ_EXISTING_FW))
+		goodix_spi_bus_exit();
+	return ret;
 }
 
 static void __exit goodix_ts_core_exit(void)

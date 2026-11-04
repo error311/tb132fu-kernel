@@ -35,6 +35,10 @@
 #endif
 #include <linux/ratelimit.h>
 #include <soc/mediatek/smi.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* Use the diagnostic API without replacing the core SMI data layout. */
+#include "mtk-smi-dbg.h"
+#endif
 #include <soc/mediatek/dramc.h>
 #if IS_ENABLED(CONFIG_ENABLE_DSI_HOTPLUG)
 #include <uapi/linux/sched/types.h>
@@ -1647,7 +1651,7 @@ static int mtk_dsi_set_LFR(struct mtk_dsi *dsi, struct mtk_ddp_comp *comp,
 	unsigned int refresh_rate;
 
 	if (dsi->is_slave) {
-		dev_info(dsi->dev, "is slave\n");
+		dev_dbg(dsi->dev, "is slave\n");
 		return 0;
 	}
 
@@ -1796,7 +1800,7 @@ static int mtk_dsi_set_LTPO_VM(struct mtk_dsi *dsi, struct mtk_ddp_comp *comp,
 	}
 
 	if (dsi->is_slave) {
-		dev_info(dsi->dev, "is slave\n");
+		dev_dbg(dsi->dev, "is slave\n");
 		return 0;
 	}
 
@@ -1836,7 +1840,7 @@ static int mtk_dsi_set_LTPO_VM(struct mtk_dsi *dsi, struct mtk_ddp_comp *comp,
 
 	//set SEQ0, only use one seq now
 	SET_VAL_MASK(ltpo_vdo_sq0_val, ltpo_vdo_sq0_mask, 1, LTPO_VDO_SQ0_CYC_NUM0);
-	SET_VAL_MASK(ltpo_vdo_sq0_val, ltpo_vdo_sq0_mask, ltpo_vm_max_skip_num + 1, LTPO_VDO_SQ0_ALL_NUM0);
+	SET_VAL_MASK(ltpo_vdo_sq0_val, ltpo_vdo_sq0_mask, (ltpo_vm_max_skip_num + 1), LTPO_VDO_SQ0_ALL_NUM0);
 	SET_VAL_MASK(ltpo_vdo_sq0_val, ltpo_vdo_sq0_mask, 1, LTPO_VDO_SQ0_ACT_NUM0);
 
 	//LTPO_VM_EN, LTPO_TE_EN, LTPO_VSYNC_EVENT_EN
@@ -1947,7 +1951,6 @@ static int mtk_dsi_set_data_rate(struct mtk_dsi *dsi)
 static int mtk_dsi_get_data_rate_by_panel_params(struct mtk_dsi *dsi, struct mtk_panel_params *panel_params)
 {
 	unsigned int data_rate = 0;
-	int ret = 0;
 
 	if (dsi->mipi_hopping_sta && panel_params->dyn.data_rate)
 		data_rate = panel_params->dyn.data_rate;
@@ -2924,7 +2927,6 @@ static void mtk_dsi_tx_buf_rw(struct mtk_dsi *dsi)
 		u32 frame_time, rframe_time;
 		u32 ps_wc_bits = 0, fps, urgent_threshold;
 		int prefetch_time, urgent_time;
-		struct mtk_panel_dsc_params *dsc_params = &ext->params->dsc_params;
 
 		fps = mtk_crtc->panel_ext->params->dyn_fps.vact_timing_fps;
 		fps = fps > 0 ? fps : drm_mode_vrefresh(&mtk_crtc->base.state->adjusted_mode);
@@ -3057,16 +3059,18 @@ static void mtk_dsi_calc_vdo_timing(struct mtk_dsi *dsi)
 			horizontal_frontporch_byte = 1;
 		if (dsi->driver_data->n_verion >= VER_N3 ||
 			dsi->driver_data->support_frame_tb_v5) {
-			if (dsi->ext && !dsi->ext->params->vdo_keep_hs_perline)
+			if (dsi->ext && !dsi->ext->params->vdo_keep_hs_perline) {
 				if (horizontal_frontporch_byte > 2 * dsi->data_phy_cycle * dsi->lanes)
 					horizontal_frontporch_byte -= 2 * dsi->data_phy_cycle * dsi->lanes;
 				else
 					horizontal_frontporch_byte = 1;
-			if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST)
+			}
+			if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST) {
 				if (horizontal_frontporch_byte > 6 * dsi->lanes + bllp_wc + 14)
 					horizontal_frontporch_byte -= 6 * dsi->lanes + bllp_wc + 14;
 				else
 					horizontal_frontporch_byte = 1;
+			}
 		} else {
 			if (horizontal_frontporch_byte > 2 * dsi->data_phy_cycle * dsi->lanes)
 				horizontal_frontporch_byte -= 2 * dsi->data_phy_cycle * dsi->lanes;
@@ -3196,17 +3200,19 @@ static void mtk_dsi_calc_vdo_timing(struct mtk_dsi *dsi)
 				horizontal_frontporch_byte = t_hfp * dsi_tmp_buf_bpp - 12;
 			else
 				horizontal_frontporch_byte = 1;
-			if (dsi->ext && !dsi->ext->params->vdo_keep_hs_perline)
+			if (dsi->ext && !dsi->ext->params->vdo_keep_hs_perline) {
 				if (t_hfp * dsi_tmp_buf_bpp > 12 + dsi->data_phy_cycle * dsi->lanes)
 					horizontal_frontporch_byte = t_hfp * dsi_tmp_buf_bpp
 							- 12 - dsi->data_phy_cycle * dsi->lanes;
 				else
 					horizontal_frontporch_byte = 1;
-			if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST)
+			}
+			if (dsi->mode_flags & MIPI_DSI_MODE_VIDEO_BURST) {
 				if (horizontal_frontporch_byte > bllp_wc + 6)
 					horizontal_frontporch_byte -= bllp_wc + 6;
 				else
 					horizontal_frontporch_byte = 1;
+			}
 		} else {
 			if (t_hfp * dsi_tmp_buf_bpp > 12 + 4)
 				horizontal_frontporch_byte =
@@ -3896,7 +3902,6 @@ void mtk_dsi_cur_pos_dump(struct mtk_ddp_comp *comp)
 {
 	void __iomem *baddr;
 	unsigned int reg_val;
-	unsigned long offset;
 	struct mtk_dsi *dsi;
 
 	if(!comp)
@@ -3928,6 +3933,76 @@ void dump_cur_pos(struct mtk_drm_crtc *mtk_crtc)
 	}
 }
 
+/* V86: one read-only register sample at the first dual-pipe DSI underrun.
+ * Offsets are layer-0 OVL registers from the selected MT6893 OVL driver.
+ * Capture before the DSI IRQ acknowledgement; print only after it.
+ */
+struct tb132fu_v86_ovl_state {
+	bool present;
+	u32 id, intsta, en, roi, datapath, src, con, size, offset;
+	u32 pitch_msb, pitch, rdma, pos, body, hdr, hdr_pitch, addr_msb;
+};
+
+struct tb132fu_v86_underrun_state {
+	u64 entry_ns;
+	u32 dsi_id, dsi_status, dsi_inten;
+	struct tb132fu_v86_ovl_state left, right;
+};
+
+static atomic_t tb132fu_v86_underrun_once = ATOMIC_INIT(0);
+
+static void tb132fu_v86_capture_ovl(struct mtk_ddp_comp *comp,
+				   struct tb132fu_v86_ovl_state *state)
+{
+	if (!comp || !comp->regs)
+		return;
+
+	state->present = true;
+	state->id = comp->id;
+	state->intsta = readl(comp->regs + 0x008);
+	state->en = readl(comp->regs + 0x00c);
+	state->roi = readl(comp->regs + 0x020);
+	state->datapath = readl(comp->regs + 0x024);
+	state->src = readl(comp->regs + 0x02c);
+	state->con = readl(comp->regs + 0x030);
+	state->size = readl(comp->regs + 0x038);
+	state->offset = readl(comp->regs + 0x03c);
+	state->pitch_msb = readl(comp->regs + 0x040);
+	state->pitch = readl(comp->regs + 0x044);
+	state->rdma = readl(comp->regs + 0x0c0);
+	state->pos = readl(comp->regs + 0x244);
+	state->body = readl(comp->regs + 0xf40);
+	state->hdr = readl(comp->regs + 0xf44);
+	state->hdr_pitch = readl(comp->regs + 0xf48);
+	state->addr_msb = readl(comp->regs + 0xf4c);
+}
+
+static void tb132fu_v86_capture_path(struct mtk_drm_crtc *mtk_crtc,
+				     struct tb132fu_v86_underrun_state *state)
+{
+	struct mtk_ddp_comp *comp;
+	int i = 0, j = 0;
+
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
+		if (comp && comp->id == DDP_COMPONENT_OVL0_2L)
+			tb132fu_v86_capture_ovl(comp, &state->left);
+	}
+	for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
+		if (comp && comp->id == DDP_COMPONENT_OVL1_2L)
+			tb132fu_v86_capture_ovl(comp, &state->right);
+	}
+}
+
+static void tb132fu_v86_print_ovl(const char *side,
+				  const struct tb132fu_v86_ovl_state *s)
+{
+	pr_info("tb132fu_v86_ovl %s present=%d id=%u irq=%08x en=%08x roi=%08x path=%08x src=%08x con=%08x size=%08x off=%08x pitch_msb=%08x pitch=%08x rdma=%08x pos=%08x body=%08x hdr=%08x hdr_pitch=%08x addr_msb=%08x\n",
+		side, s->present, s->id, s->intsta, s->en, s->roi,
+		s->datapath, s->src, s->con, s->size, s->offset,
+		s->pitch_msb, s->pitch, s->rdma, s->pos, s->body,
+		s->hdr, s->hdr_pitch, s->addr_msb);
+}
+
 irqreturn_t mtk_dsi_irq_status(int irq, void *dev_id)
 {
 	struct mtk_dsi *dsi = dev_id;
@@ -3946,6 +4021,8 @@ irqreturn_t mtk_dsi_irq_status(int irq, void *dev_id)
 	int i = 0, j = 0;
 	bool find_work = false;
 	static int work_id;
+	struct tb132fu_v86_underrun_state v86_state = {};
+	bool v86_sampled = false;
 
 	If_FIND_WORK(dsi->ddp_comp.irq_debug,
 		dsi->ddp_comp.ts_works, work_id, find_work, j)
@@ -3991,6 +4068,15 @@ irqreturn_t mtk_dsi_irq_status(int irq, void *dev_id)
 	if (!status) {
 		ret = IRQ_NONE;
 		goto out;
+	}
+	if ((status & BUFFER_UNDERRUN_INT_FLAG) && mtk_crtc->is_dual_pipe &&
+	    atomic_cmpxchg(&tb132fu_v86_underrun_once, 0, 1) == 0) {
+		v86_state.entry_ns = sched_clock();
+		v86_state.dsi_id = comp->id;
+		v86_state.dsi_status = status;
+		v86_state.dsi_inten = readl(dsi->regs + DSI_INTEN);
+		tb132fu_v86_capture_path(mtk_crtc, &v86_state);
+		v86_sampled = true;
 	}
 	IF_DEBUG_IRQ_TS(find_work,
 		dsi->ddp_comp.ts_works[work_id].irq_time, i)
@@ -4367,6 +4453,14 @@ irqreturn_t mtk_dsi_irq_status(int irq, void *dev_id)
 	ret = IRQ_HANDLED;
 
 out:
+	if (v86_sampled) {
+		pr_info("tb132fu_v86_dsi entry_ns=%llu id=%u status=%08x inten=%08x\n",
+			(unsigned long long)v86_state.entry_ns,
+			v86_state.dsi_id, v86_state.dsi_status,
+			v86_state.dsi_inten);
+		tb132fu_v86_print_ovl("left", &v86_state.left);
+		tb132fu_v86_print_ovl("right", &v86_state.right);
+	}
 	mtk_drm_top_clk_isr_put(comp);
 
 	IF_DEBUG_IRQ_TS(find_work,
@@ -4434,9 +4528,9 @@ static void mtk_dsi_wait_ulps_event_async(struct mtk_dsi *dsi)
 	DDPINFO("%s, trig async ulps ops\n", __func__);
 }
 
-static void mtk_dsi_enter_ulps(struct mtk_dsi *dsi, bool async)
+static int mtk_dsi_enter_ulps_transaction(struct mtk_dsi *dsi, bool async, bool checked)
 {
-	unsigned int ret = 0;
+	int ret = 0;
 	struct mtk_drm_crtc *mtk_crtc = dsi->is_slave ?
 		dsi->master_dsi->ddp_comp.mtk_crtc
 		: dsi->ddp_comp.mtk_crtc;
@@ -4472,6 +4566,9 @@ static void mtk_dsi_enter_ulps(struct mtk_dsi *dsi, bool async)
 	if (async == false) {
 		/* wait enter_ulps_done */
 		ret = wait_dsi_wq(&dsi->enter_ulps_done, 2 * HZ);
+		if (checked && ret <= 0 &&
+		    !(readl(dsi->regs + DSI_INTSTA) & SLEEPIN_ULPS_DONE_INT_FLAG))
+			return ret < 0 ? ret : -ETIMEDOUT;
 
 		if (ret)
 			DDPDBG("%s success\n", __func__);
@@ -4492,9 +4589,15 @@ static void mtk_dsi_enter_ulps(struct mtk_dsi *dsi, bool async)
 
 		mtk_dsi_ulps_enter_end(dsi, priv);
 	}
+	return 0;
 }
 
-static void mtk_dsi_exit_ulps(struct mtk_dsi *dsi, bool async)
+static void mtk_dsi_enter_ulps(struct mtk_dsi *dsi, bool async)
+{
+ mtk_dsi_enter_ulps_transaction(dsi, async, false);
+}
+
+static int mtk_dsi_exit_ulps_transaction(struct mtk_dsi *dsi, bool async, bool checked)
 {
 	int wake_up_prd = 0;
 	int ret = 0;
@@ -4503,7 +4606,7 @@ static void mtk_dsi_exit_ulps(struct mtk_dsi *dsi, bool async)
 
 	if (!dsi) {
 		DDPPR_ERR("%s:%d NULL Pointer\n", __func__, __LINE__);
-		return;
+		return -EINVAL;
 	}
 	if (dsi->ext && dsi->ext->params->is_cphy)
 		wake_up_prd = (dsi->data_rate * 1000) / (1024 * 7) + 1; /* 1 ms */
@@ -4521,7 +4624,7 @@ static void mtk_dsi_exit_ulps(struct mtk_dsi *dsi, bool async)
 
 	if (!priv || !dsi->driver_data) {
 		DDPPR_ERR("%s:%d NULL Pointer\n", __func__, __LINE__);
-		return;
+		return -EINVAL;
 	}
 
 	dsi->ulps_wakeup_prd = wake_up_prd;
@@ -4578,6 +4681,9 @@ static void mtk_dsi_exit_ulps(struct mtk_dsi *dsi, bool async)
 	if (async == false) {
 		/* wait exit_ulps_done */
 		ret = wait_dsi_wq(&dsi->exit_ulps_done, 2 * HZ);
+		if (checked && ret <= 0 &&
+		    !(readl(dsi->regs + DSI_INTSTA) & SLEEPOUT_DONE_INT_FLAG))
+			return ret < 0 ? ret : -ETIMEDOUT;
 		if (ret)
 			DDPDBG("%s success\n", __func__);
 		else {
@@ -4596,6 +4702,12 @@ static void mtk_dsi_exit_ulps(struct mtk_dsi *dsi, bool async)
 		}
 		mtk_dsi_ulps_exit_end(dsi);
 	}
+	return 0;
+}
+
+static void mtk_dsi_exit_ulps(struct mtk_dsi *dsi, bool async)
+{
+ mtk_dsi_exit_ulps_transaction(dsi, async, false);
 }
 
 static int mtk_dsi_stop_vdo_mode(struct mtk_dsi *dsi, void *handle);
@@ -6067,7 +6179,6 @@ static void mtk_dsi_encoder_disable(struct drm_encoder *encoder)
 	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
 	int index = drm_crtc_index(crtc);
 	int data = MTK_DISP_BLANK_POWERDOWN;
-	struct mtk_drm_private *priv = crtc->dev->dev_private;
 
 	if (disp_helper_get_stage() == DISP_HELPER_STAGE_BRING_UP) {
 		DDPMSG("%s force return for bringup\n", __func__);
@@ -7490,6 +7601,11 @@ static void mtk_dsi_config_trigger(struct mtk_ddp_comp *comp,
 	if (mtk_crtc->base.dev)
 		priv = mtk_crtc->base.dev->dev_private;
 
+	if (!dsi->driver_data) {
+		DDPPR_ERR("%s: dsi->driver_data is NULL\n", __func__);
+		return;
+	}
+
 	switch (flag) {
 	case MTK_TRIG_FLAG_PRE_TRIGGER:
 
@@ -7509,6 +7625,42 @@ static void mtk_dsi_config_trigger(struct mtk_ddp_comp *comp,
 				comp->regs_pa + DSI_CON_CTRL(dsi->driver_data), 0, DSI_RESET);
 
 			bdg_cmd_mode_trigger(dsi, handle);
+		}
+		/* R61 starts the inherited MT6885 dual-port transaction directly.
+		 * The generic idle poll uses the no-timeout sentinel and can wait
+		 * forever while LK still owns the inherited BUSY state.
+		 */
+		if (priv && priv->data && priv->data->mmsys_id == MMSYS_MT6885 &&
+		    dsi->slave_dsi && dsi->slave_dsi->driver_data && ext &&
+		    ext->params &&
+		    ext->params->lcm_cmd_if == MTK_PANEL_DUAL_PORT) {
+			struct mtk_dsi *slave = dsi->slave_dsi;
+
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->mtk_crtc->config_regs_pa + 0xF0, 0x1, 0x1);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + dsi->driver_data->reg_cmdq0_ofs,
+				       0x002c3909, ~0);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data),
+				       1, ~0);
+			cmdq_pkt_write(handle, slave->ddp_comp.cmdq_base,
+				       slave->ddp_comp.regs_pa +
+				       slave->driver_data->reg_cmdq0_ofs,
+				       0x002c3909, ~0);
+			cmdq_pkt_write(handle, slave->ddp_comp.cmdq_base,
+				       slave->ddp_comp.regs_pa +
+				       DSI_CMDQ_CON(slave->driver_data),
+				       1, ~0);
+			cmdq_pkt_write(handle, slave->ddp_comp.cmdq_base,
+				       slave->ddp_comp.regs_pa +
+				       DSI_CON_CTRL(slave->driver_data),
+				       DSI_DUAL_EN, DSI_DUAL_EN);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + DSI_START, 0, ~0);
+			cmdq_pkt_write(handle, comp->cmdq_base,
+				       comp->regs_pa + DSI_START, 1, ~0);
+			break;
 		}
 		mtk_dsi_poll_for_idle(dsi, handle);
 		/* TODO: avoid hardcode: 0xF0 register offset  */
@@ -7690,12 +7842,43 @@ int mtk_dsi_porch_setting(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	return ret;
 }
 
+/* Rate switching also uses enter/leave_idle(), with skip_ulps=1. It must
+ * retain the ordinary DSI transaction even when a command-idle owner exists.
+ * Only the owner's actual entry/inverse gets the stricter idle checks. */
+static bool tb132fu_dsi_command_idle_owned(struct mtk_dsi *dsi)
+{
+	struct mtk_drm_crtc *crtc;
+	struct mtk_drm_idlemgr *idle;
+	unsigned int phase;
+
+	if (!IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) || !dsi ||
+	    !of_machine_is_compatible("lenovo,tb132fu"))
+		return false;
+	crtc = dsi->is_slave ?
+		(dsi->master_dsi ? dsi->master_dsi->ddp_comp.mtk_crtc : NULL) :
+		dsi->ddp_comp.mtk_crtc;
+	if (!crtc || !crtc->idlemgr)
+		return false;
+	idle = crtc->idlemgr;
+	phase = smp_load_acquire(&idle->native_phase);
+	return phase == TB_IDLE_ENTERING || phase == TB_IDLE_LEAVING;
+}
+
 /* TODO: refactor to remove duplicate code
  * async is only applied for home screen idle scenario
  */
-static void mtk_dsi_enter_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
+static int mtk_dsi_enter_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 {
-	mtk_dsi_poll_for_idle(dsi, NULL);
+	bool checked = tb132fu_dsi_command_idle_owned(dsi);
+	int ret;
+
+	if (!dsi)
+		return -EINVAL;
+	if (checked && (skip_ulps || async))
+		return -EOPNOTSUPP;
+	ret = mtk_dsi_poll_for_idle(dsi, NULL); /* Native result: 1 ready, 0 timeout. */
+	if (checked && ret != 1)
+		return -ETIMEDOUT;
 
 	mtk_dsi_mask(dsi, DSI_INTEN, ~0, 0);
 
@@ -7706,17 +7889,21 @@ static void mtk_dsi_enter_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 		mtk_mipi_tx_sw_control_en(dsi->phy, 1);
 	} else {
 		//mtk_drm_trace_begin("ulps enter");
-		mtk_dsi_enter_ulps(dsi, async);
+		ret = mtk_dsi_enter_ulps_transaction(dsi, async, checked);
+		if (checked && ret)
+			return ret; /* Keep the clock/PHY references when entry is unproved. */
 		//mtk_drm_trace_end();
 	}
 
 	if (skip_ulps == true || async == false)
 		mtk_dsi_poweroff(dsi);
+	return 0;
 }
 
 static int mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 {
 	int ret = 0;
+	bool checked = tb132fu_dsi_command_idle_owned(dsi);
 	struct mtk_panel_ext *ext = NULL;
 	struct mtk_drm_crtc *mtk_crtc = NULL;
 	bool enable = skip_ulps ? true : false;
@@ -7733,10 +7920,12 @@ static int mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 		return -1;
 	}
 
+	if (checked && (skip_ulps || async || !dsi->ext || !dsi->ext->params))
+		return -EOPNOTSUPP;
 	ret = mtk_dsi_poweron(dsi);
 	if (ret < 0) {
 		DDPPR_ERR("failed to power on dsi\n");
-		return -2;
+		return ret;
 	}
 
 	mtk_dsi_enable(dsi);
@@ -7773,7 +7962,9 @@ static int mtk_dsi_leave_idle(struct mtk_dsi *dsi, int skip_ulps, bool async)
 		mtk_mipi_tx_sw_control_en(dsi->phy, 0);
 	} else {
 		//mtk_drm_trace_begin("ulps exit %d", async);
-		mtk_dsi_exit_ulps(dsi, async);
+		ret = mtk_dsi_exit_ulps_transaction(dsi, async, checked);
+		if (checked && ret)
+			return ret; /* An incomplete restore retains its real clock ownership. */
 		//mtk_drm_trace_end();
 	}
 	if (is_bdg_supported()) {
@@ -10128,7 +10319,7 @@ static ssize_t mtk_dsi_host_send_vm_cmd(struct mtk_dsi *dsi,
 	return -ETIME;
 }
 
-static ssize_t _mtk_dsi_host_transfer(struct mtk_dsi *dsi,
+static ssize_t _mtk_dsi_host_transfer_native(struct mtk_dsi *dsi,
 				     const struct mipi_dsi_msg *msg)
 {
 	u32 recv_cnt, i;
@@ -10248,584 +10439,621 @@ static ssize_t _mtk_dsi_host_transfer(struct mtk_dsi *dsi,
 	return recv_cnt;
 }
 
-static void mtk_mipi_dsi_cmd_cb(struct cmdq_cb_data data)
+static ssize_t _mtk_dsi_host_transfer(struct mtk_dsi *dsi,
+				     const struct mipi_dsi_msg *msg)
 {
-	struct mtk_cmdq_cb_data *cb_data = data.data;
-
-	cmdq_pkt_destroy(cb_data->cmdq_handle);
-	kfree(cb_data);
-	//CRTC_MMP_MARK(0, mtk_mipi_dsi_cmd_cb, 1, 1);
+	int error = mtk_drm_comp_idle_error(&dsi->ddp_comp);
+	if (error) return error;
+	return _mtk_dsi_host_transfer_native(dsi, msg);
 }
 
-static int mtk_dsi_read_data(struct mtk_dsi *dsi, struct mipi_dsi_msg *msg)
+
+/* The selected legacy slot region, not the sibling driver's larger V2 region. */
+#define MTK_DSI_SAVED_RX_BYTES (READ_DDIC_SLOT_NUM * sizeof(u32))
+
+static bool mtk_dsi_cmd_v2_capable(const struct mtk_dsi *dsi)
 {
-	#define RX_NUM 512
+	/* The newer setup below implements this explicit engine geometry only. */
+	return dsi && dsi->driver_data && !dsi->is_slave && !dsi->slave_dsi &&
+		dsi->driver_data->dsi_cmd_v2_en &&
+		dsi->driver_data->dsi_cmdq_size == 128 &&
+		dsi->driver_data->dsi_cmdq_page == 4;
+}
 
-	int i, j;
-	unsigned int reg_val;
-	struct mtk_drm_crtc *mtk_crtc = dsi->is_slave ?
-			dsi->master_dsi->ddp_comp.mtk_crtc : dsi->ddp_comp.mtk_crtc;
-	unsigned char packet_type;
-	unsigned int recv_cnt = 0;
-	u8 read_data[RX_NUM];
-	void *src_addr;
+static int mtk_dsi_readback_layout(const struct mtk_dsi_driver_data *driver,
+		const struct mtk_dsi_cmd_msg *cmd_msg, u32 *start_slot, u32 *copy_bytes)
+{
+	u32 wire_bytes, words, first;
+	const struct mipi_dsi_msg *msg;
 
-	recv_cnt = DISP_REG_GET_FIELD(RX_POINTER, dsi->regs + DSI_RX_TRIG_STA(dsi->driver_data)); //TBD ??? CPU or GCE
-	if (recv_cnt > RX_NUM) {
-		DDPPR_ERR("%s, DSI RX recv_cnt=%d over max value(%d)\n",
-			__func__, recv_cnt, RX_NUM);
+	if (!driver || !cmd_msg || !cmd_msg->is_rd || !cmd_msg->cmd_msg ||
+	    !start_slot || !copy_bytes)
+		return -EINVAL;
+	msg = cmd_msg->cmd_msg;
+	if (!msg->rx_len || msg->rx_len > MTK_DSI_SAVED_RX_BYTES - 6)
+		return -EMSGSIZE;
+	/* Four header bytes and two CRC bytes cover long as well as short replies. */
+	wire_bytes = msg->rx_len + 6;
+	if (!driver->support_rd_cmdq && wire_bytes > 16)
+		return -EMSGSIZE;
+	words = DIV_ROUND_UP(wire_bytes, sizeof(u32));
+
+	switch (cmd_msg->read_scn) {
+	case ESD_CHECK_SCN:
+		if (cmd_msg->slot_idx >= ESD_CHECK_NUM ||
+		    cmd_msg->slot_idx >= READ_DDIC_SLOT_NUM / 2 || words > 2)
+			return -EMSGSIZE;
+		first = cmd_msg->slot_idx * 2;
+		words = 2;
+		break;
+	case READ_COMMON_SCN:
+		first = cmd_msg->slot_idx;
+		if (first >= READ_DDIC_SLOT_NUM || words > READ_DDIC_SLOT_NUM - first)
+			return -EMSGSIZE;
+		break;
+	default:
 		return -EINVAL;
 	}
-	//DDPMSG("hc1 %s, recv_cnt=%d (include header)\n", __func__, recv_cnt);
-
-	for (i = 0; i < ((recv_cnt + 3) / 4); i++) {  //include rx_data and cmdq
-		//struct DSI_RX_DATA_REG read_data_test[100] = {0};
-
-		read_data[j] = readb(mtk_get_gce_backup_slot_va(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + i * 0x4) + 0x1FF - (j + 3));
-		read_data[j + 1] = readb(mtk_get_gce_backup_slot_va(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + i * 0x4) + 0x1FF - (j + 2));
-		read_data[j + 2] = readb(mtk_get_gce_backup_slot_va(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + i * 0x4) + 0x1FF - (j + 1));
-		read_data[j + 3] = readb(mtk_get_gce_backup_slot_va(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + i * 0x4) + 0x1FF - j);
-		//DDPMSG("hc1 %s, slot:%d,off_start=0x%x,RX[%d]=0x%x,RX[%d]=0x%x,RX[%d]=0x%x,RX[%d]=0x%x\n",
-			//__func__, i, (0x1FF - (j + 3)),
-			//j, read_data[j], j + 1, read_data[j + 1],
-			//j + 2, read_data[j + 2], j + 3, read_data[j + 3]);
-#if 0
-		DDPMSG("hc1 %s: read_data_test[%d] byte0~3=0x%x~0x%x~0x%x~0x%x\n", __func__, i,
-			read_data[i].byte0,
-			read_data[i].byte1,
-			read_data[i].byte2,
-			read_data[i].byte3);
-#endif
-	}
-
-	recv_cnt = mtk_dsi_recv_cnt(read_data[0], read_data);
-
-#if 0 //TBD
-	if (recv_cnt > msg.rx_len)
-		recv_cnt = msg.rx_len;
-#endif
-
-#if 0 // avoid KE
-	DDPMSG("hc1 %s, recv_cnt=%d (only payload), msg->rx_len=%d\n", __func__, recv_cnt, msg->rx_len);
-	if (recv_cnt > 2)
-		src_addr = &read_data[4];
-	else
-		src_addr = &read_data[1];
-
-	if (recv_cnt)
-		memcpy(msg->rx_buf, src_addr, recv_cnt);
-#endif
+	if (driver->support_rd_cmdq && words > driver->dsi_cmdq_size)
+		return -EMSGSIZE;
+	*start_slot = first;
+	*copy_bytes = words * sizeof(u32);
 	return 0;
 }
 
-static int copy_to_slot_common(struct mtk_dsi *dsi, struct cmdq_pkt *handle, u32 read_len, u32 slot_idx)
+static int mtk_dsi_decode_read_response(const u8 *data, size_t received,
+		struct mipi_dsi_msg *msg)
 {
-	int i;
-	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
-	struct mtk_drm_crtc *mtk_crtc = dsi->is_slave ?
-			dsi->master_dsi->ddp_comp.mtk_crtc : dsi->ddp_comp.mtk_crtc;
-	u32 reg_cmdq_ofs = dsi->driver_data->reg_cmdq0_ofs;
-	u32 dsi_cmdq_size = dsi->driver_data->dsi_cmdq_size - 1;
+	u32 payload, offset;
 
-	cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_TRIG_STA(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_DSI_RX_TRIG_STA), CMDQ_THR_SPR_IDX3);
+	if (!data || !msg || !msg->rx_buf || !msg->rx_len || msg->channel > 3)
+		return -EINVAL;
+	if (received < 4 || received > MTK_DSI_SAVED_RX_BYTES ||
+	    (data[0] >> 6) != msg->channel)
+		return -EPROTO;
 
-	if (dsi->driver_data->support_rd_cmdq) {
-		mtk_ddp_write_mask(&dsi->ddp_comp, 0x30000, DSI_CMDQ_CON(dsi->driver_data), CMDQ_PAGE, handle); //set page=3
-		for (i = 0; i < (read_len / 4); i++) {
-			cmdq_pkt_mem_move(handle, comp->cmdq_base,
-				comp->regs_pa + reg_cmdq_ofs + dsi_cmdq_size * 0x4 - i * 0x4,
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + i) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-		}
-		mtk_ddp_write_mask(&dsi->ddp_comp, 0x0, DSI_CMDQ_CON(dsi->driver_data), CMDQ_PAGE, handle); //restore page=0
-	} else {
-		if (read_len <= 4) {
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA0(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + slot_idx * 0x4),
-				CMDQ_THR_SPR_IDX3);
-		} else if (read_len > 4 && read_len <= 8) {
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA0(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + slot_idx * 0x4),
-				CMDQ_THR_SPR_IDX3);
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA1(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + 1) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-		} else if (read_len > 8 && read_len <= 12) {
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA0(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + slot_idx * 0x4),
-				CMDQ_THR_SPR_IDX3);
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA1(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + 1) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA2(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + 2) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-		} else if (read_len > 12 && read_len <= 16) {
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA0(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + slot_idx * 0x4),
-				CMDQ_THR_SPR_IDX3);
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA1(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + 1) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA2(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + 2) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-			cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + DSI_RX_DATA3(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx + 3) * 0x4),
-				CMDQ_THR_SPR_IDX3);
-		}
+	switch (data[0] & 0x3f) {
+	case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_1BYTE:
+	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_1BYTE:
+		payload = 1;
+		offset = 1;
+		break;
+	case MIPI_DSI_RX_GENERIC_SHORT_READ_RESPONSE_2BYTE:
+	case MIPI_DSI_RX_DCS_SHORT_READ_RESPONSE_2BYTE:
+		payload = 2;
+		offset = 1;
+		break;
+	case MIPI_DSI_RX_GENERIC_LONG_READ_RESPONSE:
+	case MIPI_DSI_RX_DCS_LONG_READ_RESPONSE:
+		payload = data[1] | ((u32)data[2] << 8);
+		offset = 4;
+		if (!payload || received < 6 || payload > received - 6)
+			return -EPROTO;
+		break;
+	case MIPI_DSI_RX_ACKNOWLEDGE_AND_ERROR_REPORT:
+		return -EIO;
+	default:
+		return -EPROTO;
 	}
-	return 0;
+	if (payload > msg->rx_len)
+		return -EMSGSIZE;
+	memcpy(msg->rx_buf, data + offset, payload);
+	return payload;
+}
+
+/* Caller holds the CRTC lock and has completed this exact saved-response packet. */
+static int mtk_dsi_read_data(struct mtk_dsi *dsi,
+		const struct mtk_dsi_cmd_msg *cmd_msg)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	u32 start_slot, copy_bytes, received, i;
+	u8 read_data[MTK_DSI_SAVED_RX_BYTES];
+	unsigned int *slot;
+	int ret;
+
+	if (!dsi || !dsi->driver_data || dsi->is_slave)
+		return -EINVAL;
+	mtk_crtc = dsi->ddp_comp.mtk_crtc;
+	if (!mtk_crtc || !mtk_crtc->gce_obj.buf.va_base)
+		return -ENXIO;
+	ret = mtk_dsi_readback_layout(dsi->driver_data, cmd_msg, &start_slot, &copy_bytes);
+	if (ret)
+		return ret;
+	if (cmd_msg->rd_to_slot || cmd_msg->read_scn != READ_COMMON_SCN)
+		return -EINVAL;
+
+	slot = mtk_get_gce_backup_slot_va(mtk_crtc, DISP_SLOT_DSI_RX_TRIG_STA);
+	if (!slot)
+		return -ENXIO;
+	received = REG_FLD_VAL_GET(RX_POINTER, readl(slot));
+	if (received < 4 || received > copy_bytes)
+		return -EPROTO;
+	for (i = 0; i < DIV_ROUND_UP(received, sizeof(u32)); i++) {
+		u32 word;
+
+		slot = mtk_get_gce_backup_slot_va(mtk_crtc,
+			DISP_SLOT_READ_DDIC_BASE + (start_slot + i) * sizeof(u32));
+		if (!slot)
+			return -ENXIO;
+		word = readl(slot);
+		read_data[i * 4] = word;
+		read_data[i * 4 + 1] = word >> 8;
+		read_data[i * 4 + 2] = word >> 16;
+		read_data[i * 4 + 3] = word >> 24;
+	}
+	return mtk_dsi_decode_read_response(read_data, received, cmd_msg->cmd_msg);
+}
+
+static int mtk_dsi_copy_read_slots(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
+		u32 read_len, u32 first)
+{
+	struct mtk_drm_crtc *mtk_crtc;
+	struct mtk_ddp_comp *comp;
+	dma_addr_t slots[READ_DDIC_SLOT_NUM], status;
+	u32 words, i, offset;
+	int ret, restore_ret;
+
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	if (IS_ERR_OR_NULL(handle) || !read_len ||
+	    read_len > MTK_DSI_SAVED_RX_BYTES || first >= READ_DDIC_SLOT_NUM)
+		return -EINVAL;
+	words = DIV_ROUND_UP(read_len, sizeof(u32));
+	if (words > READ_DDIC_SLOT_NUM - first ||
+	    (dsi->driver_data->support_rd_cmdq && words > dsi->driver_data->dsi_cmdq_size) ||
+	    (!dsi->driver_data->support_rd_cmdq && words > 4))
+		return -EMSGSIZE;
+	comp = &dsi->ddp_comp;
+	mtk_crtc = comp->mtk_crtc;
+	if (!comp->regs_pa || !mtk_crtc || !mtk_crtc->gce_obj.buf.pa_base ||
+	    !mtk_crtc->gce_obj.buf.va_base)
+		return -ENXIO;
+	status = mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_DSI_RX_TRIG_STA);
+	if (!status)
+		return -ENXIO;
+	for (i = 0; i < words; i++) {
+		slots[i] = mtk_get_gce_backup_slot_pa(mtk_crtc,
+			DISP_SLOT_READ_DDIC_BASE + (first + i) * sizeof(u32));
+		if (!slots[i])
+			return -ENXIO;
+	}
+	ret = cmdq_pkt_mem_move(handle, comp->cmdq_base,
+		comp->regs_pa + DSI_RX_TRIG_STA(dsi->driver_data), status, CMDQ_THR_SPR_IDX3);
+	if (ret)
+		return ret;
+	if (dsi->driver_data->support_rd_cmdq) {
+		ret = cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data), 3U << 16, CMDQ_PAGE);
+		if (ret)
+			return ret;
+	}
+	for (i = 0; i < words; i++) {
+		if (dsi->driver_data->support_rd_cmdq)
+			offset = dsi->driver_data->reg_cmdq0_ofs +
+				(dsi->driver_data->dsi_cmdq_size - 1 - i) * sizeof(u32);
+		else
+			offset = DSI_RX_DATA0(dsi->driver_data) + i * sizeof(u32);
+		ret = cmdq_pkt_mem_move(handle, comp->cmdq_base, comp->regs_pa + offset,
+			slots[i], CMDQ_THR_SPR_IDX3);
+		if (ret)
+			break;
+	}
+	if (dsi->driver_data->support_rd_cmdq) {
+		restore_ret = cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data), 0, CMDQ_PAGE);
+		if (!ret)
+			ret = restore_ret;
+	}
+	return ret;
+}
+
+static int copy_to_slot_common(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
+		u32 read_len, u32 slot_idx)
+{
+	return mtk_dsi_copy_read_slots(dsi, handle, read_len, slot_idx);
 }
 
 static int copy_to_slot_esd_check(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
-	u32 read_len, u32 slot_idx)
+		u32 read_len, u32 slot_idx)
 {
-	int i;
-	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
-	struct mtk_drm_crtc *mtk_crtc = dsi->is_slave ?
-			dsi->master_dsi->ddp_comp.mtk_crtc : dsi->ddp_comp.mtk_crtc;
-	u32 reg_cmdq_ofs = dsi->driver_data->reg_cmdq0_ofs;
-	u32 dsi_cmdq_size = dsi->driver_data->dsi_cmdq_size - 1;
-
-	cmdq_pkt_mem_move(handle, comp->cmdq_base,
-				comp->regs_pa + DSI_RX_TRIG_STA(dsi->driver_data),
-				mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_DSI_RX_TRIG_STA),
-				CMDQ_THR_SPR_IDX3);
-
-	if (dsi->driver_data->support_rd_cmdq) {
-		mtk_ddp_write_mask(&dsi->ddp_comp, 0x30000, DSI_CMDQ_CON(dsi->driver_data),
-				CMDQ_PAGE, handle); //set page=3
-		cmdq_pkt_mem_move(handle, comp->cmdq_base,
-			comp->regs_pa + reg_cmdq_ofs + dsi_cmdq_size * 0x4,
-			mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx * 2) * 0x4),
-			CMDQ_THR_SPR_IDX3);
-		cmdq_pkt_mem_move(handle, comp->cmdq_base,
-			comp->regs_pa + reg_cmdq_ofs + ((dsi_cmdq_size - 1) * 0x4),
-			mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx * 2 + 1) * 0x4),
-			CMDQ_THR_SPR_IDX3);
-		mtk_ddp_write_mask(&dsi->ddp_comp, 0x0, DSI_CMDQ_CON(dsi->driver_data),
-			CMDQ_PAGE, handle); //restore page=0
-	} else {
-		cmdq_pkt_mem_move(handle, comp->cmdq_base,
-			comp->regs_pa + DSI_RX_DATA0(dsi->driver_data),
-			mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx * 2) * 0x4),
-			CMDQ_THR_SPR_IDX3);
-		cmdq_pkt_mem_move(handle, comp->cmdq_base,
-			comp->regs_pa + DSI_RX_DATA1(dsi->driver_data),
-			mtk_get_gce_backup_slot_pa(mtk_crtc, DISP_SLOT_READ_DDIC_BASE + (slot_idx * 2 + 1) * 0x4),
-			CMDQ_THR_SPR_IDX3);
-	}
-
-	return 0;
+	if (!read_len || read_len > 2 * sizeof(u32) || slot_idx >= ESD_CHECK_NUM ||
+	    slot_idx >= READ_DDIC_SLOT_NUM / 2)
+		return -EMSGSIZE;
+	return mtk_dsi_copy_read_slots(dsi, handle, 2 * sizeof(u32), slot_idx * 2);
 }
 
 static int mtk_dsi_read_data_to_slot(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
-	u32 read_len, u32 slot_idx, enum read_ddic_scn read_scn)
+		u32 read_len, u32 slot_idx, enum read_ddic_scn read_scn)
 {
-
-	if (read_scn == ESD_CHECK_SCN) {
-		copy_to_slot_esd_check(dsi, handle, read_len, slot_idx);
-	} else if (read_scn == READ_COMMON_SCN) {
-		copy_to_slot_common(dsi, handle, read_len, slot_idx);
-	} else {
-		DDPPR_ERR("%s fail, scenario is error\n", __func__);
+	switch (read_scn) {
+	case ESD_CHECK_SCN:
+		return copy_to_slot_esd_check(dsi, handle, read_len, slot_idx);
+	case READ_COMMON_SCN:
+		return copy_to_slot_common(dsi, handle, read_len, slot_idx);
+	default:
 		return -EINVAL;
 	}
-	return 0;
 }
 
-static void mtk_dsi_send_cmd_trigger(struct mtk_dsi *dsi, struct cmdq_pkt *handle, u32 cmdq_size)
+static int mtk_dsi_send_cmd_trigger(struct mtk_dsi *dsi, struct cmdq_pkt *handle, u32 cmdq_size)
 {
 	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
+	int ret;
 
-	mtk_ddp_write_mask(comp, cmdq_size, DSI_CMDQ_CON(dsi->driver_data), CMDQ_SIZE, handle);
-	mtk_ddp_write_mask(comp, CMDQ_SIZE_SEL, DSI_CMDQ_CON(dsi->driver_data), CMDQ_SIZE_SEL, handle);
-	mtk_ddp_write_relaxed(comp, 0x0, DSI_START, handle);
-	mtk_ddp_write_relaxed(comp, 0x1, DSI_START, handle);
-	mtk_ddp_write_relaxed(comp, 0x0, DSI_START, handle);
+	if (IS_ERR_OR_NULL(handle) || !cmdq_size || cmdq_size > CMDQ_SIZE)
+		return -EINVAL;
+	ret = cmdq_pkt_write(handle, comp->cmdq_base,
+		comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data), cmdq_size, CMDQ_SIZE);
+	if (ret)
+		return ret;
+	ret = cmdq_pkt_write(handle, comp->cmdq_base,
+		comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data), CMDQ_SIZE_SEL, CMDQ_SIZE_SEL);
+	if (ret)
+		return ret;
+	ret = cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_START, 0, ~0U);
+	if (ret)
+		return ret;
+	ret = cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_START, 1, ~0U);
+	if (ret)
+		return ret;
+	return cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_START, 0, ~0U);
+}
+
+static int mtk_dsi_cmdq_write_word(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
+		u32 index, u32 value)
+{
+	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
+	u32 page = index / dsi->driver_data->dsi_cmdq_size;
+	u32 offset = index % dsi->driver_data->dsi_cmdq_size;
+	int ret;
+
+	if (!offset) {
+		ret = cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DSI_CMDQ_CON(dsi->driver_data), page << 16, CMDQ_PAGE);
+		if (ret)
+			return ret;
+	}
+	return cmdq_pkt_write(handle, comp->cmdq_base,
+		comp->regs_pa + dsi->driver_data->reg_cmdq0_ofs + offset * sizeof(u32), value, ~0U);
 }
 
 static int mtk_setup_dsi_cmdq(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
-			u32 total_sz, const struct mipi_dsi_msg *msg)
+		u32 total_sz, const struct mipi_dsi_msg *msg)
 {
-	int i;
-	u32 config = 0, cmdq_size = 0, cmdq_mask, cmdq_off, cmdq_val, cmdq_page = 0;;
-	u32 base_addr, reg_val, reg_cmdq_ofs;
-	u32 start_off = total_sz * 4;
-	struct mtk_ddp_comp *comp = &dsi->ddp_comp;
-	const char *tx_buf = msg->tx_buf;
+	u32 config, words, capacity, value, i, j;
+	const u8 *tx_buf;
+	int ret;
 
-	//DDPMSG("hc1 %s %d, total_sz:%u, start_off:0x%x, tx_len:%d\n",
-			//__func__, __LINE__, total_sz, start_off, msg->tx_len);
-
-	if (msg->tx_len == 0) {
-		DDPPR_ERR("%s, tx_len = 0, is invalid\n", __func__);
-		return 0;
-	} else if (msg->tx_len > 2)
-		cmdq_size = 1 + ((msg->tx_len + 3) / 4);
-	else
-		cmdq_size = 1;
-
-	if (cmdq_size > (dsi->driver_data->dsi_cmdq_size * dsi->driver_data->dsi_cmdq_page)) {
-		DDPPR_ERR("%s, %d cmdq_size is overflow, cmdq_size=%u, total=(%u*%u)\n", __func__, __LINE__, cmdq_size,
-			dsi->driver_data->dsi_cmdq_size, dsi->driver_data->dsi_cmdq_page);
-		return -EFAULT;
-	}
-
-	reg_cmdq_ofs = dsi->driver_data->reg_cmdq0_ofs;
-	if (MTK_DSI_HOST_IS_READ(msg->type))
-		config = BTA;
-	else
-		config = (msg->tx_len > 2) ? LONG_PACKET : SHORT_PACKET;
-
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	if (IS_ERR_OR_NULL(handle) || !msg || !msg->tx_buf || !msg->tx_len || msg->channel)
+		return -EINVAL;
+	if (msg->tx_len > 0xffffU)
+		return -EMSGSIZE;
+	capacity = min_t(u32, dsi->driver_data->dsi_cmdq_size *
+		dsi->driver_data->dsi_cmdq_page, CMDQ_SIZE);
+	words = msg->tx_len > 2 ? 1 + DIV_ROUND_UP(msg->tx_len, 4) : 1;
+	if (total_sz > capacity || words > capacity - total_sz)
+		return -EMSGSIZE;
+	tx_buf = msg->tx_buf;
+	config = MTK_DSI_HOST_IS_READ(msg->type) ? BTA :
+		(msg->tx_len > 2 ? LONG_PACKET : SHORT_PACKET);
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
 		config |= HSTX;
-
-	if (msg->tx_len > 2) {
-		cmdq_mask = CONFIG | DATA_ID | DATA_0 | DATA_1;
-		reg_val = (msg->tx_len << 16) | (msg->type << 8) | config;
-		cmdq_off = start_off % (4 * 128);
-		cmdq_page = start_off / (4 * 128);
-		if (cmdq_off == 0) {
-			if (cmdq_page > 3) {
-				DDPPR_ERR("%s, %d, long packet cmd header overflow!, i=%d\n", __func__, __LINE__, i);
-				return -EFAULT;
-			}
-			mtk_ddp_write_mask(&dsi->ddp_comp, cmdq_page, DSI_CMDQ_CON(dsi->driver_data), CMDQ_PAGE, handle); //hc9
-		}
-		base_addr = reg_cmdq_ofs + cmdq_off;
-		mtk_ddp_write_relaxed(comp, reg_val, base_addr, handle);//hc9
-		reg_val = 0;
-		for (i = 0; i < msg->tx_len; i++) {
-			cmdq_val = tx_buf[i] << ((i & 0x3u) * 8);
-			cmdq_mask = (0xFFu << ((i & 0x3u) * 8));
-			reg_val = reg_val | (cmdq_val & cmdq_mask);
-			if (((i & 0x3) == 0x3) || (i == (msg->tx_len - 1))) {
-				cmdq_off = (start_off + 4 + ((i / 4) * 4)) % (4 * 128);
-				cmdq_page = (start_off + 4 + ((i / 4) * 4)) / (4 * 128);
-				if (cmdq_off == 0) {
-					if (cmdq_page > 3) {
-						DDPPR_ERR("%s, long packet cmd parameter overflow!, i=%d\n", __func__, i);
-						return -EFAULT;
-					}
-					mtk_ddp_write_mask(&dsi->ddp_comp, cmdq_page, DSI_CMDQ_CON(dsi->driver_data), CMDQ_PAGE, handle);//hc9
-				}
-				base_addr = reg_cmdq_ofs + cmdq_off;
-				mtk_ddp_write_relaxed(comp, reg_val, base_addr, handle);//hc9
-				reg_val = 0;
-			}
-		}
-	} else {
-		cmdq_off = start_off % (4 * 128);
-		cmdq_page = start_off / (4 * 128);
-		if (cmdq_off == 0) {
-			if (cmdq_page > 3) {
-				DDPPR_ERR("%s, short packet cmd parameter overflow!, i=%d\n", __func__, i);
-				return -EFAULT;
-			}
-			mtk_ddp_write_mask(&dsi->ddp_comp, cmdq_page, DSI_CMDQ_CON(dsi->driver_data), CMDQ_PAGE, handle);//hc9
-		}
-		if (msg->tx_len == 1) {
-			//DDPMSG("hc1 %s in4, tx_buf=0x%x, 0x%x\n", __func__, tx_buf[1], tx_buf[0]);
-			reg_val = (0 << 24) | (tx_buf[0] << 16) | (msg->type << 8) | config;
-		} else
-			reg_val = (tx_buf[1] << 24) | (tx_buf[0] << 16) | (msg->type << 8) | config;
-		base_addr = reg_cmdq_ofs + cmdq_off;
-		mtk_ddp_write_relaxed(comp, reg_val, base_addr, handle);//hc9
-		reg_val = 0;
+	value = ((u32)msg->type << 8) | config;
+	if (msg->tx_len > 2)
+		value |= (u32)msg->tx_len << 16;
+	else {
+		value |= (u32)tx_buf[0] << 16;
+		if (msg->tx_len == 2)
+			value |= (u32)tx_buf[1] << 24;
 	}
+	ret = mtk_dsi_cmdq_write_word(dsi, handle, total_sz, value);
+	if (ret)
+		return ret;
+	if (msg->tx_len > 2) {
+		for (i = 0; i < msg->tx_len; i += sizeof(u32)) {
+			value = 0;
+			for (j = 0; j < sizeof(u32) && i + j < msg->tx_len; j++)
+				value |= (u32)tx_buf[i + j] << (j * 8);
+			ret = mtk_dsi_cmdq_write_word(dsi, handle, total_sz + 1 + i / 4, value);
+			if (ret)
+				return ret;
+		}
+	}
+	return words;
+}
 
-	//DDPMSG("hc1 %s done, cmdq_sz:%u\n", __func__, cmdq_size);
-	return cmdq_size;
+static int mtk_check_dsi_cmd_flags(u32 flags)
+{
+	u32 selection = flags & (MTK_MIPI_DSI_CMD_EXTERNAL |
+		MTK_MIPI_DSI_GCE_INPUT_HANDLE_READY | MTK_MIPI_DSI_GCE_CREATE_HANDLE);
+	u32 thread = flags & (MTK_MIPI_DSI_GCE_USE_CFG_THREAD |
+		MTK_MIPI_DSI_GCE_USE_DSI_THREAD);
+	u32 allowed = MTK_MIPI_DSI_CMD_EXTERNAL | MTK_MIPI_DSI_CMD_NEED_LOCK |
+		MTK_MIPI_DSI_CMD_KICK_IDLE | MTK_MIPI_DSI_CRTC_ID |
+		MTK_MIPI_DSI_GCE_INPUT_HANDLE_READY | MTK_MIPI_DSI_GCE_CREATE_HANDLE |
+		MTK_MIPI_DSI_GCE_BLOCKING_FLUSH | MTK_MIPI_DSI_GCE_USE_CFG_THREAD |
+		MTK_MIPI_DSI_GCE_USE_DSI_THREAD | MTK_MIPI_DSI_GCE_USE_DSI_CMD_EVENT;
+
+	/* CPU transport and safe nonblocking submission need separate implementations. */
+	if (flags & (MTK_MIPI_DSI_CMD_BY_CPU | MTK_MIPI_DSI_GCE_NON_BLOCKING_FLUSH |
+		     MTK_MIPI_DSI_GCE_BUSY_POLLING | MTK_MIPI_DSI_SKIP_CRTC_EN))
+		return -EOPNOTSUPP;
+	if (!flags || (flags & ~allowed))
+		return -EINVAL;
+	switch (selection) {
+	case MTK_MIPI_DSI_CMD_EXTERNAL:
+		/* This entry always owns a synchronous CFG packet. */
+		if (thread && thread != MTK_MIPI_DSI_GCE_USE_CFG_THREAD)
+			return -EINVAL;
+		break;
+	case MTK_MIPI_DSI_GCE_INPUT_HANDLE_READY:
+		/* Borrowed packets are enqueue-only: never submit or destroy them here. */
+		if (thread || (flags & MTK_MIPI_DSI_GCE_BLOCKING_FLUSH))
+			return -EINVAL;
+		break;
+	case MTK_MIPI_DSI_GCE_CREATE_HANDLE:
+		if (!(flags & MTK_MIPI_DSI_GCE_BLOCKING_FLUSH) ||
+		    (thread != MTK_MIPI_DSI_GCE_USE_CFG_THREAD &&
+		     thread != MTK_MIPI_DSI_GCE_USE_DSI_THREAD))
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return 0;
 }
 
 static int mtk_check_wr_cmd_size(struct mtk_dsi *dsi, const struct mtk_dsi_cmd_msg *cmd_msg)
 {
-	int i, ret = 0;
-	u32 cmdq_size = 0, total_cmdq_size = 0;
+	u32 i, words, total = 0;
+	u32 capacity;
 
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	if (!cmd_msg || !cmd_msg->cmd_msg || !cmd_msg->cmd_num ||
+	    cmd_msg->cmd_num > MAX_TX_CMD_NUM_PACK)
+		return -EINVAL;
+	capacity = min_t(u32, dsi->driver_data->dsi_cmdq_size *
+		dsi->driver_data->dsi_cmdq_page, CMDQ_SIZE);
 	for (i = 0; i < cmd_msg->cmd_num; i++) {
-		if (cmd_msg->cmd_msg[i].tx_len > 2)
-			cmdq_size = 1 + ((cmd_msg->cmd_msg[i].tx_len + 3) / 4);
-		else
-			cmdq_size = 1;
+		const struct mipi_dsi_msg *msg = &cmd_msg->cmd_msg[i];
 
-		if (cmdq_size > (dsi->driver_data->dsi_cmdq_size * dsi->driver_data->dsi_cmdq_page)) {
-			DDPPR_ERR("%s, %d single cmd size is overflow, cmdq_size=%u, tx_len[%d]=%d, total=(%u*%u)\n",
-				__func__, __LINE__, cmdq_size, i, cmd_msg->cmd_msg[i].tx_len,
-				dsi->driver_data->dsi_cmdq_size, dsi->driver_data->dsi_cmdq_page);
-			return -EFAULT;
-		}
+		if (!msg->tx_buf || msg->channel)
+			return -EINVAL;
+		/* A host sleep while building an unsubmitted packet is not a queued delay. */
+		if (!msg->tx_len)
+			return -EOPNOTSUPP;
+		if (msg->tx_len > 0xffffU)
+			return -EMSGSIZE;
+		words = msg->tx_len > 2 ? 1 + DIV_ROUND_UP(msg->tx_len, 4) : 1;
+		if (words > capacity)
+			return -EMSGSIZE;
 		if (cmd_msg->is_package) {
-			total_cmdq_size += cmdq_size;
-			if (total_cmdq_size > (dsi->driver_data->dsi_cmdq_size * dsi->driver_data->dsi_cmdq_page)) {
-				DDPPR_ERR("%s, %d mutl cmd total size is overflow, total_cmdq_size=%u, tx_len[%d]=%d, total=(%u*%u)\n",
-					__func__, __LINE__, total_cmdq_size, i, cmd_msg->cmd_msg[i].tx_len,
-					dsi->driver_data->dsi_cmdq_size, dsi->driver_data->dsi_cmdq_page);
-				return -EFAULT;
-			}
+			if (words > capacity - total)
+				return -EMSGSIZE;
+			total += words;
 		}
 	}
-
-	return ret;
+	return 0;
 }
 
 static int mtk_check_rd_msg(struct mtk_dsi *dsi, struct mtk_dsi_cmd_option *cmd_opt,
 			const struct mtk_dsi_cmd_msg *cmd_msg)
 {
-	int ret = 0;
+	u32 first, bytes;
+	const struct mipi_dsi_msg *msg;
 
-	if (!(cmd_opt->flags & MTK_MIPI_DSI_CMD_BY_CPU) && !cmd_msg->rd_to_slot &&
-		!(cmd_opt->flags & MTK_MIPI_DSI_GCE_NON_BLOCKING_FLUSH) &&
-		!(cmd_opt->flags & MTK_MIPI_DSI_GCE_BLOCKING_FLUSH)) {
-		DDPPR_ERR("%s, %d, flag is not match read option\n", __func__, __LINE__);
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	if (!cmd_msg || !cmd_msg->cmd_msg || cmd_msg->cmd_num != 1)
 		return -EINVAL;
-	}
-	if (!(dsi->driver_data->support_rd_cmdq) && (cmd_msg->cmd_msg->rx_len > 10)) {
-		DDPPR_ERR("%s, %d, read_len is overflow:%d\n", __func__, __LINE__, cmd_msg->cmd_msg->rx_len);
+	msg = cmd_msg->cmd_msg;
+	/* Legacy ESD's newer-interface call supplies one address with tx_len == 0. */
+	if (!msg->tx_buf || msg->tx_len > 1 || msg->channel)
 		return -EINVAL;
+	if (!cmd_msg->rd_to_slot) {
+		if (!msg->rx_buf || cmd_msg->read_scn != READ_COMMON_SCN)
+			return -EINVAL;
+		if (cmd_opt->flags & MTK_MIPI_DSI_GCE_INPUT_HANDLE_READY)
+			return -EOPNOTSUPP;
+		/* Shared saved slots stay protected through completion and the CPU copy. */
+		if (!(cmd_opt->flags & (MTK_MIPI_DSI_CMD_EXTERNAL | MTK_MIPI_DSI_CMD_NEED_LOCK)))
+			return -EOPNOTSUPP;
 	}
-	if (!cmd_msg->cmd_msg->rx_len) {
-		DDPPR_ERR("%s, %d, read_len is 0\n", __func__, __LINE__);
-		return -EINVAL;
-	}
-	if (cmd_msg->read_scn >= READ_SCN_NUM) {
-		DDPPR_ERR("%s, %d, read_scn is error\n", __func__, __LINE__);
-		return -EINVAL;
-	}
-	return 0;
+	return mtk_dsi_readback_layout(dsi->driver_data, cmd_msg, &first, &bytes);
 }
 
 static int mtk_check_cmd_msg(struct mtk_dsi *dsi, struct mtk_dsi_cmd_option *cmd_opt,
 			const struct mtk_dsi_cmd_msg *cmd_msg)
 {
-	int ret = 0;
+	int ret;
 
-	if (cmd_msg->is_rd)
-		ret = mtk_check_rd_msg(dsi, cmd_opt, cmd_msg);
-	else
-		ret = mtk_check_wr_cmd_size(dsi, cmd_msg);
-
-	return ret;
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	if (!cmd_opt || !cmd_msg || !cmd_msg->cmd_msg ||
+	    (cmd_msg->transfer_mode != PACKET_LP_MODE &&
+	     cmd_msg->transfer_mode != PACKET_HS_MODE))
+		return -EINVAL;
+	ret = mtk_check_dsi_cmd_flags(cmd_opt->flags);
+	if (ret)
+		return ret;
+	return cmd_msg->is_rd ? mtk_check_rd_msg(dsi, cmd_opt, cmd_msg) :
+		mtk_check_wr_cmd_size(dsi, cmd_msg);
 }
 
-static int mtk_dsi_cmd_transfer(struct mtk_dsi *mtk_dsi, struct cmdq_pkt *handle, const struct mtk_dsi_cmd_msg *cmd_msg)
+static int mtk_dsi_cmd_transfer(struct mtk_dsi *dsi, struct cmdq_pkt *handle,
+		const struct mtk_dsi_cmd_msg *cmd_msg)
 {
-	int i, j;
-	int cmdq_size = 0, total_cmdq_size = 0, rd_total_sz = 0;
-	//u32 start_off = 0;
-	struct mipi_dsi_msg msg;
-	struct mtk_ddp_comp *comp = &mtk_dsi->ddp_comp;
-	const char *delay_buf;
-	const char *tx_buf;
-	char delay_ms;
-	int ret = 0;
+	struct mipi_dsi_msg msg = { 0 };
+	struct mtk_ddp_comp *comp;
+	u32 i, total = 0, first = 0, copy_bytes = 0;
+	u8 max_return[2];
+	int words, ret = 0, cleanup_ret;
 
-	//DDPMSG("hc1 %s ++, cmd_num=%u, transfer_mode:%d, package=%d, rd=%d, slot=%d\n", __func__,
-		//cmd_msg->cmd_num, cmd_msg->transfer_mode, cmd_msg->is_package,
-		//cmd_msg->is_rd, cmd_msg->rd_to_slot);
-
-	mtk_dsi_power_keep_gce(mtk_dsi, handle, true);//hc9
-	mtk_dsi_poll_for_idle(mtk_dsi, handle);//hc9
-	if (mtk_dsi->driver_data->require_phy_reset)
-		mtk_dsi_runtime_phy_reset_gce(mtk_dsi, handle);
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	if (IS_ERR_OR_NULL(handle) || !cmd_msg || !cmd_msg->cmd_msg)
+		return -EINVAL;
+	comp = &dsi->ddp_comp;
+	if (!comp->mtk_crtc || !comp->regs_pa)
+		return -ENXIO;
+	if (cmd_msg->is_rd) {
+		ret = mtk_dsi_readback_layout(dsi->driver_data, cmd_msg, &first, &copy_bytes);
+		if (ret)
+			return ret;
+	}
+	msg.flags = cmd_msg->transfer_mode == PACKET_LP_MODE ? MIPI_DSI_MSG_USE_LPM : 0;
+	mtk_dsi_power_keep_gce(dsi, handle, true);
+	mtk_dsi_poll_for_idle(dsi, handle);
+	if (dsi->driver_data->require_phy_reset)
+		mtk_dsi_runtime_phy_reset_gce(dsi, handle);
 
 	if (cmd_msg->is_rd) {
-		if (mtk_dsi->driver_data->support_rd_cmdq)
-			mtk_ddp_write(comp, RX_DATA_SRAM_MODE, DSI_RX_CON(mtk_dsi->driver_data), handle);
-
-		switch (cmd_msg->cmd_msg->rx_len) {
-		case 1:
-		case 2:
-			rd_total_sz = 4; /* short packet */
-			break;
-		default:
-			rd_total_sz = cmd_msg->cmd_msg->rx_len + 6; /* long packet */
-			break;
+		if (dsi->driver_data->support_rd_cmdq) {
+			ret = cmdq_pkt_write(handle, comp->cmdq_base,
+				comp->regs_pa + DSI_RX_CON(dsi->driver_data), RX_DATA_SRAM_MODE, ~0U);
+			if (ret)
+				goto release_power;
 		}
-		/* send 2 read cmds by package */
-		for (i = 0; i < 2; i++) {
-			msg.tx_len = 1;
-			if (cmd_msg->transfer_mode == PACKET_LP_MODE)
-				msg.flags |= MIPI_DSI_MSG_USE_LPM;
-
-			if (i == 0) {
-				msg.tx_buf = (u8 [1]) { cmd_msg->cmd_msg->rx_len};
-				msg.type = MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE;
-			} else {
-				msg.tx_buf = cmd_msg->cmd_msg->tx_buf; // read addr
-				tx_buf = msg.tx_buf;
-				msg.type = (tx_buf[0] < 0xB0) ? DSI_DCS_READ_PACKET_ID : DSI_GERNERIC_READ_LONG_PACKET_ID;
-				//msg.type = DSI_DCS_READ_PACKET_ID;
-			}
-			cmdq_size = mtk_setup_dsi_cmdq(mtk_dsi, handle, total_cmdq_size, &msg);
-			//start_off += (cmdq_size * 4);
-			total_cmdq_size += cmdq_size;
-			//DDPMSG("hc1 %s, read cmd %d, cmdq_sz=%d(%d)\n", __func__, i, cmdq_size, total_cmdq_size);
+		max_return[0] = cmd_msg->cmd_msg->rx_len;
+		max_return[1] = cmd_msg->cmd_msg->rx_len >> 8;
+		msg.tx_buf = max_return;
+		msg.tx_len = sizeof(max_return);
+		msg.type = MIPI_DSI_SET_MAXIMUM_RETURN_PACKET_SIZE;
+		words = mtk_setup_dsi_cmdq(dsi, handle, 0, &msg);
+		if (words < 0) {
+			ret = words;
+			goto release_power;
 		}
-		//DDPMSG("hc1 %s, read package trigger, total_cmdq_size=%d\n", __func__, total_cmdq_size);
-		mtk_dsi_send_cmd_trigger(mtk_dsi, handle, total_cmdq_size);//hc9
-		mtk_dsi_cmdq_poll(comp, handle, comp->regs_pa + DSI_INTSTA, 0x1, 0x1);//hc9
-		cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_INTSTA, 0x0, 0x1);//hc9
-		mtk_dsi_read_data_to_slot(mtk_dsi, handle, rd_total_sz, cmd_msg->slot_idx, cmd_msg->read_scn);//hc9
-		cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_RACK(mtk_dsi->driver_data), 0x1, 0x1);//hc9
-		cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_INTSTA, 0x0, 0x1); //DE comment: no need
-		mtk_dsi_poll_for_idle(mtk_dsi, handle);//hc9
-
-		return rd_total_sz;
+		total = words;
+		msg.tx_buf = cmd_msg->cmd_msg->tx_buf;
+		msg.tx_len = 1;
+		msg.type = *(const u8 *)msg.tx_buf < 0xb0 ?
+			DSI_DCS_READ_PACKET_ID : DSI_GERNERIC_READ_LONG_PACKET_ID;
+		words = mtk_setup_dsi_cmdq(dsi, handle, total, &msg);
+		if (words < 0) {
+			ret = words;
+			goto release_power;
+		}
+		total += words;
+		ret = mtk_dsi_send_cmd_trigger(dsi, handle, total);
+		if (ret)
+			goto release_power;
+		mtk_dsi_cmdq_poll(comp, handle, comp->regs_pa + DSI_INTSTA, 1, 1);
+		ret = cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_INTSTA, 0, 1);
+		if (!ret)
+			ret = mtk_dsi_read_data_to_slot(dsi, handle, copy_bytes,
+				cmd_msg->slot_idx, cmd_msg->read_scn);
+		cleanup_ret = cmdq_pkt_write(handle, comp->cmdq_base,
+			comp->regs_pa + DSI_RACK(dsi->driver_data), 1, 1);
+		if (!ret)
+			ret = cleanup_ret;
+		cleanup_ret = cmdq_pkt_write(handle, comp->cmdq_base, comp->regs_pa + DSI_INTSTA, 0, 1);
+		if (!ret)
+			ret = cleanup_ret;
+		mtk_dsi_poll_for_idle(dsi, handle);
+		goto release_power;
 	}
 
 	for (i = 0; i < cmd_msg->cmd_num; i++) {
 		msg.tx_buf = cmd_msg->cmd_msg[i].tx_buf;
 		msg.tx_len = cmd_msg->cmd_msg[i].tx_len;
-
-		//DDPMSG("hc1 %s in1, i=%d, tx_len=%d\n", __func__, i, msg.tx_len);
-
-		switch (msg.tx_len) {
-		case 0:
-			delay_buf = (const char *)msg.tx_buf;
-			delay_ms = delay_buf[0];
-			//DDPMSG("hc1 %s, delay %d ms, i = %d\n", __func__, delay_ms, i);
-			usleep_range(delay_ms * 1000, delay_ms * 1000 + 100);
-			continue;
-		case 1:
-			msg.type = MIPI_DSI_DCS_SHORT_WRITE;
-			break;
-
-		case 2:
-			msg.type = MIPI_DSI_DCS_SHORT_WRITE_PARAM;
-			break;
-
-		default:
-			msg.type = MIPI_DSI_DCS_LONG_WRITE;
-			break;
+		msg.type = msg.tx_len == 1 ? MIPI_DSI_DCS_SHORT_WRITE :
+			(msg.tx_len == 2 ? MIPI_DSI_DCS_SHORT_WRITE_PARAM : MIPI_DSI_DCS_LONG_WRITE);
+		words = mtk_setup_dsi_cmdq(dsi, handle, total, &msg);
+		if (words < 0) {
+			ret = words;
+			goto release_power;
 		}
-
-		if (cmd_msg->transfer_mode == PACKET_LP_MODE)
-			msg.flags |= MIPI_DSI_MSG_USE_LPM;
-		cmdq_size = mtk_setup_dsi_cmdq(mtk_dsi, handle, total_cmdq_size, &msg);
-		if (cmdq_size < 0) {
-			DDPPR_ERR("%s, out of dsi cmdq size, i=%d, cmd_len\n", __func__, i, msg.tx_len);
-			return -EINVAL;
-		}
-		if (!cmd_msg->is_package) {
-			//DDPMSG("hc1 %s, is_non_package trigger, cmdq_size=%d\n", __func__, cmdq_size);
-			mtk_dsi_send_cmd_trigger(mtk_dsi, handle, cmdq_size);//hc9
-			mtk_dsi_poll_for_idle(mtk_dsi, handle);//hc9
-			//start_off = 0;
-		} else {
-			//start_off += (cmdq_size * 4);
-			total_cmdq_size += cmdq_size;
-		}
-		//DDPMSG("hc1 %s, %d, i=%d, tx_len=%d, cmdq_size=%d(%d)\n",
-			//__func__, __LINE__, i, msg.tx_len, cmdq_size, total_cmdq_size);
-
-		if (total_cmdq_size > (mtk_dsi->driver_data->dsi_cmdq_size * mtk_dsi->driver_data->dsi_cmdq_page)) {
-			DDPPR_ERR("%s out of dsi cmdq size, package:%d\n", __func__, cmd_msg->is_package);
-			return -EINVAL;
+		if (cmd_msg->is_package)
+			total += words;
+		else {
+			ret = mtk_dsi_send_cmd_trigger(dsi, handle, words);
+			if (ret)
+				goto release_power;
+			mtk_dsi_poll_for_idle(dsi, handle);
 		}
 	}
-
 	if (cmd_msg->is_package) {
-		//DDPMSG("hc1 %s, is_package trigger, total_cmdq_size=%d\n", __func__, total_cmdq_size);
-		mtk_dsi_send_cmd_trigger(mtk_dsi, handle, total_cmdq_size);//hc9
-		mtk_dsi_poll_for_idle(mtk_dsi, handle);//hc9
+		ret = mtk_dsi_send_cmd_trigger(dsi, handle, total);
+		if (!ret)
+			mtk_dsi_poll_for_idle(dsi, handle);
 	}
-	mtk_dsi_power_keep_gce(mtk_dsi, handle, false);//hc9
 
-	//DDPMSG("hc1 %s done\n", __func__);
-	return 0;
+release_power:
+	/* These helpers append commands; this is not a claim of timeout recovery. */
+	mtk_dsi_power_keep_gce(dsi, handle, false);
+	return ret;
 }
 
-static int mtk_mipi_dsi_cmd_gce(struct mtk_drm_crtc *mtk_crtc, struct mtk_dsi *dsi, void *pkt,
-		u32 flags, const struct mtk_dsi_cmd_msg *cmd_msg)
+static int mtk_mipi_dsi_cmd_gce(struct mtk_drm_crtc *mtk_crtc, struct mtk_dsi *dsi,
+		void *pkt, u32 flags, const struct mtk_dsi_cmd_msg *cmd_msg)
 {
 	struct cmdq_pkt *handle = NULL;
-	struct mtk_cmdq_cb_data *cb_data;
-	bool is_cmd_mode = false;
+	struct cmdq_client *client;
+	bool borrowed = flags & MTK_MIPI_DSI_GCE_INPUT_HANDLE_READY;
+	bool events = flags & (MTK_MIPI_DSI_GCE_USE_DSI_CMD_EVENT | MTK_MIPI_DSI_CMD_EXTERNAL);
+	int ret, restore_ret;
 
-	//DDPMSG("hc1 %s ++ flags:0x%x\n", __func__, flags);
-
-	if (flags & MTK_MIPI_DSI_CMD_BY_CPU) {
-		//DDPMSG("hc1 %s, by CPU\n", __func__);
-		goto transfer_cmd;
-	} else if (flags & MTK_MIPI_DSI_CMD_EXTERNAL) {
-		mtk_crtc_pkt_create(&handle, &mtk_crtc->base, mtk_crtc->gce_obj.client[CLIENT_CFG]);
-		//DDPMSG("hc1 %s, create handle by CFG Thread(CMD_EXTERNAL)\n", __func__);
-	} else if (flags & MTK_MIPI_DSI_GCE_INPUT_HANDLE_READY) {
-		if (!pkt) {
-			DDPPR_ERR("%s, %d, pkt is NULL, flags=0x%x\n", __func__, __LINE__);
+	if (!mtk_dsi_cmd_v2_capable(dsi))
+		return -EOPNOTSUPP;
+	ret = mtk_check_dsi_cmd_flags(flags);
+	if (ret)
+		return ret;
+	if (!mtk_crtc || !cmd_msg || !cmd_msg->cmd_msg)
+		return -EINVAL;
+	if (!mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base))
+		return -EOPNOTSUPP;
+	if (borrowed) {
+		if (IS_ERR_OR_NULL(pkt))
 			return -EINVAL;
-		}
-		handle = (struct cmdq_pkt *)pkt;
-		//DDPMSG("hc1 %s, input handle is_ready\n", __func__);
-	} else if ((flags & MTK_MIPI_DSI_GCE_CREATE_HANDLE) && (flags & MTK_MIPI_DSI_GCE_USE_CFG_THREAD)) {
-		mtk_crtc_pkt_create(&handle, &mtk_crtc->base, mtk_crtc->gce_obj.client[CLIENT_CFG]);
-		//DDPMSG("hc1 %s, create handle by CFG Thread\n", __func__);
-	} else if ((flags & MTK_MIPI_DSI_GCE_CREATE_HANDLE) && (flags & MTK_MIPI_DSI_GCE_USE_DSI_THREAD)) {
-		mtk_crtc_pkt_create(&handle, &mtk_crtc->base, mtk_crtc->gce_obj.client[CLIENT_DSI_CFG]);
-		//DDPMSG("hc1 %s, create handle by DSI Thread\n", __func__);
+		handle = pkt;
 	} else {
-		DDPPR_ERR("%s, GCE flags error, flags=0x%x\n", __func__, flags);
-		return -EINVAL;
+		client = mtk_crtc->gce_obj.client[(flags & MTK_MIPI_DSI_GCE_USE_DSI_THREAD) ?
+			CLIENT_DSI_CFG : CLIENT_CFG];
+		if (IS_ERR_OR_NULL(client))
+			return -ENODEV;
+		mtk_crtc_pkt_create(&handle, &mtk_crtc->base, client);
+		if (IS_ERR(handle))
+			return PTR_ERR(handle);
+		if (!handle)
+			return -ENOMEM;
 	}
+	if (events) {
+		mtk_crtc_wait_frame_done(mtk_crtc, handle,
+			mtk_crtc_with_sub_path(&mtk_crtc->base, mtk_crtc->ddp_mode) ?
+			DDP_SECOND_PATH : DDP_FIRST_PATH, 0);
+		ret = cmdq_pkt_clear_event(handle, mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+		if (!ret)
+			ret = cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+		if (ret)
+			goto restore_events;
+	}
+	ret = mtk_dsi_cmd_transfer(dsi, handle, cmd_msg);
 
-	is_cmd_mode = mtk_crtc_is_frame_trigger_mode(&mtk_crtc->base);
-	if (!is_cmd_mode) {
-		//DDPMSG("%s not support vdo mode\n", __func__);
-		return -EINVAL;
+restore_events:
+	if (events) {
+		restore_ret = cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
+		if (!ret)
+			ret = restore_ret;
+		restore_ret = cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
+		if (!ret)
+			ret = restore_ret;
 	}
+	/* A borrowed-packet error requires its owner to discard the failed packet. */
+	if (borrowed)
+		return ret;
+	if (ret)
+		goto destroy_owned;
+	ret = cmdq_pkt_flush(handle);
+	if (!ret && cmd_msg->is_rd && !cmd_msg->rd_to_slot)
+		ret = mtk_dsi_read_data(dsi, cmd_msg);
 
-	if ((flags & MTK_MIPI_DSI_GCE_USE_DSI_CMD_EVENT) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-		if (mtk_crtc_with_sub_path(&mtk_crtc->base, mtk_crtc->ddp_mode))
-			mtk_crtc_wait_frame_done(mtk_crtc, handle, DDP_SECOND_PATH, 0);
-		else
-			mtk_crtc_wait_frame_done(mtk_crtc, handle, DDP_FIRST_PATH, 0);
-
-		if (is_cmd_mode) {
-			cmdq_pkt_clear_event(handle, mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
-			cmdq_pkt_wfe(handle, mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
-		}
-		//DDPMSG("hc1 %s,wait GCE EVENT\n", __func__);
-	}
-
-transfer_cmd:
-	mtk_dsi_cmd_transfer(dsi, handle, cmd_msg);
-	if (flags & MTK_MIPI_DSI_CMD_BY_CPU) {
-		if (!cmd_msg->rd_to_slot && cmd_msg->is_rd)
-			mtk_dsi_read_data(dsi, cmd_msg->cmd_msg);
-		return 0;
-	}
-	if ((flags & MTK_MIPI_DSI_GCE_USE_DSI_CMD_EVENT) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-		if (is_cmd_mode) {
-			cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_CABC_EOF]);
-			cmdq_pkt_set_event(handle, mtk_crtc->gce_obj.event[EVENT_STREAM_BLOCK]);
-		}
-		//DDPMSG("hc1 %s,set GCE EVENT\n", __func__);
-	}
-	if ((flags & MTK_MIPI_DSI_GCE_BLOCKING_FLUSH) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-		cmdq_pkt_flush(handle);
-		cmdq_pkt_destroy(handle);
-		//DDPMSG("hc1 %s, blocking flush\n", __func__);
-		if (!cmd_msg->rd_to_slot)
-			mtk_dsi_read_data(dsi, cmd_msg->cmd_msg);
-	} else if (flags & MTK_MIPI_DSI_GCE_NON_BLOCKING_FLUSH) {
-		cb_data = kmalloc(sizeof(*cb_data), GFP_KERNEL);
-		if (!cb_data) {
-			DDPPR_ERR("%s:cb data creation failed\n", __func__);
-			//DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-			//DDP_COMMIT_UNLOCK(&private->commit.lock, __func__, __LINE__);
-			//CRTC_MMP_EVENT_END(index, ddic_send_cmd, 0, 4);
-			return -EINVAL;
-		}
-		cb_data->cmdq_handle = handle;
-		cmdq_pkt_flush_threaded(handle, mtk_mipi_dsi_cmd_cb, cb_data);
-		//DDPMSG("hc1 %s, non-blocking flush\n", __func__);
-	}
-
-	return 0;
+destroy_owned:
+	cmdq_pkt_destroy(handle);
+	return ret;
 }
 
 static int _mtk_mipi_dsi_cmd(struct mtk_drm_crtc *mtk_crtc, struct mtk_dsi *dsi, void *pkt,
@@ -10843,132 +11071,85 @@ static int _mtk_mipi_dsi_cmd(struct mtk_drm_crtc *mtk_crtc, struct mtk_dsi *dsi,
 	return ret;
 }
 
-int mtk_mipi_dsi_cmd(void *dsi, void *handle, struct mtk_dsi_cmd_option *cmd_opt, const struct mtk_dsi_cmd_msg *cmd_msg)
+int mtk_mipi_dsi_cmd(void *dsi, void *handle, struct mtk_dsi_cmd_option *cmd_opt,
+		const struct mtk_dsi_cmd_msg *cmd_msg)
 {
 	struct mtk_dsi *mtk_dsi;
 	struct mtk_drm_private *private;
 	struct mtk_ddp_comp *output_comp;
-	struct mtk_drm_crtc *mtk_crtc = NULL;
-	struct drm_crtc *crtc = NULL;
-	bool is_cmd_mode;
+	struct mtk_drm_crtc *mtk_crtc;
+	struct drm_crtc *crtc = NULL, *iter;
+	bool locked;
+	u32 flags;
 	int ret;
-	u32 flags = 0;
 
-	if (!cmd_opt || !cmd_opt->flags || !cmd_msg) {
-		DDPPR_ERR("%s, invalid parameters\n", __func__, flags);
+	if (!cmd_opt || !cmd_msg)
 		return -EINVAL;
-	}
-	if (IS_ERR_OR_NULL(drm_dev)) {
-		DDPPR_ERR("%s, invalid drm dev\n", __func__);
-		return -EINVAL;
-	}
-
 	flags = cmd_opt->flags;
-	//DDPMSG("hc1 %s ++ in3 flags=0x%x\n", __func__, flags);
-	if (flags & MTK_MIPI_DSI_CMD_EXTERNAL) {
-		drm_for_each_crtc(crtc, drm_dev) {
-			if (drm_crtc_index(crtc) == cmd_opt->crtc_id)
+	ret = mtk_check_dsi_cmd_flags(flags);
+	if (ret)
+		return ret;
+	if (IS_ERR_OR_NULL(drm_dev))
+		return -ENODEV;
+	if (flags & (MTK_MIPI_DSI_CMD_EXTERNAL | MTK_MIPI_DSI_CRTC_ID)) {
+		drm_for_each_crtc(iter, drm_dev) {
+			if (drm_crtc_index(iter) == cmd_opt->crtc_id) {
+				crtc = iter;
 				break;
+			}
 		}
+		if (!crtc)
+			return -ENODEV;
 		mtk_crtc = to_mtk_crtc(crtc);
-		output_comp =  mtk_ddp_comp_request_output(mtk_crtc);
+		output_comp = mtk_ddp_comp_request_output(mtk_crtc);
+		if (!output_comp || mtk_ddp_comp_get_type(output_comp->id) != MTK_DSI)
+			return -ENODEV;
 		mtk_dsi = container_of(output_comp, struct mtk_dsi, ddp_comp);
-		private = crtc->dev->dev_private;
-		//DDPMSG("hc1 %s flag = CMD_EXTERNAL\n", __func__);
-	} else if (!(flags & MTK_MIPI_DSI_CRTC_ID) && !dsi) {
-		DDPPR_ERR("%s, input para invalid, flags:0x%x\n", __func__, flags);
-		return -EINVAL;
-	} else if (flags & MTK_MIPI_DSI_CRTC_ID) { //from external, by id serch crtc!
-		drm_for_each_crtc(crtc, drm_dev) {
-			if (drm_crtc_index(crtc) == cmd_opt->crtc_id)
-				break;
-		}
-		mtk_crtc = to_mtk_crtc(crtc);
-		output_comp =  mtk_ddp_comp_request_output(mtk_crtc);
-		mtk_dsi = container_of(output_comp, struct mtk_dsi, ddp_comp);
-		private = crtc->dev->dev_private;
-		//DDPMSG("hc1 %s flag = CRTC_ID, id=%u\n", __func__, cmd_opt->crtc_id);
 	} else {
-		if (!dsi) {
-			DDPPR_ERR("%s, dsi is NULL, flags:0x%x\n", __func__, flags);
+		if (!dsi)
 			return -EINVAL;
-		}
-		mtk_dsi = (struct mtk_dsi *)dsi;
-		//mtk_crtc = to_mtk_crtc(mtk_dsi->encoder.crtc);
-
+		mtk_dsi = dsi;
 		mtk_crtc = mtk_dsi->ddp_comp.mtk_crtc;
-		if (!mtk_crtc) {
-			DDPPR_ERR("%s, mtk_crtc is NULL, flag=0x%x\n", __func__, flags);
-			return -EINVAL;
-		}
+		if (!mtk_crtc)
+			return -ENODEV;
 		crtc = &mtk_crtc->base;
-		private = crtc->dev->dev_private;
 	}
-
+	/* MT6885 has no advertised v2 engine: do not send it newer register commands. */
+	if (!mtk_dsi_cmd_v2_capable(mtk_dsi))
+		return -EOPNOTSUPP;
 	ret = mtk_check_cmd_msg(mtk_dsi, cmd_opt, cmd_msg);
-	if (ret < 0) {
-		DDPPR_ERR("%s, %d, mtk_check_cmd_msg fail!\n", __func__, __LINE__);
-		return -EINVAL;
-	}
-	//DDPMSG("hc1 %s in1, crtc:%d, flag:0x%x\n", __func__, drm_crtc_index(crtc), cmd_opt->flags);
-	if ((flags & MTK_MIPI_DSI_CMD_NEED_LOCK) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-		//private = crtc->dev->dev_private;
+	if (ret)
+		return ret;
+	if (!crtc->dev || !crtc->dev->dev_private)
+		return -ENODEV;
+	private = crtc->dev->dev_private;
+	locked = flags & (MTK_MIPI_DSI_CMD_NEED_LOCK | MTK_MIPI_DSI_CMD_EXTERNAL);
+	if (locked) {
 		DDP_COMMIT_LOCK(&private->commit.lock, __func__, __LINE__);
 		DDP_MUTEX_LOCK(&mtk_crtc->lock, __func__, __LINE__);
-		//DDPMSG("hc1 %s in1, crtc:%d, hold lock\n", __func__, drm_crtc_index(crtc));
 	}
-
-	if (!mtk_crtc->enabled) {
-		DDPMSG("crtc%d disable skip %s\n", drm_crtc_index(&mtk_crtc->base), __func__);
-		if ((flags & MTK_MIPI_DSI_CMD_NEED_LOCK) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-			//private = crtc->dev->dev_private;
-			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-			DDP_COMMIT_UNLOCK(&private->commit.lock, __func__, __LINE__);
-		}
-		//CRTC_MMP_EVENT_END(index, ddic_send_cmd, 0, 1);
-		return -EINVAL;
-	} else if (mtk_crtc->ddp_mode == DDP_NO_USE) {
-		DDPMSG("skip %s, ddp_mode: NO_USE\n", __func__);
-		if ((flags & MTK_MIPI_DSI_CMD_NEED_LOCK) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-			//private = crtc->dev->dev_private;
-			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-			DDP_COMMIT_UNLOCK(&private->commit.lock, __func__, __LINE__);
-		}
-		//CRTC_MMP_EVENT_END(index, ddic_send_cmd, 0, 2);
-		return -EINVAL;
+	if (!mtk_crtc->enabled || mtk_crtc->ddp_mode == DDP_NO_USE) {
+		ret = -EINVAL;
+		goto unlock;
 	}
 	output_comp = mtk_ddp_comp_request_output(mtk_crtc);
-	if (unlikely(!output_comp)) {
-		DDPPR_ERR("%s:invalid output comp\n", __func__);
-		if ((flags & MTK_MIPI_DSI_CMD_NEED_LOCK) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-			//private = crtc->dev->dev_private;
-			DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
-			DDP_COMMIT_UNLOCK(&private->commit.lock, __func__, __LINE__);
-		}
-		//CRTC_MMP_EVENT_END(index, ddic_send_cmd, 0, 3);
-		return -EINVAL;
+	if (output_comp != &mtk_dsi->ddp_comp ||
+	    mtk_ddp_comp_get_type(output_comp->id) != MTK_DSI) {
+		ret = -ENODEV;
+		goto unlock;
 	}
-	/* Kick idle */
-	if ((flags & MTK_MIPI_DSI_CMD_KICK_IDLE) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
+	if (flags & (MTK_MIPI_DSI_CMD_KICK_IDLE | MTK_MIPI_DSI_CMD_EXTERNAL))
 		mtk_drm_idlemgr_kick(__func__, crtc, 0);
-		//DDPMSG("hc1 %s in1, crtc:%d, kick idle\n", __func__, drm_crtc_index(crtc));
-	}
 	ret = _mtk_mipi_dsi_cmd(mtk_crtc, mtk_dsi, handle, flags, cmd_msg);
-		if (ret < 0) {
-			DDPPR_ERR("%s fail, %d\n", __func__, __LINE__);
-			goto end;
-	}
-end:
-	if ((flags & MTK_MIPI_DSI_CMD_NEED_LOCK) || (flags & MTK_MIPI_DSI_CMD_EXTERNAL)) {
-		//private = crtc->dev->dev_private;
+
+unlock:
+	if (locked) {
 		DDP_MUTEX_UNLOCK(&mtk_crtc->lock, __func__, __LINE__);
 		DDP_COMMIT_UNLOCK(&private->commit.lock, __func__, __LINE__);
-		//DDPMSG("hc1 %s in1, crtc:%d, release lock\n", __func__, drm_crtc_index(crtc));
 	}
-
-	//DDPMSG("hc1 %s done\n", __func__);
-	return 0;
+	return ret;
 }
+
 EXPORT_SYMBOL(mtk_mipi_dsi_cmd);
 
 static int mtk_dsi_ddic_handler_by_cpu(struct mtk_dsi *dsi,
@@ -11387,11 +11568,20 @@ unsigned int mtk_dsi_get_line_time(struct mtk_drm_crtc *mtk_crtc,
 		if (ret || !panel_params) {
 			panel_params = dsi->ext->params;
 			DDPMSG("%s, error:not support this mode:%d\n", __func__, mode_idx);
+			if (!panel_params) {
+				DDPMSG("%s, panel params is null\n", __func__);
+				return 0;
+			}
+			data_rate = mtk_dsi_default_rate(dsi);
 		} else
 			data_rate = mtk_dsi_get_data_rate_by_panel_params(dsi, panel_params);
 	} else {
-		data_rate = mtk_dsi_default_rate(dsi);
 		panel_params = dsi->ext->params;
+		if (!panel_params) {
+			DDPMSG("%s, panel params is null\n", __func__);
+			return 0;
+		}
+		data_rate = mtk_dsi_default_rate(dsi);
 	}
 
 	if (data_rate == 0) {
@@ -11682,7 +11872,7 @@ void mtk_dsi_set_mmclk_by_datarate_V1(struct mtk_dsi *dsi,
 			pixclk /= 2;
 	}
 
-	DDPMSG("%s, %d, data_rate =%d, mmclk=%u pixclk_min=%d, dual=%u\n", __func__,
+	DDPDBG("%s, %d, data_rate =%d, mmclk=%u pixclk_min=%d, dual=%u\n", __func__,
 			__LINE__, data_rate, pixclk, pixclk_min, mtk_crtc->is_dual_pipe);
 	mtk_drm_set_mmclk_by_pixclk(&mtk_crtc->base, pixclk, __func__);
 }
@@ -12317,9 +12507,12 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	unsigned int i = 0;
 	struct drm_crtc *crtc = &mtk_crtc->base;
 	unsigned int check_panel_cmd = 0;
-	unsigned int check_ms_work = 0;
+	int check_ms_work = 0;
 	struct drm_display_mode *old_mode, *adjust_mode;
 	int ret = 0;
+	bool sync_slave = false;
+	/* Qualified single-panel CRTC owner serializes this failure latch. */
+	static int tb132fu_panel_mode_error;
 
 	if (!dsi) {
 		DDPPR_ERR("%s, %d, invalid parameter\n", __func__, __LINE__);
@@ -12347,6 +12540,23 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 		|| (!(mtk_crtc->mode_change_index & MODE_DSI_CLK)
 		&& !(mtk_crtc->mode_change_index & MODE_DSI_RES)))
 		need_mipi_change = 0;
+
+	/* K52/Lyriq switch both links while the stream is stopped. */
+	sync_slave = IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) &&
+		!IS_ERR_OR_NULL(priv) && priv->data->mmsys_id == MMSYS_MT6885 &&
+		dsi->slave_dsi;
+
+	if (sync_slave && tb132fu_panel_mode_error < 0) {
+		DDPPR_ERR("TB132FU panel mode change blocked after error:%d\n",
+			tb132fu_panel_mode_error);
+		return;
+	}
+
+	if (sync_slave && (!dsi->clk_refcnt || !dsi->slave_dsi->clk_refcnt ||
+			   dsi->clk_refcnt != dsi->slave_dsi->clk_refcnt)) {
+		DDPPR_ERR("TB132FU dual DSI rate change requires matching active owners\n");
+		return;
+	}
 
 	DDPINFO("%s, need_mipi_change %d\n", __func__, need_mipi_change);
 
@@ -12425,6 +12635,12 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 		//DDPMSG("hc3 %s, mode_switch old BEFORE_DSI_POWERDOWN\n", __func__);
 		check_ms_work = dsi->ext->funcs->mode_switch(dsi->panel, &dsi->conn,
 			src_mode, dst_mode, BEFORE_DSI_POWERDOWN);
+		if (sync_slave && check_ms_work < 0) {
+			tb132fu_panel_mode_error = check_ms_work;
+			DDPPR_ERR("TB132FU panel mode command failed:%d; stream stopped\n",
+				check_ms_work);
+			return;
+		}
 
 		if (!check_ms_work) {
 			check_panel_cmd = dsi->ext->params->mode_switch_cmd.num_cmd;
@@ -12464,15 +12680,33 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 	for (i = 0; i < 3; i++) {
 		/* Power off DSI */
 		mtk_dsi_enter_idle(dsi, 1, false);
+		if (sync_slave)
+			mtk_dsi_enter_idle(dsi->slave_dsi, 1, false);
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 3);
 
-		if (dsi->mipi_hopping_sta && dsi->ext->params->dyn.switch_en)
+		if (dsi->mipi_hopping_sta && dsi->ext->params->dyn.switch_en) {
 			mtk_mipi_tx_pll_rate_set_adpt(dsi->phy, dsi->ext->params->dyn.data_rate);
-		else
+			if (sync_slave)
+				mtk_mipi_tx_pll_rate_set_adpt(dsi->slave_dsi->phy,
+					dsi->ext->params->dyn.data_rate);
+		} else {
 			mtk_mipi_tx_pll_rate_set_adpt(dsi->phy, 0);
+			if (sync_slave)
+				mtk_mipi_tx_pll_rate_set_adpt(dsi->slave_dsi->phy, 0);
+		}
 
 		/* Power on DSI */
 		ret = mtk_dsi_leave_idle(dsi, 1, false);
+		if (sync_slave) {
+			if (!ret)
+				ret = mtk_dsi_leave_idle(dsi->slave_dsi, 1, false);
+			if (ret) {
+				/* Do not retry MMIO on a controller that failed resume. */
+				DDPPR_ERR("TB132FU dual DSI rate resume failed:%d; stream stopped\n", ret);
+				return;
+			}
+		}
+
 		CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 4);
 		if (ret == 0)
 			break;
@@ -12486,6 +12720,11 @@ static void mtk_dsi_cmd_timing_change(struct mtk_dsi *dsi,
 
 	mtk_dsi_set_mode(dsi);
 	mtk_dsi_clk_hs_mode(dsi, 1);
+	if (sync_slave) {
+		mtk_dsi_set_mode(dsi->slave_dsi);
+		mtk_dsi_clk_hs_mode(dsi->slave_dsi, 1);
+	}
+
 	CRTC_MMP_MARK((int) drm_crtc_index(crtc), mode_switch, 2, 5);
 	if (mtk_drm_helper_get_opt(priv->helper_opt,
 			MTK_DRM_OPT_MMDVFS_SUPPORT)) {
@@ -13125,6 +13364,20 @@ static void mtk_cal_dsi_valid_partial_roi(struct mtk_ddp_comp *comp,
 	}
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DISPLAY_BRIGHTNESS)
+static bool tb132fu_brightness_transport_ready(struct mtk_ddp_comp *comp,
+	struct mtk_dsi *dsi, struct cmdq_pkt *handle, void *params)
+{
+	struct device_node *node = of_find_node_by_path("/dsi@1400e000");
+	bool ready = comp && comp->dev && node && node == comp->dev->of_node &&
+		dsi && handle && params && dsi->panel && dsi->output_en &&
+		dsi->clk_refcnt > 0 && !dsi->doze_enabled;
+
+	of_node_put(node);
+	return ready;
+}
+#endif
+
 static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 			  enum mtk_ddp_io_cmd cmd, void *params)
 {
@@ -13191,17 +13444,27 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	}
 		break;
 	case CONNECTOR_ENABLE:
+	{
+		int idle_ret;
 		async = params ? *((bool *)params) : 0;
-		mtk_dsi_leave_idle(dsi, 0, async);
+		idle_ret = mtk_dsi_leave_idle(dsi, 0, async);
+		if (idle_ret)
+			return idle_ret;
 		if (dsi->slave_dsi)
-			mtk_dsi_leave_idle(dsi->slave_dsi, 0, async);
-		break;
+			return mtk_dsi_leave_idle(dsi->slave_dsi, 0, async);
+		return 0;
+	}
 	case CONNECTOR_DISABLE:
+	{
+		int idle_ret;
 		async = params ? *((bool *)params) : 0;
-		mtk_dsi_enter_idle(dsi, 0, async);
+		idle_ret = mtk_dsi_enter_idle(dsi, 0, async);
+		if (idle_ret)
+			return idle_ret;
 		if (dsi->slave_dsi)
-			mtk_dsi_enter_idle(dsi->slave_dsi, 0, async);
-		break;
+			return mtk_dsi_enter_idle(dsi->slave_dsi, 0, async);
+		return 0;
+	}
 	case CONNECTOR_POWEROFF:
 		if (atomic_read(&dsi->ulps_async) != 0)
 			DDPMSG("%s: ulps ongoing before power off\n",
@@ -13525,8 +13788,10 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 			cmdq_pkt_write(handle, comp->cmdq_base,
 				comp->regs_pa + DSI_INTEN, inten, inten);
 			if (dsi->slave_dsi)
-				cmdq_pkt_write(handle, comp->cmdq_base,
-					comp->regs_pa + DSI_INTEN, inten, inten);
+				cmdq_pkt_write(handle,
+					dsi->slave_dsi->ddp_comp.cmdq_base,
+					dsi->slave_dsi->ddp_comp.regs_pa + DSI_INTEN,
+					inten, inten);
 
 		} else {
 			inten |= TE_RDY_INT_FLAG;
@@ -13535,8 +13800,10 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 				comp->regs_pa + DSI_INTEN, inten, inten);
 			if (dsi->slave_dsi) {
 				inten |= TE_RDY_INT_FLAG;
-				cmdq_pkt_write(handle, comp->cmdq_base,
-					comp->regs_pa + DSI_INTEN, inten, inten);
+				cmdq_pkt_write(handle,
+					dsi->slave_dsi->ddp_comp.cmdq_base,
+					dsi->slave_dsi->ddp_comp.regs_pa + DSI_INTEN,
+					inten, inten);
 			}
 		}
 	}
@@ -13578,8 +13845,10 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 			cmdq_pkt_write(handle, comp->cmdq_base,
 				comp->regs_pa + DSI_INTEN, inten, inten);
 			if (dsi->slave_dsi)
-				cmdq_pkt_write(handle, comp->cmdq_base,
-					comp->regs_pa + DSI_INTEN, inten, inten);
+				cmdq_pkt_write(handle,
+					dsi->slave_dsi->ddp_comp.cmdq_base,
+					dsi->slave_dsi->ddp_comp.regs_pa + DSI_INTEN,
+					inten, inten);
 
 		} else {
 			inten |= TE_RDY_INT_FLAG;
@@ -13588,8 +13857,10 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 				comp->regs_pa + DSI_INTEN, inten, inten);
 			if (dsi->slave_dsi) {
 				inten |= TE_RDY_INT_FLAG;
-				cmdq_pkt_write(handle, comp->cmdq_base,
-					comp->regs_pa + DSI_INTEN, inten, inten);
+				cmdq_pkt_write(handle,
+					dsi->slave_dsi->ddp_comp.cmdq_base,
+					dsi->slave_dsi->ddp_comp.regs_pa + DSI_INTEN,
+					inten, inten);
 			}
 		}
 	}
@@ -13654,7 +13925,11 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		struct mtk_dsi *dsi =
 			container_of(comp, struct mtk_dsi, ddp_comp);
 
-
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DISPLAY_BRIGHTNESS)
+		if (of_machine_is_compatible("lenovo,tb132fu") &&
+		    !tb132fu_brightness_transport_ready(comp, dsi, handle, params))
+			return -EAGAIN;
+#endif
 		panel_ext = mtk_dsi_get_panel_ext(comp);
 		if (dsi->driver_data && dsi->driver_data->dsi_cmd_v2_en && dsi_cmd_v2_dbg[BACKLIGHT_DBG] &&
 			panel_ext && panel_ext->funcs && panel_ext->funcs->set_backlight_cmdq_v2) {
@@ -13667,9 +13942,11 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 		} else if (panel_ext && panel_ext->funcs
 			&& panel_ext->funcs->set_backlight_cmdq) {
 			//DDPMSG("hc3 %s DSI_SET_BL old\n", __func__);
-			panel_ext->funcs->set_backlight_cmdq(dsi,
+			return panel_ext->funcs->set_backlight_cmdq(dsi,
 					mipi_dsi_dcs_write_gce,
 					handle, *(int *)params);
+		} else {
+			return -EOPNOTSUPP;
 		}
 	}
 		break;
@@ -14477,17 +14754,23 @@ static int mtk_dsi_io_cmd(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 
 	case DSI_PANEL_FEATURE_GET:
 	{
-		struct panel_param_info *param_info = (struct panel_param_info*)params;
+		struct panel_param_info *param_info = params;
+		int value;
 
+		if (!param_info)
+			return -EINVAL;
 		panel_ext = mtk_dsi_get_panel_ext(comp);
-		if (!(panel_ext && panel_ext->funcs &&
-		      panel_ext->funcs->panel_feature_get)) {
-			return  -1;
-		} else {
-			return panel_ext->funcs->panel_feature_get(dsi->panel, param_info);
-		}
+		if (!(dsi->panel && panel_ext && panel_ext->funcs &&
+		      panel_ext->funcs->panel_feature_get))
+			return -EOPNOTSUPP;
+
+		/* Port contract: enum input, nonnegative feature value or negative errno. */
+		value = panel_ext->funcs->panel_feature_get(dsi->panel, param_info->param_idx);
+		if (value < 0)
+			return value;
+		param_info->value = value;
+		return 0;
 	}
-		break;
 
 	case PANEL_HBM_WAITFOR_FPS_VALID:
 	{
@@ -15408,6 +15691,14 @@ static const struct of_device_id mtk_dsi_of_match[] = {
 	{},
 };
 
+static bool tb132fu_preserve_inherited_dsi_irq(struct device *dev)
+{
+	return IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && dev &&
+		dev->of_node && of_machine_is_compatible("lenovo,tb132fu") &&
+		of_machine_is_compatible("mediatek,MT6893") &&
+		of_device_is_compatible(dev->of_node, "mediatek,mt6885-dsi");
+}
+
 static int mtk_dsi_probe(struct platform_device *pdev)
 {
 	struct mtk_dsi *dsi;
@@ -15419,6 +15710,15 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 	int comp_id;
 	int ret;
 	unsigned int alias;
+	bool preserve_inherited_irq = tb132fu_preserve_inherited_dsi_irq(dev);
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Immutable provider personality, not firmware or panel readiness. */
+	if (of_device_get_match_data(dev) != &mt6885_dsi_driver_data) {
+		dev_err(dev, "TB132FU V1 requires the MT6885 DSI owner\n");
+		return -ENODEV;
+	}
+#endif
 
 	DDPINFO("%s+\n", __func__);
 	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
@@ -15468,8 +15768,18 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 				ret = -EPROBE_DEFER;
 				goto error;
 			}
+			/* A genuine bridge may be present without a registered panel. */
+			if (IS_ERR(dsi->panel))
+				dsi->panel = NULL;
 			if (dsi->panel) {
 				dsi->ext = find_panel_ext(dsi->panel);
+				if (IS_ERR_OR_NULL(dsi->ext) ||
+				    IS_ERR_OR_NULL(dsi->ext->params) ||
+				    IS_ERR_OR_NULL(dsi->ext->funcs)) {
+					dev_info(dev, "Waiting for panel extension provider\n");
+					ret = -EPROBE_DEFER;
+					goto error;
+				}
 				dsi->dummy_cmd_en = dsi->ext->params->cmd_null_pkt_en;
 			}
 			if (dsi->slave_dsi) {
@@ -15554,8 +15864,13 @@ static int mtk_dsi_probe(struct platform_device *pdev)
 
 	/* init wq */
 	init_dsi_wq(dsi);
-	writel(0, dsi->regs + DSI_INTSTA);
-	writel(0, dsi->regs + DSI_INTEN);
+	if (!preserve_inherited_irq) {
+		writel(0, dsi->regs + DSI_INTSTA);
+		writel(0, dsi->regs + DSI_INTEN);
+	} else {
+		dev_info(dev,
+			 "TB132FU preserving inherited DSI_INTSTA/DSI_INTEN during probe\n");
+	}
 
 	num_irqs = platform_irq_count(pdev);
 

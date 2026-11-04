@@ -1,293 +1,196 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * Copyright (c) 2019 MediaTek Inc.
+/* Copyright (c) 2019 MediaTek Inc.
+ * GT9768 transaction from qualified K52, with checked transfers and state.
  */
-
-
-#include <linux/i2c.h>
 #include <linux/delay.h>
-#include <linux/uaccess.h>
+#include <linux/errno.h>
 #include <linux/fs.h>
-
+#include <linux/i2c.h>
+#include <linux/kernel.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 #include "lens_info.h"
 
-
-#define AF_DRVNAME "GT9768AF_DRV"
-#define AF_I2C_SLAVE_ADDR        0x18 //1C
-
-#define AF_DEBUG
-#ifdef AF_DEBUG
-#define LOG_INF(format, args...) pr_debug(AF_DRVNAME " [%s] " format, __func__, ##args)
-#else
-#define LOG_INF(format, args...)
-#endif
-
-/* if use ISRC mode, should modify variables in init_setting */
-
+#define AF_I2C_SLAVE_ADDR 0x0c /* K52's 8-bit 0x18 */
+#define AF_MAX_POSITION 1023
 
 static struct i2c_client *g_pstAF_I2Cclient;
 static int *g_pAF_Opened;
-static spinlock_t *g_pAF_SpinLock;
-
 static unsigned long g_u4AF_INF;
-static unsigned long g_u4AF_MACRO = 1023;
+static unsigned long g_u4AF_MACRO = AF_MAX_POSITION;
 static unsigned long g_u4CurrPosition;
-#define Min_Pos 0
-#define Max_Pos 1023
+static int g_motor_status;
 
-static int s4AF_ReadReg(u8 a_uAddr, u8 *a_uData)
+/* MAINAF's mutex serializes this entire callback family. Keep the DT client
+ * registered at 0x72; address every motor message explicitly at K52's 0x0c.
+ * In K52, SetI2Cclient merely stored the 0x72 client: first init/read preceded
+ * the address assignment in the position-write helper. Never send at 0x72.
+ */
+static int gt9768_transfer(u8 *buffer, u16 length, bool read)
 {
-	g_pstAF_I2Cclient->addr = (AF_I2C_SLAVE_ADDR) >> 1;
+	struct i2c_msg message = {
+		.addr = AF_I2C_SLAVE_ADDR,
+		.flags = read ? I2C_M_RD : 0,
+		.len = length,
+		.buf = buffer,
+	};
+	int ret;
 
-	if (i2c_master_send(g_pstAF_I2Cclient, &a_uAddr, 1) < 0) {
-		LOG_INF("ReadI2C send failed!!\n");
-		return -1;
+	if (!g_pstAF_I2Cclient || !g_pAF_Opened || !*g_pAF_Opened)
+		return -ENODEV;
+	ret = i2c_transfer(g_pstAF_I2Cclient->adapter, &message, 1);
+	if (ret != 1) {
+		ret = ret < 0 ? ret : -EIO;
+		dev_notice(&g_pstAF_I2Cclient->dev, "GT9768 %s transfer failed: %d\n",
+			   read ? "read" : "write", ret);
+		return ret;
 	}
-
-	if (i2c_master_recv(g_pstAF_I2Cclient, a_uData, 1) < 0) {
-		LOG_INF("ReadI2C recv failed!!\n");
-		return -1;
-	}
-
-	/* LOG_INF("RDI2C 0x%x, 0x%x\n", a_uAddr, *a_uData); */
-
 	return 0;
 }
 
-static int s4AF_WriteReg(u8 a_uLength, u8 a_uAddr, u16 a_u2Data)
+static int s4AF_ReadReg(unsigned short *position)
 {
-	u8 puSendCmd[2] = {a_uAddr, (u8)(a_u2Data & 0xFF)};
-	u8 puSendCmd2[3] = {a_uAddr, (u8)((a_u2Data >> 8) & 0xFF),
-			    (u8)(a_u2Data & 0xFF)};
+	u8 buffer[2] = {};
+	int ret = gt9768_transfer(buffer, sizeof(buffer), true);
 
-	g_pstAF_I2Cclient->addr = (AF_I2C_SLAVE_ADDR) >> 1;
-
-	/* LOG_INF("WRI2C 0x%04x, 0x%x\n", a_uAddr, a_u2Data); */
-
-	if (a_uLength == 0) {
-		if (i2c_master_send(g_pstAF_I2Cclient, puSendCmd, 2) < 0) {
-			LOG_INF("WriteI2C failed!!\n");
-			return -1;
-		}
-	} else if (a_uLength == 1) {
-		if (i2c_master_send(g_pstAF_I2Cclient, puSendCmd2, 3) < 0) {
-			LOG_INF("WriteI2C 2 failed!!\n");
-			return -1;
-		}
-	}
-
+	if (ret)
+		return ret;
+	/* Preserve K52's qualified receive-only transaction and interpretation. */
+	*position = ((u16)buffer[0] << 2) + buffer[1];
 	return 0;
 }
 
-static int setPosition(unsigned short UsPosition)
+static int s4AF_WriteReg(u16 position)
 {
-	unsigned short TarPos;
-	unsigned char UcPosH;
-	unsigned char UcPosL;
-	unsigned int i4RetValue = 0;
+	u8 command[] = {0x03, position >> 8, position & 0xff};
 
-	TarPos = UsPosition;
-
-	/* LOG_INF("DAC(%04d) -> %03x\n", UsPosition, TarPos); */
-
-	UcPosH = (unsigned char)((TarPos >> 8) & 0x03);
-	UcPosL = (unsigned char)(TarPos & 0x00FF);
-	i4RetValue = s4AF_WriteReg(0, 0x03, UcPosH);//VCM_MSB
-	if (i4RetValue != 0)
-		return -1;
-	i4RetValue = s4AF_WriteReg(0, 0x04, UcPosL); //VCM_LSB
-
-	return i4RetValue;
+	return gt9768_transfer(command, sizeof(command), false);
 }
 
-static inline int getAFInfo(__user struct stAF_MotorInfo *pstMotorInfo)
+static int gt9768_init(void)
 {
-	struct stAF_MotorInfo stMotorInfo;
+	u8 command[] = {0x02, 0x02};
+	int ret = gt9768_transfer(command, sizeof(command), false);
 
-	stMotorInfo.u4MacroPosition = g_u4AF_MACRO;
-	stMotorInfo.u4InfPosition = g_u4AF_INF;
-	stMotorInfo.u4CurrentPosition = g_u4CurrPosition;
-	stMotorInfo.bIsSupportSR = 1;
-
-	stMotorInfo.bIsMotorMoving = 1;
-
-	if (*g_pAF_Opened >= 1)
-		stMotorInfo.bIsMotorOpen = 1;
-	else
-		stMotorInfo.bIsMotorOpen = 0;
-
-	if (copy_to_user(pstMotorInfo, &stMotorInfo,
-			 sizeof(struct stAF_MotorInfo)))
-		LOG_INF("copy to user failed when getting motor information\n");
-
-	return 0;
-}
-
-/* initAF include driver initialization and standby mode */
-static int initAF(void)
-{
-	LOG_INF("+\n");
-
-	//wait driver ic ready
+	if (ret)
+		return ret;
 	mdelay(5);
-
-	if (*g_pAF_Opened == 1) {
-
-		//int i4RetValue = 0;
-		int ret = 0;
-		//int cnt = 0;
-		unsigned char Temp;
-
-		s4AF_ReadReg(0x00, &Temp);  //ic info
-		LOG_INF("Check HW version: 0x00 is %x\n", Temp);
-		ret = s4AF_WriteReg(0, 0x02, 0x00); //CONTROL
-
-		LOG_INF("Check ret: %d\n", ret);
-
-
-		spin_lock(g_pAF_SpinLock);
-		*g_pAF_Opened = 2;
-		spin_unlock(g_pAF_SpinLock);
-	}
-
-	LOG_INF("-\n");
-
-	return 0;
+	command[0] = 0x06;
+	command[1] = 0x61;
+	ret = gt9768_transfer(command, sizeof(command), false);
+	if (ret)
+		return ret;
+	command[0] = 0x07;
+	command[1] = 0x39;
+	return gt9768_transfer(command, sizeof(command), false);
 }
 
-/* moveAF only use to control moving the motor */
-static inline int moveAF(unsigned long a_u4Position)
+static int getAFInfo(struct stAF_MotorInfo __user *output)
 {
-	int ret = 0;
+	struct stAF_MotorInfo info;
 
-	if (setPosition((unsigned short)a_u4Position) == 0) {
-		g_u4CurrPosition = a_u4Position;
-		ret = 0;
-	} else {
-		LOG_INF("set I2C failed when moving the motor\n");
-		ret = -1;
+	memset(&info, 0, sizeof(info)); /* includes the legacy ABI padding */
+	info.u4MacroPosition = g_u4AF_MACRO;
+	info.u4InfPosition = g_u4AF_INF;
+	info.u4CurrentPosition = g_u4CurrPosition;
+	info.bIsSupportSR = 1;
+	info.bIsMotorMoving = g_motor_status == 1;
+	info.bIsMotorOpen = *g_pAF_Opened >= 1;
+	return copy_to_user(output, &info, sizeof(info)) ? -EFAULT : 0;
+}
+
+static int moveAF(unsigned long position)
+{
+	unsigned short initial;
+	int ret;
+
+	if (position > AF_MAX_POSITION || position > g_u4AF_MACRO ||
+	    position < g_u4AF_INF)
+		return -EINVAL;
+	if (*g_pAF_Opened == 1) {
+		ret = gt9768_init();
+		if (ret)
+			return ret;
+		ret = s4AF_ReadReg(&initial);
+		if (ret)
+			return ret;
+		g_u4CurrPosition = initial;
+		*g_pAF_Opened = 2;
+		dev_info(&g_pstAF_I2Cclient->dev, "GT9768 initialized at 0x0c position=%u\n", initial);
 	}
-
+	if (position == g_u4CurrPosition)
+		return 0;
+	ret = s4AF_WriteReg(position);
+	g_motor_status = ret ? -1 : 0;
+	if (!ret)
+		g_u4CurrPosition = position;
 	return ret;
 }
 
-static inline int setAFInf(unsigned long a_u4Position)
+long GT9768AF_Ioctl(struct file *file, unsigned int command, unsigned long param)
 {
-	spin_lock(g_pAF_SpinLock);
-	g_u4AF_INF = a_u4Position;
-	spin_unlock(g_pAF_SpinLock);
-	return 0;
-}
-
-static inline int setAFMacro(unsigned long a_u4Position)
-{
-	spin_lock(g_pAF_SpinLock);
-	g_u4AF_MACRO = a_u4Position;
-	spin_unlock(g_pAF_SpinLock);
-
-	return 0;
-}
-
-/* ////////////////////////////////////////////////////////////// */
-long GT9768AF_Ioctl(struct file *a_pstFile, unsigned int a_u4Command,
-		      unsigned long a_u4Param)
-{
-	long i4RetValue = 0;
-
-	switch (a_u4Command) {
+	if (!g_pstAF_I2Cclient || !g_pAF_Opened || !*g_pAF_Opened)
+		return -ENODEV;
+	switch (command) {
 	case AFIOC_G_MOTORINFO:
-		i4RetValue =
-			getAFInfo((__user struct stAF_MotorInfo *)(a_u4Param));
-		break;
-
+		return getAFInfo((struct stAF_MotorInfo __user *)param);
 	case AFIOC_T_MOVETO:
-		i4RetValue = moveAF(a_u4Param);
-		break;
-
+		return moveAF(param);
 	case AFIOC_T_SETINFPOS:
-		i4RetValue = setAFInf(a_u4Param);
-		break;
-
+		if (param > AF_MAX_POSITION)
+			return -EINVAL;
+		g_u4AF_INF = param;
+		return 0;
 	case AFIOC_T_SETMACROPOS:
-		i4RetValue = setAFMacro(a_u4Param);
-		break;
-
+		if (param > AF_MAX_POSITION)
+			return -EINVAL;
+		g_u4AF_MACRO = param;
+		return 0;
 	default:
-		LOG_INF("No CMD\n");
-		i4RetValue = -EPERM;
-		break;
+		return -EPERM;
 	}
-
-	return i4RetValue;
 }
 
-/* Main jobs: */
-/* 1.Deallocate anything that "open" allocated in private_data. */
-/* 2.Shut down the device on last close. */
-/* 3.Only called once on last time. */
-/* Q1 : Try release multiple times. */
-int GT9768AF_Release(struct inode *a_pstInode, struct file *a_pstFile)
+int GT9768AF_Release(struct inode *inode, struct file *file)
 {
-	int Ret = 0;
+	static const u16 parking[] = {300, 250, 150, 100};
+	int ret = 0;
+	unsigned int i;
 
-	LOG_INF("Start\n");
-
-	if (*g_pAF_Opened) {
-		LOG_INF("Free\n");
-
-		spin_lock(g_pAF_SpinLock);
+	if (g_pAF_Opened && *g_pAF_Opened == 2) {
+		for (i = 0; i < ARRAY_SIZE(parking); i++) {
+			ret = s4AF_WriteReg(parking[i]);
+			if (ret)
+				break;
+			g_u4CurrPosition = parking[i];
+			msleep(20);
+		}
+	}
+	if (g_pAF_Opened)
 		*g_pAF_Opened = 0;
-		spin_unlock(g_pAF_SpinLock);
-	}
-
-	LOG_INF("End\n");
-
-	return Ret;
+	g_pstAF_I2Cclient = NULL;
+	g_pAF_Opened = NULL;
+	g_motor_status = ret ? -1 : 0;
+	return ret;
 }
 
-int GT9768AF_PowerDown(struct i2c_client *pstAF_I2Cclient,
-			int *pAF_Opened)
+int GT9768AF_SetI2Cclient(struct i2c_client *client, spinlock_t *lock, int *opened)
 {
-	g_pstAF_I2Cclient = pstAF_I2Cclient;
-	g_pAF_Opened = pAF_Opened;
-
-	LOG_INF("+\n");
-	if (*g_pAF_Opened == 0) {
-		LOG_INF("Set power donw +\n");
-		LOG_INF("Set power donw -\n");
-	}
-	LOG_INF("-\n");
-
-	return 0;
-}
-
-int GT9768AF_SetI2Cclient(struct i2c_client *pstAF_I2Cclient,
-			spinlock_t *pAF_SpinLock, int *pAF_Opened)
-{
-	g_pstAF_I2Cclient = pstAF_I2Cclient;
-	g_pAF_SpinLock = pAF_SpinLock;
-	g_pAF_Opened = pAF_Opened;
-
-	initAF();
-
+	if (!client || !lock || !opened || !*opened)
+		return -ENODEV;
+	g_pstAF_I2Cclient = client;
+	g_pAF_Opened = opened;
+	/* Selection is metadata only; K52 initializes on first MOVETO. */
 	return 1;
 }
 
-int GT9768AF_GetFileName_Main(unsigned char *pFileName)
+int GT9768AF_GetFileName_Main(unsigned char *name)
 {
-	#if SUPPORT_GETTING_LENS_FOLDER_NAME
-	char FilePath[256];
-	char *FileString;
-
-	sprintf(FilePath, "%s", __FILE__);
-	FileString = strrchr(FilePath, '/');
-	*FileString = '\0';
-	FileString = (strrchr(FilePath, '/') + 1);
-	strscpy(pFileName, FileString, AF_MOTOR_NAME);
-	LOG_INF("FileName : %s\n", pFileName);
-	#else
-	pFileName[0] = '\0';
-	#endif
+#if SUPPORT_GETTING_LENS_FOLDER_NAME
+	strscpy((char *)name, "gt9768af", AF_MOTOR_NAME);
+#else
+	name[0] = '\0';
+#endif
 	return 1;
-
 }

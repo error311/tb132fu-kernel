@@ -3,6 +3,7 @@
  * Copyright (C) 2011-2015 MediaTek Inc.
  */
 
+#include <linux/errno.h>
 #include <linux/types.h>
 #include <linux/module.h>       /* needed by all modules */
 #include <linux/init.h>         /* needed by module macros */
@@ -147,35 +148,28 @@ unsigned int sspm_log_poll(void)
 	return 0;
 }
 
-static unsigned int sspm_log_enable_set(unsigned int enable)
+static int sspm_log_enable_set(unsigned int enable)
 {
-	struct plt_ipi_data_s ipi_data;
-	int onoff, ret;
+	struct plt_ipi_data_s ipi_data = {};
+	int ret, ack;
 
-	onoff = enable ? 257 : 1;
-	if (sspm_logger_inited) {
-		ipi_data.cmd = PLT_LOG_ENABLE;
-		ipi_data.u.logger.enable = onoff;
-		sspm_plt_ackdata = -1;
+	if (!is_sspm_ready() || !sspm_logger_inited)
+		return -ENODEV;
 
-		ret = mtk_ipi_send_compl(&sspm_ipidev, IPIS_C_PLATFORM,
-			IPI_SEND_WAIT, &ipi_data,
-			sizeof(ipi_data) / MBOX_SLOT_SIZE, 2000);
-		if (ret) {
-			pr_err("SSPM: logger IPI fail ret=%d\n", ret);
-			goto error;
-		}
-
-		if (enable != sspm_plt_ackdata) {
-			pr_err("SSPM: %s fail enable=%u ret=%d\n", __func__,
-				enable, sspm_plt_ackdata);
-			goto error;
-		}
-
-		log_ctl->enable = enable;
+	/* Preserve the original public input and firmware ACK policy: do not
+	 * clamp arbitrary nonzero input to 1. The wire still carries 257 or 1.
+	 */
+	ipi_data.cmd = PLT_LOG_ENABLE;
+	ipi_data.u.logger.enable = enable ? 257 : 1;
+	ret = sspm_plt_command(&ipi_data, &ack);
+	if (ret)
+		return ret;
+	if (enable != (unsigned int)ack) {
+		pr_err("SSPM: %s fail enable=%u ack=%d\n", __func__, enable, ack);
+		return -EPROTO;
 	}
 
-error:
+	log_ctl->enable = enable;
 	return 0;
 }
 
@@ -184,7 +178,12 @@ static ssize_t sspm_mobile_log_show(struct device *kobj,
 {
 	unsigned int stat;
 
+	if (!is_sspm_ready())
+		return -ENODEV;
+
+	mutex_lock(&sspm_log_mutex);
 	stat = (sspm_logger_inited && log_ctl->enable) ? 1 : 0;
+	mutex_unlock(&sspm_log_mutex);
 
 	return snprintf(buf, PAGE_SIZE, "SSPM mobile log is %s\n",
 		(stat == 0x1) ? "enabled" : "disabled");
@@ -194,20 +193,26 @@ static ssize_t sspm_mobile_log_store(struct device *kobj,
 	struct device_attribute *attr, const char *buf, size_t n)
 {
 	unsigned int enable;
+	int ret;
+
+	if (!is_sspm_ready())
+		return -ENODEV;
 
 	if (kstrtouint(buf, 0, &enable) != 0)
 		return -EINVAL;
 
 	mutex_lock(&sspm_log_mutex);
-	sspm_log_enable_set(enable);
+	ret = sspm_log_enable_set(enable);
 	mutex_unlock(&sspm_log_mutex);
+	if (ret)
+		return ret;
 
 	return n;
 }
 
 DEVICE_ATTR_RW(sspm_mobile_log);
 
-unsigned int __init sspm_logger_init(phys_addr_t start, phys_addr_t limit)
+unsigned int sspm_logger_init(phys_addr_t start, phys_addr_t limit)
 {
 	unsigned int last_ofs;
 
@@ -248,9 +253,12 @@ error:
 	return 0;
 }
 
-int __init sspm_logger_init_done(void)
+int sspm_logger_init_done(void)
 {
 	int ret;
+
+	if (!log_ctl)
+		return -ENODEV;
 
 	if (log_ctl) {
 		ret = sspm_sysfs_create_file(&dev_attr_sspm_mobile_log);

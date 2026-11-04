@@ -19,7 +19,7 @@ config DEVICE_MODULES_MTK_IOMMU
 	tristate "MediaTek IOMMU Support"
 	depends on ARM || ARM64
 	depends on ARCH_MEDIATEK || COMPILE_TEST
-	select ARM_DMA_USE_IOMMU
+	select ARM_DMA_USE_IOMMU if ARM || !MTK_TB132FU_DRM_V1_COHORT
 	select IOMMU_API
 	select IOMMU_IO_PGTABLE_ARMV7S
 	select MEMORY

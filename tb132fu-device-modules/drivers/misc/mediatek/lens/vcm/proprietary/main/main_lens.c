@@ -1,560 +1,356 @@
 // SPDX-License-Identifier: GPL-2.0
-/*
- * Copyright (c) 2019 MediaTek Inc.
+/* Copyright (c) 2019 MediaTek Inc.
+ * Private TB132FU MAINAF: the existing rear I2C client and GT9768 ABI.
  */
-
-/*
- * MAIN AF voice coil motor driver
- *
- *
- */
-
-#include <linux/atomic.h>
 #include <linux/cdev.h>
-#include <linux/delay.h>
+#include <linux/compat.h>
 #include <linux/fs.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
-#include <linux/platform_device.h>
-#include <linux/uaccess.h>
-#ifdef CONFIG_COMPAT
-#include <linux/compat.h>
-#endif
-#ifdef CONFIG_AF_NOISE_ELIMINATION
-#include "linux/pm_wakeup.h"
-#endif
-
-/* kernel standard */
-#include <linux/regulator/consumer.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/pid.h>
 #include <linux/pinctrl/consumer.h>
-
-/* OIS/EIS Timer & Workqueue */
-#include <linux/hrtimer.h>
-#include <linux/init.h>
-#include <linux/ktime.h>
-/* ------------------------- */
+#include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
+#include <linux/sched/signal.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include "lens_info.h"
-#include "lens_list.h"
+#include "../../../../../../../include/linux/soc/mediatek/mtk_tb132fu_camera_frontend.h"
+
+#if !IS_BUILTIN(CONFIG_MTK_LENS) || !IS_BUILTIN(CONFIG_MTK_LENS_GT9768AF_SUPPORT)
+#error "The private TB132FU MAINAF/native-camera transaction must be built in"
+#endif
 
 #define AF_DRVNAME "MAINAF"
-
-#if defined(CONFIG_MTK_LEGACY)
-#define I2C_CONFIG_SETTING 1
-#elif defined(CONFIG_OF)
-#define I2C_CONFIG_SETTING 2 /* device tree */
-#else
-
-#define I2C_CONFIG_SETTING 1
-#endif
-
-#if I2C_CONFIG_SETTING == 1
-#define LENS_I2C_BUSNUM 0
-#define I2C_REGISTER_ID 0x28
-#endif
-
 #define PLATFORM_DRIVER_NAME "lens_actuator_main_af"
 #define AF_DRIVER_CLASS_NAME "actuatordrv_main_af"
+#define CAMAF_PMIC "camaf_m1_pmic"
+#define CAMAF_GPIO_ON "camaf_m1_gpio_on"
+#define CAMAF_GPIO_OFF "camaf_m1_gpio_off"
 
-#if I2C_CONFIG_SETTING == 1
-static struct i2c_board_info kd_lens_dev __initdata = {
-	I2C_BOARD_INFO(AF_DRVNAME, I2C_REGISTER_ID)};
-#endif
-
-#define AF_DEBUG
-#ifdef AF_DEBUG
-#define LOG_INF(format, args...)                                               \
-	pr_info(AF_DRVNAME " [%s] " format, __func__, ##args)
-#else
-#define LOG_INF(format, args...)
-#endif
-
-#ifdef CONFIG_AF_NOISE_ELIMINATION
-static unsigned long af_len = 1;
-static int Open_holder = 0;
-static int Close_holder = 0;
-static struct wakeup_source vib_wakelock;
-#endif
-
-/* OIS/EIS Timer & Workqueue */
-static struct workqueue_struct *ois_workqueue;
-static struct work_struct ois_work;
-static struct hrtimer ois_timer;
-
-static DEFINE_MUTEX(ois_mutex);
-static int g_EnableTimer;
-static int g_GetOisInfoCnt;
-static int g_OisPosIdx;
-static struct stAF_OisPosInfo OisPosInfo;
-/* ------------------------- */
-
-static struct stAF_DrvList g_stAF_DrvList[MAX_NUM_OF_LENS] = {
-#if defined(CONFIG_MOT_BOGOTA_CAMERA_PROJECT)
-	{1, MOT_BOGOTA_AFDRV_GT9764, MOT_BOGOTA_GT9764_SetI2CClient, MOT_BOGOTA_GT9764_Ioctl,
-	MOT_BOGOTA_GT9764_Release, MOT_BOGOTA_GT9764_GetFileName, NULL},
-#elif defined(CONFIG_MOT_TAIPEI_CAMERA_PROJECT)
-	{1, MOT_CANCUNF_AFDRV_AW86006, MOT_CANCUNF_AW86006_SetI2Cclient, MOT_CANCUNF_AW86006_Ioctl,
-        MOT_CANCUNF_AW86006_Release, MOT_CANCUNF_AW86006_GetFileName, NULL},
-#else
-	{1, AFDRV_DW9718TAF, DW9718TAF_SetI2Cclient, DW9718TAF_Ioctl,
-	 DW9718TAF_Release, DW9718TAF_GetFileName, NULL},
-	{1, AFDRV_GT9772AF, GT9772AF_SetI2Cclient, GT9772AF_Ioctl,
-	 GT9772AF_Release, GT9772AF_GetFileName, NULL},
-	{1, AFDRV_AK7371AF, AK7371AF_SetI2Cclient, AK7371AF_Ioctl,
-	 AK7371AF_Release, AK7371AF_GetFileName, NULL},
-	{1, AFDRV_AK7316AF, AK7316AF_SetI2Cclient, AK7316AF_Ioctl,
-	 AK7316AF_Release, AK7316AF_GetFileName, NULL},
-	{1, AFDRV_BU6424AF, BU6424AF_SetI2Cclient, BU6424AF_Ioctl,
-	 BU6424AF_Release, BU6424AF_GetFileName, NULL},
-	{1, AFDRV_BU6429AF, BU6429AF_SetI2Cclient, BU6429AF_Ioctl,
-	 BU6429AF_Release, BU6429AF_GetFileName, NULL},
-	{1, AFDRV_BU64748AF, bu64748af_SetI2Cclient_Main, bu64748af_Ioctl_Main,
-	 bu64748af_Release_Main, bu64748af_GetFileName_Main, NULL},
-	{1, AFDRV_BU64253GWZAF, BU64253GWZAF_SetI2Cclient, BU64253GWZAF_Ioctl,
-	 BU64253GWZAF_Release, BU64253GWZAF_GetFileName, NULL},
-	{1, AFDRV_DW9714AF, DW9714AF_SetI2Cclient, DW9714AF_Ioctl,
-	 DW9714AF_Release, DW9714AF_GetFileName, NULL},
-	{1, AFDRV_DW9718SAF, DW9718SAF_SetI2Cclient, DW9718SAF_Ioctl,
-	 DW9718SAF_Release, DW9718SAF_GetFileName, NULL},
-	{1, AFDRV_DW9719TAF, DW9719TAF_SetI2Cclient, DW9719TAF_Ioctl,
-	 DW9719TAF_Release, DW9719TAF_GetFileName, NULL},
-	{1, AFDRV_DW9763AF, DW9763AF_SetI2Cclient, DW9763AF_Ioctl,
-	 DW9763AF_Release, DW9763AF_GetFileName, NULL},
-	{1, AFDRV_DW9800WAF, DW9800WAF_SetI2Cclient, DW9800WAF_Ioctl,
-	DW9800WAF_Release, DW9800WAF_GetFileName, NULL},
-	{1, AFDRV_DW9814AF, DW9814AF_SetI2Cclient, DW9814AF_Ioctl,
-	 DW9814AF_Release, DW9814AF_GetFileName, NULL},
-	{1, AFDRV_DW9839AF, DW9839AF_SetI2Cclient, DW9839AF_Ioctl,
-	 DW9839AF_Release, DW9839AF_GetFileName, NULL},
-	{1, AFDRV_FP5510E2AF, FP5510E2AF_SetI2Cclient, FP5510E2AF_Ioctl,
-	 FP5510E2AF_Release, FP5510E2AF_GetFileName, NULL},
-	{1, AFDRV_DW9718AF, DW9718AF_SetI2Cclient, DW9718AF_Ioctl,
-	 DW9718AF_Release, DW9718AF_GetFileName, NULL},
-	//{1, AFDRV_DW9718GAF, DW9718GAF_SetI2Cclient, DW9718GAF_Ioctl,
-	// DW9718GAF_Release, DW9718GAF_GetFileName, NULL},
-	{1, AFDRV_GT9764AF, GT9764AF_SetI2Cclient, GT9764AF_Ioctl,
-	GT9764AF_Release, GT9764AF_GetFileName, NULL},
-//#ifdef SUPPORT_GT9768AF
+static const struct stAF_DrvList g_stAF_DrvList[] = {
 	{1, AFDRV_GT9768AF, GT9768AF_SetI2Cclient, GT9768AF_Ioctl,
-	GT9768AF_Release, GT9768AF_GetFileName, NULL},
-//#endif
-	{1, AFDRV_LC898217AF, LC898217AF_SetI2Cclient, LC898217AF_Ioctl,
-	 LC898217AF_Release, LC898217AF_GetFileName, NULL},
-	{1, AFDRV_LC898217AFA, LC898217AFA_SetI2Cclient, LC898217AFA_Ioctl,
-	 LC898217AFA_Release, LC898217AFA_GetFileName, NULL},
-	{1, AFDRV_LC898217AFB, LC898217AFB_SetI2Cclient, LC898217AFB_Ioctl,
-	 LC898217AFB_Release, LC898217AFB_GetFileName, NULL},
-	{1, AFDRV_LC898217AFC, LC898217AFC_SetI2Cclient, LC898217AFC_Ioctl,
-	 LC898217AFC_Release, LC898217AFC_GetFileName, NULL},
-	{1, AFDRV_LC898229AF, LC898229AF_SetI2Cclient, LC898229AF_Ioctl,
-	 LC898229AF_Release, LC898229AF_GetFileName, NULL},
-	{1, AFDRV_WV511AAF, WV511AAF_SetI2Cclient, WV511AAF_Ioctl,
-	 WV511AAF_Release, WV511AAF_GetFileName, NULL},
-#endif
+	 GT9768AF_Release, GT9768AF_GetFileName, NULL},
 };
-
-static struct stAF_DrvList *g_pstAF_CurDrv;
-
-static spinlock_t g_AF_SpinLock;
-
-static int g_s4AF_Opened;
-
+static const struct stAF_DrvList *g_pstAF_CurDrv;
+static DEFINE_MUTEX(g_AF_Mutex);
+static DEFINE_SPINLOCK(g_AF_SpinLock);
 static struct i2c_client *g_pstAF_I2Cclient;
-
+static struct platform_device *g_AF_platform;
+static int g_s4AF_Opened;
+static u64 g_AF_generation;
+static struct pid *g_AF_owner;
 static dev_t g_AF_devno;
 static struct cdev *g_pAF_CharDrv;
 static struct class *actuator_class;
 static struct device *lens_device;
-
 static struct regulator *vcamaf_ldo;
 static struct pinctrl *vcamaf_pio;
 static struct pinctrl_state *vcamaf_pio_on;
 static struct pinctrl_state *vcamaf_pio_off;
+static bool vcamaf_reg_enabled, vcamaf_pin_enabled, vcamaf_uncertain;
 
-#define CAMAF_PMIC     "camaf_m1_pmic"
-#define CAMAF_GPIO_ON  "camaf_m1_gpio_on"
-#define CAMAF_GPIO_OFF "camaf_m1_gpio_off"
+struct af_file_context {
+	struct pid *owner;
+	u64 generation;
+};
 
-static void camaf_power_init(void)
+/* Acquire only controls actually mapped on the AF platform node. The qualified
+ * TB132FU node maps neither: sensor supplies remain with the sensor owner.
+ * Do not manufacture a dummy regulator or borrow kd_camera_hw1's supplies.
+ */
+static int camaf_power_init(struct platform_device *pdev)
 {
 	int ret;
-	struct device_node *node, *kd_node;
 
-	/* check if customer camera node defined */
-	node = of_find_compatible_node(
-		NULL, NULL, "mediatek,camera_af_lens");
-
-	if (node) {
-		kd_node = lens_device->of_node;
-		lens_device->of_node = node;
-
-		if (vcamaf_ldo == NULL) {
-			vcamaf_ldo = regulator_get(lens_device, CAMAF_PMIC);
-			if (IS_ERR(vcamaf_ldo)) {
-				ret = PTR_ERR(vcamaf_ldo);
-				vcamaf_ldo = NULL;
-				LOG_INF("cannot get regulator (%d)\n", ret);
-			}
+	if (of_find_property(pdev->dev.of_node, CAMAF_PMIC "-supply", NULL)) {
+		vcamaf_ldo = devm_regulator_get_optional(&pdev->dev, CAMAF_PMIC);
+		if (IS_ERR(vcamaf_ldo)) {
+			ret = PTR_ERR(vcamaf_ldo);
+			vcamaf_ldo = NULL;
+			return dev_err_probe(&pdev->dev, ret, "AF regulator unavailable\n");
 		}
-
-		if (vcamaf_pio == NULL) {
-			vcamaf_pio = devm_pinctrl_get(lens_device);
-			if (IS_ERR(vcamaf_pio)) {
-				ret = PTR_ERR(vcamaf_pio);
-				vcamaf_pio = NULL;
-				pr_info("cannot get pinctrl (%d)\n", ret);
-			} else {
-				vcamaf_pio_on = pinctrl_lookup_state(
-					vcamaf_pio, CAMAF_GPIO_ON);
-
-				if (IS_ERR(vcamaf_pio_on)) {
-					ret = PTR_ERR(vcamaf_pio_on);
-					vcamaf_pio_on = NULL;
-					LOG_INF("cannot get vcamaf_pio_on (%d)\n", ret);
-				}
-
-				vcamaf_pio_off = pinctrl_lookup_state(
-					vcamaf_pio, CAMAF_GPIO_OFF);
-
-				if (IS_ERR(vcamaf_pio_off)) {
-					ret = PTR_ERR(vcamaf_pio_off);
-					vcamaf_pio_off = NULL;
-					LOG_INF("cannot get vcamaf_pio_off (%d)\n", ret);
-				}
-			}
-		}
-
-		lens_device->of_node = kd_node;
+		if (!vcamaf_ldo)
+			return -ENODEV;
 	}
+	if (of_find_property(pdev->dev.of_node, "pinctrl-names", NULL)) {
+		vcamaf_pio = devm_pinctrl_get(&pdev->dev);
+		if (IS_ERR(vcamaf_pio)) {
+			ret = PTR_ERR(vcamaf_pio);
+			vcamaf_pio = NULL;
+			return dev_err_probe(&pdev->dev, ret, "AF pinctrl unavailable\n");
+		}
+		if (!vcamaf_pio)
+			return -ENODEV;
+		vcamaf_pio_on = pinctrl_lookup_state(vcamaf_pio, CAMAF_GPIO_ON);
+		if (IS_ERR_OR_NULL(vcamaf_pio_on))
+			return dev_err_probe(&pdev->dev,
+					     vcamaf_pio_on ? PTR_ERR(vcamaf_pio_on) : -ENODEV,
+					     "AF on state unavailable\n");
+		vcamaf_pio_off = pinctrl_lookup_state(vcamaf_pio, CAMAF_GPIO_OFF);
+		if (IS_ERR_OR_NULL(vcamaf_pio_off))
+			return dev_err_probe(&pdev->dev,
+					     vcamaf_pio_off ? PTR_ERR(vcamaf_pio_off) : -ENODEV,
+					     "AF off state unavailable\n");
+	}
+	return 0;
 }
 
-static void camaf_power_on(void)
+/* g_AF_Mutex owns all enabled flags, file state and driver callbacks. */
+static int camaf_power_off(void)
 {
-	int ret;
+	int ret, result = 0;
 
+	if (vcamaf_reg_enabled) {
+		ret = regulator_disable(vcamaf_ldo);
+		if (ret)
+			result = ret;
+		else
+			vcamaf_reg_enabled = false;
+	}
+	if (vcamaf_pin_enabled) {
+		ret = pinctrl_select_state(vcamaf_pio, vcamaf_pio_off);
+		if (ret && !result)
+			result = ret;
+		if (!ret)
+			vcamaf_pin_enabled = false;
+	}
+	if (result)
+		vcamaf_uncertain = true;
+	return result;
+}
+
+static int camaf_power_on(void)
+{
+	int ret, cleanup;
+
+	if (vcamaf_uncertain)
+		return -EUCLEAN;
 	if (vcamaf_ldo) {
 		ret = regulator_enable(vcamaf_ldo);
-		LOG_INF("regulator enable (%d)\n", ret);
+		if (ret)
+			return ret;
+		vcamaf_reg_enabled = true;
 	}
-
-	if (vcamaf_pio && vcamaf_pio_on) {
+	if (vcamaf_pio) {
 		ret = pinctrl_select_state(vcamaf_pio, vcamaf_pio_on);
-		LOG_INF("pinctrl enable (%d)\n", ret);
+		if (ret) {
+			/* A failed pin transition may still have changed hardware. */
+			vcamaf_pin_enabled = true;
+			cleanup = camaf_power_off();
+			if (cleanup)
+				pr_err("MAINAF power-on unwind failed: %d\n", cleanup);
+			return ret;
+		}
+		vcamaf_pin_enabled = true;
 	}
+	return 0;
 }
 
-static void camaf_power_off(void)
-{
-	int ret;
-
-	if (vcamaf_ldo) {
-		ret = regulator_disable(vcamaf_ldo);
-		LOG_INF("regulator disable (%d)\n", ret);
-	}
-
-	if (vcamaf_pio && vcamaf_pio_off) {
-		ret = pinctrl_select_state(vcamaf_pio, vcamaf_pio_off);
-		LOG_INF("pinctrl disable (%d)\n", ret);
-	}
-}
-
-#ifdef CONFIG_MACH_MT6765
-static int DrvPwrDn1 = 1;
-static int DrvPwrDn2 = 1;
-static int DrvPwrDn3 = 1;
-#endif
-
+/* MT6893's qualified GT9768 PowerDown callback makes no register transfer. */
+void AF_PowerDown(void);
 void AF_PowerDown(void)
 {
-	if (g_pstAF_I2Cclient != NULL) {
-		LOG_INF("+\n");
-		LOG_INF("-\n");
-	}
 }
 EXPORT_SYMBOL(AF_PowerDown);
 
-static long AF_SetMotorName(__user struct stAF_MotorName *pstMotorName)
+static int af_motor_lock(struct pid *owner)
 {
-	long i4RetValue = -1;
-	int i;
-	struct stAF_MotorName stMotorName;
+	int ret = tb132fu_camera_sensor_lock(owner, true);
 
-	if (copy_from_user(&stMotorName, pstMotorName,
-			   sizeof(struct stAF_MotorName)))
-		LOG_INF("copy to user failed when getting motor information\n");
-
-	for (i = 0; i < MAX_NUM_OF_LENS; i++) {
-		if (g_stAF_DrvList[i].uEnable != 1)
-			break;
-
-		LOG_INF("Search Motor Name : %s\n", g_stAF_DrvList[i].uDrvName);
-		stMotorName.uMotorName[STRUCT_MOTOR_NAME - 1] = '\0';
-		if (strcmp(stMotorName.uMotorName,
-			   g_stAF_DrvList[i].uDrvName) == 0) {
-			LOG_INF("Motor Name : %s\n", stMotorName.uMotorName);
-			g_pstAF_CurDrv = &g_stAF_DrvList[i];
-			i4RetValue = g_pstAF_CurDrv->pAF_SetI2Cclient(
-				g_pstAF_I2Cclient, &g_AF_SpinLock,
-				&g_s4AF_Opened);
-			break;
-		}
-	}
-	return i4RetValue;
+	if (ret)
+		return ret;
+	ret = tb132fu_camera_sensor_power_ready(0); /* fitted rear/main */
+	if (ret)
+		tb132fu_camera_sensor_unlock();
+	return ret;
 }
 
-static inline int64_t getCurNS(void)
+static int af_release_driver(struct inode *inode, struct file *file)
 {
-	int64_t ns;
-	struct timespec64 time;
+	int ret = 0, admission;
 
-	time.tv_sec = time.tv_nsec = 0;
-	/* get_monotonic_boottime(&time); */
-	ns = time.tv_sec * 1000000000LL + time.tv_nsec;
-
-	return ns;
-}
-
-/* OIS/EIS Timer & Workqueue */
-static void ois_pos_polling(struct work_struct *data)
-{
-	mutex_lock(&ois_mutex);
 	if (g_pstAF_CurDrv) {
-		if (g_pstAF_CurDrv->pAF_OisGetHallPos) {
-			int PosX = 0, PosY = 0;
-
-			g_pstAF_CurDrv->pAF_OisGetHallPos(&PosX, &PosY);
-			if (g_OisPosIdx >= 0) {
-				OisPosInfo.TimeStamp[g_OisPosIdx] = getCurNS();
-				OisPosInfo.i4OISHallPosX[g_OisPosIdx] = PosX;
-				OisPosInfo.i4OISHallPosY[g_OisPosIdx] = PosY;
-				g_OisPosIdx++;
-				g_OisPosIdx &= OIS_DATA_MASK;
+		if (g_s4AF_Opened == 2) {
+			admission = af_motor_lock(g_AF_owner);
+			if (admission) {
+				/* Power retirement forbids parking transfers. Clear software
+				 * state only and publish why parking was unavailable.
+				 */
+				pr_notice("MAINAF parking unavailable: %d\n", admission);
+				g_s4AF_Opened = 0;
+				ret = g_pstAF_CurDrv->pAF_Release(inode, file);
+				if (!ret)
+					ret = admission;
+			} else {
+				ret = g_pstAF_CurDrv->pAF_Release(inode, file);
+				tb132fu_camera_sensor_unlock();
 			}
+		} else {
+			ret = g_pstAF_CurDrv->pAF_Release(inode, file);
 		}
+		g_pstAF_CurDrv = NULL;
 	}
-	mutex_unlock(&ois_mutex);
+	g_s4AF_Opened = 0;
+	return ret;
 }
 
-static enum hrtimer_restart ois_timer_func(struct hrtimer *timer)
+static long AF_SetMotorName(unsigned long param, bool select)
 {
-	g_GetOisInfoCnt--;
+	struct stAF_MotorName name = {}, output = {};
+	const struct stAF_DrvList *driver = &g_stAF_DrvList[0];
+	int ret;
 
-	if (ois_workqueue != NULL && g_GetOisInfoCnt > 11)
-		queue_work(ois_workqueue, &ois_work);
-
-	if (g_GetOisInfoCnt < 10) {
-		g_EnableTimer = 0;
-		return HRTIMER_NORESTART;
+	if (copy_from_user(&name, (void __user *)param, sizeof(name)))
+		return -EFAULT;
+	name.uMotorName[STRUCT_MOTOR_NAME - 1] = '\0';
+	if (strcmp((char *)name.uMotorName, (const char *)driver->uDrvName))
+		return -ENODEV;
+	if (!select) {
+		ret = driver->pAF_GetFileName(output.uMotorName);
+		if (ret < 0)
+			return ret;
+		if (copy_to_user((void __user *)param, &output, sizeof(output)))
+			return -EFAULT;
+		return 1;
 	}
-
-	hrtimer_forward_now(timer, ktime_set(0, 5000000));
-	return HRTIMER_RESTART;
+	ret = driver->pAF_SetI2Cclient(g_pstAF_I2Cclient,
+				     &g_AF_SpinLock, &g_s4AF_Opened);
+	if (ret > 0)
+		g_pstAF_CurDrv = driver;
+	return ret;
 }
-/* ------------------------- */
 
-/* ////////////////////////////////////////////////////////////// */
-static long AF_Ioctl(struct file *a_pstFile, unsigned int a_u4Command,
-		     unsigned long a_u4Param)
+static long AF_Ioctl(struct file *file, unsigned int command, unsigned long param)
 {
-	long i4RetValue = 0;
+	struct af_file_context *ctx = file->private_data;
+	long ret;
 
-	switch (a_u4Command) {
+	mutex_lock(&g_AF_Mutex);
+	if (!ctx || !g_pstAF_I2Cclient || ctx->generation != g_AF_generation ||
+	    ctx->owner != task_tgid(current) || !g_s4AF_Opened) {
+		ret = -ENODEV;
+		goto out;
+	}
+	switch (command) {
 	case AFIOC_S_SETDRVNAME:
-		i4RetValue = AF_SetMotorName(
-			(__user struct stAF_MotorName *)(a_u4Param));
+		ret = AF_SetMotorName(param, true);
 		break;
-
 	case AFIOC_G_GETDRVNAME:
-		{
-	/* Set Driver Name */
-	int i;
-	struct stAF_MotorName stMotorName = {'\0'};
-	struct stAF_DrvList *pstAF_CurDrv = NULL;
-	__user struct stAF_MotorName *pstMotorName =
-			(__user struct stAF_MotorName *)a_u4Param;
-
-	if (copy_from_user(&stMotorName, pstMotorName,
-			   sizeof(struct stAF_MotorName)))
-		LOG_INF("copy to user failed when getting motor information\n");
-
-	LOG_INF("GETDRVNAME : set driver name(%s)\n", stMotorName.uMotorName);
-
-	for (i = 0; i < MAX_NUM_OF_LENS; i++) {
-		if (g_stAF_DrvList[i].uEnable != 1)
-			break;
-
-		LOG_INF("Search Motor Name : %s\n", g_stAF_DrvList[i].uDrvName);
-		stMotorName.uMotorName[STRUCT_MOTOR_NAME - 1] = '\0';
-		if (strcmp(stMotorName.uMotorName,
-			   g_stAF_DrvList[i].uDrvName) == 0) {
-			LOG_INF("Motor Name : %s\n", stMotorName.uMotorName);
-			pstAF_CurDrv = &g_stAF_DrvList[i];
-			break;
-		}
-	}
-
-	/* Get File Name */
-	if (pstAF_CurDrv) {
-		if (pstAF_CurDrv->pAF_GetFileName) {
-			__user struct stAF_MotorName *pstMotorName =
-			(__user struct stAF_MotorName *)a_u4Param;
-			struct stAF_MotorName MotorFileName;
-
-			pstAF_CurDrv->pAF_GetFileName(
-					MotorFileName.uMotorName);
-			i4RetValue = 1;
-			LOG_INF("GETDRVNAME : get file name(%s)\n",
-				MotorFileName.uMotorName);
-			if (copy_to_user(
-				    pstMotorName, &MotorFileName,
-				    sizeof(struct stAF_MotorName)))
-				LOG_INF("copy to user failed\n");
-		}
-	}
-		}
+		ret = AF_SetMotorName(param, false);
 		break;
-
 	case AFIOC_S_SETDRVINIT:
-		spin_lock(&g_AF_SpinLock);
 		g_s4AF_Opened = 1;
-		spin_unlock(&g_AF_SpinLock);
+		ret = 0;
 		break;
-
 	case AFIOC_S_SETPOWERDOWN:
-		AF_PowerDown();
-		i4RetValue = 1;
+		ret = 1; /* qualified MT6893 callback is a no-op */
 		break;
-
 	case AFIOC_G_OISPOSINFO:
-		if (g_pstAF_CurDrv) {
-			if (g_pstAF_CurDrv->pAF_OisGetHallPos) {
-				__user struct stAF_OisPosInfo *pstOisPosInfo =
-					(__user struct stAF_OisPosInfo *)
-						a_u4Param;
-
-				mutex_lock(&ois_mutex);
-
-				if (copy_to_user(
-					    pstOisPosInfo, &OisPosInfo,
-					    sizeof(struct stAF_OisPosInfo)))
-					LOG_INF("copy to user failed\n");
-
-				g_OisPosIdx = 0;
-				g_GetOisInfoCnt = 100;
-				memset(&OisPosInfo, 0, sizeof(OisPosInfo));
-				mutex_unlock(&ois_mutex);
-
-				if (g_EnableTimer == 0) {
-					/* Start Timer */
-					hrtimer_start(&ois_timer,
-						      ktime_set(0, 50000000),
-						      HRTIMER_MODE_REL);
-					g_EnableTimer = 1;
-				}
-			}
-		}
+		ret = 0; /* GT9768 has no Hall/OIS callback, as in the donor */
 		break;
-
-	default:
-		if (g_pstAF_CurDrv) {
-			if (g_pstAF_CurDrv->pAF_Ioctl)
-				i4RetValue = g_pstAF_CurDrv->pAF_Ioctl(
-					a_pstFile, a_u4Command, a_u4Param);
+	case AFIOC_T_MOVETO:
+		if (!g_pstAF_CurDrv) {
+			ret = -ENODEV;
+			break;
 		}
+		ret = af_motor_lock(ctx->owner);
+		if (ret)
+			break;
+		ret = g_pstAF_CurDrv->pAF_Ioctl(file, command, param);
+		tb132fu_camera_sensor_unlock();
+		break;
+	default:
+		ret = g_pstAF_CurDrv ?
+			g_pstAF_CurDrv->pAF_Ioctl(file, command, param) : -ENODEV;
 		break;
 	}
-
-	return i4RetValue;
+	if (ret < 0)
+		pr_notice_ratelimited("MAINAF ioctl 0x%x failed: %ld\n", command, ret);
+out:
+	mutex_unlock(&g_AF_Mutex);
+	return ret;
 }
 
 #ifdef CONFIG_COMPAT
-static long AF_Ioctl_Compat(struct file *a_pstFile, unsigned int a_u4Command,
-			    unsigned long a_u4Param)
+static long AF_Ioctl_Compat(struct file *file, unsigned int command,
+			    unsigned long param)
 {
-	long i4RetValue = 0;
-
-	i4RetValue = AF_Ioctl(a_pstFile, a_u4Command,
-			      (unsigned long)compat_ptr(a_u4Param));
-
-	return i4RetValue;
+	/* Only pointer commands are translated; MOVETO/INF/MACRO are scalar. */
+	switch (command) {
+	case AFIOC_S_SETDRVNAME:
+	case AFIOC_G_GETDRVNAME:
+	case AFIOC_G_MOTORINFO:
+		param = (unsigned long)compat_ptr(param);
+		break;
+	default:
+		break;
+	}
+	return AF_Ioctl(file, command, param);
 }
 #endif
 
-/* Main jobs: */
-/* 1.check for device-specified errors, device not ready. */
-/* 2.Initialize the device if it is opened for the first time. */
-/* 3.Update f_op pointer. */
-/* 4.Fill data structures into private_data */
-/* CAM_RESET */
-static int AF_Open(struct inode *a_pstInode, struct file *a_pstFile)
+static int AF_Open(struct inode *inode, struct file *file)
 {
-	LOG_INF("Start\n");
+	struct af_file_context *ctx;
+	int ret;
 
-	spin_lock(&g_AF_SpinLock);
-	if (g_s4AF_Opened) {
-		spin_unlock(&g_AF_SpinLock);
-		LOG_INF("The device is opened\n");
-		return -EBUSY;
+	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ctx->owner = get_task_pid(current, PIDTYPE_TGID);
+	mutex_lock(&g_AF_Mutex);
+	if (!g_pstAF_I2Cclient || inode->i_cdev != g_pAF_CharDrv) {
+		ret = -ENODEV;
+		goto fail;
 	}
+	if (g_s4AF_Opened) {
+		ret = -EBUSY;
+		goto fail;
+	}
+	ret = camaf_power_on();
+	if (ret)
+		goto fail;
+	ctx->generation = g_AF_generation;
+	g_AF_owner = ctx->owner;
 	g_s4AF_Opened = 1;
-	spin_unlock(&g_AF_SpinLock);
-
-	camaf_power_init();
-	camaf_power_on();
-
-	/* OIS/EIS Timer & Workqueue */
-	/* init work queue */
-	INIT_WORK(&ois_work, ois_pos_polling);
-
-	/* init timer */
-	hrtimer_init(&ois_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	ois_timer.function = ois_timer_func;
-
-	g_EnableTimer = 0;
-	/* ------------------------- */
-
-	LOG_INF("End\n");
-
+	file->private_data = ctx;
+	mutex_unlock(&g_AF_Mutex);
 	return 0;
+fail:
+	mutex_unlock(&g_AF_Mutex);
+	put_pid(ctx->owner);
+	kfree(ctx);
+	return ret;
 }
 
-/* Main jobs: */
-/* 1.Deallocate anything that "open" allocated in private_data. */
-/* 2.Shut down the device on last close. */
-/* 3.Only called once on last time. */
-/* Q1 : Try release multiple times. */
-static int AF_Release(struct inode *a_pstInode, struct file *a_pstFile)
+static int AF_Release(struct inode *inode, struct file *file)
 {
-	LOG_INF("Start\n");
+	struct af_file_context *ctx = file->private_data;
+	int ret = 0, power_ret;
 
-	if (g_pstAF_CurDrv) {
-		g_pstAF_CurDrv->pAF_Release(a_pstInode, a_pstFile);
-		g_pstAF_CurDrv = NULL;
-	} else {
-		spin_lock(&g_AF_SpinLock);
-		g_s4AF_Opened = 0;
-		spin_unlock(&g_AF_SpinLock);
+	mutex_lock(&g_AF_Mutex);
+	if (ctx && ctx->generation == g_AF_generation) {
+		ret = af_release_driver(inode, file);
+		power_ret = camaf_power_off();
+		if (!ret)
+			ret = power_ret;
+		g_AF_owner = NULL;
 	}
-
-	camaf_power_off();
-
-	/* OIS/EIS Timer & Workqueue */
-	/* Cancel Timer */
-	hrtimer_cancel(&ois_timer);
-
-	/* flush work queue */
-	flush_work(&ois_work);
-
-	if (ois_workqueue) {
-		flush_workqueue(ois_workqueue);
-		destroy_workqueue(ois_workqueue);
-		ois_workqueue = NULL;
+	file->private_data = NULL;
+	mutex_unlock(&g_AF_Mutex);
+	if (ctx) {
+		put_pid(ctx->owner);
+		kfree(ctx);
 	}
-	/* ------------------------- */
-
-	LOG_INF("End\n");
-
-	return 0;
+	if (ret)
+		pr_notice("MAINAF release failed: %d\n", ret);
+	return ret;
 }
 
 static const struct file_operations g_stAF_fops = {
@@ -567,203 +363,168 @@ static const struct file_operations g_stAF_fops = {
 #endif
 };
 
-static inline int Register_AF_CharDrv(void)
+static int Register_AF_CharDrv(struct i2c_client *client)
 {
-	LOG_INF("Start\n");
+	int ret;
 
-	/* Allocate char driver no. */
-	if (alloc_chrdev_region(&g_AF_devno, 0, 1, AF_DRVNAME)) {
-		LOG_INF("Allocate device no failed\n");
-
-		return -EAGAIN;
-	}
-	/* Allocate driver */
+	ret = alloc_chrdev_region(&g_AF_devno, 0, 1, AF_DRVNAME);
+	if (ret)
+		return ret;
 	g_pAF_CharDrv = cdev_alloc();
-
-	if (g_pAF_CharDrv == NULL) {
-		unregister_chrdev_region(g_AF_devno, 1);
-
-		LOG_INF("Allocate mem for kobject failed\n");
-
-		return -ENOMEM;
+	if (!g_pAF_CharDrv) {
+		ret = -ENOMEM;
+		goto unregister_number;
 	}
-	/* Attatch file operation. */
-	cdev_init(g_pAF_CharDrv, &g_stAF_fops);
-
+	g_pAF_CharDrv->ops = &g_stAF_fops;
 	g_pAF_CharDrv->owner = THIS_MODULE;
-
-	/* Add to system */
-	if (cdev_add(g_pAF_CharDrv, g_AF_devno, 1)) {
-		LOG_INF("Attatch file operation failed\n");
-
-		unregister_chrdev_region(g_AF_devno, 1);
-
-		return -EAGAIN;
+	ret = cdev_add(g_pAF_CharDrv, g_AF_devno, 1);
+	if (ret) {
+		kobject_put(&g_pAF_CharDrv->kobj);
+		goto unregister_number;
 	}
-
 	actuator_class = class_create(AF_DRIVER_CLASS_NAME);
 	if (IS_ERR(actuator_class)) {
-		int ret = PTR_ERR(actuator_class);
-
-		LOG_INF("Unable to create class, err = %d\n", ret);
-		return ret;
+		ret = PTR_ERR(actuator_class);
+		goto delete_cdev;
 	}
-
-	lens_device = device_create(actuator_class, NULL, g_AF_devno, NULL,
-				    AF_DRVNAME);
-
-	if (lens_device == NULL)
-		return -EIO;
-
-	LOG_INF("End\n");
+	lens_device = device_create(actuator_class, &client->dev, g_AF_devno,
+				    NULL, AF_DRVNAME);
+	if (IS_ERR(lens_device)) {
+		ret = PTR_ERR(lens_device);
+		class_destroy(actuator_class);
+		goto delete_cdev;
+	}
 	return 0;
-}
-
-static inline void Unregister_AF_CharDrv(void)
-{
-	LOG_INF("Start\n");
-
-	/* Release char driver */
+delete_cdev:
 	cdev_del(g_pAF_CharDrv);
-
+unregister_number:
+	g_pAF_CharDrv = NULL;
+	actuator_class = NULL;
+	lens_device = NULL;
 	unregister_chrdev_region(g_AF_devno, 1);
-
-	device_destroy(actuator_class, g_AF_devno);
-
-	class_destroy(actuator_class);
-
-	LOG_INF("End\n");
+	return ret;
 }
 
-/* //////////////////////////////////////////////////////////////////// */
+static int AF_i2c_probe(struct i2c_client *client)
+{
+	u32 adapter_id;
+	int ret;
 
-static int AF_i2c_probe(struct i2c_client *client);
-static void AF_i2c_remove(struct i2c_client *client);
-static const struct i2c_device_id AF_i2c_id[] = {{AF_DRVNAME, 0}, {} };
-
-/* TOOL : kernel-3.10\tools\dct */
-/* PATH : vendor\mediatek\proprietary\custom\#project#\kernel\dct\dct */
-#if I2C_CONFIG_SETTING == 2
-static const struct of_device_id MAINAF_of_match[] = {
-	{.compatible = "mediatek,CAMERA_MAIN_AF"}, {},
-};
-#endif
-
-static struct i2c_driver AF_i2c_driver = {
-	.probe = AF_i2c_probe,
-	.remove = AF_i2c_remove,
-	.driver.name = AF_DRVNAME,
-#if I2C_CONFIG_SETTING == 2
-	.driver.of_match_table = MAINAF_of_match,
-#endif
-	.id_table = AF_i2c_id,
-};
+	if (client->addr != 0x72 ||
+	    of_property_read_u32(client->adapter->dev.of_node, "id", &adapter_id) ||
+	    adapter_id != 2 || !i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+		return -ENODEV;
+	mutex_lock(&g_AF_Mutex);
+	if (g_pstAF_I2Cclient) {
+		ret = -EBUSY;
+		goto out;
+	}
+	g_AF_generation++;
+	g_s4AF_Opened = 0;
+	g_pstAF_CurDrv = NULL;
+	g_AF_owner = NULL;
+	g_pstAF_I2Cclient = client;
+	ret = Register_AF_CharDrv(client);
+	if (ret)
+		g_pstAF_I2Cclient = NULL;
+	else
+		dev_info(&client->dev, "MAINAF GT9768 ready: adapter=%d client=0x72 motor=0x0c\n",
+			 client->adapter->nr);
+out:
+	mutex_unlock(&g_AF_Mutex);
+	return ret;
+}
 
 static void AF_i2c_remove(struct i2c_client *client)
 {
-	Unregister_AF_CharDrv();
+	int ret, power_ret;
+
+	mutex_lock(&g_AF_Mutex);
+	ret = af_release_driver(NULL, NULL);
+	power_ret = camaf_power_off();
+	if (ret || power_ret)
+		dev_notice(&client->dev, "AF remove closure: motor=%d power=%d\n", ret, power_ret);
+	g_pstAF_I2Cclient = NULL;
+	g_AF_owner = NULL;
+	g_AF_generation++;
+	device_destroy(actuator_class, g_AF_devno);
+	class_destroy(actuator_class);
+	cdev_del(g_pAF_CharDrv);
+	unregister_chrdev_region(g_AF_devno, 1);
+	lens_device = NULL;
+	actuator_class = NULL;
+	g_pAF_CharDrv = NULL;
+	mutex_unlock(&g_AF_Mutex);
 }
 
-/* Kirby: add new-style driver {*/
-static int AF_i2c_probe(struct i2c_client *client)
-{
-	int i4RetValue = 0;
-
-	LOG_INF("Start\n");
-
-	/* Kirby: add new-style driver { */
-	g_pstAF_I2Cclient = client;
-
-	/* Register char driver */
-	i4RetValue = Register_AF_CharDrv();
-
-	if (i4RetValue) {
-
-		LOG_INF(" register char device failed!\n");
-
-		return i4RetValue;
-	}
-#if defined(CONFIG_MOT_TAIPEI_CAMERA_PROJECT)
-	aw86006_ois_init(g_pstAF_I2Cclient);
-#endif
-	spin_lock_init(&g_AF_SpinLock);
-
-	LOG_INF("Attached!!\n");
-
-	return 0;
-}
+static const struct of_device_id MAINAF_of_match[] = {
+	{.compatible = "mediatek,camera_main_af"}, {}
+};
+static const struct i2c_device_id AF_i2c_id[] = {{AF_DRVNAME, 0}, {}};
+static struct i2c_driver AF_i2c_driver = {
+	.probe = AF_i2c_probe,
+	.remove = AF_i2c_remove,
+	.driver = {.name = AF_DRVNAME, .of_match_table = MAINAF_of_match},
+	.id_table = AF_i2c_id,
+};
 
 static int AF_probe(struct platform_device *pdev)
 {
-	return i2c_add_driver(&AF_i2c_driver);
+	int ret;
+
+	mutex_lock(&g_AF_Mutex);
+	if (g_AF_platform || vcamaf_uncertain) {
+		ret = g_AF_platform ? -EBUSY : -EUCLEAN;
+		mutex_unlock(&g_AF_Mutex);
+		return ret;
+	}
+	ret = camaf_power_init(pdev);
+	if (!ret)
+		g_AF_platform = pdev;
+	else {
+		/* A failed devm probe releases these handles before retry. */
+		vcamaf_ldo = NULL;
+		vcamaf_pio = NULL;
+		vcamaf_pio_on = NULL;
+		vcamaf_pio_off = NULL;
+	}
+	mutex_unlock(&g_AF_Mutex);
+	if (ret)
+		return ret; /* including retryable EPROBE_DEFER */
+	ret = i2c_add_driver(&AF_i2c_driver);
+	if (ret) {
+		mutex_lock(&g_AF_Mutex);
+		g_AF_platform = NULL;
+		vcamaf_ldo = NULL;
+		vcamaf_pio = NULL;
+		vcamaf_pio_on = NULL;
+		vcamaf_pio_off = NULL;
+		mutex_unlock(&g_AF_Mutex);
+	}
+	return ret;
 }
 
 static void AF_remove(struct platform_device *pdev)
 {
 	i2c_del_driver(&AF_i2c_driver);
+	mutex_lock(&g_AF_Mutex);
+	g_AF_platform = NULL;
+	vcamaf_ldo = NULL;
+	vcamaf_pio = NULL;
+	vcamaf_pio_on = NULL;
+	vcamaf_pio_off = NULL;
+	mutex_unlock(&g_AF_Mutex);
 }
 
-static int AF_suspend(struct platform_device *pdev, pm_message_t mesg)
-{
-	return 0;
-}
-
-static int AF_resume(struct platform_device *pdev)
-{
-	return 0;
-}
-
-#ifdef CONFIG_OF
 static const struct of_device_id gaf_of_device_id[] = {
-	{.compatible = "mediatek,camera_af_lens",},
-	{}
+	{.compatible = "mediatek,camera_af_lens"}, {}
 };
-#endif
-
-/* platform structure */
 static struct platform_driver g_stAF_Driver = {
 	.probe = AF_probe,
 	.remove = AF_remove,
-	.suspend = AF_suspend,
-	.resume = AF_resume,
-	.driver = {
-		.name = PLATFORM_DRIVER_NAME,
-		.owner = THIS_MODULE,
-#ifdef CONFIG_OF
-		.of_match_table = gaf_of_device_id,
-#endif
-	} };
-
-static struct platform_device g_stAF_device = {
-	.name = PLATFORM_DRIVER_NAME, .id = 0, .dev = {} };
-
-static int __init MAINAF_i2C_init(void)
-{
-#if I2C_CONFIG_SETTING == 1
-	i2c_register_board_info(LENS_I2C_BUSNUM, &kd_lens_dev, 1);
-#endif
-
-	if (platform_device_register(&g_stAF_device)) {
-		LOG_INF("failed to register AF driver\n");
-		return -ENODEV;
-	}
-
-	if (platform_driver_register(&g_stAF_Driver)) {
-		LOG_INF("Failed to register AF driver\n");
-		return -ENODEV;
-	}
-
-	return 0;
-}
-
-static void __exit MAINAF_i2C_exit(void)
-{
-	platform_driver_unregister(&g_stAF_Driver);
-	platform_device_unregister(&g_stAF_device);
-}
-module_init(MAINAF_i2C_init);
-module_exit(MAINAF_i2C_exit);
-
-MODULE_DESCRIPTION("MAINAF lens module driver");
-MODULE_AUTHOR("KY Chen <ky.chen@Mediatek.com>");
+	.driver = {.name = PLATFORM_DRIVER_NAME, .of_match_table = gaf_of_device_id},
+};
+/* The live camera_af_hw_node is the sole registration owner. */
+module_platform_driver(g_stAF_Driver);
+MODULE_DESCRIPTION("TB132FU MAINAF GT9768 lens driver");
 MODULE_LICENSE("GPL");

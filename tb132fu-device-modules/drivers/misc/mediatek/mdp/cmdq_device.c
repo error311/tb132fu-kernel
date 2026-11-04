@@ -285,13 +285,46 @@ phys_addr_t cmdq_dev_get_reference_PA(const char *ref_name, int index)
 	return start_pa;
 }
 
+/* K52's Lenovo binding uses an underscore; never publish an unqualified PA. */
+static phys_addr_t cmdq_dev_tb132fu_mutex_pa(struct device_node *node)
+{
+	struct device_node *mutex;
+	struct resource res;
+	phys_addr_t pa = 0;
+
+	if (!node || !of_device_is_compatible(node, "mediatek,mdp_rdma0") ||
+	    of_address_to_resource(node, 0, &res) ||
+	    !(res.flags & IORESOURCE_MEM) ||
+	    res.start != 0x1f006000 || res.end != 0x1f006fff)
+		return 0;
+
+	mutex = of_parse_phandle(node, "mm_mutex", 0);
+	if (!mutex)
+		return 0;
+
+	if (of_device_is_available(mutex) &&
+	    of_device_is_compatible(mutex, "mediatek,mdp_mutex") &&
+	    !of_address_to_resource(mutex, 0, &res) &&
+	    (res.flags & IORESOURCE_MEM) &&
+	    res.start == 0x1f001000 && res.end == 0x1f001fff)
+		pa = res.start;
+
+	of_node_put(mutex);
+	return pa;
+}
+
 /* Get MDP base address to user space */
 void cmdq_dev_init_MDP_PA(struct device_node *node)
 {
 	u32 *pMDPBaseAddress = cmdq_core_get_dts_data()->MDPBaseAddress;
 	phys_addr_t module_pa_start = 0;
 
-	module_pa_start = cmdq_dev_get_reference_PA("mm-mutex", 0);
+	if (of_machine_is_compatible("lenovo,tb132fu")) {
+		pMDPBaseAddress[CMDQ_MDP_PA_BASE_MM_MUTEX] = 0;
+		module_pa_start = cmdq_dev_tb132fu_mutex_pa(node);
+	} else {
+		module_pa_start = cmdq_dev_get_reference_PA("mm-mutex", 0);
+	}
 
 	if (!module_pa_start)
 		CMDQ_ERR("DEV: init mm_mutex PA fail!!\n");
@@ -370,6 +403,19 @@ void cmdq_dev_get_event_value_by_name(struct device_node *node,
 			break;
 
 		status = of_property_read_u32(node, dts_name, &event_value);
+		/* The qualified TB132FU DT uses K52's underscore event names. */
+		if (status < 0 && of_machine_is_compatible("lenovo,tb132fu") &&
+		    !of_find_property(node, dts_name, NULL)) {
+			char legacy_name[64];
+			size_t i;
+
+			if (strscpy(legacy_name, dts_name, sizeof(legacy_name)) < 0)
+				break;
+			for (i = 0; legacy_name[i]; i++)
+				if (legacy_name[i] == '-')
+					legacy_name[i] = '_';
+			status = of_property_read_u32(node, legacy_name, &event_value);
+		}
 		if (status < 0)
 			break;
 

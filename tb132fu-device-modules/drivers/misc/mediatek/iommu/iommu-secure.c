@@ -8,18 +8,26 @@
 #endif
 #define pr_fmt(fmt)    "mtk_iommu: secure " fmt
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../../iommu/mtk_iommu.h"
+#endif
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/of_platform.h>
 #include <linux/module.h>
+#include <linux/tb132fu_native_screen.h>
 #include <linux/debugfs.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/sched/clock.h>
 #include <linux/export.h>
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "../../../../include/linux/soc/mediatek/mtk_sip_svc.h"
+#else
 #include <linux/soc/mediatek/mtk_sip_svc.h>
+#endif
 #include <linux/arm-smccc.h>
 #include "mtk_iommu.h"
 #include "iommu_secure.h"
@@ -738,6 +746,15 @@ static void __exit mtk_iommu_sec_exit(void)
 		platform_driver_unregister(mtk_iommu_bk_drivers[i]);
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+int __init tb132fu_native_register_iommu_secure(void)
+{
+	if (!tb132fu_native_screen_registration_allowed(TB132FU_NATIVE_IOMMU_SECURE))
+		return -EPERM;
+	return mtk_iommu_sec_init();
+}
+#else
 module_init(mtk_iommu_sec_init);
+#endif
 module_exit(mtk_iommu_sec_exit);
 MODULE_LICENSE("GPL");

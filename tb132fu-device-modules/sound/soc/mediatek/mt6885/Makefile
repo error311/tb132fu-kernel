@@ -32,3 +32,4 @@ snd-soc-mt6885-afe-objs += \
 
 # machine driver
 obj-$(CONFIG_SND_SOC_MT6885_MT6359P) += mt6885-mt6359p.o
+obj-$(CONFIG_SND_SOC_MT6885_MT6359_TB132FU) += mt6885-mt6359-tb132fu.o

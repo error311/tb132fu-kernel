@@ -610,6 +610,69 @@ static int mtk_pmic_key_setup(struct mtk_pmic_keys *keys,
 	return 0;
 }
 
+/* TB132FU's legacy DT names Volume Down as the keypad reset key, but the
+ * physical button is the MT6359P HOMEKEY interrupt. The PMIC keys node only
+ * describes Power, so register that second interrupt from the existing
+ * keypad mapping without changing the packaged DTB or DTBO.
+ */
+static int tb132fu_pmic_vol_down_setup(struct platform_device *pdev,
+		struct mtk_pmic_keys *keys,
+		const struct mtk_pmic_regs *regs, unsigned int release_offset)
+{
+	struct mtk_pmic_keys_info *info = &keys->keys[MTK_PMIC_HOMEKEY_INDEX];
+	struct device_node *kp;
+	u32 code;
+	int ret;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_device_is_compatible(pdev->dev.of_node,
+				     "mediatek,mt6359p-keys"))
+		return 0;
+
+	kp = of_find_node_by_path("/kp@10010000");
+	if (!kp)
+		return 0;
+	ret = of_property_read_u32(kp, "mediatek,kpd-sw-rstkey", &code);
+	of_node_put(kp);
+	if (ret || code != KEY_VOLUMEDOWN)
+		return 0;
+
+	info->regs = &regs->keys_regs[MTK_PMIC_HOMEKEY_INDEX];
+	info->irq = platform_get_irq(pdev, MTK_PMIC_HOMEKEY_INDEX);
+	if (info->irq < 0)
+		return info->irq;
+	info->release_irq_num = platform_get_irq(pdev,
+				MTK_PMIC_HOMEKEY_INDEX + release_offset);
+	if (info->release_irq_num < 0)
+		return info->release_irq_num;
+	info->keycode = code;
+	info->keys = keys;
+	ret = devm_request_threaded_irq(keys->dev, info->irq, NULL,
+			mtk_pmic_keys_irq_handler_thread,
+			IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
+			"mtk-pmic-keys", info);
+	if (ret)
+		return ret;
+	ret = devm_request_threaded_irq(keys->dev, info->release_irq_num,
+			NULL, mtk_pmic_keys_release_irq_handler_thread,
+			IRQF_ONESHOT | IRQF_TRIGGER_HIGH,
+			"mtk-pmic-keys", info);
+	if (ret)
+		goto free_press;
+	ret = regmap_update_bits(keys->regmap, info->regs->intsel_reg,
+			info->regs->intsel_mask, info->regs->intsel_mask);
+	if (ret)
+		goto free_release;
+	input_set_capability(keys->input_dev, EV_KEY, info->keycode);
+	dev_info(&pdev->dev, "TB132FU Volume Down PMIC key ready\n");
+	return 0;
+free_release:
+	devm_free_irq(keys->dev, info->release_irq_num, info);
+free_press:
+	devm_free_irq(keys->dev, info->irq, info);
+	return ret;
+}
+
 static int keypad_pinctrl_init(struct mtk_pmic_keys *keys)
 {
 	int ret = 0;
@@ -803,6 +866,13 @@ static int mtk_pmic_keys_probe(struct platform_device *pdev)
 		}
 
 		index++;
+	}
+	if (keycount == 1 && index == 1) {
+		error = tb132fu_pmic_vol_down_setup(pdev, keys,
+				mtk_pmic_regs, release_irq_interval);
+		if (error)
+			dev_warn(&pdev->dev,
+				 "TB132FU Volume Down setup failed: %d\n", error);
 	}
 
 	pwrkey_scp_enable = of_property_read_bool(keys->dev->of_node,

@@ -4,6 +4,12 @@
  */
 
 #include <linux/cpufreq.h>
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/overflow.h>
+#include <linux/slab.h>
+#include <linux/timekeeping.h>
+#include <linux/soc/mediatek/mtk_tb132fu_flash_budget.h>
 #include <linux/energy_model.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -20,7 +26,9 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 
+#if IS_ENABLED(CONFIG_MTK_DYNAMIC_LOADING_POWER_THROTTLING)
 #include "mtk_dynamic_loading_throttling.h"
+#endif
 #include "mtk_pbm.h"
 #include "mtk_pbm_common.h"
 #if IS_ENABLED(CONFIG_MTK_MDPM) || IS_ENABLED(CONFIG_MTK_MDPM_LEGACY)
@@ -263,6 +271,8 @@ static void mtk_gpufreq_get_max_min_pb(void)
 #endif
 }
 
+ #include "tb132fu_flash_budget.inc"
+
 static void pbm_allocate_budget_manager(void)
 {
 	int _dlpt, md1, dlpt, cpu, gpu, flash, tocpu, togpu;
@@ -372,7 +382,7 @@ static bool pbm_func_enable_check(void)
 	struct pbm *pwrctrl = &pbm_ctrl;
 
 	if (!pwrctrl->pbm_drv_done) {
-		pr_info_ratelimited("pwrctrl->pbm_drv_done: %d\n", pwrctrl->pbm_drv_done);
+		pr_info_once("pwrctrl->pbm_drv_done: %d\n", pwrctrl->pbm_drv_done);
 		return false;
 	}
 
@@ -1030,6 +1040,15 @@ static void pbm_remove(struct platform_device *pdev)
 {
 	struct cpu_pbm_policy *pbm_policy, *pbm_policy_t;
 
+	mutex_lock(&pbm_mutex);
+	if (tb132fu_flash_budget_owner) {
+		tb132fu_flash_budget_owner->poisoned = true;
+		pbm_ctrl.pbm_drv_done = 0;
+		mutex_unlock(&pbm_mutex);
+		return; /* Retain live policy/module/provider references through reset. */
+	}
+	pbm_ctrl.pbm_drv_done = 0;
+	mutex_unlock(&pbm_mutex);
 	cancel_delayed_work_sync(&poll_queue);
 	//unlimit CG
 	mtk_cpu_dlpt_unlimit_by_pbm();

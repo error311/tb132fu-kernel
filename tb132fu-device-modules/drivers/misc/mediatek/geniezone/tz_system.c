@@ -183,6 +183,12 @@ static int _tipc_k_connect_retry(struct tipc_k_handle *h, const char *port_name)
 	int rc = 0;
 	int retry = 0;
 
+	/* Both private callers own an unpublished, initially empty local handle.
+	 * The channel callbacks retain dn, never this temporary handle address.
+	 */
+	if (!h || h->dn)
+		return -EINVAL;
+
 	do {
 		if (unlikely(IS_RESTARTSYS_ERROR(rc))) {
 			struct tipc_dn_chan *dn = h->dn;
@@ -194,14 +200,20 @@ static int _tipc_k_connect_retry(struct tipc_k_handle *h, const char *port_name)
 				return 0;
 			}
 			KREE_DEBUG("%s: disconnect and retry!\n", __func__);
-			gz_tipc_k_disconnect(h);
+			if (h->dn) {
+				gz_tipc_k_disconnect(h);
+				/* The real destructor drops dn ownership but leaves h stale. */
+				h->dn = NULL;
+			}
 		}
 		rc = gz_tipc_k_connect(h, port_name);
 		retry++;
 	} while (_tipc_retry_check_and_wait(rc, retry, 2));
 
-	if (rc != 0 && h)
+	if (rc != 0 && h->dn) {
 		gz_tipc_k_disconnect(h);
+		h->dn = NULL;
+	}
 
 	return rc;
 }
@@ -247,7 +259,6 @@ int32_t _setSessionHandle(const struct tipc_k_handle h)
 	return session;
 }
 
-void _clearSessionHandle(const int32_t session);
 
 int _getSessionHandle(int32_t session, struct tipc_k_handle **h)
 {
@@ -286,26 +297,12 @@ static inline struct tipc_dn_chan *_HandleToChanInfo(
 			(struct tipc_dn_chan *)(handle->dn) : NULL;
 }
 
-void _clearSessionHandle(const int32_t session)
+/* Private normal-slot helper: the sole Close caller already owns this lock. */
+static void _clearSessionHandle_locked(struct tipc_k_handle *h)
 {
-	struct tipc_k_handle *session_handle = _FdToHandle(session);
-	bool is_locked = false;
-
+	lockdep_assert_held(&h->sess_lock);
 	mutex_lock(&fd_mutex);
-
-	do {
-		if (IS_ERR_OR_NULL((const void *)session_handle))
-			break;
-		is_locked = mutex_is_locked(&session_handle->sess_lock);
-		if (!is_locked)
-			mutex_lock(&session_handle->sess_lock);
-
-		session_handle->dn = NULL;
-	} while (false);
-
-	if (!IS_ERR_OR_NULL((const void *)session_handle) && !is_locked)
-		mutex_unlock(&session_handle->sess_lock);
-
+	h->dn = NULL;
 	mutex_unlock(&fd_mutex);
 }
 
@@ -340,23 +337,49 @@ TZ_RESULT KREE_SessionToTID(KREE_SESSION_HANDLE session, enum tee_id_t *o_tid)
 }
 EXPORT_SYMBOL(KREE_SessionToTID);
 
-static TZ_RESULT KREE_OpenSysFd(uint32_t tee_id)
+/* Caller holds its distinct normal-slot lock, never this system-slot lock. */
+static TZ_RESULT KREE_GetSysFd(uint32_t tee_id, bool create, int32_t *fd)
 {
-	TZ_RESULT ret = TZ_RESULT_SUCCESS;
+	struct tipc_k_handle *h;
+	struct tipc_k_handle pending = { .dn = NULL };
+	TZ_RESULT ret = TZ_RESULT_ERROR_GENERIC;
+	int rc;
 
-	ret = _tipc_k_connect_retry(&_sys_service_h[tee_id],
-				    gz_sys_service_name[tee_id]);
-	if (ret < 0) {
-		KREE_DEBUG("%s: Failed to connect to service, ret = %d\n",
-			   __func__, ret);
-		return TZ_RESULT_ERROR_COMMUNICATION;
+	*fd = -1;
+	if (!is_tee_id(tee_id))
+		return TZ_RESULT_ERROR_GENERIC;
+
+	h = &_sys_service_h[tee_id];
+	mutex_lock(&h->sess_lock);
+	if (_sys_service_Fd[tee_id] >= 0) {
+		if (_sys_service_Fd[tee_id] !=
+			    KREE_SESSION_HANDLE_MAX_SIZE + tee_id ||
+		    IS_ERR_OR_NULL(h->dn))
+			goto out;
+	} else {
+		/* Do not overwrite an inconsistent, possibly still-owned channel. */
+		if (_sys_service_Fd[tee_id] != -1 || h->dn || !create)
+			goto out;
+
+		/* The private retry owns pending; publish only its successful channel. */
+		rc = _tipc_k_connect_retry(&pending, gz_sys_service_name[tee_id]);
+		if (rc) {
+			KREE_DEBUG("%s: Failed to connect to service, ret = %d\n",
+				   __func__, rc);
+			ret = TZ_RESULT_ERROR_COMMUNICATION;
+			goto out;
+		}
+		if (IS_ERR_OR_NULL(pending.dn)) {
+			ret = TZ_RESULT_ERROR_COMMUNICATION;
+			goto out;
+		}
+		h->dn = pending.dn;
+		_sys_service_Fd[tee_id] = KREE_SESSION_HANDLE_MAX_SIZE + tee_id;
 	}
-
-	_sys_service_Fd[tee_id] = KREE_SESSION_HANDLE_MAX_SIZE + tee_id;
-
-	KREE_DEBUG("===> %s: chan_p = %p, tee_id %d\n", __func__,
-		   _sys_service_h[tee_id].dn, tee_id);
-
+	*fd = _sys_service_Fd[tee_id];
+	ret = TZ_RESULT_SUCCESS;
+out:
+	mutex_unlock(&h->sess_lock);
 	return ret;
 }
 
@@ -391,20 +414,21 @@ static TZ_RESULT KREE_OpenFd(const char *port, int32_t *Fd)
 	return ret;
 }
 
-static TZ_RESULT KREE_CloseFd(int32_t Fd)
+static TZ_RESULT KREE_CloseFd_locked(int32_t Fd,
+		struct tipc_k_handle *h)
 {
 
 	int rc;
-	struct tipc_k_handle *h;
 	int ret = TZ_RESULT_SUCCESS;
 
 	KREE_DEBUG(" ===> %s: Close FD %u\n", __func__, Fd);
 
-	h = _FdToHandle(Fd); /* verify Fd inside */
 	if (!h) {
 		KREE_ERR("%s: get tipc handle failed\n", __func__);
 		return TZ_RESULT_ERROR_BAD_PARAMETERS;
 	}
+
+	lockdep_assert_held(&h->sess_lock);
 
 	if (!h->dn) {
 		KREE_ERR("%s: get tipc dn channel failed\n", __func__);
@@ -417,7 +441,7 @@ static TZ_RESULT KREE_CloseFd(int32_t Fd)
 		ret = TZ_RESULT_ERROR_COMMUNICATION;
 	}
 
-	_clearSessionHandle(Fd);
+	_clearSessionHandle_locked(h);
 
 	return ret;
 }
@@ -738,7 +762,7 @@ static int ree_service_threads(uint32_t cmd, uint32_t ree_cpu)
 	return 0;
 }
 
-#if IS_ENABLED(CONFIG_TEE)
+#if IS_ENABLED(CONFIG_TEE) && !IS_ENABLED(CONFIG_TB132FU_MICROTRUST400)
 /* teec weak functions are used when teec function are unavailable. */
 __weak u32 teec_initialize_context(const char *name, struct teec_context *context)
 {
@@ -900,6 +924,13 @@ TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int cmd,
 
 	make_64_params_local(param->param, param->paramTypes);
 
+	/*  Allocate cmd param */
+	ree_param = kzalloc(sizeof(struct gz_syscall_cmd_param), GFP_KERNEL);
+	if (!ree_param) {
+		KREE_ERR("%s: alloc ree_param failed\n", __func__);
+		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
+	}
+
 /* send command to establish system session in geniezone */
 #ifdef DYNAMIC_TIPC_LEN
 	rc = _gz_client_cmd(Fd, session, cmd, param,
@@ -909,14 +940,8 @@ TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int cmd,
 #endif
 	if (rc < 0) {
 		KREE_ERR("%s: gz client cmd failed\n", __func__);
-		return TZ_RESULT_ERROR_COMMUNICATION;
-	}
-
-	/*  Allocate cmd param */
-	ree_param = kzalloc(sizeof(struct gz_syscall_cmd_param), GFP_KERNEL);
-	if (!ree_param) {
-		KREE_ERR("%s: alloc ree_param failed\n", __func__);
-		return TZ_RESULT_ERROR_OUT_OF_MEMORY;
+		ret = TZ_RESULT_ERROR_COMMUNICATION;
+		goto out;
 	}
 
 	/* keeps serving REE call until ends */
@@ -982,6 +1007,7 @@ TZ_RESULT _GzServiceCall_body(int32_t Fd, unsigned int cmd,
 		KREE_DEBUG("=========> %s _GzRounter done\n", __func__);
 	}
 
+out:
 	kfree(ree_param);
 
 	return ret;
@@ -1020,6 +1046,7 @@ TZ_RESULT KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
 {
 	TZ_RESULT __maybe_unused ret = TZ_RESULT_ERROR_BAD_PARAMETERS;
 	int32_t chan_fd = 0;
+	int32_t sys_fd = -1;
 	struct tipc_k_handle *session_handle = NULL;
 	struct tipc_dn_chan *chan_p = NULL;
 	union MTEEC_PARAM p[4] = { 0 };
@@ -1057,21 +1084,18 @@ TZ_RESULT KREE_CreateSession(const char *ta_uuid, KREE_SESSION_HANDLE *pHandle)
 	tee_id = chan_p->tee_id;
 	KREE_DEBUG("%s: get tee_id %d\n", __func__, tee_id);
 
-	/* connect to sys service */
-	if (_sys_service_Fd[tee_id] < 0) {
-		KREE_DEBUG("%s: Open sys service fd first.\n", __func__);
-		ret = KREE_OpenSysFd(tee_id);
-		if (ret) {
-			KREE_ERR("%s: open sys service fd failed, ret = 0x%x\n",
-				 __func__, ret);
-			goto create_session_out;
-		}
+	/* Initialization and FD snapshot use the actual system-slot mutex. */
+	ret = KREE_GetSysFd(tee_id, true, &sys_fd);
+	if (ret) {
+		KREE_ERR("%s: open sys service fd failed, ret = 0x%x\n",
+			 __func__, ret);
+		goto create_session_out;
 	}
 
 	p[0].mem.buffer = (void *)ta_uuid;
 	p[0].mem.size = (uint32_t)(strnlen(ta_uuid, MAX_UUID_LEN) + 1);
 	ret = KREE_TeeServiceCall(
-		_sys_service_Fd[tee_id], TZCMD_SYS_SESSION_CREATE,
+		sys_fd, TZCMD_SYS_SESSION_CREATE,
 		TZ_ParamTypes2(TZPT_MEM_INPUT, TZPT_VALUE_OUTPUT), p);
 	if (ret != TZ_RESULT_SUCCESS) {
 		KREE_ERR("%s: create session fail\n", __func__);
@@ -1098,6 +1122,7 @@ TZ_RESULT KREE_CloseSession(KREE_SESSION_HANDLE handle)
 {
 	TZ_RESULT __maybe_unused ret = TZ_RESULT_ERROR_BAD_PARAMETERS;
 	int32_t Fd = handle;
+	int32_t sys_fd = -1;
 	struct tipc_k_handle *session_handle = NULL;
 	KREE_SESSION_HANDLE session = 0;
 	union MTEEC_PARAM p[4] = { 0 };
@@ -1105,6 +1130,10 @@ TZ_RESULT KREE_CloseSession(KREE_SESSION_HANDLE handle)
 	enum tee_id_t tee_id = TEE_ID_END;
 
 	KREE_DEBUG(" ===> %s: Close session ...\n", __func__);
+
+	/* Reserved system channels are not public CloseSession handles. */
+	if (Fd < 0 || Fd >= KREE_SESSION_HANDLE_MAX_SIZE)
+		return TZ_RESULT_ERROR_INVALID_HANDLE;
 
 	session_handle = _FdToHandle(Fd);
 	if (IS_ERR_OR_NULL((const void *)session_handle)) {
@@ -1122,7 +1151,8 @@ TZ_RESULT KREE_CloseSession(KREE_SESSION_HANDLE handle)
 	}
 
 	tee_id = chan_p->tee_id;
-	if (!is_tee_id(tee_id) || _sys_service_Fd[tee_id] < 0) {
+	ret = KREE_GetSysFd(tee_id, false, &sys_fd);
+	if (ret) {
 		KREE_ERR("%s: sys service fd is not open.\n", __func__);
 		ret = TZ_RESULT_ERROR_GENERIC;
 		goto close_session_out;
@@ -1133,7 +1163,7 @@ TZ_RESULT KREE_CloseSession(KREE_SESSION_HANDLE handle)
 
 	/* close session */
 	p[0].value.a = session;
-	ret = KREE_TeeServiceCall(_sys_service_Fd[tee_id],
+	ret = KREE_TeeServiceCall(sys_fd,
 				  TZCMD_SYS_SESSION_CLOSE,
 				  TZ_ParamTypes1(TZPT_VALUE_INPUT), p);
 	if (ret != TZ_RESULT_SUCCESS) {
@@ -1142,7 +1172,7 @@ TZ_RESULT KREE_CloseSession(KREE_SESSION_HANDLE handle)
 	}
 
 	/* close Fd */
-	ret = KREE_CloseFd(Fd);
+	ret = KREE_CloseFd_locked(Fd, session_handle);
 	if (ret != TZ_RESULT_SUCCESS) {
 		KREE_ERR("%s: close FD fail\n", __func__);
 		goto close_session_out;
@@ -1167,16 +1197,15 @@ TZ_RESULT KREE_TeeServiceCallPlus(KREE_SESSION_HANDLE handle, uint32_t command,
 	int32_t Fd = handle;
 	struct tipc_k_handle *session_handle = NULL;
 	struct tipc_dn_chan *chan_p = NULL;
-	bool is_locked = false;
+	bool lock_acquired = false;
 
 	session_handle = _FdToHandle(handle);
 	if (IS_ERR_OR_NULL((const void *)session_handle)) {
 		ret = TZ_RESULT_ERROR_INVALID_HANDLE;
 		goto tee_service_call_plus_out;
 	}
-	is_locked = mutex_is_locked(&session_handle->sess_lock);
-	if (!is_locked)
-		mutex_lock(&session_handle->sess_lock);
+	mutex_lock(&session_handle->sess_lock);
+	lock_acquired = true;
 
 	chan_p = _HandleToChanInfo(session_handle);
 	if (!chan_p) {
@@ -1216,10 +1245,8 @@ TZ_RESULT KREE_TeeServiceCallPlus(KREE_SESSION_HANDLE handle, uint32_t command,
 
 	memcpy(param, cparam->param, sizeof(union MTEEC_PARAM) * 4);
 
-	ret = TZ_RESULT_SUCCESS;
-
 tee_service_call_plus_out:
-	if (!IS_ERR_OR_NULL((const void *)session_handle) && !is_locked)
+	if (lock_acquired)
 		mutex_unlock(&session_handle->sess_lock);
 
 	kfree(cparam);

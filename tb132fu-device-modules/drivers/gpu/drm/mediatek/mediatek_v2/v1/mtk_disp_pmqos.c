@@ -13,6 +13,7 @@
 #include "mtk_disp_vidle.h"
 
 #include <linux/clk.h>
+#include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 #include <linux/vmalloc.h>
@@ -65,6 +66,15 @@ static int g_freq_level[CRTC_NUM] = {-1, -1, -1, -1};
 static bool g_freq_lp[CRTC_NUM] = {false, false, false, false};
 static long g_freq;
 static int step_size = 1;
+static unsigned long tb_mm_freq_steps[4];
+static bool tb_mm_frontend_ready;
+
+static bool tb_mm_fitted(void)
+{
+ return of_machine_is_compatible("lenovo,tb132fu") &&
+  of_machine_is_compatible("mediatek,MT6893");
+}
+
 
 #ifdef CONFIG_MTK_FB_MMDVFS_SUPPORT
 struct hrt_mmclk_request {
@@ -534,6 +544,10 @@ unsigned int mtk_disp_get_channel_idx(enum CHANNEL_TYPE type, unsigned int i)
 		break;
 	case CHANNEL_HRT_WRITE:
 		idx = i * 4 + 3;//3,7,11,15
+		break;
+	case CHANNEL_SRT_RW:
+	case CHANNEL_HRT_RW:
+		/* No single channel index: retain the existing zero fallback. */
 		break;
 	}
 
@@ -1122,18 +1136,12 @@ void mtk_disp_hrt_mmclk_request_mt6765(struct mtk_drm_crtc *mtk_crtc, unsigned i
 
 void mtk_disp_channel_srt_bw(struct mtk_drm_crtc *mtk_crtc)
 {
-	struct drm_crtc *crtc = &mtk_crtc->base;
-	struct mtk_drm_private *priv = crtc->dev->dev_private;
-
 	__mtk_disp_channel_srt_bw(mtk_crtc);
 	mtk_disp_channel_srt_write_bw(mtk_crtc);
 }
 
 void mtk_disp_clear_channel_srt_bw(struct mtk_drm_crtc *mtk_crtc)
 {
-	struct drm_crtc *crtc = &mtk_crtc->base;
-	struct mtk_drm_private *priv = crtc->dev->dev_private;
-
 	__mtk_disp_clear_channel_srt_bw(mtk_crtc);
 	mtk_disp_clear_channel_srt_write_bw(mtk_crtc);
 }
@@ -1730,6 +1738,17 @@ void mtk_drm_mmdvfs_init(struct device *dev)
 	struct device_node *node = dev->of_node;
 	int ret = 0;
 
+ if (tb_mm_fitted()) {
+  ret = mtk_tb132fu_mm_display_init(dev, tb_mm_freq_steps);
+  if (!ret) {
+   g_freq_steps = tb_mm_freq_steps;
+   step_size = ARRAY_SIZE(tb_mm_freq_steps);
+   tb_mm_frontend_ready = true;
+  } else {
+   dev_err(dev, "native MM clock metadata unavailable=%d; fixed high policy retained\n", ret);
+  }
+  return; /* The fitted controller owns the rail, not a second regulator. */
+ }
 	dev_pm_opp_of_add_table(dev);
 	mtk_drm_mmdvfs_get_avail_freq(dev);
 
@@ -1770,7 +1789,21 @@ void mtk_drm_set_mmclk(struct drm_crtc *crtc, int level, bool lp_mode,
 	struct mtk_drm_crtc *mtk_crtc = to_mtk_crtc(crtc);
 	struct mtk_ddp_comp *output_comp;
 
-	idx = drm_crtc_index(crtc);
+ idx = drm_crtc_index(crtc);
+ if (tb_mm_fitted()) {
+  if (!tb_mm_frontend_ready || idx < 0 || idx >= CRTC_NUM)
+   return;
+  if (level < 0 || level >= ARRAY_SIZE(tb_mm_freq_steps))
+   level = -1;
+  ret = mtk_tb132fu_mm_display_set(idx, level < 0 ? 0 : tb_mm_freq_steps[level]);
+  if (ret) {
+   DDPPR_ERR("native MM clock request refused=%d\n", ret);
+   return;
+  }
+  g_freq_level[idx] = level;
+  g_freq_lp[idx] = lp_mode;
+  return;
+ }
 
 	if (IS_ERR_OR_NULL(mtk_crtc)) {
 		DDPPR_ERR("%s invalid mtk_crtc\n", __func__);
@@ -1847,7 +1880,22 @@ void mtk_drm_set_mmclk_by_pixclk(struct drm_crtc *crtc,
 	int i;
 	unsigned long freq = pixclk * 1000000;
 
-	g_freq = freq;
+ g_freq = freq;
+ if (tb_mm_fitted()) {
+  int idx = drm_crtc_index(crtc);
+  int ret;
+
+  if (!tb_mm_frontend_ready || idx < 0 || idx >= CRTC_NUM)
+   return;
+  /* Preserve the actual unsatisfied request instead of silently clipping
+   * it: the existing owner then refuses lower power and keeps HIGH. */
+  ret = mtk_tb132fu_mm_display_set(idx, freq);
+  if (ret) { DDPPR_ERR("native pixel-clock request refused=%d\n", ret); return; }
+  g_freq_level[idx] = -1;
+  for (i = 0; freq && i < ARRAY_SIZE(tb_mm_freq_steps); i++)
+   if (freq <= tb_mm_freq_steps[i]) { g_freq_level[idx] = i; break; }
+  return;
+ }
 
 	if (freq > g_freq_steps[step_size - 1]) {
 		DDPPR_ERR("%s:pixleclk (%lu) is to big for mmclk (%lu)\n",

@@ -11,16 +11,12 @@ subdir-ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/adsp/include
 subdir-ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/scp/include
 subdir-ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/scp/rv
 
-# common driver
-#obj-$(CONFIG_DEVICE_MODULES_SND_SOC_MEDIATEK) += snd-soc-mtk-common.o
-#snd-soc-mtk-common-objs += mtk-afe-platform-driver.o mtk-afe-fe-dai.o mtk-mmap-ion.o mtk-usb-offload-ops.o
-#ifeq ($(CONFIG_MTK_USIP_DRIVER), m)
-#    snd-soc-mtk-common-m += mtk-usip.o
-#else
-#    snd-soc-mtk-common-$(CONFIG_MTK_ECCCI_DRIVER) += mtk-usip.o
-#endif
-#snd-soc-mtk-common-$(CONFIG_SND_SOC_MTK_SRAM) += mtk-sram-manager.o
-#snd-soc-mtk-common-$(CONFIG_SND_SOC_MTK_SMART_PHONE) += mtk-sp-pcm-ops.o mtk-afe-debug.o
+# MT6885 uses these shared AFE, SRAM, and PCM helpers. Keep them in one
+# module so their exported symbols are available before the AFE driver loads.
+obj-$(CONFIG_DEVICE_MODULES_SND_SOC_MEDIATEK) += snd-soc-mtk-common.o
+snd-soc-mtk-common-y := mtk-afe-platform-driver.o mtk-afe-fe-dai.o \
+	mtk-sram-manager.o mtk-sp-pcm-ops.o mtk-afe-debug.o \
+	mtk-mmap-ion.o mtk-afe-external.o mtk-sp-spk-amp.o
 
 # functions for external modules
 #obj-$(CONFIG_SND_SOC_MTK_SMART_PHONE) += mtk-afe-external.o

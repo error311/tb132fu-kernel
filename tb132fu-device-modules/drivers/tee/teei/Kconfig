@@ -21,9 +21,27 @@ config MICROTRUST_TEE_SUPPORT
 	  Say Y if you would like to enable this feature.
 	  If unsure, say N.
 
+config TB132FU_MICROTRUST400
+	bool "Lenovo TB132FU K52 Microtrust400 built-in port (EXPERIMENTAL)"
+	depends on ARM64 && ARM64_4K_PAGES && ARCH_MEDIATEK && ZONE_DMA
+	depends on MICROTRUST_TEE_SUPPORT = y
+	depends on !TRUSTONIC_TEE_SUPPORT && !MTK_TEE_GP_COORDINATOR
+	default n
+	help
+	  Build the isolated legacy 400 implementation, preserving K52 wire
+	  contracts and using real built-in ARM64 PoC cache maintenance.
+	  Requires the original Lenovo secure firmware and DT reserved-memory
+	  contract. The exact K52 MT6893 base omits microtrust,real-drv;
+	  omission is allowed only on that explicitly selected board. An
+	  explicit property must be well formed and equal to one. Module loading, runtime
+	  unbind and GP coordinator registration are not supported by this
+	  bounded target. Host/compile success does NOT qualify encrypted
+	  data, secure services, protected memory or firmware compatibility.
+
 config MICROTRUST_TEE_VERSION
 	string "MICROTRUST TEE Version"
 	depends on MICROTRUST_TEE_SUPPORT
+	default "400" if TB132FU_MICROTRUST400
 	default "520"
 	help
 	  Enables the support of Microtrust new version.
