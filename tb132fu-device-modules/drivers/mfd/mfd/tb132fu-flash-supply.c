@@ -496,9 +496,10 @@ static void charge_pps_vbus_reject(struct tb132fu_flash_supply *p,
   report ? report[1] : 0, report ? report[2] : 0);
 }
 
-static int supply_adc(struct tb132fu_flash_supply *p)
+static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_stop)
 {
 	bool charging = p->charge.adc_sampling;
+	bool voltage_policy_stop = false;
 	u64 started = ktime_get_boottime_ns();
 	u64 total = charging ? CHARGE_ADC_TOTAL_NS : SUPPLY_ADC_NS;
 	u64 deadline = started + total, setup_deadline = started + SUPPLY_ADC_NS;
@@ -508,6 +509,7 @@ static int supply_adc(struct tb132fu_flash_supply *p)
 	unsigned int reports = 0;
 	u32 voltage = 0;
 	int ret, inverse;
+	if (policy_stop) *policy_stop = false;
 	/* Do not extend a live permission/health/qualification interval. The
 	 * checked-OFF HZ inverse remains usable after the retired policy expires.
 	 */
@@ -581,6 +583,12 @@ static int supply_adc(struct tb132fu_flash_supply *p)
     ret = -ERANGE;
    }
   } else if (voltage < SUPPLY_VBUS_MIN || voltage > SUPPLY_VBUS_MAX) {
+   /* A complete fixed-source conversion outside the operating range ends
+    * FLED readiness. It is not malformed ADC data or an IRQ/ledger failure.
+    * Publish the stop classification only after the checked ADC inverse.
+    * Charging callers retain their existing unclassified result contract.
+    */
+   voltage_policy_stop = !charging && p->lease.published && p->lease.usb_source;
    /* Save this rejected conversion before inverse/retirement. The public
     * VBUS ledger intentionally retains only successful observations. */
    dev_err_ratelimited(&p->client->dev,
@@ -602,8 +610,14 @@ static int supply_adc(struct tb132fu_flash_supply *p)
 			(unsigned long long)(enabled ? ktime_get_boottime_ns() - enabled : 0));
 	inverse = supply_adc_inverse(p);
 	if (inverse) return inverse;
+	if (policy_stop) *policy_stop = voltage_policy_stop;
 	if (!ret) { p->lease.vbus_uV = voltage; p->lease.adc_finished_ns = sampled; }
 	return ret;
+}
+
+static int supply_adc(struct tb132fu_flash_supply *p)
+{
+	return supply_adc_classified(p, NULL);
 }
 
 /* Even battery-only flash must exclude ordinary AUTO until physical LED OFF.
@@ -640,6 +654,20 @@ static int supply_guard_classified(struct tb132fu_flash_supply *p, bool *policy_
  return ret;
 }
 
+static int supply_source_classified(struct tb132fu_flash_supply *p, bool *policy_stop)
+{
+	int ret = supply_usb(p);
+	if (ret < 0) return ret;
+	if (!!ret != p->lease.usb_source) {
+		if (policy_stop) *policy_stop = true;
+		dev_info_ratelimited(&p->client->dev,
+			"flash source changed expected_usb=%u observed_usb=%u\n",
+			p->lease.usb_source, !!ret);
+		return -ENOLINK;
+	}
+	return 0;
+}
+
 static int supply_ready_locked(struct tb132fu_flash_supply *p, bool *stale_adc,
  bool *policy_stop)
 {
@@ -648,15 +676,8 @@ static int supply_ready_locked(struct tb132fu_flash_supply *p, bool *stale_adc,
 	if (stale_adc) *stale_adc = false;
 	ret = supply_guard_classified(p, policy_stop);
 	if (ret) return ret;
-	ret = supply_usb(p);
-	if (ret < 0) return ret;
- if (!!ret != p->lease.usb_source) {
-  if (policy_stop) *policy_stop = true;
-  dev_info_ratelimited(&p->client->dev,
-   "flash source changed expected_usb=%u observed_usb=%u\n",
-   p->lease.usb_source, !!ret);
-  return -ENOLINK;
- }
+	ret = supply_source_classified(p, policy_stop);
+	if (ret) return ret;
  if (!p->lease.usb_source)
   return supply_battery_retired_locked(p);
 	ret = supply_route(p, true);
@@ -794,7 +815,8 @@ int tb132fu_flash_supply_refresh_classified(struct tb132fu_flash_supply_lease *l
 	if (!lease || !lease->supply) return -EINVAL;
 	p = lease->supply; mutex_lock(&p->lock);
 	ret = lease != &p->lease ? -EXDEV : !lease->prepared ? -EAGAIN : supply_guard_classified(p, policy_stop);
-	if (!ret && p->lease.usb_source) ret = supply_adc(p);
+	if (!ret) ret = supply_source_classified(p, policy_stop);
+	if (!ret && p->lease.usb_source) ret = supply_adc_classified(p, policy_stop);
 	if (!ret) ret = supply_ready_locked(p, NULL, policy_stop);
 	mutex_unlock(&p->lock); return ret;
 }
