@@ -19,4 +19,9 @@ void tb132fu_mss_guard_unlock(void);
 int tb132fu_rsc_guard_lock_empty(void);
 void tb132fu_rsc_guard_unlock(void);
 
+/* Sticky physical power-transition failure. A void CCF put is not proof of
+ * successful shutdown; consumers must retain suppliers/backing on failure.
+ */
+int tb132fu_cam_power_error(void);
+
 #endif

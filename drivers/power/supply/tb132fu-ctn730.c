@@ -897,28 +897,6 @@ static ssize_t report_state_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(report_state);
 
-/* Init requests one cached uevent after its framework listener is registered.
- * Keep this separate from Lenovo's vendor-labelled legacy uevent node. No I2C,
- * controller command, work, deadline or wake source is acquired by this ABI.
- */
-static ssize_t snapshot_event_store(struct device *dev,
- struct device_attribute *attr, const char *buf, size_t count)
-{
- struct tb132fu_ctn730 *p = ctn730_from_misc(dev);
- int ret;
-
- if (!sysfs_streq(buf, "change")) return -EINVAL;
- mutex_lock(&p->control);
- mutex_lock(&p->lock);
- ret = p->removing || !p->misc_present ? -ENODEV : p->error ?:
-  (!p->enabled || !p->protocol.firmware_ready ? -EAGAIN : 0);
- mutex_unlock(&p->lock);
- if (!ret) ret = kobject_uevent(&dev->kobj, KOBJ_CHANGE);
- mutex_unlock(&p->control);
- return ret ?: count;
-}
-static DEVICE_ATTR_WO(snapshot_event);
-
 static DEVICE_ATTR_RW(enable);
 static DEVICE_ATTR_RO(level);
 static DEVICE_ATTR_RO(attached);
@@ -936,7 +914,7 @@ static struct attribute *ctn730_attrs[] = {
 	&dev_attr_enable.attr, &dev_attr_level.attr, &dev_attr_attached.attr,
 	&dev_attr_charge_state.attr, &dev_attr_mac.attr, &dev_attr_version.attr,
 	&dev_attr_status.attr, &dev_attr_native_state.attr, &dev_attr_native_trace.attr,
-	&dev_attr_report_state.attr, &dev_attr_snapshot_event.attr,
+	&dev_attr_report_state.attr,
 	&dev_attr_info_report.attr, &dev_attr_param.attr, &dev_attr_pen_cmd.attr,
 	&dev_attr_reget_mac.attr, NULL,
 };
