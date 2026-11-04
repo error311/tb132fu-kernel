@@ -827,7 +827,12 @@ int tb132fu_flash_supply_release(struct tb132fu_flash_supply_lease **lease,
   if (!ret) ret = charge_flash_release(p);
   goto retired;
  }
-	if (!ret) { ret = supply_usb(p); ret = ret == 1 ? 0 : ret < 0 ? ret : -ENOLINK; }
+	/* VBUS presence admits ON, not this checked-OFF inverse. Detachment
+	 * ends readiness but does not remove the battery-powered MT6360 or our
+	 * ADC/charger ownership. Keep bus errors and every route/ledger/readback
+	 * check below; restore the owned fields before releasing the ticket.
+	 */
+	if (!ret) { ret = supply_usb(p); if (ret >= 0) ret = 0; }
 	if (!ret) ret = supply_route(p, p->lease.prepared);
 	if (!ret) ret = supply_fields_check(p);
 	if (!ret) ret = supply_adc_inverse(p);
