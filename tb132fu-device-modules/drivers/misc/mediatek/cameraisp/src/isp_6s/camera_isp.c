@@ -10353,10 +10353,18 @@ static int tb132fu_native_release(struct inode *inode, struct file *file)
 				"native ISP teardown refused ret=%d; clocks/suppliers retained, IRQs disabled\n", ret);
 			goto out;
 		}
-		tb132fu_native_ion_drop(ISP_DEV_NODE_NUM, NULL);
 		WRITE_ONCE(tb132fu_native_powered, false);
-		tb132fu_native_fixed_rate = 0;
 		clk_bulk_disable_unprepare(27, tb132fu_native_clocks);
+		ret = tb132fu_cam_power_error();
+		if (ret) {
+			tb132fu_native_poisoned = true;
+			__pm_stay_awake(isp_wake_lock);
+			dev_err(&tb132fu_isp_passive_owner->dev,
+				"CAM power inverse failed ret=%d; clocks/SMI/mappings retained\n", ret);
+			goto out;
+		}
+		tb132fu_native_ion_drop(ISP_DEV_NODE_NUM, NULL);
+		tb132fu_native_fixed_rate = 0;
 		tb132fu_native_producer_clocks = false;
 		/* K52 allocation buffers outlive these temporary ISP opens.
 		 * Keep their actual bank/client and pages until frontend retirement.

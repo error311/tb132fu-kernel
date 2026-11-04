@@ -6,6 +6,7 @@
 #include <linux/platform_device.h>
 #include <linux/clk-provider.h>
 #include <linux/clk-tb132fu.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_retire.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/hardirq.h>
@@ -208,6 +209,9 @@ struct tb132fu_cam_power_gate {
 	struct clk *clock;
 	struct clk *mdp_clock;
 	struct clk *cam_sel;
+	struct clk *contain_parent;
+	bool parent_held, mdp_held, selector_held;
+	int first_error;
 };
 
 static struct tb132fu_cam_power_gate tb132fu_cam_power;
@@ -973,37 +977,94 @@ static int tb132fu_cam_power_set(bool on)
 	return 0;
 }
 
+int tb132fu_cam_power_error(void)
+{
+	return READ_ONCE(tb132fu_cam_power.first_error);
+}
+
 static int tb132fu_cam_power_prepare(struct clk_hw *hw)
 {
 	struct tb132fu_cam_power_gate *gate = &tb132fu_cam_power;
-	int ret;
+	int ret, mdp_error;
 
 	if (hw != &gate->hw)
 		return -EINVAL;
-	/* CCF already prepared our PG_DIS parent. Lyriq also requires MDP. */
-	ret = clk_prepare_enable(gate->mdp_clock);
+	if (gate->first_error)
+		return gate->first_error;
+	if (gate->parent_held || gate->mdp_held || gate->selector_held)
+		return -EBUSY;
+	/* CCF's own parent preparation unwinds on an error. PG_MDP is not
+	 * PG_DIS, so hold the actual parent independently before CAM mutation.
+	 */
+	ret = clk_prepare_enable(gate->contain_parent);
 	if (ret)
 		return ret;
+	gate->parent_held = true;
+	ret = clk_prepare_enable(gate->mdp_clock);
+	if (ret) {
+		mdp_error = tb132fu6893_mdp_power_error();
+		if (mdp_error) {
+			WRITE_ONCE(gate->first_error, mdp_error);
+			pr_err("TB132FU CAM MDP prepare error=%d provider=%d; parent retained\n",
+				ret, mdp_error);
+			return ret;
+		}
+		clk_disable_unprepare(gate->contain_parent);
+		gate->parent_held = false;
+		return ret;
+	}
+	gate->mdp_held = true;
 	ret = clk_prepare_enable(gate->cam_sel);
 	if (ret) {
 		clk_disable_unprepare(gate->mdp_clock);
+		gate->mdp_held = false;
+		mdp_error = tb132fu6893_mdp_power_error();
+		if (mdp_error) {
+			WRITE_ONCE(gate->first_error, mdp_error);
+			pr_err("TB132FU CAM selector prepare error=%d MDP inverse=%d; parent retained\n",
+				ret, mdp_error);
+			return ret;
+		}
+		clk_disable_unprepare(gate->contain_parent);
+		gate->parent_held = false;
 		return ret;
 	}
+	gate->selector_held = true;
 	ret = tb132fu_cam_power_set(true);
-	if (ret)
-		panic("TB132FU V211 CAM partial power-on failed (%d)", ret);
-	return 0;
+	if (ret) {
+		WRITE_ONCE(gate->first_error, ret);
+		pr_err("TB132FU CAM partial power-on error=%d; parent/MDP/selector retained\n", ret);
+	}
+	return ret;
 }
 
 static void tb132fu_cam_power_unprepare(struct clk_hw *hw)
 {
 	struct tb132fu_cam_power_gate *gate = &tb132fu_cam_power;
-	int ret = hw == &gate->hw ? tb132fu_cam_power_set(false) : -EINVAL;
+	int ret;
 
-	if (ret)
-		panic("TB132FU V211 CAM partial power-off failed (%d)", ret);
+	if (gate->first_error)
+		return;
+	ret = hw != &gate->hw ? -EINVAL :
+		!gate->parent_held || !gate->mdp_held || !gate->selector_held ?
+		-EUCLEAN : tb132fu_cam_power_set(false);
+	if (ret) {
+		WRITE_ONCE(gate->first_error, ret);
+		pr_err("TB132FU CAM power inverse error=%d; parent/MDP/selector retained\n", ret);
+		return;
+	}
 	clk_disable_unprepare(gate->cam_sel);
+	gate->selector_held = false;
 	clk_disable_unprepare(gate->mdp_clock);
+	gate->mdp_held = false;
+	ret = tb132fu6893_mdp_power_error();
+	if (ret) {
+		WRITE_ONCE(gate->first_error, ret);
+		pr_err("TB132FU CAM MDP inverse error=%d; parent retained\n", ret);
+		return;
+	}
+	clk_disable_unprepare(gate->contain_parent);
+	gate->parent_held = false;
 }
 
 static int tb132fu_cam_power_is_enabled(struct clk_hw *hw)
@@ -1044,6 +1105,12 @@ static int tb132fu_cam_power_register(struct mt6893_dis_power_clock *power)
 	    IS_ERR_OR_NULL(power->owner->regs.spm) ||
 	    IS_ERR_OR_NULL(power->owner->regs.infracfg))
 		return -EINVAL;
+	if (IS_ERR(power->clock))
+		return PTR_ERR(power->clock);
+	if (!power->clock)
+		return -EPROBE_DEFER;
+	if (strcmp(__clk_get_name(power->clock), parent))
+		return -EXDEV;
 	/* Permanent mapping only. No CAM access or preparation at publication.
 	 * The CAM clock provider owns real engine gates; its three dummy LARB
 	 * gates intentionally leave these K52 post-on bits to this power owner.
@@ -1067,6 +1134,7 @@ static int tb132fu_cam_power_register(struct mt6893_dis_power_clock *power)
 	gate->spm = power->owner->regs.spm;
 	gate->infra = power->owner->regs.infracfg;
 	gate->mdp_clock = tb132fu_mdp_power.clock;
+	gate->contain_parent = power->clock;
 	/* There is no clkdev alias for cam_sel; use its permanent CCF clock. */
 	cam_sel = __clk_lookup("cam_sel");
 	if (IS_ERR_OR_NULL(cam_sel)) {

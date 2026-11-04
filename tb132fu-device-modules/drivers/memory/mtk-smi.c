@@ -12,6 +12,7 @@
 #include <linux/capability.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/soc/mediatek/mtk_tb132fu_camera_retire.h>
 #include <linux/component.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -10483,6 +10484,9 @@ static int tb132fu_camera_acquire(struct device *camsys,
 	ret = -EBUSY;
 	if (tb132fu_ddr_bootstrap_blocked || tb132fu_camera_active)
 		goto done;
+	ret = tb132fu_cam_power_error();
+	if (ret)
+		goto done;
 	h = kzalloc(sizeof(*h), GFP_KERNEL);
 	if (!h) { ret = -ENOMEM; goto done; }
 	h->preparing = prepare;
@@ -10659,7 +10663,7 @@ release:
 	/* A preparation failure after attempted power admission cannot prove the
 	 * unresolved bus safe to retire. Keep every acquired hold and client pin.
 	 */
-	if (prepare) {
+	if (prepare || tb132fu_cam_power_error()) {
 		h->poisoned = true;
 		while (locked)
 			device_unlock(owner[--locked]);
@@ -10671,14 +10675,26 @@ release:
 	}
 	/* An unsuccessful enable already unwound itself; release only owned holds. */
 	while (acquired) {
-		release_ret = mtk_smi_bus_enable(owner[--acquired], false);
-		if (release_ret && !ret)
-			ret = release_ret;
+		release_ret = mtk_smi_bus_enable(owner[acquired - 1], false);
+		if (!release_ret) {
+			acquired--;
+			h->acquired = acquired;
+			release_ret = tb132fu_cam_power_error();
+		}
+		if (release_ret) {
+			h->poisoned = true;
+			dev_err(camsys, "camera supplier rollback error=%d inverse=%d acquired=%u; ownership retained\n",
+				ret, release_ret, acquired);
+			if (!ret)
+				ret = release_ret;
+			break;
+		}
 	}
 	for (i = 0; i < 15; i++)
 		if (atomic_read(&smi[i]->ref_count) != baseline[i]) {
 			h->poisoned = true;
-			ret = -EIO;
+			if (!ret)
+				ret = -EIO;
 		}
 	if (h->poisoned) {
 		while (locked)
@@ -10731,6 +10747,9 @@ static int tb132fu_camera_live_locked(struct mtk_smi_tb132fu_camera_handle *h)
 	int refs, ret = -ESTALE;
 
 	if (h->poisoned || h->pins != 5 || h->acquired != 5)
+		goto out;
+	ret = tb132fu_cam_power_error();
+	if (ret)
 		goto out;
 	ret = -EHOSTDOWN;
 	if ((readl(h->spm + 0x16c) & readl(h->spm + 0x170) & GENMASK(26, 23)) != GENMASK(26, 23))
@@ -11535,8 +11554,24 @@ int mtk_smi_tb132fu_camera_put(struct device *camsys,
 	for (i = 0; i < 15; i++)
 		before[i] = atomic_read(&h->smi[i]->ref_count);
 	while (h->acquired) {
-		rc = mtk_smi_bus_enable(h->owner[--h->acquired], false);
-		if (rc && !ret) ret = rc;
+		rc = mtk_smi_bus_enable(h->owner[h->acquired - 1], false);
+		if (rc) {
+			h->poisoned = true;
+			ret = rc;
+			goto out;
+		}
+		h->acquired--;
+		/* This supplier put can drop the last PG_CAM reference, after
+		 * ISP's own bulk put already returned. A void CCF unprepare may
+		 * have retained an uncertain power domain: preserve this handle,
+		 * the remaining suppliers and IOMMU pins, not a false clean put.
+		 */
+		rc = tb132fu_cam_power_error();
+		if (rc) {
+			h->poisoned = true;
+			ret = rc;
+			goto out;
+		}
 	}
 	for (i = 0; i < 15; i++)
 		if (atomic_read(&h->smi[i]->ref_count) != before[i] - tb132fu_camera_increments[i])
