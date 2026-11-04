@@ -68,12 +68,12 @@ static const char * const kbasep_ktrace_code_string[] = {
 
 static void kbasep_ktrace_format_header(char *buffer, int sz, s32 written)
 {
-	written += MAX(snprintf(buffer + written, MAX(sz - written, 0),
+	written += KBASE_MAX(snprintf(buffer + written, KBASE_MAX(sz - written, 0),
 			"secs,thread_id,cpu,code,kctx,"), 0);
 
 	kbasep_ktrace_backend_format_header(buffer, sz, &written);
 
-	written += MAX(snprintf(buffer + written, MAX(sz - written, 0),
+	written += KBASE_MAX(snprintf(buffer + written, KBASE_MAX(sz - written, 0),
 			",info_val,ktrace_version=%u.%u",
 			KBASE_KTRACE_VERSION_MAJOR,
 			KBASE_KTRACE_VERSION_MINOR), 0);
@@ -91,7 +91,7 @@ static void kbasep_ktrace_format_msg(struct kbase_ktrace_msg *trace_msg,
 	 *
 	 * secs,thread_id,cpu,code,
 	 */
-	written += MAX(snprintf(buffer + written, MAX(sz - written, 0),
+	written += KBASE_MAX(snprintf(buffer + written, KBASE_MAX(sz - written, 0),
 			"%u.%.6lu,%d,%d,%s,",
 			(u32)trace_msg->timestamp, rem_nsec / 1000,
 			trace_msg->thread_id, trace_msg->cpu,
@@ -100,12 +100,12 @@ static void kbasep_ktrace_format_msg(struct kbase_ktrace_msg *trace_msg,
 
 	/* kctx part: */
 	if (trace_msg->kctx_tgid) {
-		written += MAX(snprintf(buffer + written, MAX(sz - written, 0),
+		written += KBASE_MAX(snprintf(buffer + written, KBASE_MAX(sz - written, 0),
 				"%d_%u",
 				trace_msg->kctx_tgid, trace_msg->kctx_id), 0);
 	}
 	/* Trailing comma */
-	written += MAX(snprintf(buffer + written, MAX(sz - written, 0),
+	written += KBASE_MAX(snprintf(buffer + written, KBASE_MAX(sz - written, 0),
 			","), 0);
 
 	/* Backend parts */
@@ -119,7 +119,7 @@ static void kbasep_ktrace_format_msg(struct kbase_ktrace_msg *trace_msg,
 	 * Note that the last column is empty, it's simply to hold the ktrace
 	 * version in the header
 	 */
-	written += MAX(snprintf(buffer + written, MAX(sz - written, 0),
+	written += KBASE_MAX(snprintf(buffer + written, KBASE_MAX(sz - written, 0),
 			",0x%.16llx",
 			(unsigned long long)trace_msg->info_val), 0);
 	buffer[sz - 1] = 0;

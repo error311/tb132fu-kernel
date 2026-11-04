@@ -629,7 +629,7 @@ static ssize_t kbasep_csf_firmware_trace_debugfs_read(struct file *file,
 	unsigned int n_read;
 	unsigned long not_copied;
 	/* Limit the kernel buffer to no more than two pages */
-	size_t mem = MIN(size, 2 * PAGE_SIZE);
+	size_t mem = KBASE_MIN(size, 2 * PAGE_SIZE);
 	unsigned long flags;
 
 	struct firmware_trace_buffer *tb =

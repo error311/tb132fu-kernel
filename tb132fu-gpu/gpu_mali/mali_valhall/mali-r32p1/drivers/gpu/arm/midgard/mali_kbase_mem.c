@@ -1921,7 +1921,7 @@ static int kbase_do_syncset(struct kbase_context *kctx,
 
 	/* Sync first page */
 	if (as_phys_addr_t(cpu_pa[page_off])) {
-		size_t sz = MIN(((size_t) PAGE_SIZE - offset), size);
+		size_t sz = KBASE_MIN(((size_t) PAGE_SIZE - offset), size);
 
 		kbase_sync_single(kctx, cpu_pa[page_off], gpu_pa[page_off],
 				offset, sz, sync_fn);
@@ -2924,7 +2924,10 @@ void kbase_mem_kref_free(struct kref *kref)
 			WARN_ONCE(alloc->imported.umm.current_mapping_usage_count != 1,
 					"WARNING: expected excatly 1 mapping, got %d",
 					alloc->imported.umm.current_mapping_usage_count);
-			dma_buf_unmap_attachment(
+			/* Final allocation ownership is not reservation ownership.
+			 * Drop the core wrapper's resv lock before detach/put.
+			 */
+			dma_buf_unmap_attachment_unlocked(
 					alloc->imported.umm.dma_attachment,
 					alloc->imported.umm.sgt,
 					DMA_BIDIRECTIONAL);
@@ -4353,7 +4356,7 @@ void kbase_jit_free(struct kbase_context *kctx, struct kbase_va_region *reg)
 		/* Free trim_level % of region, but don't go below initial
 		 * commit size
 		 */
-		u64 new_size = MAX(reg->initial_commit,
+		u64 new_size = KBASE_MAX(reg->initial_commit,
 			div_u64(old_pages * (100 - kctx->trim_level), 100));
 		u64 delta = old_pages - new_size;
 
@@ -4746,7 +4749,7 @@ static int kbase_jd_user_buf_map(struct kbase_context *kctx,
 		dma_addr_t dma_addr;
 		unsigned long min;
 
-		min = MIN(PAGE_SIZE - offset, local_size);
+		min = KBASE_MIN(PAGE_SIZE - offset, local_size);
 		dma_addr = dma_map_page(dev, pages[i],
 				offset, min,
 				DMA_BIDIRECTIONAL);
@@ -4822,7 +4825,7 @@ static void kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem
 		unsigned long local_size;
 		dma_addr_t dma_addr = alloc->imported.user_buf.dma_addrs[i];
 
-		local_size = MIN(size, PAGE_SIZE - (dma_addr & ~PAGE_MASK));
+		local_size = KBASE_MIN(size, PAGE_SIZE - (dma_addr & ~PAGE_MASK));
 		dma_unmap_page(kctx->kbdev->dev, dma_addr, local_size,
 				DMA_BIDIRECTIONAL);
 		if (writeable)

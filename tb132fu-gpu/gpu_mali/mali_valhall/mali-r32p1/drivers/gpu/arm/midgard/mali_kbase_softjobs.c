@@ -1588,7 +1588,7 @@ static int kbase_jit_free_prepare(struct kbase_jd_atom *katom)
 	struct kbase_device *kbdev = kctx->kbdev;
 	__user void *data = (__user void *)(uintptr_t) katom->jc;
 	u8 *ids;
-	u32 count = MAX(katom->nr_extres, 1);
+	u32 count = KBASE_MAX(katom->nr_extres, 1);
 	u32 i;
 	int ret;
 

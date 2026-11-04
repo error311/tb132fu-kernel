@@ -20,7 +20,7 @@
 
 menuconfig MALI_MIDGARD
 	tristate "Mali Midgard series support"
-	select GPU_TRACEPOINTS if ANDROID
+	select TRACE_GPU_MEM
 	select DMA_SHARED_BUFFER
 	select PM_DEVFREQ
 	select DEVFREQ_THERMAL
@@ -47,7 +47,7 @@ config MALI_REAL_HW
 	def_bool !MALI_NO_MALI
 
 menu "Platform specific options"
-source "drivers/gpu/arm/midgard/platform/Kconfig"
+source "tb132fu-gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/platform/Kconfig"
 endmenu
 
 config MALI_CSF_SUPPORT
@@ -374,9 +374,9 @@ config MALI_ARBITRATION
 	  If unsure, say N.
 
 if MALI_ARBITRATION
-source "drivers/gpu/arm/midgard/arbitration/Kconfig"
+source "tb132fu-gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/arbitration/Kconfig"
 endif
 
-source "drivers/gpu/arm/midgard/tests/Kconfig"
+source "tb132fu-gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/tests/Kconfig"
 
 endif

@@ -121,7 +121,7 @@
 #include <sspm_reservedmem_define.h>
 static phys_addr_t rec_phys_addr, rec_virt_addr;
 static unsigned long long rec_size;
-struct v1_data *gpu_info_ref;
+static struct v1_data *gpu_info_ref;
 #endif
 #endif
 
@@ -775,7 +775,6 @@ static int kbase_open(struct inode *inode, struct file *filp)
 	}
 
 	filp->private_data = kfile;
-	filp->f_mode |= FMODE_UNSIGNED_OFFSET;
 
 	return 0;
 
@@ -894,16 +893,9 @@ static int kbase_api_mem_alloc(struct kbase_context *kctx,
 	u64 flags = alloc->in.flags;
 	u64 gpu_va;
 
-	rcu_read_lock();
-	/* Don't allow memory allocation until user space has set up the
-	 * tracking page (which sets kctx->process_mm). Also catches when we've
-	 * forked.
-	 */
-	if (rcu_dereference(kctx->process_mm) != current->mm) {
-		rcu_read_unlock();
+	/* The context owns its creator's mm; reject an inherited foreign fd. */
+	if (kctx->process_mm != current->mm)
 		return -EINVAL;
-	}
-	rcu_read_unlock();
 
 	if (flags & BASEP_MEM_FLAGS_KERNEL_ONLY)
 		return -ENOMEM;
@@ -1585,14 +1577,14 @@ static int kbase_ioctl_cs_get_glb_iface(struct kbase_context *kctx,
 			&param->out.prfcnt_size, &param->out.instr_features);
 
 		if (copy_to_user(user_groups, group_data,
-			MIN(max_group_num, param->out.group_num) *
+			KBASE_MIN(max_group_num, param->out.group_num) *
 				sizeof(*group_data)))
 			err = -EFAULT;
 	}
 
 	if (!err)
 		if (copy_to_user(user_streams, stream_data,
-			MIN(max_total_stream_num, param->out.total_stream_num) *
+			KBASE_MIN(max_total_stream_num, param->out.total_stream_num) *
 				sizeof(*stream_data)))
 			err = -EFAULT;
 
@@ -2328,6 +2320,7 @@ static unsigned long kbase_get_unmapped_area(struct file *const filp,
 
 static const struct file_operations kbase_fops = {
 	.owner = THIS_MODULE,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
 	.open = kbase_open,
 	.release = kbase_release,
 	.read = kbase_read,
@@ -5384,12 +5377,12 @@ void kbase_sysfs_term(struct kbase_device *kbdev)
 	put_device(kbdev->dev);
 }
 
-static int kbase_platform_device_remove(struct platform_device *pdev)
+static void kbase_platform_device_remove(struct platform_device *pdev)
 {
 	struct kbase_device *kbdev = to_kbase_device(&pdev->dev);
 
 	if (!kbdev)
-		return -ENODEV;
+		return;
 
 #if IS_ENABLED(CONFIG_PROC_FS)
 	mtk_common_procfs_exit();
@@ -5397,8 +5390,6 @@ static int kbase_platform_device_remove(struct platform_device *pdev)
 	kbase_device_term(kbdev);
 	dev_set_drvdata(kbdev->dev, NULL);
 	kbase_device_free(kbdev);
-
-	return 0;
 }
 
 void kbase_backend_devfreq_term(struct kbase_device *kbdev)

@@ -55,11 +55,7 @@ static int
 kbase_dma_fence_lock_reservations(struct kbase_dma_fence_resv_info *info,
 				  struct ww_acquire_ctx *ctx)
 {
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-	struct reservation_object *content_res = NULL;
-#else
 	struct dma_resv *content_res = NULL;
-#endif
 	unsigned int content_res_idx = 0;
 	unsigned int r;
 	int err = 0;
@@ -73,7 +69,7 @@ retry:
 			continue;
 		}
 
-		err = ww_mutex_lock(&info->resv_objs[r]->lock, ctx);
+		err = dma_resv_lock(info->resv_objs[r], ctx);
 		if (err)
 			goto error;
 	}
@@ -86,15 +82,15 @@ error:
 
 	/* Unlock the locked one ones */
 	while (r--)
-		ww_mutex_unlock(&info->resv_objs[r]->lock);
+		dma_resv_unlock(info->resv_objs[r]);
 
 	if (content_res)
-		ww_mutex_unlock(&content_res->lock);
+		dma_resv_unlock(content_res);
 
 	/* If we deadlock try with lock_slow and retry */
 	if (err == -EDEADLK) {
 		content_res = info->resv_objs[content_res_idx];
-		ww_mutex_lock_slow(&content_res->lock, ctx);
+		dma_resv_lock_slow(content_res, ctx);
 		goto retry;
 	}
 
@@ -110,7 +106,7 @@ kbase_dma_fence_unlock_reservations(struct kbase_dma_fence_resv_info *info,
 	unsigned int r;
 
 	for (r = 0; r < info->dma_fence_resv_count; r++)
-		ww_mutex_unlock(&info->resv_objs[r]->lock);
+		dma_resv_unlock(info->resv_objs[r]);
 	ww_acquire_fini(ctx);
 }
 
@@ -225,82 +221,25 @@ kbase_dma_fence_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 		kbase_dma_fence_queue_work(katom);
 }
 
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-static int
-kbase_dma_fence_add_reservation_callback(struct kbase_jd_atom *katom,
-					 struct reservation_object *resv,
-					 bool exclusive)
-#else
 static int
 kbase_dma_fence_add_reservation_callback(struct kbase_jd_atom *katom,
 					 struct dma_resv *resv,
 					 bool exclusive)
-#endif
 {
-#if (KERNEL_VERSION(4, 10, 0) > LINUX_VERSION_CODE)
-	struct fence *excl_fence = NULL;
-	struct fence **shared_fences = NULL;
-#else
-	struct dma_fence *excl_fence = NULL;
-	struct dma_fence **shared_fences = NULL;
-#endif
-	unsigned int shared_count = 0;
-	int err, i;
+	struct dma_resv_iter cursor;
+	struct dma_fence *fence;
+	int err = 0;
 
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-	err = reservation_object_get_fences_rcu(
-#else
-	err = dma_resv_get_fences_rcu(
-#endif
-						resv,
-						&excl_fence,
-						&shared_count,
-						&shared_fences);
-	if (err)
-		return err;
-
-	if (excl_fence) {
-		err = kbase_fence_add_callback(katom,
-						excl_fence,
-						kbase_dma_fence_cb);
-
-		/* Release our reference, taken by reservation_object_get_fences_rcu(),
-		 * to the fence. We have set up our callback (if that was possible),
-		 * and it's the fence's owner is responsible for singling the fence
-		 * before allowing it to disappear.
-		 */
-		dma_fence_put(excl_fence);
-
-		if (err)
-			goto out;
-	}
-
-	if (exclusive) {
-		for (i = 0; i < shared_count; i++) {
-			err = kbase_fence_add_callback(katom,
-							shared_fences[i],
-							kbase_dma_fence_cb);
-			if (err)
-				goto out;
-		}
-	}
-
-	/* Release all our references to the shared fences, taken by
-	 * reservation_object_get_fences_rcu(). We have set up our callback (if
-	 * that was possible), and it's the fence's owner is responsible for
-	 * signaling the fence before allowing it to disappear.
+	/* All reservations remain locked. These fence references are borrowed;
+	 * only the callback helper takes a reference on successful registration.
+	 * Locked iteration also checks retained already-signaled errors.
 	 */
-out:
-	for (i = 0; i < shared_count; i++)
-		dma_fence_put(shared_fences[i]);
-	kfree(shared_fences);
-
-	if (err) {
-		/*
-		 * On error, cancel and clean up all callbacks that was set up
-		 * before the error.
-		 */
-		kbase_fence_free_callbacks(katom);
+	dma_resv_for_each_fence(&cursor, resv, dma_resv_usage_rw(exclusive), fence) {
+		err = kbase_fence_add_callback(katom, fence, kbase_dma_fence_cb);
+		if (err) {
+			kbase_fence_free_callbacks(katom);
+			break;
+		}
 	}
 
 	return err;
@@ -319,9 +258,14 @@ void kbase_dma_fence_add_reservation(struct dma_resv *resv,
 	unsigned int i;
 
 	for (i = 0; i < info->dma_fence_resv_count; i++) {
-		/* Duplicate resource, ignore */
-		if (info->resv_objs[i] == resv)
+		/* One reservation may have multiple aliases. Keep write intent
+		 * if any alias requests it; a later reader must not downgrade it.
+		 */
+		if (info->resv_objs[i] == resv) {
+			if (exclusive)
+				set_bit(i, info->dma_fence_excl_bitmap);
 			return;
+		}
 	}
 
 	info->resv_objs[info->dma_fence_resv_count] = resv;
@@ -363,51 +307,36 @@ int kbase_dma_fence_wait(struct kbase_jd_atom *katom,
 		return err;
 	}
 
+	/* Check every dependency before reserve_fences() can prune retained
+	 * signaled errors. Keep the sentinel and the whole reservation set.
+	 */
 	for (i = 0; i < info->dma_fence_resv_count; i++) {
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-		struct reservation_object *obj = info->resv_objs[i];
-#else
-		struct dma_resv *obj = info->resv_objs[i];
-#endif
-		if (!test_bit(i, info->dma_fence_excl_bitmap)) {
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-			err = reservation_object_reserve_shared(obj);
-#else
-			err = dma_resv_reserve_shared(obj, 0);
-#endif
-			if (err) {
-				dev_err(katom->kctx->kbdev->dev,
-					"Error %d reserving space for shared fence.\n", err);
-				goto end;
-			}
-
-			err = kbase_dma_fence_add_reservation_callback(katom, obj, false);
-			if (err) {
-				dev_err(katom->kctx->kbdev->dev,
-					"Error %d adding reservation to callback.\n", err);
-				goto end;
-			}
-
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-			reservation_object_add_shared_fence(obj, fence);
-#else
-			dma_resv_add_shared_fence(obj, fence);
-#endif
-		} else {
-			err = kbase_dma_fence_add_reservation_callback(katom, obj, true);
-			if (err) {
-				dev_err(katom->kctx->kbdev->dev,
-					"Error %d adding reservation to callback.\n", err);
-				goto end;
-			}
-
-#if (KERNEL_VERSION(5, 4, 0) > LINUX_VERSION_CODE)
-			reservation_object_add_excl_fence(obj, fence);
-#else
-			dma_resv_add_excl_fence(obj, fence);
-#endif
+		err = kbase_dma_fence_add_reservation_callback(katom,
+				info->resv_objs[i],
+				test_bit(i, info->dma_fence_excl_bitmap));
+		if (err) {
+			dev_err(katom->kctx->kbdev->dev,
+				"Error %d adding reservation to callback.\n", err);
+			goto end;
 		}
 	}
+
+	/* Writers also need a reserved slot in the modern unified fence array.
+	 * Nothing is published until every fallible operation has succeeded.
+	 */
+	for (i = 0; i < info->dma_fence_resv_count; i++) {
+		err = dma_resv_reserve_fences(info->resv_objs[i], 1);
+		if (err) {
+			dev_err(katom->kctx->kbdev->dev,
+				"Error %d reserving space for fence.\n", err);
+			goto end;
+		}
+	}
+
+	for (i = 0; i < info->dma_fence_resv_count; i++)
+		dma_resv_add_fence(info->resv_objs[i], fence,
+			test_bit(i, info->dma_fence_excl_bitmap) ?
+			DMA_RESV_USAGE_WRITE : DMA_RESV_USAGE_READ);
 
 end:
 	kbase_dma_fence_unlock_reservations(info, &ww_ctx);

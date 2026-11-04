@@ -852,7 +852,7 @@ int kbase_ipa_control_query(struct kbase_device *kbdev, const void *client,
 
 		if (kbdev->protected_mode) {
 			*protected_time +=
-				time_now - MAX(session->last_query_time,
+				time_now - KBASE_MAX(session->last_query_time,
 					       ipa_ctrl->protm_start);
 		}
 		session->last_query_time = time_now;
@@ -1018,7 +1018,7 @@ void kbase_ipa_control_protm_exited(struct kbase_device *kbdev)
 	for (i = 0; i < ipa_ctrl->num_active_sessions; i++) {
 		struct kbase_ipa_control_session *session =
 			&ipa_ctrl->sessions[i];
-		u64 protm_time = time_now - MAX(session->last_query_time,
+		u64 protm_time = time_now - KBASE_MAX(session->last_query_time,
 						ipa_ctrl->protm_start);
 
 		session->protm_time += protm_time;

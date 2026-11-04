@@ -1195,7 +1195,11 @@ static void kbase_mem_umm_unmap_attachment(struct kbase_context *kctx,
 {
 	struct tagged_addr *pa = alloc->pages;
 
-	dma_buf_unmap_attachment(alloc->imported.umm.dma_attachment,
+	/* GPU page tables are gone; this caller does not own dma_buf->resv.
+	 * Core takes it around the exporter callback, then drops it before
+	 * the usage-accounting locks below. Do not lock inside the exporter.
+	 */
+	dma_buf_unmap_attachment_unlocked(alloc->imported.umm.dma_attachment,
 				 alloc->imported.umm.sgt, DMA_BIDIRECTIONAL);
 	alloc->imported.umm.sgt = NULL;
 
@@ -1259,7 +1263,15 @@ retry:
 	}
 #endif
 
-	sgt = dma_buf_map_attachment(alloc->imported.umm.dma_attachment,
+	/* Initial private-region import has no reg_lock; JM mapping does.
+	 * Neither reg_lock nor MTK ion_config_lock implies resv ownership.
+	 * Core holds resv across attachment mapping, including static-
+	 * attachment DMA_RESV_USAGE_KERNEL fence waits; it drops resv before
+	 * returning to ION unlock, MMU insertion or usage accounting.
+	 * Keep ION config/map serialization. Qualifying the complete fence
+	 * wait lock graph remains a separate gate.
+	 */
+	sgt = dma_buf_map_attachment_unlocked(alloc->imported.umm.dma_attachment,
 			DMA_BIDIRECTIONAL);
 
 #if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
@@ -1852,7 +1864,7 @@ KERNEL_VERSION(4, 5, 0) > LINUX_VERSION_CODE
 			dma_addr_t dma_addr;
 			unsigned long min;
 
-			min = MIN(PAGE_SIZE - offset, local_size);
+			min = KBASE_MIN(PAGE_SIZE - offset, local_size);
 			dma_addr = dma_map_page(dev, pages[i],
 					offset, min,
 					DMA_BIDIRECTIONAL);
@@ -2160,6 +2172,12 @@ int kbase_mem_import(struct kbase_context *kctx, enum base_mem_import_type type,
 			!kbase_device_is_cpu_coherent(kctx->kbdev)) {
 		/* Remove COHERENT_SYSTEM flag if coherent mem is unavailable */
 		*flags &= ~BASE_MEM_COHERENT_SYSTEM;
+	}
+
+	if (((*flags & BASE_MEM_CACHED_CPU) == 0) &&
+	    (type == BASE_MEM_IMPORT_TYPE_USER_BUFFER)) {
+		dev_warn(kctx->kbdev->dev, "USER_BUFFER must be CPU cached");
+		goto bad_flags;
 	}
 
 	if ((padding != 0) && (type != BASE_MEM_IMPORT_TYPE_UMM)) {
@@ -2941,17 +2959,11 @@ int kbase_context_mmap(struct kbase_context *const kctx,
 		goto out_unlock;
 	}
 
-	/* if not the MTP, verify that the MTP has been mapped */
-	rcu_read_lock();
-	/* catches both when the special page isn't present or
-	 * when we've forked
-	 */
-	if (rcu_dereference(kctx->process_mm) != current->mm) {
+	/* The compatibility tracking page does not own the context's mm. */
+	if (kctx->process_mm != current->mm) {
 		err = -EINVAL;
-		rcu_read_unlock();
 		goto out_unlock;
 	}
-	rcu_read_unlock();
 
 	switch (vma->vm_pgoff) {
 	case PFN_DOWN(BASEP_MEM_INVALID_HANDLE):
@@ -3100,7 +3112,7 @@ void kbase_sync_mem_regions(struct kbase_context *kctx,
 	size_t const page_count = PFN_UP(offset + map->size);
 
 	/* Sync first page */
-	size_t sz = MIN(((size_t) PAGE_SIZE - offset), map->size);
+	size_t sz = KBASE_MIN(((size_t) PAGE_SIZE - offset), map->size);
 	struct tagged_addr cpu_pa = map->cpu_pages[0];
 	struct tagged_addr gpu_pa = map->gpu_pages[0];
 
@@ -3304,79 +3316,29 @@ static void kbasep_add_mm_counter(struct mm_struct *mm, int member, long value)
 
 void kbasep_os_process_page_usage_update(struct kbase_context *kctx, int pages)
 {
-	struct mm_struct *mm;
+	struct mm_struct *mm = kctx->process_mm;
 
-	rcu_read_lock();
-	mm = rcu_dereference(kctx->process_mm);
-	if (mm) {
-		atomic_add(pages, &kctx->nonmapped_pages);
-#ifdef SPLIT_RSS_COUNTING
-		kbasep_add_mm_counter(mm, MM_FILEPAGES, pages);
-#else
-		spin_lock(&mm->page_table_lock);
-		kbasep_add_mm_counter(mm, MM_FILEPAGES, pages);
-		spin_unlock(&mm->page_table_lock);
-#endif
-	}
-	rcu_read_unlock();
-}
-
-static void kbasep_os_process_page_usage_drain(struct kbase_context *kctx)
-{
-	int pages;
-	struct mm_struct *mm;
-
-	spin_lock(&kctx->mm_update_lock);
-	mm = rcu_dereference_protected(kctx->process_mm, lockdep_is_held(&kctx->mm_update_lock));
-	if (!mm) {
-		spin_unlock(&kctx->mm_update_lock);
+	if (unlikely(!mm))
 		return;
-	}
 
-	rcu_assign_pointer(kctx->process_mm, NULL);
-	spin_unlock(&kctx->mm_update_lock);
-	synchronize_rcu();
-
-	pages = atomic_xchg(&kctx->nonmapped_pages, 0);
+	atomic_add(pages, &kctx->nonmapped_pages);
 #ifdef SPLIT_RSS_COUNTING
-	kbasep_add_mm_counter(mm, MM_FILEPAGES, -pages);
+	kbasep_add_mm_counter(mm, MM_FILEPAGES, pages);
 #else
 	spin_lock(&mm->page_table_lock);
-	kbasep_add_mm_counter(mm, MM_FILEPAGES, -pages);
+	kbasep_add_mm_counter(mm, MM_FILEPAGES, pages);
 	spin_unlock(&mm->page_table_lock);
 #endif
 }
 
-static void kbase_special_vm_close(struct vm_area_struct *vma)
-{
-	struct kbase_context *kctx;
-
-	kctx = vma->vm_private_data;
-	kbasep_os_process_page_usage_drain(kctx);
-}
-
-static const struct vm_operations_struct kbase_vm_special_ops = {
-	.close = kbase_special_vm_close,
-};
-
 static int kbase_tracking_page_setup(struct kbase_context *kctx, struct vm_area_struct *vma)
 {
-	/* check that this is the only tracking page */
-	spin_lock(&kctx->mm_update_lock);
-	if (rcu_dereference_protected(kctx->process_mm, lockdep_is_held(&kctx->mm_update_lock))) {
-		spin_unlock(&kctx->mm_update_lock);
-		return -EFAULT;
-	}
-
-	rcu_assign_pointer(kctx->process_mm, current->mm);
-
-	spin_unlock(&kctx->mm_update_lock);
+	if (vma_pages(vma) != 1)
+		return -EINVAL;
 
 	/* no real access */
 	vm_flags_clear(vma, VM_READ | VM_MAYREAD | VM_WRITE | VM_MAYWRITE | VM_EXEC | VM_MAYEXEC);
 	vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND | VM_DONTDUMP | VM_IO);
-	vma->vm_ops = &kbase_vm_special_ops;
-	vma->vm_private_data = kctx;
 
 	return 0;
 }

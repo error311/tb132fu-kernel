@@ -36,4 +36,4 @@ config MALI_KUTF_ARBITRATION_TEST
 	  virtualization setup for Mali
 	  If unsure, say N.
 
-source "drivers/gpu/arm/midgard/arbitration/ptm/Kconfig"
+source "tb132fu-gpu/gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/arbitration/ptm/Kconfig"

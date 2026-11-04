@@ -116,7 +116,7 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 		return 1;
 	}
 #else
-	mt_gpufreq_power_control(GPU_PWR_ON, CG_ON, MTCMOS_ON, BUCK_ON);
+	mt_gpufreq_power_control(POWER_ON, CG_ON, MTCMOS_ON, BUCK_ON);
 #endif /* CONFIG_MTK_GPUFREQ_V2 */
 
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_2);
@@ -201,7 +201,7 @@ static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
 		return;
 	}
 #else
-	mt_gpufreq_power_control(GPU_PWR_OFF, CG_OFF, MTCMOS_OFF, BUCK_OFF);
+	mt_gpufreq_power_control(POWER_OFF, CG_OFF, MTCMOS_OFF, BUCK_OFF);
 #endif /* CONFIG_MTK_GPUFREQ_V2 */
 
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_B);

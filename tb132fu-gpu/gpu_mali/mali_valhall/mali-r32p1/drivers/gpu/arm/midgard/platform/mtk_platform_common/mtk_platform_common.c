@@ -212,11 +212,11 @@ void mtk_common_procfs_init(void)
 	if (IS_ERR_OR_NULL(kbdev))
 		return;
 
-  	mtk_mali_root = proc_mkdir("mtk_mali", NULL);
-  	if (!mtk_mali_root) {
-  		pr_info("cannot create /proc/%s\n", "mtk_mali");
-  		return;
-  	}
+	mtk_mali_root = proc_mkdir("mtk_mali", NULL);
+	if (!mtk_mali_root) {
+		pr_info("cannot create /proc/%s\n", "mtk_mali");
+		return;
+	}
 	proc_create("utilization", 0444, mtk_mali_root, &mtk_common_gpu_utilization_proc_ops);
 	proc_create("gpu_memory", 0444, mtk_mali_root, &mtk_common_gpu_memory_proc_ops);
 }
@@ -243,17 +243,31 @@ int mtk_common_device_init(struct kbase_device *kbdev)
 		return -1;
 	}
 
-	mali_kbdev = kbdev;
-
 #if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
-	if (g_ion_device) {
-		kbdev->client = ion_client_create(g_ion_device, "mali_kbase");
+	if (IS_ERR(g_ion_device)) {
+		int err = PTR_ERR(g_ion_device);
+
+		dev_err(kbdev->dev, "legacy ION supplier failed: %d\n", err);
+		return err;
 	}
 
-	if (kbdev->client == NULL) {
-		pr_info("@%s: create ion client failed!\n", __func__);
+	if (!g_ion_device) {
+		dev_info(kbdev->dev,
+			 "TB132FU_612_V26_ION_DEFER legacy ION supplier is not ready\n");
+		return -EPROBE_DEFER;
+	}
+
+	kbdev->client = ion_client_create(g_ion_device, "mali_kbase");
+	if (IS_ERR(kbdev->client)) {
+		int err = PTR_ERR(kbdev->client);
+
+		kbdev->client = NULL;
+		dev_err(kbdev->dev, "failed to create ION client: %d\n", err);
+		return err;
 	}
 #endif
+
+	mali_kbdev = kbdev;
 
 #if IS_ENABLED(CONFIG_MALI_MIDGARD_DVFS) && IS_ENABLED(CONFIG_MALI_MTK_DVFS_POLICY)
 #if IS_ENABLED(CONFIG_MALI_MTK_DVFS_LOADING_MODE)

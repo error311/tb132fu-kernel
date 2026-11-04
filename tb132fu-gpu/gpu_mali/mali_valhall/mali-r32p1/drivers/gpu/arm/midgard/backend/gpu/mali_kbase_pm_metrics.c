@@ -359,7 +359,7 @@ static void kbase_pm_get_dvfs_utilisation_calc(struct kbase_device *kbdev)
 			/* Ensure the following equations don't go wrong if ns_time is
 			 * slightly larger than gpu_active_counter somehow
 			 */
-			gpu_active_counter[index] = MIN(gpu_active_counter[index], ns_time);
+			gpu_active_counter[index] = KBASE_MIN(gpu_active_counter[index], ns_time);
 
 			kbdev->pm.backend.metrics.values.time_busy[index] +=
 				gpu_active_counter[index];
@@ -374,7 +374,7 @@ static void kbase_pm_get_dvfs_utilisation_calc(struct kbase_device *kbdev)
 		/* Ensure the following equations don't go wrong if ns_time is
 		 * slightly larger than gpu_active_counter somehow
 		 */
-		gpu_active_counter = MIN(gpu_active_counter, ns_time);
+		gpu_active_counter = KBASE_MIN(gpu_active_counter, ns_time);
 
 		kbdev->pm.backend.metrics.values.time_busy +=
 			gpu_active_counter;

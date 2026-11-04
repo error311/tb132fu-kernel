@@ -277,9 +277,7 @@ int kbase_device_misc_init(struct kbase_device * const kbdev)
 	 * is already allocated by the platform.
 	 */
 	if (kbdev->dev->dma_parms)
-		err = dma_set_max_seg_size(kbdev->dev, UINT_MAX);
-	if (err)
-		goto dma_set_mask_failed;
+		dma_set_max_seg_size(kbdev->dev, UINT_MAX);
 
 	kbdev->nr_hw_address_spaces = kbdev->gpu_props.num_address_spaces;
 

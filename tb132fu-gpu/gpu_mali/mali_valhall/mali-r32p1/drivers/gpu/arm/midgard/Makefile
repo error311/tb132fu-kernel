@@ -24,8 +24,18 @@ else
 LINUXINCLUDE := $(DEVCIE_MODULES_INCLUDE) $(LINUXINCLUDE)
 endif
 
+ifeq ($(TB132FU_MALI_BUILTIN),y)
+# Reuse the actual donor mt6893 policy below.  Keep the allocator family
+# separate: K52 CONFIG_MTK_PLATFORM is mt6885, not the GPU platform name.
+MTK_PLATFORM_VERSION := mt6893
+LOCAL_MTK_GPU_VERSION := mali valhall r32p1
+ccflags-y += -DTB132FU_LEGACY_ION_CLIENT=1
+ccflags-y += -I$(DEVICE_MODULES_PATH)/tb132fu-legacy/include
+ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/staging/android/mtk_ion
+ccflags-y += -I$(DEVICE_MODULES_PATH)/drivers/misc/mediatek/include/mt-plat/mt6885/include
+endif
 
-ifeq ($(BUILD_RULE),OOT)
+ifneq ($(filter OOT,$(BUILD_RULE))$(filter y,$(TB132FU_MALI_BUILTIN)),)
 
     ifeq ($(MTK_PLATFORM_VERSION),mt6789)
     MTK_GPU_VERSION := $(LOCAL_MTK_GPU_VERSION)
@@ -453,7 +463,11 @@ endif
 
 ifeq ($(KBUILD_EXTMOD),)
 # in-tree
+ifeq ($(TB132FU_MALI_BUILTIN),y)
+    include $(INCLUDE_SUBDIR)
+else
     -include $(INCLUDE_SUBDIR)
+endif
 else
 # out-of-tree
     include $(INCLUDE_SUBDIR)

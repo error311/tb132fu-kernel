@@ -29,28 +29,28 @@
 #include <linux/version.h>
 
 /**
- * MIN - Return the lesser of two values.
+ * KBASE_MIN - Return the lesser of two values.
  * @x: value1
  * @y: value2
  *
  * As a macro it may evaluate its arguments more than once.
- * Refer to MAX macro for more details
+ * Refer to KBASE_MAX macro for more details
  */
-#define MIN(x, y)	((x) < (y) ? (x) : (y))
+#define KBASE_MIN(x, y)	((x) < (y) ? (x) : (y))
 
 /**
- * MAX - Return the greater of two values.
+ * KBASE_MAX - Return the greater of two values.
  * @x: value1
  * @y: value2
  *
  * As a macro it may evaluate its arguments more than once.
- * If called on the same two arguments as MIN it is guaranteed to return
- * the one that MIN didn't return. This is significant for types where not
+ * If called on the same two arguments as KBASE_MIN it is guaranteed to return
+ * the one that KBASE_MIN didn't return. This is significant for types where not
  * all values are comparable e.g. NaNs in floating-point types. But if you want
  * to retrieve the min and max of two values, consider using a conditional swap
  * instead.
  */
-#define MAX(x, y)	((x) < (y) ? (y) : (x))
+#define KBASE_MAX(x, y)	((x) < (y) ? (y) : (x))
 
 /**
  * Function-like macro for suppressing unused variable warnings.

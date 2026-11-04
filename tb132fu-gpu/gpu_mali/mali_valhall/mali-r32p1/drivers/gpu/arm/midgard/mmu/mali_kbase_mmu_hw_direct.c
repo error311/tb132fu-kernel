@@ -122,7 +122,7 @@ static int lock_region(u64 pfn, u32 num_pages, u64 *lockaddr)
 		return -EINVAL;
 
 	lockaddr_size_log2 =
-		MAX(lockaddr_size_log2, KBASE_LOCK_REGION_MIN_SIZE_LOG2);
+		KBASE_MAX(lockaddr_size_log2, KBASE_LOCK_REGION_MIN_SIZE_LOG2);
 
 	/* Represent the result in a way that is compatible with HW spec.
 	 *

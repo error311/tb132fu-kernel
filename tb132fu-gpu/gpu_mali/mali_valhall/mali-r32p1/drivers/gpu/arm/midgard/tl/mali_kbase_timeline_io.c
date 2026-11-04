@@ -122,7 +122,7 @@ static inline int copy_stream_header(char __user *buffer, size_t size,
 				     size_t hdr_size, size_t *hdr_btc)
 {
 	const size_t offset = hdr_size - *hdr_btc;
-	const size_t copy_size = MIN(size - *copy_len, *hdr_btc);
+	const size_t copy_size = KBASE_MIN(size - *copy_len, *hdr_btc);
 
 	if (!*hdr_btc)
 		return 0;
@@ -343,7 +343,7 @@ static int kbasep_timeline_io_release(struct inode *inode, struct file *filp)
 	 */
 	elapsed_time = ktime_sub(ktime_get(), timeline->last_acquire_time);
 	elapsed_time_ms = ktime_to_ms(elapsed_time);
-	time_to_sleep = MIN(TIMELINE_HYSTERESIS_TIMEOUT_MS,
+	time_to_sleep = KBASE_MIN(TIMELINE_HYSTERESIS_TIMEOUT_MS,
 	                    TIMELINE_HYSTERESIS_TIMEOUT_MS - elapsed_time_ms);
 	if (time_to_sleep > 0)
 		msleep(time_to_sleep);
