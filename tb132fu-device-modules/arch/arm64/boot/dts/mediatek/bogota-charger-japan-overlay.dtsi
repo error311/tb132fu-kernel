@@ -1,0 +1,954 @@
+/*
+ * Copyright (c) 2021 MediaTek Inc.
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ */
+
+#include <dt-bindings/iio/adc/mediatek,mt6375_adc.h>
+
+&lk_charger {
+	/* charging current */
+	usb-charger-current = <500000>;
+	ac-charger-current = <1500000>;
+	ac-charger-input-current = <1500000>;
+	non-std-ac-charger-current = <1000000>;
+	charging_host_input_current = <1500000>;
+	charging-host-charger-current = <1000000>;
+	temp-t4-threshold = <60>;
+	boot-battery-voltage = <3560000>;
+};
+
+&mt6375_typec {
+       tcpc,en_wd;
+       tcpc,en_wd_sbu_polling;
+       tcpc,en_wd_polling_only;
+       mmi,support_CID;
+       mmi_cid_int = <&pio 21 0x0>;
+       mmi,en-moto-typec-otp;
+       /* Remove mtk typec otp */
+       /delete-property/ tcpc,en-typec-otp;
+};
+
+&charger {
+	/*typec_otp*/
+	mmi,typecotp-charger;
+
+        /* sw jeita */
+        enable_vbat_mon = <0>;
+
+	/* common */
+        boot_battery_voltage = <3560000>;
+	battery_cv = <4500000>;
+	max_charger_voltage = <11000000>;
+//	min_charger_voltage = <4600000>;
+
+        disable_aicl;
+        enable_dynamic_mivr;
+
+	/*pehv && pe5 && pdc*/
+	fast_charging_indicator = <0x4014>;
+	/*swchg + 1CP*/
+	charger_configuration= <3>;
+
+	/* charging current */
+	usb_charger_current_suspend = <0>;
+	usb_charger_current_unconfigured = <70000>;
+	usb_charger_current_configured = <500000>;
+	usb_charger_current = <500000>;
+	ac_charger_current = <3000000>;
+	ac_charger_input_current = <2000000>;
+	non_std_ac_charger_current = <1000000>;
+	charging_host_charger_current = <1500000>;
+	apple_1_0a_charger_current = <650000>;
+	apple_2_1a_charger_current = <800000>;
+	ta_ac_charger_current = <2000000>;
+	typec_limit_aicr = <3000000>;
+	typecotp_charger = <1>;
+
+	/*mmi config*/
+	mmi,iterm-ma = <255>;
+	mmi,mmi-temp-zones = <0 4200 1000 0>,
+			<10 4250 2500 1500>,
+			<10 4500 1500 1500>,
+			<15 4500 2500 2500>,
+			<45 4320 6000 5200>,
+			<45 4450 5400 4000>,
+			<45 4530 4200 4000>,
+			<60 4200 2500 0>;
+	mmi,mmi-ffc-zones = <0 4200 255>,
+			<10 4500 255>,
+			<15 4500 255>,
+			<25 4530 692>,
+			<35 4530 780>,
+			<45 4530 1142>,
+			<60 4200 195>;
+
+	mmi,mmi-normal-zones = <0 4200 255>,
+			<10 4500 255>,
+			<15 4500 255>,
+			<25 4500 255>,
+			<35 4500 255>,
+			<45 4500 510>,
+			<60 4200 195>;
+	mmi,enable-charging-limit;
+	mmi,upper-limit-capacity = <75>;
+	mmi,lower-limit-capacity = <70>;
+	mmi,min-cp-therm-current-ua = <900000>;
+	enable-pdtest-mode = <1>;
+	mmi,power-max-design-mw = <30000>;
+	mmi,enable-mux;
+};
+
+&mmi_pehv {
+	compatible = "mmi,pehv";
+	gauge = <&mtk_gauge>;
+	polling-interval = <10000>;
+	vbat-cv = <4530>;
+	start-soc-min = <0>;
+	start-soc-max = <80>;
+	idvchg-cc = <3000>;
+	idvchg-term = <500>;
+	idvchg-step = <50>;
+	idvchg-ss-init = <1000>;
+	idvchg-ss-step = <250>;
+	idvchg-ss-step1 = <100>;
+	idvchg-ss-step2 = <50>;
+	idvchg-ss-step1-vbat = <4000>;
+	idvchg-ss-step2-vbat = <4200>;
+	ta-blanking = <400>;
+	swchg-aicr = <0>;
+	swchg-ichg = <1200>;
+	swchg-aicr-ss-init = <400>;
+	swchg-aicr-ss-step = <200>;
+	swchg-off-vbat = <4250>;
+	force-ta-cv-vbat = <4250>;
+	chg-time-max = <10800>;
+	ifod-threshold = <200>;
+	rsw-min = <20>;
+	ircmp-rbat = <40>;
+	ircmp-vclamp = <0>;
+	vta-cap-min = <6800>;
+	vta-cap-max = <11000>;
+	vta-step = <20>;
+	ita-cap-min = <1000>;
+	vbat-threshold = <4150>;
+	min-charger-voltage = <4600000>;
+	mmi_therm_cur_thres = <500>;
+	mmi_therm_vol_thres = <80>;
+	mmi_therm_step = <3>;
+	mmi_max_ibat = <6000>;
+	ibus-ocp-ratio = <120>;
+};
+
+&odm {
+	mmi_chrg_manager {
+		compatible = "mmi,chrg-manager";
+		mmi,pps-volt-steps = <20000>;
+		mmi,pps-curr-steps = <40000>;
+		mmi,pd-volt-max = <12000000>;
+		mmi,pd-curr-max = <3000000>;
+		mmi,batt-curr-boost = <300000>;
+		mmi,batt-ovp-lmt = <4550000>;
+		mmi,pl-chrg-vbatt-min = <3000000>;
+		mmi,typec-middle-current = <800000>;
+		mmi,step-first-current-comp = <0>;
+		mmi,dont-rerun-aicl;
+		mmi,chrg-temp-zones-num = <5>;
+		mmi,mmi-chrg-temp-zones =
+				<0 4200 1000  0 0 0 0>,
+				<10 4250 3000 4500 1000 0 0>,
+				<15 4500 3000 0 0 0 0>,
+				<45 4300 6000 4400 5200 4530 4000>,
+				<60 4200 4000 0 0 0 0>;
+
+		mmi,mmi-ffc-zones = <4200 292>,
+				<4250 292>,
+				<4450 292>,
+				<4530 776>,
+				<4530 946>,
+				<4530 1379>,
+				<4200 292>;
+
+		mmi,thermal-min-level = <1500000>;
+
+		charger = <&mt6375_chg>;
+
+		charger_device_0 {
+			chrg-name = "pmic-sw";
+			psy-name = "mtk-master-charger";
+			charging-curr-limited = <500000>;
+		};
+		charger_device_1 {
+			chrg-name = "cp-master";
+			psy-name = "cp-standalone";
+			charging-curr-min = <1800000>;
+		};
+	};
+};
+
+&spmi {
+	second_pmic@5 {
+		regulators {
+			mt6369_mos_con1: mos-con1 {
+				regulator-name = "mt6369_mos_con1";
+			};
+		};
+	};
+};
+
+&mt6375_chg {
+	io-channels = <&mt6375_adc MT6375_ADC_CHGVIN>,
+		<&mt6375_adc MT6375_ADC_VSYS>,
+		<&mt6375_adc MT6375_ADC_VBAT>,
+		<&mt6375_adc MT6375_ADC_IBUS>,
+		<&mt6375_adc MT6375_ADC_IBAT>,
+		<&mt6375_adc MT6375_ADC_TEMPJC>,
+		<&mt6375_adc MT6375_ADC_USBDP>,
+		<&mt6375_adc MT6375_ADC_USBDM>,
+		<&mt6375_adc MT6375_ADC_VREFTS>,
+		<&mt6375_adc MT6375_ADC_TS>;
+	pinctrl-names = "mos_on","mos_off";
+	pinctrl-0 = <&mos_on>;
+	pinctrl-1 = <&mos_off>;
+	cv = <4530>;
+	ircmp-r = <0>;
+	ircmp-v = <0>;
+	mmi,hvdcp-support;
+	mmi,otp-mos-regulator-name = "mt6369_mos_con1";
+};
+
+&pio {
+	mos_on: mos_on {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO159__FUNC_GPIO159>;
+			slew-rate = <1>;
+			output-high;
+		};
+	};
+	mos_off: mos_off {
+		pins_cmd_dat {
+			pinmux = <PINMUX_GPIO159__FUNC_GPIO159>;
+			slew-rate = <1>;
+			output-low;
+		};
+	};
+};
+
+&extcon_usb {
+	vbus-current = <1100000>;
+};
+
+&pdc {
+	sc_input_current = <3000000>;
+};
+
+&pe2 {
+	sc_input_current = <3000000>;
+};
+
+&mt6375_typec {
+	pd-data {
+		/* 5V, 900ma */
+		pd,source-pdo-data = <0x0001905a>;
+
+		/* 5V, 3A */
+		pd,sink-pdo-size = <1>;
+		pd,sink-pdo-data = <0x0001912c> ;
+	};
+};
+
+&pd_adapter{
+	ita_min = <1000>;
+	adapter-name = "pd_adapter";
+};
+
+&pe5 {
+		compatible = "mediatek,charger,pe5";
+		gauge = <&mtk_gauge>;
+		polling-interval = <10000>;
+		ta-cv-ss-repeat-tmin = <25>;
+		vbat-cv = <4530>;
+		start-soc-min = <0>;
+		start-soc-max = <80>;
+		stop-soc-max = <99>;
+		vbat-max-gap = <30>;
+		start-vbat-max = <4450>;
+		idvchg-term = <500>;
+		idvchg-step = <50>;
+		ita-level = <3000 2500 2000 1500>;
+		rcable-level = <350 400 500 600>;
+		ita-level-dual = <5000 3700 3400 3000>;
+		rcable-level-dual = <230 350 450 550>;
+		idvchg-ss-init = <1000>;
+		idvchg-ss-step = <250>;
+		idvchg-ss-step1 = <100>;
+		idvchg-ss-step2 = <50>;
+		idvchg-ss-step1-vbat = <4000>;
+		idvchg-ss-step2-vbat = <4200>;
+		ta-blanking = <400>;
+		swchg-aicr = <0>;
+		swchg-ichg = <1200>;
+		swchg-aicr-ss-init = <400>;
+		swchg-aicr-ss-step = <200>;
+		swchg-off-vbat = <4250>;
+		force-ta-cv-vbat = <4250>;
+		chg-time-max = <10800>;
+		tta-level-def = <0 0 0 0 25 50 60 70 80>;
+		tta-curlmt = <0 0 0 0 0 0 0 0 0>;
+		tta-recovery-area = <3>;
+		tbat-level-def = <0 0 0 5 25 40 43 46 50>;
+		tbat-curlmt = <0 0 0 0 0 0 0 0 0>;
+		tbat-recovery-area = <3>;
+		tdvchg-level-def = <0 0 0 5 25 55 60 65 70>;
+		tdvchg-curlmt = <0 0 0 0 0 0 0 0 0>;
+		tdvchg-recovery-area = <3>;
+		tswchg-level-def = <0 0 0 5 25 65 70 75 80>;
+		tswchg-curlmt = <0 0 0 0 0 0 0 0 0>;
+		tswchg-recovery-area = <3>;
+		ifod-threshold = <200>;
+		rsw-min = <20>;
+		ircmp-rbat = <40>;
+		ircmp-vclamp = <0>;
+		vta-cap-min = <6800>;
+		vta-cap-max = <11000>;
+		ita-cap-min = <1000>;
+		support_ta = "pca_ta_pps", "pd_adapter";
+		allow_not_check_ta_status;
+		vbat_threshold = <4150>;
+		mmi_therm_cur_thres = <500>;
+		mmi_therm_vol_thres = <80>;
+		mmi_therm_step = <3>;
+		mmi_max_ibat = <6000>;
+};
+
+&charger_cooler {
+	bootmode = <&chosen>;
+	mmi,thermal-mitigation = <(-1) 5200000 5000000 4700000 4500000 4000000 3400000 3000000 2500000
+				2000000 1500000 1000000 800000 500000>;
+	mmi,thermal-charger-pump-support;
+};
+
+&moto_chg_tcmd {
+	compatible = "mmi,moto-chg-tcmd";
+	status = "okay";
+
+	mmi,ntc_table = <1>;
+	mmi,ntc_v_ref = <1800000>;
+	mmi,ntc_r_pull = <100000>;
+	mmi,batt-ids-map = "1", "LWNRB52SWD","2", "ATLRB52NVT","3", "VEKRB52FMT","4", "LWNRB60SWD","5", "ATLRB60NVT";
+	mmi,batid_v_ref = <1800000>;
+	mmi,batid_r_pull = <100000>;
+
+	mmi,adc-channel-cpu = <0>;
+	mmi,adc-channel-charger = <2>;
+	mmi,adc-channel-pa = <1>;
+	mmi,adc-channel-batid = <3>;
+	mmi,adc-channel-vbat = <100>;
+};
+
+&mtk_gauge {
+
+	difference-fullocv-ith = <80>;  /*gauge cut-off current, should overtop ieoc 50ma*/
+	embedded-sel = <(1)>;  /*embedded battery,don't remove the battery for user*/
+	vir-oldocv-diff-emb = <3000>; /*0.1mv*/
+	vir-oldocv-diff-emb-lt = <3000>; /*0.1mv*/
+	curr-measure-20a = <(0)>;
+	unit-multiple = <(1)>;
+	charge-pseudo-full-level = <9000>;
+	mmi-typical-capacity = <5200>;
+
+	/* battery prop */
+	g-temperature = <(50) (25) (10) (0) (-10) (-25) (-30) (-35) (-40) (-45)>;
+	g-fg-pseudo100 = <97 97 97 100
+		97 97 97 100
+		97 97 97 100
+		97 97 97 100
+		97 97 97 100
+		100 100 100 100
+		100 100 100 100
+		100 100 100 100
+		100 100 100 100
+		100 100 100 100>;
+
+	g-q-max = <5129 5189 5163 1965
+		5239 5238 5234 1984
+		5192 5250 5225 1946
+		5041 5112 5146 1873
+		4894 4977 5036 1851
+		2211 1652 1533 1541
+		2201 1642 1523 1531
+		2191 1632 1513 1521
+		2181 1622 1503 1511
+		2171 1612 1493 1501>;
+
+	g-q-max-h-current = <5117 5178 5153 1665
+		5222 5224 5219 1684
+		5091 5115 5182 1646
+		4869 4975 5004 1573
+		4484 4423 4697 1551
+		2210 1650 1533 1541
+		2200 1640 1523 1531
+		2190 1630 1513 1521
+		2180 1620 1503 1511
+		2170 1610 1493 1501>;
+
+	/*vboot voltage for gauge 0%*/
+	g-pmic-min-vol-row = <4>;
+	g-pmic-min-vol-col = <10>;
+	g-pmic-min-vol = <32000  32000  33500  33500
+		32000  32000  33000  33000
+		33000  33500  33000  33000
+		32200  33600  32200  32200
+		31360  33500  31360  31360
+		31000  31000  31000  31000
+		31000  31000  31000  31000
+		31000  31000  31000  31000
+		31000  31000  31000  31000
+		31000  31000  31000  31200>;
+
+	/*Pseudo1 hide percentage*/
+	g-qmax-sys-vol-row = <4>;
+	g-qmax-sys-vol-col = <10>;
+	g-qmax-sys-vol = <32500  32500  34950  34950
+		32500  32500  34950  34950
+		34250  33500  34250  34250
+		34250  33600  34250  34250
+		34250  33500  34250  34250
+		34250  34250  34250  34250
+		32800  32800  32800  32800
+		32800  32800  32800  32800
+		32800  32800  32800  32800
+		32800  32800  32800  32800>;
+
+	shutdown-1-time = <(30)>;
+	active-table = <(5)>;
+	r-fg-value = <(5)>;
+	no-bat-temp-compensate = <(1)>;
+	car-tune-value = <(100)>;
+        df-serialnum = "LWNRB52SWD";
+        #include "bat_setting/mt6855_battery_rb52_lwn_5200mah.dtsi"
+	#include "bat_setting/mt6855_battery_rb52_atl_5200mah.dtsi"
+	#include "bat_setting/mt6855_battery_rb52_vek_5200mah.dtsi"
+	#include "bat_setting/mt6855_battery_rb60_swd_6000mah.dtsi"
+	#include "bat_setting/mt6855_battery_rb60_atl_6000mah.dtsi"
+};
+
+&i2c6 {
+	clock-frequency = <400000>;
+	nu2115: nu2115-standalone@6D {
+		compatible = "cp,nu2115";
+		status = "okay";
+		charger_name = "primary_dvchg";
+		reg = <0x6D>;
+		nu2115,intr-gpios = <&pio 0 0x0>;
+		ac_ovp = <13000000>;
+		vbus_ovp = <12000000>;
+		bat_ucp_alm = <9200000>;
+		ibat_sns_res = <2>;
+		watchdog_dis;
+	};
+
+	sc8541@6A {
+		compatible = "sc,sc8541-standalone";
+		reg = <0x6A>;
+		charger_name = "primary_dvchg";
+		sc8541,intr_gpio = <&pio 0 IRQ_TYPE_EDGE_FALLING>;
+		sc8541,intr_gpio_num = <0>;
+		sc,sc8541,vbat-ovp-dis = <0>;
+		sc,sc8541,vbat-ovp = <90>; /*3840 + val * 10*/
+		sc,sc8541,vbat-ovp-alm-dis = <1>;
+		sc,sc8541,vbat-ovp-alm = <70>; /*3840 + val * 10*/
+		sc,sc8541,ibat-ocp-dis = <1>;
+		sc,sc8541,ibat-ocp  = <82>; /*val * 100*/
+		sc,sc8541,ibat-ocp-alm-dis = <1>;
+		sc,sc8541,ibat-ocp-alm = <80>; /*val * 100*/
+		sc,sc8541,ibus-ucp-dis = <0>;
+		sc,sc8541,vbus-in-range-dis = <0>;
+		sc,sc8541,vbus-pd-en = <0>;
+		sc,sc8541,vbus-ovp = <80>; /*7000 + val * 50*/
+		sc,sc8541,vbus-ovp-alm-dis = <1>;
+		sc,sc8541,vbus-ovp-alm = <34>; /*7000 + val * 50*/
+		sc,sc8541,ibus-ocp-dis = <0>;
+		sc,sc8541,ibus-ocp = <13>; /*1000 + val * 250*/
+		sc,sc8541,tshut-dis = <1>;
+		sc,sc8541,tsbus-flt-dis = <1>;
+		sc,sc8541,tsbat-flt-dis = <1>;
+		sc,sc8541,tdie-alm = <200>; /*25 + val * 0.5*/
+		sc,sc8541,tsbus-flt = <21>;
+		sc,sc8541,tsbat-flt = <21>;
+		sc,sc8541,vac1-ovp = <2>; /*0:6.5V 1:10.5V 2:12V 3:14V 4:16V 5~7:18V*/
+		sc,sc8541,vac2-ovp = <2>; /*0:6.5V 1:10.5V 2:12V 3:14V 4:16V 5~7:18V*/
+		sc,sc8541,vac1-pd-en = <0>;
+		sc,sc8541,vac2-pd-en = <0>;
+		sc,sc8541,fsw-set = <5>; /*0:200KHz 1:300KHz 2:400KHz
+					3:500KHz 4:600KHz 5:650KHz 6:700KHz 7:750KHz*/
+		sc,sc8541,wd-timeout = <0>; /*0:0.5s 1:1s 2:5s 3:30s*/
+		sc,sc8541,wd-timeout-dis = <1>;
+		sc,sc8541,ibat-sns-r = <0>; /*0:2mho 1:5mho*/
+		sc,sc8541,ss-timeout = <7>; /*0:6.25ms 1:12.5ms 2:25ms 3:50ms
+					4:100ms 5:400ms 6:1.5s 7:10s*/
+		sc,sc8541,ibus-ucp-fall-dg = <1>;
+		sc,sc8541,vout-ovp-dis = <0>;
+		sc,sc8541,vout-ovp = <3>; /*4700 + val * 100*/
+		sc,sc8541,pmid2out-uvp = <7>; /*50 + val * 25*/
+		sc,sc8541,pmid2out-ovp = <7>; /*150 + val * 50*/
+	};
+
+};
+
+&i2c7 {
+        wt6670f@35 {
+                status = "okay";
+                compatible = "mediatek,wt6670f_qc3p";
+                reg = <0x35>;
+                wt6670f-reset-gpio = <&pio 29 0x0>;
+                wt6670f-int-gpio = <&pio 19 0x0>;
+                wt6670f-i2c-scl-pin = <&pio 151 0x0>;
+                wt6670f-i2c-sda-pin = <&pio 152 0x0>;
+
+                pinctrl-names = "default",
+                                "wt6670_i2c_scl_low", "wt6670_i2c_scl_high",
+                                "wt6670_i2c_sda_low", "wt6670_i2c_sda_high",
+                                "wt6670_i2c";
+                pinctrl-0 = <&wt6670_pins_default>;
+                pinctrl-1 = <&wt6670_pins_scl_low>;
+                pinctrl-2 = <&wt6670_pins_scl_high>;
+                pinctrl-3 = <&wt6670_pins_sda_low>;
+                pinctrl-4 = <&wt6670_pins_sda_high>;
+                pinctrl-5 = <&wt6670_pins_i2c>;
+        };
+};
+
+&pio {
+        wt6670_pins_default: wt6670_default_mode {
+        };
+        wt6670_pins_scl_low: wt6670_scl_low {
+                pins_cmd_dat {
+                        pinmux = <PINMUX_GPIO151__FUNC_GPIO151>;
+                        slew-rate = <1>;
+                        output-low;
+                };
+        };
+        wt6670_pins_scl_high: wt6670_scl_high {
+                pins_cmd_dat {
+                        pinmux = <PINMUX_GPIO151__FUNC_GPIO151>;
+                        slew-rate = <1>;
+                        output-high;
+                };
+        };
+        wt6670_pins_sda_low: wt6670_sda_low {
+                pins_cmd_dat {
+                        pinmux = <PINMUX_GPIO152__FUNC_GPIO152>;
+                        slew-rate = <1>;
+                        output-low;
+                };
+        };
+        wt6670_pins_sda_high: wt6670_sda_high {
+                pins_cmd_dat {
+                        pinmux = <PINMUX_GPIO152__FUNC_GPIO152>;
+                        slew-rate = <1>;
+                        output-high;
+                };
+        };
+        wt6670_pins_i2c: wt6670_i2c_mode {
+                pins_cmd_dat {
+                        pinmux = <PINMUX_GPIO152__FUNC_SDA7>,
+                                <PINMUX_GPIO151__FUNC_SCL7>;
+                };
+        };
+
+};
+
+&pmic_adc {
+	vin6_100k {
+		channel = <AUXADC_VIN6>;
+		pures = <ADC_PURES_100K>;
+	};
+};
+
+&tboard_thermistor9 {
+	compatible = "mediatek,mt6685-tia-ntc";
+	status = "okay";
+	#thermal-sensor-cells = <0>;
+	io-channels = <&pmic_adc AUXADC_VIN6>;
+	io-channel-names = "WCN_NTC";
+	temperature-lookup-table = <
+		(-40000) 4397119
+		(-39000) 4092873
+		(-38000) 3811717
+		(-37000) 3551748
+		(-36000) 3311235
+		(-35000) 3088598
+		(-34000) 2882395
+		(-33000) 2691309
+		(-32000) 2514137
+		(-31000) 2349777
+		(-30000) 2197225
+		(-29000) 2055557
+		(-28000) 1923931
+		(-27000) 1801573
+		(-26000) 1687773
+		(-25000) 1581880
+		(-24000) 1483099
+		(-23000) 1391113
+		(-22000) 1305412
+		(-21000) 1225530
+		(-20000) 1151036
+		(-19000) 1081535
+		(-18000) 1016661
+		(-17000) 956079
+		(-16000) 899480
+		(-15000) 846578
+		(-14000) 797111
+		(-13000) 750834
+		(-12000) 707523
+		(-11000) 666972
+		(-10000) 628988
+		(-9000) 593342
+		(-8000) 559930
+		(-7000) 528601
+		(-6000) 499212
+		(-5000) 471632
+		(-4000) 445771
+		(-3000) 421479
+		(-2000) 398652
+		(-1000) 377192
+		0 357011
+		1000 338005
+		2000 320121
+		3000 303286
+		4000 287433
+		5000 272499
+		6000 258426
+		7000 245160
+		8000 232649
+		9000 220847
+		10000 209710
+		11000 199196
+		12000 189268
+		13000 179890
+		14000 171027
+		15000 162651
+		16000 154726
+		17000 147232
+		18000 140142
+		19000 133432
+		20000 127080
+		21000 121066
+		22000 115368
+		23000 109970
+		24000 104852
+		25000 100000
+		26000 95398
+		27000 91032
+		28000 86889
+		29000 82956
+		30000 79222
+		31000 75675
+		32000 72306
+		33000 69104
+		34000 66061
+		35000 63167
+		36000 60415
+		37000 57797
+		38000 55306
+		39000 52934
+		40000 50677
+		41000 48528
+		42000 46482
+		43000 44533
+		44000 42675
+		45000 40904
+		46000 39213
+		47000 37601
+		48000 36063
+		49000 34595
+		50000 33195
+		51000 31859
+		52000 30584
+		53000 29366
+		54000 28203
+		55000 27091
+		56000 26028
+		57000 25013
+		58000 24042
+		59000 23113
+		60000 22224
+		61000 21374
+		62000 20560
+		63000 19782
+		64000 19036
+		65000 18322
+		66000 17640
+		67000 16986
+		68000 16360
+		69000 15759
+		70000 15184
+		71000 14631
+		72000 14100
+		73000 13591
+		74000 13103
+		75000 12635
+		76000 12187
+		77000 11756
+		78000 11343
+		79000 10946
+		80000 10565
+		81000 10199
+		82000 9847
+		83000 9509
+		84000 9184
+		85000 8872
+		86000 8572
+		87000 8283
+		88000 8005
+		89000 7738
+		90000 7481
+		91000 7234
+		92000 6997
+		93000 6769
+		94000 6548
+		95000 6337
+		96000 6132
+		97000 5934
+		98000 5744
+		99000 5561
+		100000 5384
+		101000 5214
+		102000 5051
+		103000 4893
+		104000 4741
+		105000 4594
+		106000 4453
+		107000 4316
+		108000 4184
+		109000 4057
+		110000 3934
+		111000 3816
+		112000 3701
+		113000 3591
+		114000 3484
+		115000 3380
+		116000 3281
+		117000 3185
+		118000 3093
+		119000 3003
+		120000 2916
+		121000 2832
+		122000 2751
+		123000 2672
+		124000 2596
+		125000 2522>;
+};
+
+&tboard_thermistor10 {
+	compatible = "mediatek,mt6685-tia-ntc";
+	status = "okay";
+	#thermal-sensor-cells = <0>;
+	io-channels = <&mt6375_adc MT6375_ADC_TS>;
+	io-channel-names = "CONN_NTC";
+	temperature-lookup-table = <
+		(-40000) 202700
+		(-39000) 191450
+		(-38000) 180900
+		(-37000) 171010
+		(-36000) 161720
+		(-35000) 153000
+		(-34000) 144810
+		(-33000) 137120
+		(-32000) 129880
+		(-31000) 123070
+		(-30000) 116670
+		(-29000) 110650
+		(-28000) 104980
+		(-27000) 99635
+		(-26000) 94599
+		(-25000) 89849
+		(-24000) 85368
+		(-23000) 81140
+		(-22000) 77147
+		(-21000) 73377
+		(-20000) 69814
+		(-19000) 66455
+		(-18000) 63277
+		(-17000) 60271
+		(-16000) 57426
+		(-15000) 54733
+		(-14000) 52182
+		(-13000) 49765
+		(-12000) 47475
+		(-11000) 45304
+		(-10000) 43245
+		(-9000) 41282
+		(-8000) 39421
+		(-7000) 37656
+		(-6000) 35979
+		(-5000) 34388
+		(-4000) 32877
+		(-3000) 31441
+		(-2000) 30076
+		(-1000) 28779
+		0 27545
+		1000 26375
+		2000 25262
+		3000 24201
+		4000 23191
+		5000 22229
+		6000 21312
+		7000 20438
+		8000 19604
+		9000 18809
+		10000 18050
+		11000 17326
+		12000 16634
+		13000 15973
+		14000 15343
+		15000 14741
+		16000 14165
+		17000 13616
+		18000 13090
+		19000 12588
+		20000 12108
+		21000 11649
+		22000 11210
+		23000 10789
+		24000 10386
+		25000 10000
+		26000 9630
+		27000 9276
+		28000 8940
+		29000 8617
+		30000 8308
+		31000 8012
+		32000 7727
+		33000 7455
+		34000 7193
+		35000 6942
+		36000 6701
+		37000 6470
+		38000 6248
+		39000 6034
+		40000 5829
+		41000 5631
+		42000 5441
+		43000 5258
+		44000 5082
+		45000 4913
+		46000 4750
+		47000 4593
+		48000 4443
+		49000 4297
+		50000 4159
+		51000 4023
+		52000 3893
+		53000 3768
+		54000 3648
+		55000 3531
+		56000 3419
+		57000 3312
+		58000 3208
+		59000 3107
+		60000 3011
+		61000 2919
+		62000 2830
+		63000 2744
+		64000 2662
+		65000 2582
+		66000 2505
+		67000 2431
+		68000 2360
+		69000 2290
+		70000 2224
+		71000 2159
+		72000 2096
+		73000 2036
+		74000 1977
+		75000 1921
+		76000 1866
+		77000 1813
+		78000 1762
+		79000 1713
+		80000 1665
+		81000 1619
+		82000 1574
+		83000 1531
+		84000 1489
+		85000 1449
+		86000 1409
+		87000 1371
+		88000 1335
+		89000 1299
+		90000 1265
+		91000 1231
+		92000 1198
+		93000 1167
+		94000 1136
+		95000 1106
+		96000 1078
+		97000 1050
+		98000 1023
+		99000 996
+		100000 971
+		101000 946
+		102000 923
+		103000 899
+		104000 877
+		105000 855
+		106000 834
+		107000 814
+		108000 794
+		109000 774
+		110000 755
+		111000 737
+		112000 719
+		113000 702
+		114000 685
+		115000 669
+		116000 653
+		117000 638
+		118000 623
+		119000 608
+		120000 594
+		121000 580
+		122000 567
+		123000 554
+		124000 541
+		125000 529>;
+};
+
+&thermal_zones{
+		wcn_ntc: wcn_ntc{
+			polling-delay = <0>; /* milliseconds */
+			polling-delay-passive = <0>; /* milliseconds */
+			thermal-sensors = <&tboard_thermistor9>;
+
+			trips {
+				wcn_ntc_crit: wcn_ntc-crit {
+					temperature = <119000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+		usb_conn_ntc: usb_conn_ntc{
+			polling-delay = <0>; /* milliseconds */
+			polling-delay-passive = <0>; /* milliseconds */
+			thermal-sensors = <&tboard_thermistor10>;
+
+			trips {
+				usb_conn_ntc_crit: usb_conn_ntc-crit {
+					temperature = <119000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+			};
+		};
+};
+

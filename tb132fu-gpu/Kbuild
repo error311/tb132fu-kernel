@@ -1,0 +1,84 @@
+KO_CODE_PATH := $(if $(filter /%,$(src)),,$(srctree)/)$(src)
+
+ifeq ($(KBUILD_EXTMOD),)
+# Compile-only ownership proposal.  Missing real legacy owners must fail,
+# not quietly select the non-ION/preprocessor path in mali_kbase_mem.h.
+ifneq ($(obj),tb132fu-gpu)
+$(error TB132FU Mali built-in requires the reviewed tb132fu-gpu mount)
+endif
+tb132fu_mali_required_y := ARM64 ARCH_MEDIATEK TRACE_GPU_MEM COMPAT \
+	MALI_MIDGARD MALI_DMA_FENCE DMA_SHARED_BUFFER SYNC_FILE \
+	PM_DEVFREQ DEVFREQ_THERMAL DEVFREQ_GOV_SIMPLE_ONDEMAND \
+	MTK_GPU_SUPPORT MTK_GPU_COMMON_DVFS_SUPPORT \
+	ION MTK_ION IOMMU_API IOMMU_DMA IOMMU_IO_PGTABLE_ARMV7S \
+	MTK_IOMMU_V2 MTK_PSEUDO_M4U MTK_TINYSYS_SSPM_SUPPORT
+ifneq ($(filter y m,$(CONFIG_MTK_SECURE_MEM_SUPPORT) $(CONFIG_MTK_TRUSTED_MEMORY_SUBSYSTEM) $(CONFIG_MTK_SEC_VIDEO_PATH_SUPPORT) $(CONFIG_MTK_SVP_ON_MTEE_SUPPORT)),)
+$(error TB132FU v16 normal GPU profile excludes the unqualified secure-memory graph)
+endif
+tb132fu_mali_missing_y := $(foreach symbol,$(tb132fu_mali_required_y),\
+	$(if $(filter y,$(CONFIG_$(symbol))),,$(symbol)))
+ifneq ($(strip $(tb132fu_mali_missing_y)),)
+$(error TB132FU Mali full target blocked: real CONFIG owners not y: $(tb132fu_mali_missing_y))
+endif
+ifneq ($(CONFIG_MTK_IOMMU_PGTABLE_EXT),34)
+$(error TB132FU Mali requires the real K52 34-bit IOMMU implementation)
+endif
+ifneq ($(CONFIG_MTK_PLATFORM),mt6885)
+ifneq ($(CONFIG_MTK_PLATFORM),"mt6885")
+$(error TB132FU legacy allocator header family must remain mt6885)
+endif
+endif
+ifneq ($(CONFIG_MTK_GPU_VERSION),mali valhall r32p1)
+ifneq ($(CONFIG_MTK_GPU_VERSION),"mali valhall r32p1")
+$(error TB132FU Mali requires the reviewed r32p1 LD1 source owner)
+endif
+endif
+ifneq ($(filter y m,$(CONFIG_MALI_CSF_SUPPORT) $(CONFIG_MALI_NO_MALI) $(CONFIG_MALI_ARBITRATION) $(CONFIG_MALI_KUTF)),)
+$(error TB132FU full target is real-hardware JM, not CSF, simulation or an extra test/arbitration target)
+endif
+export DEVICE_MODULES_PATH := $(srctree)/tb132fu-device-modules
+tb132fu_mali_legacy_headers := \
+	drivers/staging/android/mtk_ion/ion.h \
+	drivers/staging/android/uapi/mtk_ion/ion.h \
+	drivers/staging/android/mtk_ion/mtk/ion_drv.h \
+	drivers/staging/android/mtk_ion/mtk/mtk_ion.h \
+	drivers/iommu/mtk_iommu_ext.h \
+	drivers/misc/mediatek/include/mt-plat/mt6885/include/mach/mt_iommu.h \
+	drivers/misc/mediatek/include/mt-plat/mt6885/include/mach/pseudo_m4u.h
+$(foreach header,$(tb132fu_mali_legacy_headers),\
+	$(if $(wildcard $(DEVICE_MODULES_PATH)/$(header)),,\
+	$(error TB132FU Mali full target blocked: missing legacy owner header $(header))))
+# This private make variable is routing, not a replacement CONFIG owner.
+export TB132FU_MALI_BUILTIN := y
+obj-y += gpu_mali/mali_valhall/mali-r32p1/drivers/gpu/arm/midgard/
+else
+
+ifneq (,$(filter $(CONFIG_MTK_GPU_MT6768_SUPPORT),y m))
+ifneq ($(wildcard $(KO_CODE_PATH)/mt6768),)
+        obj-m += mt6768/
+endif
+else
+ifneq (,$(filter $(CONFIG_MTK_GPU_MT6789_SUPPORT),y m))
+ifneq ($(wildcard $(KO_CODE_PATH)/mt6789),)
+        obj-m += mt6789/
+endif
+else
+ifneq (,$(filter $(CONFIG_MTK_GPU_MT6855_SUPPORT),y m))
+ifneq ($(wildcard $(KO_CODE_PATH)/mt6855),)
+        obj-m += mt6855/
+endif
+else
+ifneq ($(wildcard $(KO_CODE_PATH)/mt6991),)
+        obj-m += mt6991/
+endif
+
+ifneq ($(wildcard $(KO_CODE_PATH)/mt6993),)
+        obj-m += mt6993/
+endif
+ifneq ($(wildcard $(KO_CODE_PATH)/mt6895),)
+        obj-m += mt6895/
+endif
+endif
+endif
+endif
+endif # KBUILD_EXTMOD

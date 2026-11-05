@@ -1,0 +1,382 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef TB132FU_K52_V4L2_CONTROLS_H
+#define TB132FU_K52_V4L2_CONTROLS_H
+#include <linux/videodev2.h>
+#include <linux/v4l2-controls.h>
+#ifndef V4L2_CTRL_CLASS_MPEG
+#define V4L2_CTRL_CLASS_MPEG V4L2_CTRL_CLASS_CODEC
+#endif
+_Static_assert(V4L2_CTRL_CLASS_MPEG ==0x00990000, "K52 MPEG control class");
+/* Mediatek control IDs */
+#ifndef V4L2_CID_MPEG_MTK_BASE
+#define V4L2_CID_MPEG_MTK_BASE \
+	(V4L2_CTRL_CLASS_MPEG | 0x2000)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_BASE == ((V4L2_CTRL_CLASS_MPEG | 0x2000)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_FRAME_INTERVAL
+#define V4L2_CID_MPEG_MTK_FRAME_INTERVAL \
+	(V4L2_CID_MPEG_MTK_BASE+0)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_FRAME_INTERVAL == ((V4L2_CID_MPEG_MTK_BASE+0)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ERRORMB_MAP
+#define V4L2_CID_MPEG_MTK_ERRORMB_MAP \
+	(V4L2_CID_MPEG_MTK_BASE+1)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ERRORMB_MAP == ((V4L2_CID_MPEG_MTK_BASE+1)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_DECODE_MODE
+#define V4L2_CID_MPEG_MTK_DECODE_MODE \
+	(V4L2_CID_MPEG_MTK_BASE+2)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_DECODE_MODE == ((V4L2_CID_MPEG_MTK_BASE+2)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_FRAME_SIZE
+#define V4L2_CID_MPEG_MTK_FRAME_SIZE \
+	(V4L2_CID_MPEG_MTK_BASE+3)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_FRAME_SIZE == ((V4L2_CID_MPEG_MTK_BASE+3)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_FIXED_MAX_FRAME_BUFFER
+#define V4L2_CID_MPEG_MTK_FIXED_MAX_FRAME_BUFFER \
+	(V4L2_CID_MPEG_MTK_BASE+4)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_FIXED_MAX_FRAME_BUFFER == ((V4L2_CID_MPEG_MTK_BASE+4)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_CRC_PATH
+#define V4L2_CID_MPEG_MTK_CRC_PATH \
+	(V4L2_CID_MPEG_MTK_BASE+5)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_CRC_PATH == ((V4L2_CID_MPEG_MTK_BASE+5)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_GOLDEN_PATH
+#define V4L2_CID_MPEG_MTK_GOLDEN_PATH \
+	(V4L2_CID_MPEG_MTK_BASE+6)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_GOLDEN_PATH == ((V4L2_CID_MPEG_MTK_BASE+6)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_COLOR_DESC
+#define V4L2_CID_MPEG_MTK_COLOR_DESC \
+	(V4L2_CID_MPEG_MTK_BASE+7)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_COLOR_DESC == ((V4L2_CID_MPEG_MTK_BASE+7)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ASPECT_RATIO
+#define V4L2_CID_MPEG_MTK_ASPECT_RATIO \
+	(V4L2_CID_MPEG_MTK_BASE+8)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ASPECT_RATIO == ((V4L2_CID_MPEG_MTK_BASE+8)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_SET_WAIT_KEY_FRAME
+#define V4L2_CID_MPEG_MTK_SET_WAIT_KEY_FRAME \
+	(V4L2_CID_MPEG_MTK_BASE+9)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_SET_WAIT_KEY_FRAME == ((V4L2_CID_MPEG_MTK_BASE+9)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_SET_NAL_SIZE_LENGTH
+#define V4L2_CID_MPEG_MTK_SET_NAL_SIZE_LENGTH \
+	(V4L2_CID_MPEG_MTK_BASE+10)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_SET_NAL_SIZE_LENGTH == ((V4L2_CID_MPEG_MTK_BASE+10)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_SEC_DECODE
+#define V4L2_CID_MPEG_MTK_SEC_DECODE \
+	(V4L2_CID_MPEG_MTK_BASE+11)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_SEC_DECODE == ((V4L2_CID_MPEG_MTK_BASE+11)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_FIX_BUFFERS
+#define V4L2_CID_MPEG_MTK_FIX_BUFFERS \
+	(V4L2_CID_MPEG_MTK_BASE+12)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_FIX_BUFFERS == ((V4L2_CID_MPEG_MTK_BASE+12)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_FIX_BUFFERS_SVP
+#define V4L2_CID_MPEG_MTK_FIX_BUFFERS_SVP \
+	(V4L2_CID_MPEG_MTK_BASE+13)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_FIX_BUFFERS_SVP == ((V4L2_CID_MPEG_MTK_BASE+13)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_INTERLACING
+#define V4L2_CID_MPEG_MTK_INTERLACING \
+	(V4L2_CID_MPEG_MTK_BASE+14)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_INTERLACING == ((V4L2_CID_MPEG_MTK_BASE+14)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_CODEC_TYPE
+#define V4L2_CID_MPEG_MTK_CODEC_TYPE \
+	(V4L2_CID_MPEG_MTK_BASE+15)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_CODEC_TYPE == ((V4L2_CID_MPEG_MTK_BASE+15)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_OPERATING_RATE
+#define V4L2_CID_MPEG_MTK_OPERATING_RATE \
+	(V4L2_CID_MPEG_MTK_BASE+16)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_OPERATING_RATE == ((V4L2_CID_MPEG_MTK_BASE+16)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_SEC_ENCODE
+#define V4L2_CID_MPEG_MTK_SEC_ENCODE \
+	(V4L2_CID_MPEG_MTK_BASE+17)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_SEC_ENCODE == ((V4L2_CID_MPEG_MTK_BASE+17)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_QUEUED_FRAMEBUF_COUNT
+#define V4L2_CID_MPEG_MTK_QUEUED_FRAMEBUF_COUNT \
+	(V4L2_CID_MPEG_MTK_BASE+18)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_QUEUED_FRAMEBUF_COUNT == ((V4L2_CID_MPEG_MTK_BASE+18)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_UFO_MODE
+#define V4L2_CID_MPEG_MTK_UFO_MODE \
+	(V4L2_CID_MPEG_MTK_BASE+19)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_UFO_MODE == ((V4L2_CID_MPEG_MTK_BASE+19)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_SCENARIO
+#define V4L2_CID_MPEG_MTK_ENCODE_SCENARIO \
+	(V4L2_CID_MPEG_MTK_BASE+20)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_SCENARIO == ((V4L2_CID_MPEG_MTK_BASE+20)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_NONREFP
+#define V4L2_CID_MPEG_MTK_ENCODE_NONREFP \
+	(V4L2_CID_MPEG_MTK_BASE+21)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_NONREFP == ((V4L2_CID_MPEG_MTK_BASE+21)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_DETECTED_FRAMERATE
+#define V4L2_CID_MPEG_MTK_ENCODE_DETECTED_FRAMERATE \
+	(V4L2_CID_MPEG_MTK_BASE+22)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_DETECTED_FRAMERATE == ((V4L2_CID_MPEG_MTK_BASE+22)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RFS_ON
+#define V4L2_CID_MPEG_MTK_ENCODE_RFS_ON \
+	(V4L2_CID_MPEG_MTK_BASE+23)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RFS_ON == ((V4L2_CID_MPEG_MTK_BASE+23)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE
+#define V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE \
+	(V4L2_CID_MPEG_MTK_BASE+24)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_OPERATION_RATE == ((V4L2_CID_MPEG_MTK_BASE+24)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_ROI_RC_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_ROI_RC_QP \
+	(V4L2_CID_MPEG_MTK_BASE+25)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_ROI_RC_QP == ((V4L2_CID_MPEG_MTK_BASE+25)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_ROI_ON
+#define V4L2_CID_MPEG_MTK_ENCODE_ROI_ON \
+	(V4L2_CID_MPEG_MTK_BASE+26)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_ROI_ON == ((V4L2_CID_MPEG_MTK_BASE+26)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_GRID_SIZE
+#define V4L2_CID_MPEG_MTK_ENCODE_GRID_SIZE \
+	(V4L2_CID_MPEG_MTK_BASE+27)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_GRID_SIZE == ((V4L2_CID_MPEG_MTK_BASE+27)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_RESOLUTION_CHANGE
+#define V4L2_CID_MPEG_MTK_RESOLUTION_CHANGE \
+	(V4L2_CID_MPEG_MTK_BASE+28)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_RESOLUTION_CHANGE == ((V4L2_CID_MPEG_MTK_BASE+28)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_MAX_WIDTH
+#define V4L2_CID_MPEG_MTK_MAX_WIDTH \
+	(V4L2_CID_MPEG_MTK_BASE+29)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_MAX_WIDTH == ((V4L2_CID_MPEG_MTK_BASE+29)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_MAX_HEIGHT
+#define V4L2_CID_MPEG_MTK_MAX_HEIGHT \
+	(V4L2_CID_MPEG_MTK_BASE+30)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_MAX_HEIGHT == ((V4L2_CID_MPEG_MTK_BASE+30)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_I_FRAME_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_I_FRAME_QP \
+	(V4L2_CID_MPEG_MTK_BASE+31)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_I_FRAME_QP == ((V4L2_CID_MPEG_MTK_BASE+31)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_P_FRAME_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_P_FRAME_QP \
+	(V4L2_CID_MPEG_MTK_BASE+32)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_P_FRAME_QP == ((V4L2_CID_MPEG_MTK_BASE+32)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_B_FRAME_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_B_FRAME_QP \
+	(V4L2_CID_MPEG_MTK_BASE+33)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_B_FRAME_QP == ((V4L2_CID_MPEG_MTK_BASE+33)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_VIDEO_ENABLE_TSVC
+#define V4L2_CID_MPEG_VIDEO_ENABLE_TSVC \
+	(V4L2_CID_MPEG_MTK_BASE+34)
+#else
+_Static_assert(V4L2_CID_MPEG_VIDEO_ENABLE_TSVC == ((V4L2_CID_MPEG_MTK_BASE+34)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_NONREFP_FREQ
+#define V4L2_CID_MPEG_MTK_ENCODE_NONREFP_FREQ \
+	(V4L2_CID_MPEG_MTK_BASE+35)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_NONREFP_FREQ == ((V4L2_CID_MPEG_MTK_BASE+35)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP \
+	(V4L2_CID_MPEG_MTK_BASE+36)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_MAX_QP == ((V4L2_CID_MPEG_MTK_BASE+36)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP \
+	(V4L2_CID_MPEG_MTK_BASE+37)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_MIN_QP == ((V4L2_CID_MPEG_MTK_BASE+37)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_I_P_QP_DELTA
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_I_P_QP_DELTA \
+	(V4L2_CID_MPEG_MTK_BASE+38)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_I_P_QP_DELTA == ((V4L2_CID_MPEG_MTK_BASE+38)), "K52 control ABI mismatch");
+#endif
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_QP_CONTROL_MODE
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_QP_CONTROL_MODE \
+	(V4L2_CID_MPEG_MTK_BASE+39)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_QP_CONTROL_MODE == ((V4L2_CID_MPEG_MTK_BASE+39)), "K52 control ABI mismatch");
+#endif
+enum v4l2_mpeg_video_qp_control_mode {
+	V4L2_MPEG_VIDEO_QP_CONTROL_MODE_DEF     = 0,
+	V4L2_MPEG_VIDEO_QP_CONTROL_MODE_FRAME   = 1,
+	V4L2_MPEG_VIDEO_QP_CONTROL_MODE_MB      = 2,
+};
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_RC_FRAME_LEVEL_QP
+#define V4L2_CID_MPEG_MTK_ENCODE_RC_FRAME_LEVEL_QP \
+	(V4L2_CID_MPEG_MTK_BASE+40)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_RC_FRAME_LEVEL_QP == ((V4L2_CID_MPEG_MTK_BASE+40)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_MAX_REFP_NUM
+#define V4L2_CID_MPEG_MTK_ENCODE_MAX_REFP_NUM \
+	(V4L2_CID_MPEG_MTK_BASE+41)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_MAX_REFP_NUM == ((V4L2_CID_MPEG_MTK_BASE+41)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_REFP_DISTANCE
+#define V4L2_CID_MPEG_MTK_ENCODE_REFP_DISTANCE \
+	(V4L2_CID_MPEG_MTK_BASE+42)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_REFP_DISTANCE == ((V4L2_CID_MPEG_MTK_BASE+42)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_REFP_MAX_FRAME_NUM
+#define V4L2_CID_MPEG_MTK_ENCODE_REFP_MAX_FRAME_NUM \
+	(V4L2_CID_MPEG_MTK_BASE+43)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_REFP_MAX_FRAME_NUM == ((V4L2_CID_MPEG_MTK_BASE+43)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_REFP_FRAME_NUM
+#define V4L2_CID_MPEG_MTK_ENCODE_REFP_FRAME_NUM \
+	(V4L2_CID_MPEG_MTK_BASE+44)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_REFP_FRAME_NUM == ((V4L2_CID_MPEG_MTK_BASE+44)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_LOG
+#define V4L2_CID_MPEG_MTK_LOG \
+	(V4L2_CID_MPEG_MTK_BASE+46)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_LOG == ((V4L2_CID_MPEG_MTK_BASE+46)), "K52 control ABI mismatch");
+#endif
+
+#ifndef V4L2_CID_MPEG_MTK_ENCODE_ENABLE_DUMMY_NAL
+#define V4L2_CID_MPEG_MTK_ENCODE_ENABLE_DUMMY_NAL \
+	(V4L2_CID_MPEG_MTK_BASE+47)
+#else
+_Static_assert(V4L2_CID_MPEG_MTK_ENCODE_ENABLE_DUMMY_NAL == ((V4L2_CID_MPEG_MTK_BASE+47)), "K52 control ABI mismatch");
+#endif
+#define V4L2_PIX_FMT_ARGB1010102  v4l2_fourcc('A', 'B', '3', '0')
+#define V4L2_PIX_FMT_ABGR1010102  v4l2_fourcc('A', 'R', '3', '0')
+#define V4L2_PIX_FMT_BGRA1010102  v4l2_fourcc('B', 'A', '3', '0')
+#define V4L2_PIX_FMT_P010M   v4l2_fourcc('P', '0', '1', '0')
+#define V4L2_PIX_FMT_H265     v4l2_fourcc('H', '2', '6', '5')
+#define V4L2_PIX_FMT_HEIF     v4l2_fourcc('H', 'E', 'I', 'F') /* HEIF */
+#define V4L2_PIX_FMT_MT10S     v4l2_fourcc('M', '1', '0', 'S')
+#define V4L2_PIX_FMT_MT10     v4l2_fourcc('M', 'T', '1', '0')
+#define V4L2_PIX_FMT_P010S   v4l2_fourcc('P', '0', '1', 'S')
+#define V4L2_PIX_FMT_RGB32_AFBC         v4l2_fourcc('M', 'C', 'R', '8')
+#define V4L2_PIX_FMT_BGR32_AFBC         v4l2_fourcc('M', 'C', 'B', '8')
+#define V4L2_PIX_FMT_RGBA1010102_AFBC   v4l2_fourcc('M', 'C', 'R', 'X')
+#define V4L2_PIX_FMT_BGRA1010102_AFBC   v4l2_fourcc('M', 'C', 'B', 'X')
+#define V4L2_PIX_FMT_NV12_AFBC          v4l2_fourcc('M', 'C', 'N', '8')
+#define V4L2_PIX_FMT_NV12_10B_AFBC      v4l2_fourcc('M', 'C', 'N', 'X')
+/* Decoder-only legacy fourcc values consumed by the fitted K52 daemon. */
+#ifndef V4L2_PIX_FMT_WMV1
+#define V4L2_PIX_FMT_WMV1 v4l2_fourcc('W', 'M', 'V', '1')
+#else
+_Static_assert(V4L2_PIX_FMT_WMV1 == (v4l2_fourcc('W', 'M', 'V', '1')), "K52 V4L2_PIX_FMT_WMV1 ABI mismatch");
+#endif
+#ifndef V4L2_PIX_FMT_WMV2
+#define V4L2_PIX_FMT_WMV2 v4l2_fourcc('W', 'M', 'V', '2')
+#else
+_Static_assert(V4L2_PIX_FMT_WMV2 == (v4l2_fourcc('W', 'M', 'V', '2')), "K52 V4L2_PIX_FMT_WMV2 ABI mismatch");
+#endif
+#ifndef V4L2_PIX_FMT_WMV3
+#define V4L2_PIX_FMT_WMV3 v4l2_fourcc('W', 'M', 'V', '3')
+#else
+_Static_assert(V4L2_PIX_FMT_WMV3 == (v4l2_fourcc('W', 'M', 'V', '3')), "K52 V4L2_PIX_FMT_WMV3 ABI mismatch");
+#endif
+#ifndef V4L2_PIX_FMT_WMVA
+#define V4L2_PIX_FMT_WMVA v4l2_fourcc('W', 'M', 'V', 'A')
+#else
+_Static_assert(V4L2_PIX_FMT_WMVA == (v4l2_fourcc('W', 'M', 'V', 'A')), "K52 V4L2_PIX_FMT_WMVA ABI mismatch");
+#endif
+#ifndef V4L2_PIX_FMT_WVC1
+#define V4L2_PIX_FMT_WVC1 v4l2_fourcc('W', 'V', 'C', '1')
+#else
+_Static_assert(V4L2_PIX_FMT_WVC1 == (v4l2_fourcc('W', 'V', 'C', '1')), "K52 V4L2_PIX_FMT_WVC1 ABI mismatch");
+#endif
+#ifndef V4L2_PIX_FMT_AV1
+#define V4L2_PIX_FMT_AV1 v4l2_fourcc('A', 'V', '1', '0')
+#else
+_Static_assert(V4L2_PIX_FMT_AV1 == (v4l2_fourcc('A', 'V', '1', '0')), "K52 V4L2_PIX_FMT_AV1 ABI mismatch");
+#endif
+_Static_assert(VIDEO_MAX_FRAME ==64, "K52 firmware VSI frame count");
+#endif
+
+#ifndef V4L2_EVENT_MTK_VENC_ERROR
+#define V4L2_EVENT_MTK_VENC_ERROR (V4L2_EVENT_PRIVATE_START + 0x2003)
+#else
+_Static_assert(V4L2_EVENT_MTK_VENC_ERROR == (V4L2_EVENT_PRIVATE_START + 0x2003), "K52 V4L2_EVENT_MTK_VENC_ERROR");
+#endif
+
+#ifndef V4L2_BUF_FLAG_ROI
+#define V4L2_BUF_FLAG_ROI 0x00400000
+#else
+_Static_assert(V4L2_BUF_FLAG_ROI == 0x00400000, "K52 V4L2_BUF_FLAG_ROI");
+#endif
+
+#ifndef V4L2_BUF_FLAG_HDR_META
+#define V4L2_BUF_FLAG_HDR_META 0x01000000
+#else
+_Static_assert(V4L2_BUF_FLAG_HDR_META == 0x01000000, "K52 V4L2_BUF_FLAG_HDR_META");
+#endif
+
+#ifndef V4L2_BUF_FLAG_QP_META
+#define V4L2_BUF_FLAG_QP_META 0x02000000
+#else
+_Static_assert(V4L2_BUF_FLAG_QP_META == 0x02000000, "K52 V4L2_BUF_FLAG_QP_META");
+#endif

@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0
+include $(src)/Makefile
+ifneq ($(filter y m,$(CONFIG_DRM_PANEL_RM692H0_WQXGA_DSI_VDO_EDO)),)
+ifneq ($(CONFIG_DRM_PANEL_RM692H0_WQXGA_DSI_VDO_EDO),y)
+$(error TB132FU RM6920H panel must be built in)
+endif
+ifneq ($(CONFIG_MTK_TB132FU_DRM_V1_COHORT),y)
+$(error TB132FU RM6920H panel requires CONFIG_MTK_TB132FU_DRM_V1_COHORT=y)
+endif
+ifneq ($(CONFIG_OF),y)
+$(error TB132FU RM6920H panel requires CONFIG_OF=y)
+endif
+ifneq ($(CONFIG_DRM_MIPI_DSI),y)
+$(error TB132FU RM6920H panel requires CONFIG_DRM_MIPI_DSI=y)
+endif
+ifneq ($(CONFIG_DRM_PANEL),y)
+$(error TB132FU RM6920H panel requires CONFIG_DRM_PANEL=y)
+endif
+ifneq ($(CONFIG_BACKLIGHT_CLASS_DEVICE),y)
+$(error TB132FU RM6920H panel requires CONFIG_BACKLIGHT_CLASS_DEVICE=y)
+endif
+ifneq ($(CONFIG_REGULATOR),y)
+$(error TB132FU RM6920H panel requires CONFIG_REGULATOR=y)
+endif
+ifneq ($(CONFIG_GPIOLIB),y)
+$(error TB132FU RM6920H panel requires CONFIG_GPIOLIB=y)
+endif
+ifneq ($(CONFIG_SYSFS),y)
+$(error TB132FU RM6920H panel requires CONFIG_SYSFS=y)
+endif
+ifneq ($(KCONFIG_EXT_PREFIX),tb132fu-device-modules/)
+$(error TB132FU panel requires the genuine module source prefix)
+endif
+CFLAGS_panel-rm6920h-wqxga-dsi-vdo-edo.o += -I$(DEVICE_MODULES_PATH)/include
+obj-$(CONFIG_DRM_PANEL_RM692H0_WQXGA_DSI_VDO_EDO) += panel-rm6920h-wqxga-dsi-vdo-edo.o
+endif
