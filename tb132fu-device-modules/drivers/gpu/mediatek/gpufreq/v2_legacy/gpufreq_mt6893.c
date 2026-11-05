@@ -29,7 +29,13 @@
 #include <linux/pm_domain.h>
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 #include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
+#include <linux/iopoll.h>
+#include <linux/smp.h>
 static struct mtk_tb132fu_mm_peak *tb132fu_gpu_peak;
+static int tb132fu_gpu_power_fault;
+static int tb132fu_gpu_probe_fault;
+static bool tb132fu_gpu_ready;
 #ifdef MODULE
 #error "Fitted GPU power demand requires its permanent builtin client"
 #endif
@@ -74,7 +80,7 @@ static struct mtk_tb132fu_mm_peak *tb132fu_gpu_peak;
 static unsigned int __gpufreq_custom_init_enable(void);
 static unsigned int __gpufreq_dvfs_enable(void);
 static void __gpufreq_set_timestamp(void);
-static void __gpufreq_check_bus_idle(void);
+static int __gpufreq_check_bus_idle(void);
 static void __gpufreq_dump_bringup_status(void);
 static void __gpufreq_measure_power(void);
 static void __gpufreq_set_springboard(void);
@@ -224,7 +230,12 @@ unsigned int __gpufreq_bringup(void)
 
 unsigned int mt_gpufreq_not_ready(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	return !smp_load_acquire(&tb132fu_gpu_ready) ||
+		tb132fu_gpufreq_power_error();
+#else
 	return false;
+#endif
 }
 EXPORT_SYMBOL(mt_gpufreq_not_ready);
 
@@ -753,14 +764,36 @@ unsigned int __gpufreq_get_dyn_pgpu(
  * return power_count if success
  * return GPUFREQ_EINVAL if failure
  */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+int tb132fu_gpufreq_power_error(void)
+{
+	int ret = READ_ONCE(tb132fu_gpu_power_fault);
+
+	if (!ret)
+		ret = READ_ONCE(tb132fu_gpu_probe_fault);
+	return ret ? ret : tb132fu_mfg_power_error();
+}
+
+void tb132fu_gpufreq_fault(int error)
+{
+	/* Mali reset failure also closes DVFS/power admission. No clock/rail
+	 * mutation, callback or new lock ordering is introduced by this latch.
+	 */
+	cmpxchg(&tb132fu_gpu_power_fault, 0, error < 0 ? error : -EIO);
+}
+#endif
+
 int __gpufreq_power_control(enum gpufreq_power_state power)
 {
-	int ret = 0;
+	int ret = 0, next_count;
 
 	GPUFREQ_TRACE_START("power=%d", power);
 
 	mutex_lock(&gpufreq_lock_gpu);
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = tb132fu_gpufreq_power_error();
+	if (ret)
+		goto done_unlock;
 	if ((power != GPU_PWR_ON && power != GPU_PWR_OFF) ||
 	    (power == GPU_PWR_OFF && g_gpu.power_count <= 0)) {
 		ret = GPUFREQ_EINVAL;
@@ -781,37 +814,32 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 		g_gpu.power_count, g_gpu.buck_count,
 		g_gpu.mtcmos_count, g_gpu.cg_count);
 
-	if (power == GPU_PWR_ON)
-		g_gpu.power_count++;
-	else {
-		g_gpu.power_count--;
-	}
-	__gpufreq_footprint_power_count(g_gpu.power_count);
+	/* Commit the reference only after the whole physical transaction. A
+	 * failed first ON must not make the next caller skip its hardware path.
+	 */
+	next_count = g_gpu.power_count + (power == GPU_PWR_ON ? 1 : -1);
 
-	if (power == GPU_PWR_ON && g_gpu.power_count == 1) {
+	if (power == GPU_PWR_ON && next_count == 1) {
 		__gpufreq_footprint_power_step(0x01);
 
 		ret = __gpufreq_buck_control(GPU_PWR_ON);
 		if (unlikely(ret)) {
 			GPUFREQ_LOGE("fail to control buck: On (%d)", ret);
-			ret = GPUFREQ_EINVAL;
-			goto done_unlock;
+			goto physical_fault;
 		}
 		__gpufreq_footprint_power_step(0x02);
 
 		ret = __gpufreq_mtcmos_control(GPU_PWR_ON);
 		if (unlikely(ret < 0)) {
 			GPUFREQ_LOGE("fail to control mtcmos: On (%d)", ret);
-			ret = GPUFREQ_EINVAL;
-			goto done_unlock;
+			goto physical_fault;
 		}
 		__gpufreq_footprint_power_step(0x03);
 
 		ret = __gpufreq_cg_control(GPU_PWR_ON);
 		if (unlikely(ret)) {
 			GPUFREQ_LOGE("fail to control cg: On (%d)", ret);
-			ret = GPUFREQ_EINVAL;
-			goto done_unlock;
+			goto physical_fault;
 		}
 		__gpufreq_footprint_power_step(0x04);
 		/* config ocl timestamp */
@@ -819,11 +847,13 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 		__gpufreq_footprint_power_step(0x05);
 
 		g_dvfs_state &= ~DVFS_POWEROFF;
-	} else if(power == GPU_PWR_OFF && g_gpu.power_count == 0) {
+	} else if (power == GPU_PWR_OFF && next_count == 0) {
 		__gpufreq_footprint_power_step(0x06);
 
 		/* check all transaction complete before power off */
-		__gpufreq_check_bus_idle();
+		ret = __gpufreq_check_bus_idle();
+		if (ret)
+			goto physical_fault;
 		__gpufreq_footprint_power_step(0x07);
 
 		g_dvfs_state |= DVFS_POWEROFF;
@@ -832,24 +862,21 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 		ret = __gpufreq_cg_control(GPU_PWR_OFF);
 		if (unlikely(ret)) {
 			GPUFREQ_LOGE("fail to control cg: Off (%d)", ret);
-			ret = GPUFREQ_EINVAL;
-			goto done_unlock;
+			goto physical_fault;
 		}
 		__gpufreq_footprint_power_step(0x09);
 
 		ret = __gpufreq_mtcmos_control(GPU_PWR_OFF);
 		if (unlikely(ret < 0)) {
 			GPUFREQ_LOGE("fail to control mtcmos: Off (%d)", ret);
-			ret = GPUFREQ_EINVAL;
-			goto done_unlock;
+			goto physical_fault;
 		}
 		__gpufreq_footprint_power_step(0x0A);
 
 		ret = __gpufreq_buck_control(GPU_PWR_OFF);
 		if (unlikely(ret)) {
 			GPUFREQ_LOGE("fail to control buck: Off (%d)", ret);
-			ret = GPUFREQ_EINVAL;
-			goto done_unlock;
+			goto physical_fault;
 		}
 		__gpufreq_footprint_power_step(0x0B);
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
@@ -858,12 +885,34 @@ int __gpufreq_power_control(enum gpufreq_power_state power)
 		 */
 		ret = mtk_tb132fu_mm_peak_put(&tb132fu_gpu_peak);
 		if (ret)
-			goto done_unlock;
+			goto physical_fault;
 #endif
 	}
 
 	/* return power count if successfully control power */
-	ret = g_gpu.power_count;
+	g_gpu.power_count = next_count;
+	__gpufreq_footprint_power_count(g_gpu.power_count);
+	ret = next_count;
+	goto done_unlock;
+
+physical_fault:
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* A prepare rejection can also make CCF unwind an earlier parent.
+	 * Preserve an actual failed physical inverse over that admission error.
+	 */
+	if (tb132fu_mfg_power_error())
+		ret = tb132fu_mfg_power_error();
+	/* A physical failure is terminal for this boot. Keep remaining rails,
+	 * parent floors and MM demand; neither repeated ON nor OFF may pretend
+	 * to have completed the interrupted transaction. This count is a held
+	 * ownership reference, not evidence of usable or fully powered hardware.
+	 */
+	cmpxchg(&tb132fu_gpu_power_fault, 0, ret);
+	ret = tb132fu_gpu_power_fault;
+	g_gpu.power_count = 1;
+	g_dvfs_state |= DVFS_POWEROFF;
+	__gpufreq_footprint_power_count(g_gpu.power_count);
+#endif
 
 done_unlock:
 	mutex_unlock(&gpufreq_lock_gpu);
@@ -1285,7 +1334,7 @@ void __gpufreq_set_timestamp(void)
 	writel(0x00000003, g_mfg_base + 0x130);
 }
 
-void __gpufreq_check_bus_idle(void)
+static int __gpufreq_check_bus_idle(void)
 {
 	u32 val;
 
@@ -1297,9 +1346,18 @@ void __gpufreq_check_bus_idle(void)
 
 	/* polling register MFG_DEBUG_TOP (0x13fb_f178) bit 2 = 0x1 */
 	/* => 1 for bus idle, 0 for bus non-idle */
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Same K52 idle bit and register sequence; bound an unresponsive device
+	 * without withdrawing any supplier or resetting the tablet.
+	 */
+	return readl_poll_timeout(g_mfg_base + 0x178, val,
+		(val & 0x4) == 0x4, 1, 100000);
+#else
 	do {
 		val = readl(g_mfg_base + 0x178);
 	} while ((val & 0x4) != 0x4);
+	return 0;
+#endif
 }
 
 void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
@@ -1308,6 +1366,17 @@ void __gpufreq_dump_infra_status(char *log_buf, int *log_len, int log_size)
 	GPUFREQ_LOGI("[%d] freq: %d, vgpu: %d, vsram: %d",
 		g_gpu.cur_oppidx, g_gpu.cur_freq,
 		g_gpu.cur_volt, g_gpu.cur_vsram);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* A diagnostic reader owns no GPU reference. Counts can be observed
+	 * during a transition, and a physical failure can leave clocks held
+	 * with the MFG aperture inaccessible. Preserve cached error context;
+	 * never probe that aperture to diagnose a failed inverse.
+	 */
+	GPUFREQ_LOGI("MFG registers omitted without owned access; error=%d",
+		tb132fu_gpufreq_power_error());
+	return;
+#endif
+
 
 	// 0x1020E
 	if (g_infracfg_base) {
@@ -1940,6 +2009,12 @@ static int __gpufreq_freq_scale_gpu(
 	unsigned int parking = false;
 	int ret = GPUFREQ_SUCCESS;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = tb132fu_gpufreq_power_error();
+	if (ret)
+		return ret;
+#endif
+
 	GPUFREQ_TRACE_START("freq_old=%d, freq_new=%d",
 		freq_old, freq_new);
 
@@ -2060,6 +2135,12 @@ static int __gpufreq_volt_scale_gpu(
 	unsigned int t_settle_vsram = 0;
 	unsigned int t_settle = 0;
 	int ret = GPUFREQ_SUCCESS;
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	ret = tb132fu_gpufreq_power_error();
+	if (ret)
+		return ret;
+#endif
 
 	GPUFREQ_TRACE_START("vgpu_old=%d, vgpu_new=%d, vsram_old=%d, vsram_new=%d",
 		vgpu_old, vgpu_new, vsram_old, vsram_new);
@@ -2373,7 +2454,7 @@ static int __gpufreq_cg_control(enum gpufreq_power_state power)
 	if (power == GPU_PWR_ON) {
 		ret = clk_prepare_enable(g_clk->subsys_mfg_cg);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to enable subsys_mfg_cg (%d)", ret);
+			GPUFREQ_LOGE("fail to enable subsys_mfg_cg (%d)", ret);
 			goto done;
 		}
 		__gpufreq_external_cg_control();
@@ -2391,6 +2472,19 @@ done:
 	return ret;
 }
 
+static int __gpufreq_mtcmos_put(struct clk *clock)
+{
+	clk_disable_unprepare(clock);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* The CCF inverse is void. Consume its provider's physical result
+	 * before the next domain, rail, or MM-demand release.
+	 */
+	return tb132fu_mfg_power_error();
+#else
+	return 0;
+#endif
+}
+
 static int __gpufreq_mtcmos_control(enum gpufreq_power_state power)
 {
 	int ret = GPUFREQ_SUCCESS;
@@ -2401,48 +2495,48 @@ static int __gpufreq_mtcmos_control(enum gpufreq_power_state power)
 	if (power == GPU_PWR_ON) {
 		ret = clk_prepare_enable(g_clk->mtcmos_mfg_async);
 		if (ret) {
-			__gpufreq_abort("fail to enable mtcmos_mfg_async (%d)", ret);
+			GPUFREQ_LOGE("fail to enable mtcmos_mfg_async (%d)", ret);
 			goto done;
 		}
 
 		ret = clk_prepare_enable(g_clk->mtcmos_mfg);
 		if (ret) {
-			__gpufreq_abort("fail to enable mtcmos_mfg (%d)", ret);
+			GPUFREQ_LOGE("fail to enable mtcmos_mfg (%d)", ret);
 			goto done;
 		}
 
 		if (g_shader_present & MFG2_SHADER_STACK0) {
 			ret = clk_prepare_enable(g_clk->mtcmos_mfg_core0);
 			if (ret) {
-				__gpufreq_abort("fail to enable mtcmos_mfg_core0 (%d)", ret);
+				GPUFREQ_LOGE("fail to enable mtcmos_mfg_core0 (%d)", ret);
 				goto done;
 			}
 		}
 		if (g_shader_present & MFG3_SHADER_STACK1) {
 			ret = clk_prepare_enable(g_clk->mtcmos_mfg_core1_2);
 			if (ret) {
-				__gpufreq_abort("fail to enable mtcmos_mfg_core1_2 (%d)", ret);
+				GPUFREQ_LOGE("fail to enable mtcmos_mfg_core1_2 (%d)", ret);
 				goto done;
 			}
 		}
 		if (g_shader_present & MFG4_SHADER_STACK2) {
 			ret = clk_prepare_enable(g_clk->mtcmos_mfg_core3_4);
 			if (ret) {
-				__gpufreq_abort("fail to enable mtcmos_mfg_core3_4 (%d)", ret);
+				GPUFREQ_LOGE("fail to enable mtcmos_mfg_core3_4 (%d)", ret);
 				goto done;
 			}
 		}
 		if (g_shader_present & MFG5_SHADER_STACK5) {
 			ret = clk_prepare_enable(g_clk->mtcmos_mfg_core5_6);
 			if (ret) {
-				__gpufreq_abort("fail to enable mtcmos_mfg_core5_6 (%d)", ret);
+				GPUFREQ_LOGE("fail to enable mtcmos_mfg_core5_6 (%d)", ret);
 				goto done;
 			}
 		}
 		if (g_shader_present & MFG6_SHADER_STACK6) {
 			ret = clk_prepare_enable(g_clk->mtcmos_mfg_core7_8);
 			if (ret) {
-				__gpufreq_abort("fail to enable mtcmos_mfg_core7_8 (%d)", ret);
+				GPUFREQ_LOGE("fail to enable mtcmos_mfg_core7_8 (%d)", ret);
 				goto done;
 			}
 		}
@@ -2453,7 +2547,7 @@ static int __gpufreq_mtcmos_control(enum gpufreq_power_state power)
 			if (g_shader_present == GPU_SHADER_PRESENT_9) {
 				val = readl(g_sleep + 0x16C) & 0x1FC;
 				if (unlikely(val != 0x1FC)) {
-					__gpufreq_abort("incorrect mtcmos power on status: 0x%08x", val);
+					GPUFREQ_LOGE("incorrect mtcmos power on status: 0x%08x", val);
 					ret = GPUFREQ_EINVAL;
 					goto done;
 				}
@@ -2464,24 +2558,38 @@ static int __gpufreq_mtcmos_control(enum gpufreq_power_state power)
 		g_gpu.mtcmos_count++;
 	} else {
 		if (g_shader_present & MFG6_SHADER_STACK6) {
-			clk_disable_unprepare(g_clk->mtcmos_mfg_core7_8);
+			ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg_core7_8);
+			if (ret)
+				goto done;
 		}
 		if (g_shader_present & MFG5_SHADER_STACK5) {
-			clk_disable_unprepare(g_clk->mtcmos_mfg_core5_6);
+			ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg_core5_6);
+			if (ret)
+				goto done;
 		}
 		if (g_shader_present & MFG4_SHADER_STACK2) {
-			clk_disable_unprepare(g_clk->mtcmos_mfg_core3_4);
+			ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg_core3_4);
+			if (ret)
+				goto done;
 		}
 		if (g_shader_present & MFG3_SHADER_STACK1) {
-			clk_disable_unprepare(g_clk->mtcmos_mfg_core1_2);
+			ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg_core1_2);
+			if (ret)
+				goto done;
 		}
 		if (g_shader_present & MFG2_SHADER_STACK0) {
-			clk_disable_unprepare(g_clk->mtcmos_mfg_core0);
+			ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg_core0);
+			if (ret)
+				goto done;
 		}
 
-		clk_disable_unprepare(g_clk->mtcmos_mfg);
+		ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg);
+		if (ret)
+			goto done;
 
-		clk_disable_unprepare(g_clk->mtcmos_mfg_async);
+		ret = __gpufreq_mtcmos_put(g_clk->mtcmos_mfg_async);
+		if (ret)
+			goto done;
 
 		g_gpu.mtcmos_count--;
 
@@ -2511,12 +2619,12 @@ static int __gpufreq_buck_control(enum gpufreq_power_state power)
 	if (power == GPU_PWR_ON) {
 		ret = regulator_enable(g_pmic->reg_vsram);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to enable VSRAM (%d)", ret);
+			GPUFREQ_LOGE("fail to enable VSRAM (%d)", ret);
 			goto done;
 		}
 		ret = regulator_enable(g_pmic->reg_vgpu);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to enable VGPU (%d)", ret);
+			GPUFREQ_LOGE("fail to enable VGPU (%d)", ret);
 			goto done;
 		}
 
@@ -2524,12 +2632,12 @@ static int __gpufreq_buck_control(enum gpufreq_power_state power)
 	} else {
 		ret = regulator_disable(g_pmic->reg_vgpu);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to disable VGPU (%d)", ret);
+			GPUFREQ_LOGE("fail to disable VGPU (%d)", ret);
 			goto done;
 		}
 		ret = regulator_disable(g_pmic->reg_vsram);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to disable VSRAM (%d)", ret);
+			GPUFREQ_LOGE("fail to disable VSRAM (%d)", ret);
 			goto done;
 		}
 
@@ -3206,6 +3314,13 @@ done:
  * non-devm state that Lyriq's module-loading order never had to revisit. */
 static void __gpufreq_cleanup_deferred_probe(void)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* This path is used only before publication or any physical failure. */
+	kfree(g_gpu.working_table);
+	kfree(g_gpu.sb_table);
+	g_gpu.working_table = NULL;
+	g_gpu.sb_table = NULL;
+#endif
 	if (g_pmic) {
 		if (!IS_ERR_OR_NULL(g_pmic->reg_vsram))
 			regulator_put(g_pmic->reg_vsram);
@@ -3239,6 +3354,16 @@ static void __gpufreq_cleanup_deferred_probe(void)
 static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 {
 	int ret = GPUFREQ_SUCCESS;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	bool fp_registered = false;
+
+	if (tb132fu_gpufreq_power_error())
+		return -EIO;
+	if (__gpufreq_bringup() || !__gpufreq_power_ctrl_enable()) {
+		ret = -EOPNOTSUPP;
+		goto done;
+	}
+#endif
 
 	GPUFREQ_LOGI("start to probe gpufreq platform driver");
 
@@ -3261,6 +3386,10 @@ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 
 	/* probe only init register base and hook function pointer in EB mode */
 	if (g_gpueb_support) {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		ret = -EOPNOTSUPP;
+		goto done;
+#endif
 		GPUFREQ_LOGI("gpufreq platform probe only init reg base and hook fp in EB mode");
 		goto register_fp;
 	}
@@ -3331,6 +3460,9 @@ register_fp:
 	 * register platform function pointer to wrapper in both AP and EB mode
 	 */
 	gpufreq_register_gpufreq_fp(&platform_fp);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	fp_registered = true;
+#endif
 
 	/* init gpu ppm */
 	ret = gpuppm_init(TARGET_GPU, g_gpueb_support);
@@ -3341,12 +3473,27 @@ register_fp:
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	/* EB/bringup paths do not own the AP operation lifetime above. */
-	if (!g_gpueb_support)
+	if (!g_gpueb_support) {
+		smp_store_release(&tb132fu_gpu_ready, true);
 		mtk_tb132fu_mm_client_ready(TB132FU_MM_GPU);
+	}
 #endif
 	GPUFREQ_LOGI("gpufreq platform driver probe done");
 
 done:
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Once physical ownership is uncertain, or a callback table has been
+	 * published, retain its backing and refuse retry/overwrite. A pure
+	 * supplier defer before either event may unwind and retry normally.
+	 */
+	if (ret && (ret != -EPROBE_DEFER || fp_registered ||
+		    tb132fu_gpufreq_power_error())) {
+		if (!tb132fu_gpu_probe_fault)
+			WRITE_ONCE(tb132fu_gpu_probe_fault, ret);
+		if (ret == -EPROBE_DEFER)
+			ret = -EIO;
+	}
+#endif
 	if (ret == -EPROBE_DEFER)
 		__gpufreq_cleanup_deferred_probe();
 	return ret;

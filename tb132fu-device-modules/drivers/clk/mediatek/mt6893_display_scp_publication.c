@@ -7,6 +7,7 @@
 #include <linux/clk-provider.h>
 #include <linux/clk-tb132fu.h>
 #include <linux/soc/mediatek/mtk_tb132fu_camera_retire.h>
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/hardirq.h>
@@ -178,13 +179,15 @@ struct tb132fu_mfg_power_gate {
 	void __iomem *spm;
 	void __iomem *infra;
 	struct clk *clock;
+	struct clk *parent_floor;
+	bool parent_held;
 	u8 domain;
 };
 
 static struct tb132fu_mfg_power_gate
 	tb132fu_mfg_power_gates[TB132FU_MFG_DOMAIN_COUNT];
 static bool tb132fu_mfg_power_registered;
-static struct clk *tb132fu_mfg0_preclock;
+static int tb132fu_mfg_first_error;
 
 struct tb132fu_mdp_power_gate {
 	struct clk_hw hw;
@@ -458,57 +461,75 @@ static int tb132fu_mfg_power_set(struct tb132fu_mfg_power_gate *gate, bool on)
 static int tb132fu_mfg_power_prepare(struct clk_hw *hw)
 {
 	struct tb132fu_mfg_power_gate *gate = tb132fu_mfg_gate(hw);
+	struct clk_hw *parent;
+	struct clk *clock;
+	const char *expected_parent;
 	int ret;
 
-	if (!gate->domain) {
-		struct clk_hw *parent;
-		struct clk *clock;
+	ret = READ_ONCE(tb132fu_mfg_first_error);
+	if (ret)
+		return ret;
+	if (gate->parent_held)
+		return -EBUSY;
 
-		/* A CCF parent is only prepared here, not enabled. K52/Lyriq
-		 * explicitly enable mfg_sel before MFG0's SRAM handshake and hold
-		 * that reference until power-off has completed. Keep the consumer
-		 * reference for this permanent built-in gate's lifetime. CCF's
-		 * prepare lock serializes these callbacks and the first lookup.
-		 */
-		if (!tb132fu_mfg0_preclock) {
-			parent = clk_hw_get_parent(hw);
-			if (IS_ERR_OR_NULL(parent))
-				return parent ? PTR_ERR(parent) : -EPROBE_DEFER;
-			if (strcmp(clk_hw_get_name(parent), "mfg_sel"))
-				return -EXDEV;
-			clock = clk_hw_get_clk(parent, "tb132fu-mfg0-preclock");
-			if (IS_ERR_OR_NULL(clock))
-				return clock ? PTR_ERR(clock) : -ENODEV;
-			tb132fu_mfg0_preclock = clock;
-		}
-		ret = clk_prepare_enable(tb132fu_mfg0_preclock);
-		if (ret)
-			return ret;
+	/* CCF unwinds its parent on prepare errors and after void unprepare.
+	 * Retain the actual parent independently through every physical fault.
+	 * MFG0's floor also supplies K52's enabled mfg_sel SRAM-handshake clock.
+	 * These permanent built-in gates serialize ownership under CCF's lock.
+	 */
+	if (!gate->parent_floor) {
+		expected_parent = !gate->domain ? "mfg_sel" :
+			gate->domain == 1 ? "PG_MFG0" : "PG_MFG1";
+		parent = clk_hw_get_parent(hw);
+		if (IS_ERR_OR_NULL(parent))
+			return parent ? PTR_ERR(parent) : -EPROBE_DEFER;
+		if (strcmp(clk_hw_get_name(parent), expected_parent))
+			return -EXDEV;
+		clock = clk_hw_get_clk(parent, "tb132fu-mfg-parent-floor");
+		if (IS_ERR_OR_NULL(clock))
+			return clock ? PTR_ERR(clock) : -ENODEV;
+		gate->parent_floor = clock;
 	}
+	ret = clk_prepare_enable(gate->parent_floor);
+	if (ret)
+		return ret;
+	gate->parent_held = true;
 
 	ret = tb132fu_mfg_power_set(gate, true);
-	if (ret && !gate->domain) {
-		/* As for the retained VENC/CAM gates, an unacknowledged partial
-		 * power transition must not unwind its required live clocks.
-		 * In particular, zero status does not retire pending PWR_ON bits.
-		 */
-		panic("TB132FU MFG0 partial power-on failed (%d)", ret);
+	if (ret) {
+		WRITE_ONCE(tb132fu_mfg_first_error, ret);
+		pr_err("TB132FU MFG%u power-on failed (%d); parent retained\n",
+			gate->domain, ret);
 	}
 	return ret;
+}
+
+int tb132fu_mfg_power_error(void)
+{
+	return READ_ONCE(tb132fu_mfg_first_error);
 }
 
 static void tb132fu_mfg_power_unprepare(struct clk_hw *hw)
 {
 	struct tb132fu_mfg_power_gate *gate = tb132fu_mfg_gate(hw);
-	int ret = tb132fu_mfg_power_set(gate, false);
+	int ret;
 
-	if (ret)
-		panic("TB132FU V22 MFG%u power-off failed (%d)", gate->domain, ret);
-	/* CCF already disabled its parent enable reference before unprepare.
-	 * Release our separate reference only after both power status ACKs.
-	 */
-	if (!gate->domain)
-		clk_disable_unprepare(tb132fu_mfg0_preclock);
+	if (READ_ONCE(tb132fu_mfg_first_error))
+		return;
+	if (!gate->parent_held) {
+		WRITE_ONCE(tb132fu_mfg_first_error, -EUCLEAN);
+		pr_err("TB132FU MFG%u missing parent ownership\n", gate->domain);
+		return;
+	}
+	ret = tb132fu_mfg_power_set(gate, false);
+	if (ret) {
+		WRITE_ONCE(tb132fu_mfg_first_error, ret);
+		pr_err("TB132FU MFG%u power-off failed (%d); parent retained\n",
+			gate->domain, ret);
+		return;
+	}
+	gate->parent_held = false;
+	clk_disable_unprepare(gate->parent_floor);
 }
 
 static int tb132fu_mfg_power_is_enabled(struct clk_hw *hw)

@@ -23,6 +23,7 @@
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/mutex.h>
+#include <linux/mempool.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mfd/syscon.h>
 #include <linux/of_platform.h>
@@ -119,6 +120,8 @@ struct tb_ddr {
 	struct tb_mm_runtime *mm;
 	/* Reservations span unlocked runtime-PM/paired-PG restoration. */
 	u32 peak_admissions;
+	/* One serialized fitted GPU first-ON reservation, available under pressure. */
+	mempool_t *gpu_peak_pool;
 };
 static int tb_mm_runtime_suspend(struct device *dev);
 static int tb_mm_runtime_resume(struct device *dev);
@@ -2278,6 +2281,13 @@ static int tb_ddr_probe(struct platform_device *pdev)
 	d->dev = &pdev->dev;
 	INIT_LIST_HEAD(&d->decoder_floors);
 	INIT_LIST_HEAD(&d->peak_refs);
+	/* Reserve before publishing the permanent provider. GPU first-ON runs
+	 * under Mali/gpufreq locks, so it must not enter reclaim or fail a tiny
+	 * admission allocation while those same GPU reclaim paths need them.
+	 */
+	d->gpu_peak_pool = mempool_create_kmalloc_pool(1,
+		sizeof(struct mtk_tb132fu_mm_peak));
+	if (!d->gpu_peak_pool) { ret = -ENOMEM; goto wake; }
 	mutex_lock(&owner_lock);
 	if (owner || pm_runtime_enabled(&pdev->dev)) {
 		ret = -EBUSY;
@@ -2322,6 +2332,8 @@ mapping:
 region:
 	release_mem_region(r->start, resource_size(r));
 free_d:
+	if (d->gpu_peak_pool)
+		mempool_destroy(d->gpu_peak_pool);
 	kfree(d);
 nodes:
 	of_node_put(spm);

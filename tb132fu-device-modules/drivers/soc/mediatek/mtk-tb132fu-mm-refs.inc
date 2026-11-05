@@ -11,7 +11,18 @@ struct mtk_tb132fu_mm_peak {
 	struct tb_ddr *provider;
 	enum mtk_tb132fu_mm_client client;
 	bool pg_activity;
+	mempool_t *pool;
 };
+
+static void mm_peak_free(struct mtk_tb132fu_mm_peak *h)
+{
+	if (!h)
+		return;
+	if (h->pool)
+		mempool_free(h, h->pool);
+	else
+		kfree(h);
+}
 
 /* DISPLAY also protects the paired-context operation itself; SCP firmware
  * access does not initiate a translated media DMA transaction. Counting
@@ -59,8 +70,8 @@ int mtk_tb132fu_mm_peak_get(enum mtk_tb132fu_mm_client client,
 		return -EINVAL;
 	if (in_atomic() || irqs_disabled())
 		return -EWOULDBLOCK;
-	h = kzalloc(sizeof(*h), GFP_KERNEL);
-	if (!h)
+	h = client == TB132FU_MM_GPU ? NULL : kzalloc(sizeof(*h), GFP_KERNEL);
+	if (!h && client != TB132FU_MM_GPU)
 		return -ENOMEM;
 	mutex_lock(&owner_lock);
 	d = owner;
@@ -77,8 +88,21 @@ int mtk_tb132fu_mm_peak_get(enum mtk_tb132fu_mm_client client,
 		ret = -EOVERFLOW;
 	if (ret) {
 		mutex_unlock(&owner_lock);
-		kfree(h);
+		mm_peak_free(h);
 		return ret;
+	}
+	if (client == TB132FU_MM_GPU) {
+		/* GPU caller serializes its one peak handle. Use the probe-time
+		 * reserve without direct reclaim under Mali/power-control locks.
+		 * Failed admission still publishes no peripheral/DMA ownership.
+		 */
+		h = mempool_alloc(d->gpu_peak_pool, GFP_NOWAIT);
+		if (!h) {
+			mutex_unlock(&owner_lock);
+			return -ENOMEM;
+		}
+		memset(h, 0, sizeof(*h));
+		h->pool = d->gpu_peak_pool;
 	}
 	/* Publish the in-progress reservation before dropping owner_lock.
 	 * Both SYSTEM and runtime lowering must see this unlocked operation.
@@ -137,8 +161,8 @@ unreserve:
 		ret = ret ?: -EUCLEAN;
 	}
 	mutex_unlock(&owner_lock);
+	mm_peak_free(h);
 	put_device(dev);
-	kfree(h);
 	return ret;
 }
 
@@ -176,7 +200,7 @@ static int mm_peak_retire_locked(struct mtk_tb132fu_mm_peak **handle,
 	 * only an atomic counter retirement; the queued inverse takes no lock
 	 * until this caller releases owner_lock. */
 	if (h->pg_activity) mtk_tb132fu_pg_activity_put(h->client);
-	kfree(h);
+	mm_peak_free(h);
 	return 0;
 }
 

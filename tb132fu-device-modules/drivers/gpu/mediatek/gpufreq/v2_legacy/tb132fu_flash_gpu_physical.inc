@@ -8,6 +8,8 @@ int tb132fu_flash_gpu_physical_acquire(u64 generation, int index, u32 power_mw)
  if (!generation || !power_mw) return -EINVAL;
  mutex_lock(&gpufreq_lock_gpu);
  if (tb132fu_flash_gpu_hw_generation) { ret = -EBUSY; goto out; }
+ ret = tb132fu_gpufreq_power_error();
+ if (ret || mt_gpufreq_not_ready()) { ret = ret ?: -EPROBE_DEFER; goto out; }
  if (!g_pmic || IS_ERR_OR_NULL(g_pmic->reg_vgpu)) { ret = -ENODEV; goto out; }
  if (!g_gpu.working_table || index < 0 || index >= g_gpu.opp_num ||
      !g_gpu.working_table[index].power ||
@@ -46,6 +48,8 @@ int tb132fu_flash_gpu_physical_ready(u64 generation)
  int ret = -ESTALE, enabled, voltage_uV;
  mutex_lock(&gpufreq_lock_gpu);
  if (!generation || generation != tb132fu_flash_gpu_hw_generation) goto out;
+ ret = tb132fu_gpufreq_power_error();
+ if (ret || mt_gpufreq_not_ready()) { ret = ret ?: -EHOSTDOWN; goto out; }
  if (tb132fu_flash_gpu_hw_poisoned) { ret = -EIO; goto out; }
  if (!g_pmic || IS_ERR_OR_NULL(g_pmic->reg_vgpu)) { ret = -ENODEV; goto out; }
  enabled = regulator_is_enabled(g_pmic->reg_vgpu);
@@ -76,6 +80,11 @@ int tb132fu_flash_gpu_physical_release(u64 generation)
  mutex_lock(&gpufreq_lock_gpu);
  if (!generation || generation != tb132fu_flash_gpu_hw_generation) {
   mutex_unlock(&gpufreq_lock_gpu); return -ESTALE;
+ }
+ ret = tb132fu_gpufreq_power_error();
+ if (ret || mt_gpufreq_not_ready()) {
+  tb132fu_flash_gpu_hw_poisoned = true;
+  mutex_unlock(&gpufreq_lock_gpu); return ret ?: -EHOSTDOWN;
  }
  if (tb132fu_flash_gpu_hw_poisoned) {
   mutex_unlock(&gpufreq_lock_gpu); return -EIO;
