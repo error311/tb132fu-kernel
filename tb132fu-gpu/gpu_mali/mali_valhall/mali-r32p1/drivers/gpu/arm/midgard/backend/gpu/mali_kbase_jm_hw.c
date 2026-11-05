@@ -529,6 +529,8 @@ void kbasep_job_slot_soft_or_hard_stop_do_action(struct kbase_device *kbdev,
 	u32 status_reg_before;
 	u64 job_in_head_before;
 	u32 status_reg_after;
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 	KBASE_DEBUG_ASSERT(!(action & (~JS_COMMAND_MASK)));
 	/* Check the head pointer */
 	job_in_head_before = ((u64) kbase_reg_read(kbdev,
@@ -538,6 +540,8 @@ void kbasep_job_slot_soft_or_hard_stop_do_action(struct kbase_device *kbdev,
 									<< 32);
 	status_reg_before = kbase_reg_read(kbdev, JOB_SLOT_REG(js, JS_STATUS));
 #endif
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 	if (action == JS_COMMAND_SOFT_STOP) {
 		if (kbase_jd_katom_is_protected(target_katom)) {
 #ifdef CONFIG_MALI_DEBUG
@@ -985,6 +989,7 @@ static void kbasep_reset_timeout_worker(struct work_struct *data)
 	ktime_t end_timestamp = ktime_get();
 	struct kbasep_js_device_data *js_devdata;
 	bool silent = false;
+	int reset_ret;
 	u32 max_loops = KBASE_CLEAN_CACHE_MAX_LOOPS;
 	KBASE_DEBUG_ASSERT(data);
 	kbdev = container_of(data, struct kbase_device,
@@ -1004,8 +1009,15 @@ static void kbasep_reset_timeout_worker(struct work_struct *data)
 	 * kbasep_try_reset_gpu_early.
 	 */
 	hrtimer_cancel(&kbdev->hwaccess.backend.reset_timer);
-	if (kbase_pm_context_active_handle_suspend(kbdev,
-				KBASE_PM_SUSPEND_HANDLER_DONT_REACTIVATE)) {
+	reset_ret = kbase_pm_context_active_handle_suspend(kbdev,
+		KBASE_PM_SUSPEND_HANDLER_DONT_REACTIVATE);
+	if (reset_ret < 0) {
+		mutex_lock(&kbdev->pm.lock);
+		kbase_tb132fu_gpu_fail(kbdev, reset_ret, "reset power admission");
+		mutex_unlock(&kbdev->pm.lock);
+		return;
+	}
+	if (reset_ret > 0) {
 		/* This would re-activate the GPU. Since it's already idle,
 		 * there's no need to reset it
 		 */
@@ -1063,6 +1075,24 @@ static void kbasep_reset_timeout_worker(struct work_struct *data)
 	 */
 	if (!silent)
 		kbase_debug_dump_registers(kbdev);
+
+	/* Tell hardware counters a reset is about to occur.
+	 * If the instr backend is in an unrecoverable error state (e.g. due to
+	 * HW being unresponsive), this will transition the backend out of
+	 * it, on the assumption a reset will fix whatever problem there was.
+	 */
+	kbase_instr_hwcnt_on_before_reset(kbdev);
+	/* Complete jobs only after physical reset succeeded. On failure their
+	 * fences/contexts/backing remain owned, IRQs remain masked, and the
+	 * reset admission stays closed. No fabricated OFF/reset-complete.
+	 */
+	reset_ret = kbase_pm_init_hw(kbdev, 0);
+	if (reset_ret) {
+		kbase_tb132fu_gpu_fail(kbdev, reset_ret, "job reset");
+		mutex_unlock(&kbdev->pm.lock);
+		return;
+	}
+	end_timestamp = ktime_get();
 	/* Complete any jobs that were still on the GPU */
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 	kbdev->protected_mode = false;
@@ -1070,14 +1100,6 @@ static void kbasep_reset_timeout_worker(struct work_struct *data)
 		kbase_backend_reset(kbdev, &end_timestamp);
 	kbase_pm_metrics_update(kbdev, NULL);
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
-	/* Tell hardware counters a reset is about to occur.
-	 * If the instr backend is in an unrecoverable error state (e.g. due to
-	 * HW being unresponsive), this will transition the backend out of
-	 * it, on the assumption a reset will fix whatever problem there was.
-	 */
-	kbase_instr_hwcnt_on_before_reset(kbdev);
-	/* Reset the GPU */
-	kbase_pm_init_hw(kbdev, 0);
 	mutex_unlock(&kbdev->pm.lock);
 	mutex_lock(&js_devdata->runpool_mutex);
 	mutex_lock(&kbdev->mmu_hw_mutex);

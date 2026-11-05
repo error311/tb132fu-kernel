@@ -139,6 +139,9 @@ struct kbase_aliased {
  */
 struct kbase_mem_phy_alloc {
 	struct kref           kref;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	struct list_head      tb132fu_quarantine_node;
+#endif
 	atomic_t              gpu_mappings;
 	atomic_t              kernel_mappings;
 	size_t                nents;

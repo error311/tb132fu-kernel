@@ -720,6 +720,8 @@ unsigned long kbase_mem_evictable_reclaim_scan_objects(struct shrinker *s,
 	unsigned long freed = 0;
 
 	kctx = KBASE_GET_KBASE_DATA_FROM_SHRINKER(s, struct kbase_context, reclaim);
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return SHRINK_STOP;
 
 	// MTK add to prevent false alarm
 	lockdep_off();
@@ -728,6 +730,11 @@ unsigned long kbase_mem_evictable_reclaim_scan_objects(struct shrinker *s,
 
 	list_for_each_entry_safe(alloc, tmp, &kctx->evict_list, evict_node) {
 		int err;
+
+		if (kbase_tb132fu_gpu_error(kctx->kbdev)) {
+			freed = SHRINK_STOP;
+			goto out_unlock;
+		}
 
 		err = kbase_mem_shrink_gpu_mapping(kctx, alloc->reg,
 				0, alloc->nents);
@@ -2522,6 +2529,7 @@ static void kbase_cpu_vm_close(struct vm_area_struct *vma)
 	struct kbase_cpu_mapping *map = vma->vm_private_data;
 
 	KBASE_DEBUG_ASSERT(map);
+	kbase_tb132fu_gpu_quarantine(map->kctx->kbdev);
 	KBASE_DEBUG_ASSERT(map->count > 0);
 
 	/* non-atomic as we're under Linux' mm lock */

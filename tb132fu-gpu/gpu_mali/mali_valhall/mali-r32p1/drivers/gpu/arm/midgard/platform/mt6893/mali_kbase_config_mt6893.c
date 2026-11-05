@@ -17,6 +17,9 @@
 #include <ged_dvfs.h>
 #include <mtk_gpufreq.h>
 #include <mtk_gpu_utility.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
+#endif
 #if IS_ENABLED(CONFIG_MTK_AEE_IPANIC)
 #include <mboot_params.h>
 #endif
@@ -69,6 +72,10 @@ static inline void gpu_dvfs_status_reset_footprint(void)
 
 static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (mt_gpufreq_not_ready())
+		return -EPROBE_DEFER;
+#endif
 #if defined(CONFIG_MTK_GPUFREQ_V2)
 	if (mtk_common_gpufreq_bringup()) {
 		mtk_common_pm_mfg_active();
@@ -106,14 +113,22 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 
 	if (g_is_suspend == 1) {
 		mali_pr_info("@%s: discard powering on since GPU is suspended\n", __func__);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		return -EBUSY;
+#else
 		return 0;
+#endif
 	}
 
 	/* on,off/ SWCG(BG3D)/ MTCMOS/ BUCK */
 #if defined(CONFIG_MTK_GPUFREQ_V2)
-	if (gpufreq_power_control(GPU_PWR_ON) < 0) {
-		mali_pr_info("@%s: fail to power on\n", __func__);
-		return 1;
+	{
+		int ret = gpufreq_power_control(GPU_PWR_ON);
+
+		if (ret < 0) {
+			mali_pr_info("@%s: fail to power on (%d)\n", __func__, ret);
+			return ret;
+		}
 	}
 #else
 	mt_gpufreq_power_control(POWER_ON, CG_ON, MTCMOS_ON, BUCK_ON);
@@ -148,6 +163,10 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 
 static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (mt_gpufreq_not_ready())
+		return;
+#endif
 #if defined(CONFIG_MTK_GPUFREQ_V2)
 	if (mtk_common_gpufreq_bringup())
 		return;
@@ -216,7 +235,8 @@ static int pm_callback_power_on(struct kbase_device *kbdev)
 #if IS_ENABLED(CONFIG_MTK_GPU_SWPM_SUPPORT)
 	MTKGPUPower_model_resume();
 #endif
-	mtk_notify_gpu_power_change(1);
+	if (ret >= 0)
+		mtk_notify_gpu_power_change(1);
 	mutex_unlock(&g_mfg_lock);
 
 	return ret;

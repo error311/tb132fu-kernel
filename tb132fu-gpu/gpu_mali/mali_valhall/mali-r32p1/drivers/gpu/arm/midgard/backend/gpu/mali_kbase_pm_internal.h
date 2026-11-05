@@ -473,7 +473,7 @@ void kbase_pm_runtime_term(struct kbase_device *kbdev);
  *
  * @kbdev: The kbase device structure for the device (must be a valid pointer)
  */
-void kbase_pm_register_access_enable(struct kbase_device *kbdev);
+int kbase_pm_register_access_enable(struct kbase_device *kbdev);
 
 /**
  * kbase_pm_register_access_disable - Disable early register access

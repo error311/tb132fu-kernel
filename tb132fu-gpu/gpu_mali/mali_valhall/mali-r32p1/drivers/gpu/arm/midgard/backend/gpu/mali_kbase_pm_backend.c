@@ -97,14 +97,25 @@ void kbase_pm_runtime_term(struct kbase_device *kbdev)
 	}
 }
 
-void kbase_pm_register_access_enable(struct kbase_device *kbdev)
+int kbase_pm_register_access_enable(struct kbase_device *kbdev)
 {
 	struct kbase_pm_callback_conf *callbacks;
+	int ret;
+
+	ret = kbase_tb132fu_gpu_error(kbdev);
+	if (ret)
+		return ret == -EPROBE_DEFER ? -EIO : ret;
 
 	callbacks = (struct kbase_pm_callback_conf *)POWER_MANAGEMENT_CALLBACKS;
 
-	if (callbacks)
-		callbacks->power_on_callback(kbdev);
+	if (callbacks) {
+		ret = callbacks->power_on_callback(kbdev);
+		if (ret < 0) {
+			if (ret == -EPROBE_DEFER && kbase_tb132fu_gpu_error(kbdev))
+				return -EIO;
+			return ret;
+		}
+	}
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (WARN_ON(kbase_pm_is_gpu_lost(kbdev)))
@@ -112,18 +123,23 @@ void kbase_pm_register_access_enable(struct kbase_device *kbdev)
 #endif
 
 	kbdev->pm.backend.gpu_powered = true;
+	return 0;
 }
 
 void kbase_pm_register_access_disable(struct kbase_device *kbdev)
 {
 	struct kbase_pm_callback_conf *callbacks;
 
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
+
 	callbacks = (struct kbase_pm_callback_conf *)POWER_MANAGEMENT_CALLBACKS;
 
 	if (callbacks)
 		callbacks->power_off_callback(kbdev);
 
-	kbdev->pm.backend.gpu_powered = false;
+	if (!kbase_tb132fu_gpu_error(kbdev))
+		kbdev->pm.backend.gpu_powered = false;
 }
 
 int kbase_hwaccess_pm_init(struct kbase_device *kbdev)
@@ -243,6 +259,8 @@ void kbase_pm_do_poweron(struct kbase_device *kbdev, bool is_resume)
 	 * kbase_pm_clock_off()
 	 */
 	kbase_pm_clock_on(kbdev, is_resume);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 	if (!is_resume) {
 		unsigned long flags;
@@ -279,6 +297,17 @@ static void kbase_pm_gpu_poweroff_wait_wq(struct work_struct *data)
 #endif
 
 	kbase_pm_lock(kbdev);
+	if (kbase_tb132fu_gpu_error(kbdev)) {
+		/* This worker has stopped; hardware power-off is not established. */
+		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+		backend->poweroff_wait_in_progress = false;
+		backend->poweron_required = false;
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		kbase_pm_unlock(kbdev);
+		wake_up(&backend->poweroff_wait);
+		return;
+	}
+
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (kbase_pm_is_gpu_lost(kbdev))
@@ -296,6 +325,8 @@ static void kbase_pm_gpu_poweroff_wait_wq(struct work_struct *data)
 
 		/* Disable interrupts and turn the clock off */
 		if (!kbase_pm_clock_off(kbdev)) {
+			if (kbase_tb132fu_gpu_error(kbdev))
+				goto poweroff_done;
 			/*
 			 * Page/bus faults are pending, must drop locks to
 			 * process.  Interrupts are disabled so no more faults
@@ -326,9 +357,10 @@ static void kbase_pm_gpu_poweroff_wait_wq(struct work_struct *data)
 		}
 	}
 
+poweroff_done:
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 	backend->poweroff_wait_in_progress = false;
-	if (backend->poweron_required) {
+	if (backend->poweron_required && !kbase_tb132fu_gpu_error(kbdev)) {
 		backend->poweron_required = false;
 		kbdev->pm.backend.l2_desired = true;
 #if MALI_USE_CSF
@@ -776,6 +808,8 @@ void kbase_hwaccess_pm_suspend(struct kbase_device *kbdev)
 	kbase_pm_unlock(kbdev);
 
 	kbase_pm_wait_for_poweroff_complete(kbdev);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 	if (kbdev->pm.backend.callback_power_suspend)
 		kbdev->pm.backend.callback_power_suspend(kbdev);
@@ -794,6 +828,10 @@ void kbase_hwaccess_pm_resume(struct kbase_device *kbdev)
 	}
 #endif
 	kbase_pm_do_poweron(kbdev, true);
+	if (kbase_tb132fu_gpu_error(kbdev)) {
+		kbase_pm_unlock(kbdev);
+		return;
+	}
 
 #if !MALI_USE_CSF
 	kbase_backend_timer_resume(kbdev);

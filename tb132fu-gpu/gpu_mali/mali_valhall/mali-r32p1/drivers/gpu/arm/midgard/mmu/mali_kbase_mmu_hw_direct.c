@@ -412,7 +412,10 @@ static int mmu_hw_do_operation(struct kbase_device *kbdev, struct kbase_as *as,
 		u64 vpfn, u32 nr, u32 op,
 		bool hwaccess_locked)
 {
-	int ret;
+	int ret = kbase_tb132fu_gpu_error(kbdev);
+
+	if (ret)
+		return ret;
 
 	lockdep_assert_held(&kbdev->mmu_hw_mutex);
 
@@ -490,7 +493,7 @@ void kbase_mmu_hw_clear_fault(struct kbase_device *kbdev, struct kbase_as *as,
 	 * A reset is in-flight and we're flushing the IRQ + bottom half
 	 * so don't update anything as it could race with the reset code.
 	 */
-	if (kbdev->irq_reset_flush)
+	if (kbase_tb132fu_gpu_error(kbdev) || kbdev->irq_reset_flush)
 		goto unlock;
 
 	/* Clear the page (and bus fault IRQ as well in case one occurred) */
@@ -521,7 +524,7 @@ void kbase_mmu_hw_enable_fault(struct kbase_device *kbdev, struct kbase_as *as,
 	 * A reset is in-flight and we're flushing the IRQ + bottom half
 	 * so don't update anything as it could race with the reset code.
 	 */
-	if (kbdev->irq_reset_flush)
+	if (kbase_tb132fu_gpu_error(kbdev) || kbdev->irq_reset_flush)
 		goto unlock;
 
 	irq_mask = kbase_reg_read(kbdev, MMU_REG(MMU_IRQ_MASK)) |

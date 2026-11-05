@@ -45,7 +45,7 @@ static inline bool timer_callback_should_run(struct kbase_device *kbdev)
 	lockdep_assert_held(&kbdev->js_data.runpool_mutex);
 
 	/* Timer must stop if we are suspending */
-	if (backend->suspend_timer)
+	if (kbase_tb132fu_gpu_error(kbdev) || backend->suspend_timer)
 		return false;
 
 	/* nr_contexts_pullable is updated with the runpool_mutex. However, the
@@ -107,6 +107,10 @@ static enum hrtimer_restart timer_callback(struct hrtimer *timer)
 
 	/* Loop through the slots */
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+	if (kbase_tb132fu_gpu_error(kbdev)) {
+		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+		return HRTIMER_NORESTART;
+	}
 	for (s = 0; s < kbdev->gpu_props.num_job_slots; s++) {
 		struct kbase_jd_atom *atom = NULL;
 

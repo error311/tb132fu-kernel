@@ -25,6 +25,7 @@
 #include <linux/dma-buf.h>
 #include <linux/kernel.h>
 #include <linux/bug.h>
+#include <linux/moduleparam.h>
 #include <linux/compat.h>
 #include <linux/version.h>
 #include <linux/log2.h>
@@ -1634,6 +1635,10 @@ int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
 {
 	int err = 0;
 
+	err = kbase_tb132fu_gpu_error(kctx->kbdev);
+	if (err)
+		return err;
+
 	if (reg->start_pfn == 0)
 		return 0;
 
@@ -1661,6 +1666,8 @@ int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
 						 alloc->imported.alias.stride),
 					alloc->imported.alias.aliased[i].length,
 					kctx->as_nr);
+				if (err)
+					return err;
 			}
 		}
 	} break;
@@ -1674,6 +1681,9 @@ int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
 			kctx->as_nr);
 		break;
 	}
+
+	if (err)
+		return err;
 
 	/* Update tracking, and other cleanup, depending on memory type. */
 	switch (reg->gpu_alloc->type) {
@@ -1995,6 +2005,9 @@ int kbase_mem_free_region(struct kbase_context *kctx, struct kbase_va_region *re
 	dev_vdbg(kctx->kbdev->dev, "%s %pK in kctx %pK\n",
 		__func__, (void *)reg, (void *)kctx);
 	lockdep_assert_held(&kctx->reg_lock);
+	err = kbase_tb132fu_gpu_error(kctx->kbdev);
+	if (err)
+		return err;
 
 	if (kbase_va_region_is_no_user_free(kctx, reg)) {
 		dev_warn(kctx->kbdev->dev, "Attempt to free GPU memory whose freeing by user space is forbidden!\n");
@@ -2868,11 +2881,36 @@ KBASE_EXPORT_TEST_API(kbase_free_phy_pages_helper_locked);
 static void kbase_jd_user_buf_unpin_pages(struct kbase_mem_phy_alloc *alloc);
 #endif
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+/* Permanent quarantine owns the replacement reference. Context/VMA teardown
+ * is parked on the same sticky physical fault; imported DMA attachments,
+ * native pages and aliases remain real retained objects until operator reboot.
+ */
+static LIST_HEAD(tb132fu_quarantined_allocations);
+static DEFINE_SPINLOCK(tb132fu_quarantine_lock);
+static unsigned int tb132fu_quarantined_alloc_count;
+module_param_named(fitted_quarantined_allocations, tb132fu_quarantined_alloc_count, uint, 0444);
+#endif
+
 void kbase_mem_kref_free(struct kref *kref)
 {
 	struct kbase_mem_phy_alloc *alloc;
 
 	alloc = container_of(kref, struct kbase_mem_phy_alloc, kref);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (kbase_tb132fu_gpu_error(NULL)) {
+		unsigned long flags;
+
+		kref_init(&alloc->kref);
+		INIT_LIST_HEAD(&alloc->tb132fu_quarantine_node);
+		spin_lock_irqsave(&tb132fu_quarantine_lock, flags);
+		list_add_tail(&alloc->tb132fu_quarantine_node,
+			&tb132fu_quarantined_allocations);
+		tb132fu_quarantined_alloc_count++;
+		spin_unlock_irqrestore(&tb132fu_quarantine_lock, flags);
+		return;
+	}
+#endif
 
 	switch (alloc->type) {
 	case KBASE_MEM_TYPE_NATIVE: {

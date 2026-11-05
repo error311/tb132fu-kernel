@@ -168,9 +168,12 @@ int kbase_backend_gpuprops_get_features(struct kbase_device *kbdev,
 {
 	if (kbase_hw_has_feature(kbdev, BASE_HW_FEATURE_COHERENCY_REG)) {
 		u32 coherency_features;
+		int ret;
 
 		/* Ensure we can access the GPU registers */
-		kbase_pm_register_access_enable(kbdev);
+		ret = kbase_pm_register_access_enable(kbdev);
+		if (ret)
+			return ret;
 
 		coherency_features = kbase_reg_read(kbdev,
 				GPU_CONTROL_REG(COHERENCY_FEATURES));
@@ -182,6 +185,9 @@ int kbase_backend_gpuprops_get_features(struct kbase_device *kbdev,
 
 		/* We're done accessing the GPU registers for now. */
 		kbase_pm_register_access_disable(kbdev);
+		ret = kbase_tb132fu_gpu_error(kbdev);
+		if (ret)
+			return ret;
 	} else {
 		/* Pre COHERENCY_FEATURES we only supported ACE_LITE */
 		regdump->coherency_features =

@@ -95,6 +95,8 @@ void kbase_pm_update_active(struct kbase_device *kbdev)
 	bool active;
 
 	lockdep_assert_held(&pm->lock);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 	/* pm_current_policy will never be NULL while pm.lock is held */
 	KBASE_DEBUG_ASSERT(backend->pm_current_policy);
@@ -157,6 +159,8 @@ void kbase_pm_update_dynamic_cores_onoff(struct kbase_device *kbdev)
 
 	lockdep_assert_held(&kbdev->hwaccess_lock);
 	lockdep_assert_held(&kbdev->pm.lock);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 	if (kbdev->pm.backend.pm_current_policy == NULL)
 		return;

@@ -55,6 +55,70 @@
 #endif
 
 #include <linux/of.h>
+#include <linux/moduleparam.h>
+#include <linux/sysfs.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
+#endif
+
+static int tb132fu_gpu_error;
+
+int kbase_tb132fu_gpu_error(struct kbase_device *kbdev)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	int ret = READ_ONCE(tb132fu_gpu_error);
+
+	return ret ? ret : tb132fu_gpufreq_power_error();
+#else
+	return 0;
+#endif
+}
+
+static int tb132fu_gpu_fault_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%d\n", kbase_tb132fu_gpu_error(NULL));
+}
+static const struct kernel_param_ops tb132fu_gpu_fault_ops = {
+	.get = tb132fu_gpu_fault_get,
+};
+module_param_cb(fitted_power_error, &tb132fu_gpu_fault_ops, NULL, 0444);
+
+void kbase_tb132fu_gpu_fail(struct kbase_device *kbdev, int error,
+			 const char *operation)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	unsigned long flags;
+
+	lockdep_assert_held(&kbdev->pm.lock);
+	if (error >= 0)
+		error = -EIO;
+	tb132fu_gpufreq_fault(error);
+	if (!cmpxchg(&tb132fu_gpu_error, 0, error))
+		dev_err(kbdev->dev,
+			"GPU %s failed (%d); submissions closed, resources retained\n",
+			operation, error);
+	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+	/* Readiness and retirement are distinct. Keep the last power state;
+	 * no state enum, job completion or reset success may stand in for ACK.
+	 */
+	kbdev->pm.backend.gpu_ready = false;
+	atomic_set(&kbdev->hwaccess.backend.reset_gpu,
+		KBASE_RESET_GPU_HAPPENING);
+	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
+	wake_up_all(&kbdev->pm.backend.gpu_in_desired_state_wait);
+	wake_up_all(&kbdev->pm.resume_wait);
+	wake_up_all(&kbdev->pm.zero_active_count_wait);
+#endif
+}
+
+void kbase_tb132fu_gpu_quarantine(struct kbase_device *kbdev)
+{
+	/* Retain the actual context/VMA while DMA retirement is uncertain.
+	 * The fault is sticky until an operator reboot: do not spin, time out
+	 * into freeing backing, or manufacture a reset-complete notification.
+	 */
+	wait_event(kbdev->pm.resume_wait, !kbase_tb132fu_gpu_error(kbdev));
+}
 
 #ifdef SHADER_PWR_CTL_WA
 #include <linux/delay.h>
@@ -1812,7 +1876,7 @@ void kbase_pm_update_state(struct kbase_device *kbdev)
 
 	lockdep_assert_held(&kbdev->hwaccess_lock);
 
-	if (!kbdev->pm.backend.gpu_ready)
+	if (kbase_tb132fu_gpu_error(kbdev) || !kbdev->pm.backend.gpu_ready)
 		return; /* Do nothing if the GPU is not ready */
 
 	if (kbase_pm_l2_update_state(kbdev))
@@ -1982,6 +2046,9 @@ static void kbase_pm_timed_out(struct kbase_device *kbdev)
 {
 	unsigned long flags;
 
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
+
 	dev_err(kbdev->dev, "Power transition timed out unexpectedly\n");
 #if !MALI_USE_CSF
 	CSTD_UNUSED(flags);
@@ -2055,7 +2122,10 @@ int kbase_pm_wait_for_l2_powered(struct kbase_device *kbdev)
 	unsigned long flags;
 	unsigned long timeout;
 	long remaining;
-	int err = 0;
+	int err = kbase_tb132fu_gpu_error(kbdev);
+
+	if (err)
+		return err;
 
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 	kbase_pm_update_state(kbdev);
@@ -2074,8 +2144,11 @@ int kbase_pm_wait_for_l2_powered(struct kbase_device *kbdev)
 	remaining = wait_event_timeout(
 #endif
 		kbdev->pm.backend.gpu_in_desired_state_wait,
-		kbase_pm_is_in_desired_state_with_l2_powered(kbdev), timeout);
+		(kbase_tb132fu_gpu_error(kbdev) || kbase_pm_is_in_desired_state_with_l2_powered(kbdev)), timeout);
 
+	err = kbase_tb132fu_gpu_error(kbdev);
+	if (err)
+		return err;
 	if (!remaining) {
 		kbase_pm_timed_out(kbdev);
 		err = -ETIMEDOUT;
@@ -2098,7 +2171,10 @@ int kbase_pm_wait_for_desired_state(struct kbase_device *kbdev)
 #else
 	long timeout = msecs_to_jiffies(PM_TIMEOUT_MS);
 #endif
-	int err = 0;
+	int err = kbase_tb132fu_gpu_error(kbdev);
+
+	if (err)
+		return err;
 
 	/* Let the state machine latch the most recent desired state. */
 	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
@@ -2109,13 +2185,16 @@ int kbase_pm_wait_for_desired_state(struct kbase_device *kbdev)
 #if KERNEL_VERSION(4, 13, 1) <= LINUX_VERSION_CODE
 	remaining = wait_event_killable_timeout(
 		kbdev->pm.backend.gpu_in_desired_state_wait,
-		kbase_pm_is_in_desired_state(kbdev), timeout);
+		(kbase_tb132fu_gpu_error(kbdev) || kbase_pm_is_in_desired_state(kbdev)), timeout);
 #else
 	remaining = wait_event_timeout(
 		kbdev->pm.backend.gpu_in_desired_state_wait,
-		kbase_pm_is_in_desired_state(kbdev), timeout);
+		(kbase_tb132fu_gpu_error(kbdev) || kbase_pm_is_in_desired_state(kbdev)), timeout);
 #endif
 
+	err = kbase_tb132fu_gpu_error(kbdev);
+	if (err)
+		return err;
 	if (!remaining) {
 		kbase_pm_timed_out(kbdev);
 		err = -ETIMEDOUT;
@@ -2261,12 +2340,15 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 {
 	bool reset_required = is_resume;
 	unsigned long flags;
+	int power_ret;
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 #if !MALI_USE_CSF
 	lockdep_assert_held(&kbdev->js_data.runpool_mutex);
 #endif /* !MALI_USE_CSF */
 	lockdep_assert_held(&kbdev->pm.lock);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (WARN_ON(kbase_pm_is_gpu_lost(kbdev))) {
@@ -2293,7 +2375,12 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 		kbdev->pm.backend.callback_power_resume(kbdev);
 		return;
 	} else if (kbdev->pm.backend.callback_power_on) {
-		reset_required = kbdev->pm.backend.callback_power_on(kbdev);
+		power_ret = kbdev->pm.backend.callback_power_on(kbdev);
+		if (power_ret < 0) {
+			kbase_tb132fu_gpu_fail(kbdev, power_ret, "power-on");
+			return;
+		}
+		reset_required = power_ret != 0;
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		kbdev->pm.backend.mfgsys_powered = true;
@@ -2314,7 +2401,11 @@ void kbase_pm_clock_on(struct kbase_device *kbdev, bool is_resume)
 		/* GPU state was lost, reset GPU to ensure it is in a
 		 * consistent state
 		 */
-		kbase_pm_init_hw(kbdev, PM_ENABLE_IRQS);
+		power_ret = kbase_pm_init_hw(kbdev, PM_ENABLE_IRQS);
+		if (power_ret) {
+			kbase_tb132fu_gpu_fail(kbdev, power_ret, "power-on reset");
+			return;
+		}
 	}
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	else {
@@ -2385,6 +2476,8 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 	lockdep_assert_held(&kbdev->pm.lock);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return false;
 
 	/* ASSERT that the cores should now be unavailable. No lock needed. */
 	WARN_ON(kbdev->pm.backend.shaders_state != KBASE_SHADERS_OFF_CORESTACK_OFF);
@@ -2420,8 +2513,7 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 
 	kbdev->pm.backend.gpu_ready = false;
 
-	/* The GPU power may be turned off from this point */
-	kbdev->pm.backend.gpu_powered = false;
+	/* Keep the last committed power state until the checked provider inverse. */
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (kbase_pm_is_gpu_lost(kbdev)) {
@@ -2445,6 +2537,13 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 
 	if (kbdev->pm.backend.callback_power_off) {
 		kbdev->pm.backend.callback_power_off(kbdev);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		if (tb132fu_gpufreq_power_error()) {
+			kbase_tb132fu_gpu_fail(kbdev,
+				tb132fu_gpufreq_power_error(), "power-off");
+			return false;
+		}
+#endif
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 		spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
 		/* The GPU power must be turned off from this point */
@@ -2452,6 +2551,9 @@ bool kbase_pm_clock_off(struct kbase_device *kbdev)
 		spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 #endif
 	}
+	spin_lock_irqsave(&kbdev->hwaccess_lock, flags);
+	kbdev->pm.backend.gpu_powered = false;
+	spin_unlock_irqrestore(&kbdev->hwaccess_lock, flags);
 
 	return true;
 }
@@ -2924,11 +3026,19 @@ int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 	lockdep_assert_held(&kbdev->pm.lock);
+	err = kbase_tb132fu_gpu_error(kbdev);
+	if (err)
+		return err;
 
 	/* Ensure the clock is on before attempting to access the hardware */
 	if (!kbdev->pm.backend.gpu_powered) {
 		if (kbdev->pm.backend.callback_power_on) {
-			kbdev->pm.backend.callback_power_on(kbdev);
+			err = kbdev->pm.backend.callback_power_on(kbdev);
+			if (err < 0) {
+				kbase_tb132fu_gpu_fail(kbdev, err, "initial power-on");
+				return err;
+			}
+			err = 0;
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 			spin_lock_irqsave(&kbdev->hwaccess_lock, irq_flags);
 			kbdev->pm.backend.mfgsys_powered = true;
@@ -2961,6 +3071,11 @@ int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
 		err = kbdev->protected_ops->protected_mode_disable(
 				kbdev->protected_dev);
 
+	if (err) {
+		kbase_tb132fu_gpu_fail(kbdev, err, "hardware reset");
+		goto exit;
+	}
+
 	spin_lock_irqsave(&kbdev->hwaccess_lock, irq_flags);
 #if MALI_USE_CSF
 	if (kbdev->protected_mode) {
@@ -2975,9 +3090,6 @@ int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
 #endif
 	kbdev->protected_mode = false;
 	spin_unlock_irqrestore(&kbdev->hwaccess_lock, irq_flags);
-
-	if (err)
-		goto exit;
 
 	if (flags & PM_HW_ISSUES_DETECT) {
 		err = kbase_pm_hw_issues_detect(kbdev);
@@ -3018,7 +3130,7 @@ int kbase_pm_init_hw(struct kbase_device *kbdev, unsigned int flags)
 
 exit:
 #if !MALI_USE_CSF
-	if (!kbdev->pm.backend.protected_entry_transition_override) {
+	if (!err && !kbdev->pm.backend.protected_entry_transition_override) {
 		/* Re-enable GPU hardware counters if we're resetting from
 		 * protected mode.
 		 */

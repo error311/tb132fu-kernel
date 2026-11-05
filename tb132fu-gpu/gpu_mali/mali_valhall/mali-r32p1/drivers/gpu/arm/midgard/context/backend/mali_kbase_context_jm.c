@@ -163,6 +163,7 @@ static void kbase_context_term_partial(
 	struct kbase_context *kctx,
 	unsigned int i)
 {
+	kbase_tb132fu_gpu_quarantine(kctx->kbdev);
 	while (i-- > 0) {
 		if (context_init[i].term)
 			context_init[i].term(kctx);
@@ -229,6 +230,7 @@ KBASE_EXPORT_SYMBOL(kbase_create_context);
 void kbase_destroy_context(struct kbase_context *kctx)
 {
 	struct kbase_device *kbdev;
+	int active_ret;
 
 	if (WARN_ON(!kctx))
 		return;
@@ -245,8 +247,10 @@ void kbase_destroy_context(struct kbase_context *kctx)
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	atomic_inc(&kbdev->pm.gpu_users_waiting);
 #endif /* CONFIG_MALI_ARBITER_SUPPORT */
-	while (kbase_pm_context_active_handle_suspend(
-		kbdev, KBASE_PM_SUSPEND_HANDLER_DONT_INCREASE)) {
+	while ((active_ret = kbase_pm_context_active_handle_suspend(
+		kbdev, KBASE_PM_SUSPEND_HANDLER_DONT_INCREASE))) {
+		if (active_ret < 0)
+			kbase_tb132fu_gpu_quarantine(kbdev);
 		dev_vdbg(kbdev->dev,
 			 "Suspend in progress when destroying context");
 		wait_event(kbdev->pm.resume_wait,

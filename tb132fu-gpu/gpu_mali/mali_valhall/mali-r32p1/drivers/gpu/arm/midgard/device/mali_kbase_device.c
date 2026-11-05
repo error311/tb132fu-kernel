@@ -31,6 +31,9 @@
 #include <linux/of_platform.h>
 #include <linux/types.h>
 #include <linux/oom.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
+#endif
 
 #include <mali_kbase.h>
 #include <mali_kbase_defs.h>
@@ -481,6 +484,17 @@ int kbase_device_early_init(struct kbase_device *kbdev)
 {
 	int err;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* The old module order guaranteed gpufreq was fully bound first.
+	 * Built-in asynchronous probing must establish that dependency before
+	 * platform hooks or GPU register discovery, not infer it from zeroes.
+	 */
+	err = kbase_tb132fu_gpu_error(kbdev);
+	if (err)
+		return err == -EPROBE_DEFER ? -EIO : err;
+	if (mt_gpufreq_not_ready())
+		return -EPROBE_DEFER;
+#endif
 	err = kbasep_platform_device_init(kbdev);
 	if (err)
 		return err;
@@ -490,13 +504,18 @@ int kbase_device_early_init(struct kbase_device *kbdev)
 		goto fail_runtime_pm;
 
 	/* Ensure we can access the GPU registers */
-	kbase_pm_register_access_enable(kbdev);
+	err = kbase_pm_register_access_enable(kbdev);
+	if (err)
+		goto fail_interrupts;
 
 	/* Find out GPU properties based on the GPU feature registers */
 	kbase_gpuprops_set(kbdev);
 
 	/* We're done accessing the GPU registers for now. */
 	kbase_pm_register_access_disable(kbdev);
+	err = kbase_tb132fu_gpu_error(kbdev);
+	if (err)
+		goto fail_interrupts;
 
 	/* This spinlock has to be initialized before installing interrupt
 	 * handlers that require to hold it to process interrupts.

@@ -60,6 +60,16 @@ int kbase_pm_init(struct kbase_device *kbdev);
  */
 int kbase_pm_powerup(struct kbase_device *kbdev, unsigned int flags);
 
+/* Fitted permanent-device fault containment. A physical power/reset failure
+ * closes admission for this boot; it never proves idle or authorizes freeing
+ * uncertain backing. Quarantine waits are for sleepable object teardown only,
+ * with neither the PM mutex nor a spinlock held.
+ */
+int kbase_tb132fu_gpu_error(struct kbase_device *kbdev);
+void kbase_tb132fu_gpu_fail(struct kbase_device *kbdev, int error,
+			 const char *operation);
+void kbase_tb132fu_gpu_quarantine(struct kbase_device *kbdev);
+
 /**
  * Halt the power management framework.
  * @kbdev: The kbase device structure for the device (must be a valid pointer)

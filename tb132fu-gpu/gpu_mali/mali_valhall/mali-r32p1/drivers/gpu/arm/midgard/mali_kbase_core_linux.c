@@ -1755,6 +1755,9 @@ static long kbase_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	struct kbase_device *kbdev = kfile->kbdev;
 	void __user *uarg = (void __user *)arg;
 
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
+
 	/* Only these ioctls are available until setup is complete */
 	switch (cmd) {
 	case KBASE_IOCTL_VERSION_CHECK:
@@ -4569,7 +4572,9 @@ int kbase_device_pm_init(struct kbase_device *kbdev)
 			/* Check if Arbitration is running on
 			 * supported GPU platform
 			 */
-			kbase_pm_register_access_enable(kbdev);
+			err = kbase_pm_register_access_enable(kbdev);
+			if (err)
+				return err;
 			gpu_id = kbase_reg_read(kbdev, GPU_CONTROL_REG(GPU_ID));
 			kbase_pm_register_access_disable(kbdev);
 			product_id = KBASE_UBFX32(gpu_id,
@@ -5505,6 +5510,8 @@ static int kbase_device_suspend(struct device *dev)
 
 	if (!kbdev)
 		return -ENODEV;
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
 
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 	pr_info("@%s: Suspending GPU, active_count=%d gpu_powered=%d mfgsys_powered=%d",
@@ -5515,6 +5522,8 @@ static int kbase_device_suspend(struct device *dev)
 #endif
 
 	kbase_pm_suspend(kbdev);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
 
 #ifdef CONFIG_MALI_MIDGARD_DVFS
 	kbase_pm_metrics_stop(kbdev);
@@ -5545,6 +5554,8 @@ static int kbase_device_resume(struct device *dev)
 
 	if (!kbdev)
 		return -ENODEV;
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
 
 #if IS_ENABLED(CONFIG_MALI_MTK_MFGSYS_PM)
 	pr_info("@%s: Resuming GPU, active_count=%d gpu_powered=%d mfgsys_powered=%d",
@@ -5555,6 +5566,8 @@ static int kbase_device_resume(struct device *dev)
 #endif
 
 	kbase_pm_resume(kbdev);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
 
 #ifdef CONFIG_MALI_MIDGARD_DVFS
 	kbase_pm_metrics_start(kbdev);
@@ -5591,6 +5604,8 @@ static int kbase_device_runtime_suspend(struct device *dev)
 
 	if (!kbdev)
 		return -ENODEV;
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
 
 	dev_vdbg(kbdev->dev, "Callback %s\n", __func__);
 
@@ -5629,6 +5644,8 @@ static int kbase_device_runtime_resume(struct device *dev)
 
 	if (!kbdev)
 		return -ENODEV;
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return kbase_tb132fu_gpu_error(kbdev);
 
 	dev_vdbg(kbdev->dev, "Callback %s\n", __func__);
 	if (kbdev->pm.backend.callback_power_runtime_on) {
@@ -5706,6 +5723,7 @@ static struct platform_driver kbase_platform_driver = {
 	.remove = kbase_platform_device_remove,
 	.driver = {
 		   .name = kbase_drv_name,
+		   .suppress_bind_attrs = IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER),
 		   .pm = &kbase_pm_ops,
 		   .of_match_table = of_match_ptr(kbase_dt_ids),
 		   .probe_type = PROBE_PREFER_ASYNCHRONOUS,

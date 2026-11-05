@@ -256,7 +256,8 @@ int kbase_backend_slot_free(struct kbase_device *kbdev, int js)
 {
 	lockdep_assert_held(&kbdev->hwaccess_lock);
 
-	if (atomic_read(&kbdev->hwaccess.backend.reset_gpu) !=
+	if (kbase_tb132fu_gpu_error(kbdev) ||
+	    atomic_read(&kbdev->hwaccess.backend.reset_gpu) !=
 						KBASE_RESET_GPU_NOT_PENDING) {
 		/* The GPU is being reset - so prevent submission */
 		return 0;
@@ -822,6 +823,8 @@ void kbase_backend_slot_update(struct kbase_device *kbdev)
 	int js;
 
 	lockdep_assert_held(&kbdev->hwaccess_lock);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (kbase_reset_gpu_is_active(kbdev) ||

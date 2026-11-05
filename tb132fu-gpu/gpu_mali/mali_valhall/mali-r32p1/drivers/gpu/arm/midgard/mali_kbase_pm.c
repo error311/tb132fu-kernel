@@ -49,19 +49,27 @@ void kbase_pm_halt(struct kbase_device *kbdev)
 
 void kbase_pm_context_active(struct kbase_device *kbdev)
 {
-	(void)kbase_pm_context_active_handle_suspend(kbdev,
-		KBASE_PM_SUSPEND_HANDLER_NOT_POSSIBLE);
+	if (kbase_pm_context_active_handle_suspend(kbdev,
+		KBASE_PM_SUSPEND_HANDLER_NOT_POSSIBLE) < 0)
+		kbase_tb132fu_gpu_quarantine(kbdev);
 }
 
 int kbase_pm_context_active_handle_suspend(struct kbase_device *kbdev,
 	enum kbase_pm_suspend_handler suspend_handler)
 {
 	int c;
+	int error;
 
 	KBASE_DEBUG_ASSERT(kbdev != NULL);
 	dev_vdbg(kbdev->dev, "%s - reason = %d, pid = %d\n", __func__,
 		suspend_handler, current->pid);
 	kbase_pm_lock(kbdev);
+	error = kbase_tb132fu_gpu_error(kbdev);
+	if (error) {
+		kbase_tb132fu_gpu_fail(kbdev, error, "power admission");
+		kbase_pm_unlock(kbdev);
+		return error;
+	}
 
 #ifdef CONFIG_MALI_ARBITER_SUPPORT
 	if (kbase_arbiter_pm_ctx_active_handle_suspend(kbdev,
@@ -101,6 +109,12 @@ int kbase_pm_context_active_handle_suspend(struct kbase_device *kbdev,
 #endif /* CONFIG_MALI_ARBITER_SUPPORT */
 		kbase_clk_rate_trace_manager_gpu_active(kbdev);
 	}
+	error = kbase_tb132fu_gpu_error(kbdev);
+	if (error) {
+		--kbdev->pm.active_count;
+		kbase_pm_unlock(kbdev);
+		return error;
+	}
 
 	kbase_pm_unlock(kbdev);
 	dev_vdbg(kbdev->dev, "%s %d\n", __func__, kbdev->pm.active_count);
@@ -126,7 +140,8 @@ void kbase_pm_context_idle(struct kbase_device *kbdev)
 
 	if (c == 0) {
 		/* Last context has gone idle */
-		kbase_hwaccess_pm_gpu_idle(kbdev);
+		if (!kbase_tb132fu_gpu_error(kbdev))
+			kbase_hwaccess_pm_gpu_idle(kbdev);
 		kbase_clk_rate_trace_manager_gpu_idle(kbdev);
 
 		/* Wake up anyone waiting for this to become 0 (e.g. suspend).
@@ -146,6 +161,8 @@ KBASE_EXPORT_TEST_API(kbase_pm_context_idle);
 void kbase_pm_driver_suspend(struct kbase_device *kbdev)
 {
 	KBASE_DEBUG_ASSERT(kbdev);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 	/* Suspend vinstr. This blocks until the vinstr worker and timer are
 	 * no longer running.
@@ -201,7 +218,13 @@ void kbase_pm_driver_suspend(struct kbase_device *kbdev)
 	dev_vdbg(kbdev->dev, ">wait_event - waiting for active_count == 0 (pid = %d)\n",
 		current->pid);
 	wait_event(kbdev->pm.zero_active_count_wait,
-		kbdev->pm.active_count == 0);
+		kbdev->pm.active_count == 0 || kbase_tb132fu_gpu_error(kbdev));
+	if (kbase_tb132fu_gpu_error(kbdev)) {
+		mutex_lock(&kbdev->pm.lock);
+		kbdev->pm.suspending = false;
+		mutex_unlock(&kbdev->pm.lock);
+		return;
+	}
 	dev_vdbg(kbdev->dev, ">wait_event - waiting done\n");
 
 	/* NOTE: We synchronize with anything that was just finishing a
@@ -224,6 +247,8 @@ void kbase_pm_driver_resume(struct kbase_device *kbdev, bool arb_gpu_start)
 
 	/* MUST happen before any pm_context_active calls occur */
 	kbase_hwaccess_pm_resume(kbdev);
+	if (kbase_tb132fu_gpu_error(kbdev))
+		return;
 
 	/* Initial active call, to power on the GPU/cores if needed */
 #ifdef CONFIG_MALI_ARBITER_SUPPORT

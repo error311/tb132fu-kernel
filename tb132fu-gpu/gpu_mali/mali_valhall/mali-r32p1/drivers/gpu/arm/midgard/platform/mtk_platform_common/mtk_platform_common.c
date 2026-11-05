@@ -16,6 +16,9 @@
 #include <platform/mtk_mfg_counter.h>
 #endif
 #include <ged_dvfs.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
+#endif
 #if IS_ENABLED(CONFIG_PROC_FS)
 #include <linux/proc_fs.h>
 #if IS_ENABLED(CONFIG_MALI_MTK_MEM_TRACK)
@@ -78,6 +81,11 @@ int mtk_common_gpufreq_bringup(void)
 {
 	static int bringup = -1;
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* Cache mode only after publication; faults close existing callers too. */
+	if (mt_gpufreq_not_ready())
+		return 1;
+#endif
 	if (bringup == -1) {
 #if defined(CONFIG_MTK_GPUFREQ_V2)
 		bringup = gpufreq_bringup();
