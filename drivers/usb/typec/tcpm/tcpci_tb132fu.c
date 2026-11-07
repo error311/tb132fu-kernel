@@ -733,9 +733,13 @@ static int fitted_probe(struct i2c_client *client)
   if (ret != 2)
    return dev_err_probe(&client->dev, ret < 0 ? ret : -EIO, "identity register %02x\n", i * 2);
  }
+ /* K52, Lenovo and Lyriq share TCPC initialization for MT6360 V2/V3.
+  * Keep the vendor/product gate and refuse every other device revision. */
  if (ids[0] != 0xcf || ids[1] != 0x29 || ids[2] != 0x60 || ids[3] != 0x63 ||
-     ids[4] != 0x93 || ids[5] != 0x34)
-  return -ENODEV;
+     (ids[4] != 0x92 && ids[4] != 0x93) || ids[5] != 0x34)
+  return dev_err_probe(&client->dev, -ENODEV,
+   "unsupported TCPC VID=%02x%02x PID=%02x%02x DID=%02x%02x\n",
+   ids[1], ids[0], ids[3], ids[2], ids[5], ids[4]);
  m->did = ids[4] | ids[5] << 8;
  ret = fitted_resources(m);
  if (ret)
