@@ -3252,7 +3252,10 @@ ufshcd_dev_cmd_completion(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 		if (response == 0) {
 			err = ufshcd_copy_query_response(hba, lrbp);
 		} else {
-			err = -EINVAL;
+			/* A completed device-side failure is not an invalid query.
+			 * Keep it eligible for the bounded descriptor retry loop.
+			 */
+			err = response == QUERY_RESULT_GENERAL_FAILURE ? -EIO : -EINVAL;
 			dev_err(hba->dev, "%s: unexpected response in Query RSP: %x\n",
 					__func__, response);
 		}
@@ -3763,10 +3766,12 @@ int ufshcd_read_desc_param(struct ufs_hba *hba,
 	int ret;
 	u8 *desc_buf;
 	int buff_len = QUERY_DESC_MAX_SIZE;
+	int header_len = QUERY_DESC_MIN_SIZE;
+	int fixed_len = 0;
 	bool is_kmalloc = true;
 
 	/* Safety check */
-	if (desc_id >= QUERY_DESC_IDN_MAX || !param_size)
+	if (!param_read_buf || desc_id >= QUERY_DESC_IDN_MAX || !param_size)
 		return -EINVAL;
 
 	/* Check whether we need temp memory */
@@ -3779,13 +3784,48 @@ int ufshcd_read_desc_param(struct ufs_hba *hba,
 		is_kmalloc = false;
 	}
 
-	/* Request for full descriptor */
+	/* K52 discovers fixed descriptor lengths before requesting payloads.
+	 * String descriptors retain their existing maximum-length query.
+	 */
+	if (desc_id != QUERY_DESC_IDN_STRING) {
+		desc_buf[QUERY_DESC_LENGTH_OFFSET] = 0;
+		desc_buf[QUERY_DESC_DESC_TYPE_OFFSET] = 0xff;
+		ret = ufshcd_query_descriptor_retry(hba,
+				UPIU_QUERY_OPCODE_READ_DESC, desc_id, desc_index,
+				0, desc_buf, &header_len);
+		if (ret)
+			goto read_failed;
+		if (desc_buf[QUERY_DESC_LENGTH_OFFSET] < QUERY_DESC_MIN_SIZE ||
+		    desc_buf[QUERY_DESC_DESC_TYPE_OFFSET] != desc_id) {
+			dev_err(hba->dev, "%s: invalid descriptor header for IDN %d, received %d bytes\n",
+				__func__, desc_id, header_len);
+			ret = -EINVAL;
+			goto out;
+		}
+		fixed_len = desc_buf[QUERY_DESC_LENGTH_OFFSET];
+		buff_len = fixed_len;
+		/* The payload response must supply its own valid header; a
+		 * zero/one-byte response must not reuse the discovery header.
+		 */
+		desc_buf[QUERY_DESC_LENGTH_OFFSET] = 0;
+		desc_buf[QUERY_DESC_DESC_TYPE_OFFSET] = 0xff;
+	}
+
+	/* Request the reported fixed length, or the maximum string length. */
 	ret = ufshcd_query_descriptor_retry(hba, UPIU_QUERY_OPCODE_READ_DESC,
 					    desc_id, desc_index, 0,
 					    desc_buf, &buff_len);
+read_failed:
 	if (ret) {
 		dev_err(hba->dev, "%s: Failed reading descriptor. desc_id %d, desc_index %d, param_offset %d, ret %d\n",
 			__func__, desc_id, desc_index, param_offset, ret);
+		goto out;
+	}
+
+	if (fixed_len && desc_buf[QUERY_DESC_LENGTH_OFFSET] > fixed_len) {
+		dev_err(hba->dev, "%s: descriptor IDN %d grew beyond requested length %d\n",
+			__func__, desc_id, fixed_len);
+		ret = -EINVAL;
 		goto out;
 	}
 
