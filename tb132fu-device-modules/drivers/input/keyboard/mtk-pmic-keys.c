@@ -281,6 +281,11 @@ static void mtk_pmic_keys_lp_reset_setup(struct mtk_pmic_keys *keys,
 	u32 homekey_rst_shift =
 		RST_MODE_MASK << pmic_regs->homekey_rst_shift;
 
+	/* Lenovo LK owns the fitted physical long-press recovery policy. */
+	if (of_property_read_bool(keys->dev->of_node,
+				  "lenovo,preserve-pmic-key-reset"))
+		return;
+
 	if (pmic_rst_para_reg == INVALID_VALUE) {
 		pmic_rst_para_reg = pmic_rst_reg;
 		homekey_rst_shift = HOMEKEY_RST_EN << pmic_regs->homekey_rst_shift;
