@@ -3252,10 +3252,10 @@ ufshcd_dev_cmd_completion(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 		if (response == 0) {
 			err = ufshcd_copy_query_response(hba, lrbp);
 		} else {
-			/* A completed device-side failure is not an invalid query.
+			/* GENERAL_FAILURE (wire status 0xff) is not an invalid query.
 			 * Keep it eligible for the bounded descriptor retry loop.
 			 */
-			err = response == QUERY_RESULT_GENERAL_FAILURE ? -EIO : -EINVAL;
+			err = response == 0xff ? -EIO : -EINVAL;
 			dev_err(hba->dev, "%s: unexpected response in Query RSP: %x\n",
 					__func__, response);
 		}
