@@ -3797,10 +3797,8 @@ int ufshcd_read_desc_param(struct ufs_hba *hba,
 			goto read_failed;
 		if (desc_buf[QUERY_DESC_LENGTH_OFFSET] < QUERY_DESC_MIN_SIZE ||
 		    desc_buf[QUERY_DESC_DESC_TYPE_OFFSET] != desc_id) {
-			dev_err(hba->dev, "%s: invalid descriptor header for IDN %d, received %d bytes\n",
-				__func__, desc_id, header_len);
 			ret = -EINVAL;
-			goto out;
+			goto read_failed;
 		}
 		fixed_len = desc_buf[QUERY_DESC_LENGTH_OFFSET];
 		buff_len = fixed_len;
@@ -3823,10 +3821,8 @@ read_failed:
 	}
 
 	if (fixed_len && desc_buf[QUERY_DESC_LENGTH_OFFSET] > fixed_len) {
-		dev_err(hba->dev, "%s: descriptor IDN %d grew beyond requested length %d\n",
-			__func__, desc_id, fixed_len);
 		ret = -EINVAL;
-		goto out;
+		goto read_failed;
 	}
 
 	/* Update descriptor length */
