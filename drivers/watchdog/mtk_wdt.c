@@ -76,6 +76,15 @@
 
 #define WDT_SWSYSRST_EN		0xfc
 
+/* Fitted Lenovo LK decodes NONRST_REG2[28:26]: PL=1, LK=2, Linux=3.
+ * This is boot ownership metadata, independent of the AP watchdog counter.
+ * Both deployed CN LK and ROW S340159 LK use this field, unlike the stage
+ * field at bit 29 in the generic downstream AEE implementation.
+ */
+#define TB132FU_WDT_BOOT_STAGE_REG	0x24
+#define TB132FU_WDT_BOOT_STAGE_MASK	(0x7U << 26)
+#define TB132FU_WDT_BOOT_STAGE_LINUX	(0x3U << 26)
+
 #define DRV_NAME		"mtk-wdt"
 #define DRV_VERSION		"1.0"
 
@@ -853,6 +862,7 @@ static int camera_reset_counterless_boot(struct platform_device *pdev)
 {
  struct mtk_wdt_dev *wdt = platform_get_drvdata(pdev);
  u32 before, after, req, irq;
+ u32 stage_before, stage_after;
  int ret;
  if (!of_machine_is_compatible("lenovo,tb132fu"))
   return 0;
@@ -862,6 +872,19 @@ static int camera_reset_counterless_boot(struct platform_device *pdev)
  if (wdt->wdt_dev.wd_data || watchdog_active(&wdt->wdt_dev) ||
      test_bit(WDOG_NO_WAY_OUT, &wdt->wdt_dev.status))
   return -EBUSY;
+ /* Publish the real CPU owner before normal operation. Otherwise LK can
+  * classify an ordinary Linux reboot as an LK crash and parse stale dump
+  * memory before it even checks the requested recovery/fastboot target.
+  * Preserve every other reset flag and the independent low-nibble target.
+  */
+ stage_before = readl(wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG);
+ if (stage_before == U32_MAX)
+  return -EIO;
+ stage_after = (stage_before & ~TB132FU_WDT_BOOT_STAGE_MASK) |
+               TB132FU_WDT_BOOT_STAGE_LINUX;
+ writel(stage_after, wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG);
+ if (readl(wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG) != stage_after)
+  return -EIO;
  before = readl(wdt->wdt_base + WDT_MODE);
  req = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
  irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
@@ -880,8 +903,8 @@ static int camera_reset_counterless_boot(struct platform_device *pdev)
      (readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE) & TB132FU_WDT_REQ_STATE_MASK) != req ||
      (readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN) & TB132FU_WDT_REQ_STATE_MASK) != irq)
   return -EIO;
- dev_info(&pdev->dev, "TB132FU_COUNTERLESS_BOOT mode_before=0x%x mode_after=0x%x requests=0x%x irq=0x%x\n",
-          before, after, req, irq);
+ dev_info(&pdev->dev, "TB132FU_COUNTERLESS_BOOT mode_before=0x%x mode_after=0x%x requests=0x%x irq=0x%x stage_before=0x%x stage_after=0x%x\n",
+          before, after, req, irq, stage_before, stage_after);
  return 0;
 }
 
