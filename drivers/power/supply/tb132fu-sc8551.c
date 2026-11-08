@@ -26,8 +26,9 @@
 #define WD_DIS BIT(2)
 #define WD_5S 2
 #define ADC_EN BIT(7)
-/* Unknown by default. Only a primary-reserved STOP operation can authenticate
- * the fresh raw ID against the board observation from this same probe. */
+/* The fitted raw ID and standalone OFF state can establish identity at probe.
+ * Register initialization still belongs to the primary-reserved PREPARE path;
+ * the explicit STOP/authenticate interface remains available for diagnostics. */
 
 struct tb132fu_sc8551 {
  struct i2c_client *client;
@@ -554,6 +555,12 @@ out:
 }
 static DEVICE_ATTR(fingerprint,0400,fingerprint_show,NULL);
 static DEVICE_ATTR(authenticate_id,0600,authenticate_id_show,authenticate_id_store);
+
+static __always_inline bool pump_probe_identity(u8 id, u8 mode, u8 status)
+{
+ return id == SC8551A_ID && !(mode & (CHG_EN | 0x60)) &&
+        !(status & SWITCHING);
+}
 static irqreturn_t pump_irq(int irq, void *data)
 {
  struct tb132fu_sc8551 *p=data;
@@ -567,7 +574,7 @@ static int pump_probe(struct i2c_client *client)
  struct of_phandle_args gpio;
  struct tb132fu_sc8551 *p;
  u32 address;
- u8 id, mode;
+ u8 id, mode, status;
  int pin, ret;
  np=of_find_node_by_path(PUMP_PATH);
  if (!np) return -ENODEV;
@@ -605,6 +612,14 @@ static int pump_probe(struct i2c_client *client)
  p->device_id=id;
  ret=pump_read(p,0x0c,&mode); if (ret) goto unlock;
  p->initial_control=mode;
+ /* A bring-up-only sysfs write must not be required after every reboot.
+  * This is read-only identity admission. AUTO/PREPARE retains its fresh
+  * source, thermal, OFF, initialization, watchdog and checked inverse gates.
+  * Do not interpret a status register on an unrecognized pump variant. */
+ if (id == SC8551A_ID && !(mode & (CHG_EN | 0x60))) {
+  ret=pump_read(p,0x0a,&status); if (ret) goto unlock;
+  p->authenticated=pump_probe_identity(id,mode,status);
+ }
  dev_info(&client->dev,"fitted pump raw_id=%02x mode=%02x (read-only)\n",id,mode);
  ret=devm_request_irq(&client->dev,client->irq,pump_irq,IRQF_TRIGGER_FALLING,
                       "tb132fu-sc8551",p);
