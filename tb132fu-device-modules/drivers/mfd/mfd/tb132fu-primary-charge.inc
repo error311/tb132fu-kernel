@@ -482,12 +482,30 @@ static int charge_pps_accept(struct tb132fu_flash_supply *p,
 {
  struct tb132fu_charge_policy *c = &p->charge;
  unsigned long flags;
+ unsigned int present;
+ u64 generation;
+ int ret;
  if (before->source.owner_epoch != after->source.owner_epoch || before->boundary != after->boundary ||
      before->caps_generation != after->caps_generation) return -ESTALE;
  c->pps = *after; c->source = after->source;
+ /* Our HZ/PPS transition can invalidate the PMU presence observation even
+  * though external VBUS never left. Refresh real CHRDET_EXT before retiring
+  * those transition events. A failed/racing observation stays unknown; it
+  * cannot establish absence or overwrite a newer physical-source event.
+  * Keep the accepted contract above even on I/O failure for its checked
+  * voltage/charger inverse. */
+ generation = atomic64_read(&c->attachment_generation);
+ ret = regmap_read(p->map, 0xe7, &present);
+ if (ret) { WRITE_ONCE(p->charge_presence_valid, false); return ret; }
  /* The synchronous bridge authenticated real CC/VBUS and the unchanged
   * physical boundary. These PMU PWR_RDY latches belong to our own transition. */
  spin_lock_irqsave(&c->attachment_lock, flags);
+ if ((present & BIT(4)) && generation == atomic64_read(&c->attachment_generation) &&
+     !atomic_read(&c->irq_running)) {
+  WRITE_ONCE(p->charge_present, true);
+  p->charge_presence_generation = generation;
+  WRITE_ONCE(p->charge_presence_valid, true);
+ } else WRITE_ONCE(p->charge_presence_valid, false);
  c->authorization_generation = atomic64_read(&c->attachment_generation);
  c->attachment_seen = c->authorization_generation;
  atomic_xchg(&c->attachment_events, 0);
