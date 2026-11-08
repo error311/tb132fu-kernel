@@ -1503,6 +1503,11 @@ static int ufs_mtk_pre_pwr_change(struct ufs_hba *hba,
 	if (ret) {
 		pr_info("%s: failed to determine capabilities\n",
 			__func__);
+		/* Outputs are invalid on failure. Preserve the negotiation error
+		 * for the core's desired-mode fallback instead of replacing it
+		 * with successful adaptation setup and zero power parameters.
+		 */
+		return ret;
 	}
 
 	if (ufs_mtk_pmc_via_fastauto(hba, dev_req_params)) {
