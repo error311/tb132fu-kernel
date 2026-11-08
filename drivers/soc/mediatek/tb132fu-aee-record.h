@@ -42,7 +42,7 @@ struct tb_aee_trace_event {
 	s32 result;
 	u32 begin;
 	u8 name[16];
-	u32 crc, reserved;
+	u32 crc, control_crc;
 };
 
 struct tb_aee_trace {

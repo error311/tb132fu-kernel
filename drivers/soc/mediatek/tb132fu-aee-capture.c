@@ -106,6 +106,10 @@ static bool record_event(u32 event, u64 argument, s32 result, bool begin,
 	value.begin = begin;
 	if (name)
 		strscpy(value.name, name, sizeof(value.name));
+	/* Bind fault registers to this event, not merely to a valid old SRAM
+	 * signature: firmware can restore buffers from different attempts.
+	 */
+	value.control_crc = fatal ? crc32_le(0, (u8 *)&image, sizeof(image)) : 0;
 	value.crc = crc32_le(0, (u8 *)&value, sizeof(value));
 	/* Last slot belongs exclusively to the first genuine fault. A stopped
  * CPU holding the ordinary trace lock cannot prevent fault publication.
@@ -479,7 +483,7 @@ static int prepare_previous_report(void)
 	for (i = 0; i < sizeof(*old_trace); i++)
 		used += scnprintf(previous_report + used, SZ_16K - used, "%02x", raw[i]);
 	valid = !memcmp(old->signature, "MRDUMP11", 8) &&
-		old->machine.nr_cpus <= TB_AEE_FITTED_CPUS &&
+		old->machine.nr_cpus && old->machine.nr_cpus <= TB_AEE_FITTED_CPUS &&
 		crc32_le(0, (u8 *)&old->machine, sizeof(old->machine)) == old->machine_crc;
 	used += scnprintf(previous_report + used, SZ_16K - used,
 		"\ncontrol_valid=%u\n", valid);
