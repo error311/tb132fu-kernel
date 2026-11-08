@@ -496,6 +496,8 @@ static void charge_pps_vbus_reject(struct tb132fu_flash_supply *p,
   report ? report[1] : 0, report ? report[2] : 0);
 }
 
+static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, bool enabled);
+
 static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_stop)
 {
 	bool charging = p->charge.adc_sampling;
@@ -529,6 +531,15 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	ret = p->ops.set_owned(p->context, true, &p->adc_done);
 	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
 	if (!ret) ret = supply_update(p, S_REPORT, 1 << 4);
+	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
+	/* Snapshot/configuration may consume their own setup budget. Pair SC
+	 * with the conversion, not with the start of that earlier register work.
+	 * All existing SC safety checks and the one-use 400ms token remain. */
+	if (!ret && charging && p->charge.owned &&
+	    p->charge.owner == TB132FU_CHARGE_AUTO &&
+	    p->charge.cp_owned && p->charge.cp_active &&
+	    p->charge.pps.pps_active && !p->charge.qualifying && !p->lease.published)
+		ret = charge_pump_observe(p, true);
 	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
 	if (!ret) ret = supply_update(p, S_ADC, BIT(7));
 	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;

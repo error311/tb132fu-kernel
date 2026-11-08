@@ -973,7 +973,7 @@ static int charge_pump_fresh(struct tb132fu_flash_supply *p)
  if (c->user_limit && sample.soc >= c->user_limit) { c->held = true; return -ERANGE; }
  return charge_same_source(p);
 }
-static int charge_pump_read(struct tb132fu_flash_supply *p, bool enabled)
+static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, bool enabled)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_charge_pump_sample sample;
@@ -1008,7 +1008,19 @@ static int charge_pump_read(struct tb132fu_flash_supply *p, bool enabled)
   c->cp_pmu_pair_ns = ktime_get_boottime_ns();
   c->cp_pmu_pair_valid = true;
  }
- ret = charge_adc(p);
+ return 0;
+}
+static int charge_pump_read(struct tb132fu_flash_supply *p, bool enabled)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+ int ret = 0;
+ c->cp_pmu_pair_valid = false;
+ /* Active production sampling takes SC after PMU ADC setup, immediately
+  * before conversion. PREPARE/qualification retain their existing ordering.
+  * No extra sample, freshness extension or electrical limit is introduced. */
+ if (!(enabled && c->cp_active && !c->qualifying))
+  ret = charge_pump_observe(p, enabled);
+ if (!ret) ret = charge_adc(p);
  c->cp_pmu_pair_valid = false; /* ADC errors/inverse cannot leave permission */
  return ret;
 }
@@ -2616,7 +2628,25 @@ int tb132fu_primary_charge_property(struct tb132fu_flash_supply *p,
   POWER_SUPPLY_PROP_USB_TYPE, POWER_SUPPLY_PROP_VOLTAGE_MAX, POWER_SUPPLY_PROP_CURRENT_MAX };
  unsigned int enabled = 0, status = 0;
  int source[4], ret;
+ bool cached_online = false;
  if (!p || !value) return -ENODEV;
+ if (property == POWER_SUPPLY_PROP_ONLINE) {
+  /* PPS owns the TCPC device mutex across wire requests. A reporting read
+   * must not turn that serialization into a spurious power disconnection.
+   * The live PMU attachment owner already publishes actual PWR_RDY changes;
+   * use that observation, excluding our own outgoing VBUS supply. Charging
+   * admission still requires the full fresh TCPC/physical-source checks. */
+  mutex_lock(&p->lock);
+  if (p->dead || p->charge.stopping) { ret = -ENODEV; cached_online = true; }
+  else if (p->charge_presence_valid && p->charge.attachment_owned &&
+           !p->charge.attachment_blocked && !atomic_read(&p->charge.irq_error) &&
+           !tb132fu_charge_bus_quarantine_since()) {
+   value->intval = p->charge_present && !p->source.owned && !p->source.reserved;
+   ret = 0; cached_online = true;
+  }
+  mutex_unlock(&p->lock);
+  if (cached_online) return ret;
+ }
  ret = charge_psy_read( "/i2c5@11F00000/usb_type_c@4e",
                        props, source, ARRAY_SIZE(props));
  if (ret) return ret;
