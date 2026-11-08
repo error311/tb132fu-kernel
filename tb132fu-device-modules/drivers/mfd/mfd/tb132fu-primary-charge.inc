@@ -2633,6 +2633,17 @@ int tb132fu_primary_charge_property(struct tb132fu_flash_supply *p,
  case POWER_SUPPLY_PROP_VOLTAGE_MAX: value->intval = source[0] ? source[2] : 0; break;
  case POWER_SUPPLY_PROP_CURRENT_MAX:
   value->intval = source[0] ? source[3] : 0;
+  /* A default-Rp legacy source has no TCPCI current result. Once the
+   * independent BC1.2 transaction is classified and actually charging,
+   * report its applied input limit instead of min(unknown-zero, limit).
+   * Leave unclassified, stopped, errored and PD sources on the native path. */
+  if (source[0] && !source[3] && source[1] == POWER_SUPPLY_USB_TYPE_C &&
+      source[2] == 5000000 && p->charge.owner == TB132FU_CHARGE_AUTO &&
+      p->charge.owned && p->charge.requested && p->charge.active &&
+      p->charge.classified && !p->charge.error && !p->charge.off_error &&
+      !p->charge.pd_source && !p->charge.cp_owned && !p->charge.pps.pps_active &&
+      !p->charge.source.current_mA)
+   value->intval = p->charge.policy_aicr_uA;
   if (p->charge.pc_limited) value->intval = min(value->intval, 500000);
   if (p->charge.owned) value->intval = min(value->intval,
    (int)(p->charge.cp_active ? p->charge.pps.current_mA * 1000 : p->charge.owner == TB132FU_CHARGE_AUTO ? p->charge.policy_aicr_uA : p->charge.classified_mode ? 1000000 : 500000));
