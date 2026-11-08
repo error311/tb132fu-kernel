@@ -222,9 +222,19 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
   if (source.voltage_mV < source.min_mV || source.voltage_mV > source.max_mV ||
       source.voltage_mV > 11000 || source.current_mA < 1000 || source.current_mA > source.max_mA ||
       source.current_mA > 3000) return -ERANGE;
- } else if (source.voltage_mV != 5000 ||
-     (source.current_mA != 500 && source.current_mA != 900 && source.current_mA != 1500 &&
-      source.current_mA != 3000)) return -EOPNOTSUPP;
+ } else {
+  if (source.voltage_mV != 5000) return -EOPNOTSUPP;
+  /* A negotiated fixed-PD current is not an Rp enumeration. A real 5V
+   * 1A/2A contract is valid even though it is not a 1.5A/3A CC level.
+   * Keep non-PD advertisement handling and the PC policy unchanged.
+   */
+  if (source.pd) {
+   if (source.current_mA < 500 || source.current_mA > 3000 ||
+       source.current_mA % 10) return -ERANGE;
+  } else if (source.current_mA != 500 && source.current_mA != 900 &&
+             source.current_mA != 1500 && source.current_mA != 3000)
+   return -EOPNOTSUPP;
+ }
  /* A fixed-PD source can also be a real configured PC. Learn that fact
   * outside the supplier mutex, including enumeration after initial classify.
   * Absence/busy/PM never grants an upgrade from a previously learned limit.
@@ -2613,7 +2623,7 @@ int tb132fu_primary_charge_property(struct tb132fu_flash_supply *p,
   value->intval = !source[0] ? POWER_SUPPLY_USB_TYPE_UNKNOWN :
    p->charge.cp_active && p->charge.pps.pps_active ? POWER_SUPPLY_USB_TYPE_PD_PPS :
    p->charge.pd_source ? POWER_SUPPLY_USB_TYPE_PD : p->charge.classified ? (p->charge.bc12_type == 4 ? POWER_SUPPLY_USB_TYPE_DCP :
-    p->charge.bc12_type == 3 ? POWER_SUPPLY_USB_TYPE_CDP : POWER_SUPPLY_USB_TYPE_SDP) : source[1];
+    p->charge.bc12_type == 5 ? POWER_SUPPLY_USB_TYPE_CDP : POWER_SUPPLY_USB_TYPE_SDP) : source[1];
   break;
  case POWER_SUPPLY_PROP_VOLTAGE_MAX: value->intval = source[0] ? source[2] : 0; break;
  case POWER_SUPPLY_PROP_CURRENT_MAX:

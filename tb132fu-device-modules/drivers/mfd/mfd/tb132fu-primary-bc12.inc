@@ -29,7 +29,8 @@ static int charge_same_source(struct tb132fu_flash_supply *p)
  int ret;
  if (!p->charge.classified ||
      (p->charge.bc12_type != 4 &&
-      !(p->charge.owner == TB132FU_CHARGE_AUTO && (p->charge.bc12_type == 2 || p->charge.bc12_type == 3))) ||
+      !(p->charge.owner == TB132FU_CHARGE_AUTO && (p->charge.bc12_type == 2 ||
+        p->charge.bc12_type == 3 || p->charge.bc12_type == 5))) ||
      (atomic_read(&p->charge.bc12_events) & BIT(1))) return -ENOLINK;
  if (p->charge.pd_source) {
   struct tb132fu_pps_snapshot pd;
@@ -90,7 +91,9 @@ static int charge_detect_callback(void *context, u64 deadline, bool *detector_of
   if (ret) break;
   type = (v >> 4) & 7;
   if ((atomic_read(&p->charge.bc12_events) & BIT(0)) && type > 1) {
-   ret = type == 4 || (READ_ONCE(p->charge.owner) == TB132FU_CHARGE_AUTO && (type == 2 || type == 3)) ? 0 : -EOPNOTSUPP;
+   /* MT6360 USB_STATUS:2 SDP,3 nonstandardSDP,4 DCP,5 CDP. */
+   ret = type == 4 || (READ_ONCE(p->charge.owner) == TB132FU_CHARGE_AUTO &&
+         (type == 2 || type == 3 || type == 5)) ? 0 : -EOPNOTSUPP;
    break;
   }
   type = 0;
