@@ -22,6 +22,7 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/ioport.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -859,12 +860,17 @@ static int camera_reset_fitted_device(struct platform_device *pdev,
  * Request routing is preserved byte-for-byte; LVTS keeps its normal separate
  * protection handoff. Its later readiness is not an early-boot prerequisite.
  */
-static int camera_reset_counterless_boot(struct platform_device *pdev)
+static __always_inline int camera_reset_counterless_boot(struct platform_device *pdev)
 {
  struct mtk_wdt_dev *wdt = platform_get_drvdata(pdev);
+ struct device_node *chosen;
+ struct resource *claim;
+ const void *descriptor;
+ void __iomem *ram;
+ u32 description[4], header[16], linux_off, linux_bytes;
  u32 before, after, req, irq;
  u32 stage_before, stage_after;
- int ret;
+ int ret, length;
  if (!of_machine_is_compatible("lenovo,tb132fu"))
   return 0;
  ret = camera_reset_fitted_device(pdev, wdt);
@@ -873,19 +879,6 @@ static int camera_reset_counterless_boot(struct platform_device *pdev)
  if (wdt->wdt_dev.wd_data || watchdog_active(&wdt->wdt_dev) ||
      test_bit(WDOG_NO_WAY_OUT, &wdt->wdt_dev.status))
   return -EBUSY;
- /* Publish the real CPU owner before normal operation. Otherwise LK can
-  * classify an ordinary Linux reboot as an LK crash and parse stale dump
-  * memory before it even checks the requested recovery/fastboot target.
-  * Preserve every other reset flag and the independent low-nibble target.
-  */
- stage_before = readl(wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG);
- if (stage_before == U32_MAX)
-  return -EIO;
- stage_after = (stage_before & ~TB132FU_WDT_BOOT_STAGE_MASK) |
-               TB132FU_WDT_BOOT_STAGE_LINUX;
- writel(stage_after, wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG);
- if (readl(wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG) != stage_after)
-  return -EIO;
  before = readl(wdt->wdt_base + WDT_MODE);
  req = readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE);
  irq = readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN);
@@ -904,8 +897,90 @@ static int camera_reset_counterless_boot(struct platform_device *pdev)
      (readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE) & TB132FU_WDT_REQ_STATE_MASK) != req ||
      (readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN) & TB132FU_WDT_REQ_STATE_MASK) != irq)
   return -EIO;
- dev_info(&pdev->dev, "TB132FU_COUNTERLESS_BOOT mode_before=0x%x mode_after=0x%x requests=0x%x irq=0x%x stage_before=0x%x stage_after=0x%x\n",
-          before, after, req, irq, stage_before, stage_after);
+ /* K52 initializes its Linux-owned boot-record area on each new boot.
+  * With AEE disabled, stale exp_type markers otherwise survive and send
+  * Lenovo LK into its crash parser even after the stage marker is fixed.
+  * The chosen property is Lenovo's native little-endian mem_desc_t, not
+  * an ordinary big-endian DT cell array. Do not touch its memory-info area.
+  */
+ chosen = of_find_node_by_path("/chosen");
+ if (!chosen)
+  chosen = of_find_node_by_path("/chosen@0");
+ if (!chosen)
+  return -ENODEV;
+ descriptor = of_get_property(chosen, "ram_console", &length);
+ if (!descriptor || length != sizeof(description)) {
+  of_node_put(chosen);
+  return -EINVAL;
+ }
+ memcpy(description, descriptor, sizeof(description));
+ of_node_put(chosen);
+ if (description[0] != 0x11d000 || description[1] != 0x800 ||
+     description[2] != 1)
+  return -EXDEV;
+ claim = request_mem_region(description[0], description[1], "tb132fu-boot-record");
+ if (!claim)
+  return -EBUSY;
+ ram = ioremap(description[0], description[1]);
+ if (!ram) {
+  release_mem_region(description[0], description[1]);
+  return -ENOMEM;
+ }
+ memcpy_fromio(header, ram, sizeof(header));
+ ret = -EUCLEAN;
+ /* Bound every PL/LK region before deriving the separate Linux region. */
+ if (header[0] != 0x43474244 ||
+     !header[3] || header[3] > description[1] ||
+     !header[6] || header[6] > description[1] ||
+     header[1] < sizeof(header) || header[1] > description[1] - header[3] ||
+     header[2] < header[1] + header[3] || header[2] > description[1] - header[3] ||
+     header[4] < header[2] + header[3] || header[4] > description[1] - header[6] ||
+     header[5] < header[4] + header[6] || header[5] > description[1] - header[6] ||
+     ((header[1] | header[2] | header[4] | header[5]) & 3) ||
+     (header[5] & 63) ||
+     (header[10] && header[10] != description[1]))
+  goto out_record;
+ linux_off = header[5] + ALIGN(header[6], 64);
+ if (linux_off > description[1] - 8 ||
+     (header[11] && header[11] != linux_off))
+  goto out_record;
+ linux_bytes = description[1] - linux_off;
+ /* Preserve all PL/LK history. Initialize only the new Linux generation;
+  * previous records have already been saved by LK in EXPDB.
+  */
+ memset_io(ram + linux_off, 0, linux_bytes);
+ wmb();
+ writel(description[1], ram + 0x28);
+ writel(linux_off, ram + 0x2c);
+ for (length = 0; (u32)length < linux_bytes; length += sizeof(u32)) {
+  if (readl(ram + linux_off + length)) {
+   ret = -EIO;
+   goto out_record;
+  }
+ }
+ if (readl(ram + 0x28) != description[1] || readl(ram + 0x2c) != linux_off) {
+  ret = -EIO;
+  goto out_record;
+ }
+ ret = 0;
+out_record:
+ iounmap(ram);
+ release_mem_region(description[0], description[1]);
+ if (ret)
+  return ret;
+ /* Publish CURRENT Linux ownership after the boot record is initialized.
+  * Preserve the independent target and previous-stage fields.
+  */
+ stage_before = readl(wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG);
+ if (stage_before == U32_MAX)
+  return -EIO;
+ stage_after = (stage_before & ~TB132FU_WDT_BOOT_STAGE_MASK) |
+               TB132FU_WDT_BOOT_STAGE_LINUX;
+ writel(stage_after, wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG);
+ if (readl(wdt->wdt_base + TB132FU_WDT_BOOT_STAGE_REG) != stage_after)
+  return -EIO;
+ dev_info(&pdev->dev, "TB132FU_COUNTERLESS_BOOT mode_before=0x%x mode_after=0x%x requests=0x%x irq=0x%x stage_before=0x%x stage_after=0x%x record_off=0x%x record_bytes=0x%x\n",
+          before, after, req, irq, stage_before, stage_after, linux_off, linux_bytes);
  return 0;
 }
 
