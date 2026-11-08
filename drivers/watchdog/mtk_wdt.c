@@ -76,14 +76,15 @@
 
 #define WDT_SWSYSRST_EN		0xfc
 
-/* Fitted Lenovo LK decodes NONRST_REG2[28:26]: PL=1, LK=2, Linux=3.
- * This is boot ownership metadata, independent of the AP watchdog counter.
- * Both deployed CN LK and ROW S340159 LK use this field, unlike the stage
- * field at bit 29 in the generic downstream AEE implementation.
+/* Publish the CURRENT stage, as K52's producer does. The preloader copies
+ * NONRST_REG2[31:29] into the LAST-stage field [28:26] during reset. Both
+ * deployed CN LK and ROW S340159 LK decode that last stage: PL=1, LK=2,
+ * Linux=3. Updating the last field directly is lost at the next reset.
+ * This ownership metadata is independent of the AP watchdog counter.
  */
 #define TB132FU_WDT_BOOT_STAGE_REG	0x24
-#define TB132FU_WDT_BOOT_STAGE_MASK	(0x7U << 26)
-#define TB132FU_WDT_BOOT_STAGE_LINUX	(0x3U << 26)
+#define TB132FU_WDT_BOOT_STAGE_MASK	(0x7U << 29)
+#define TB132FU_WDT_BOOT_STAGE_LINUX	(0x3U << 29)
 
 #define DRV_NAME		"mtk-wdt"
 #define DRV_VERSION		"1.0"
