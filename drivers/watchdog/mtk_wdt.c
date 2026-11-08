@@ -31,6 +31,7 @@
 #include <linux/reset-controller.h>
 #include <linux/types.h>
 #include <linux/watchdog.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/rtc.h>
 #include <linux/random.h>
 #include <linux/pm_wakeup.h>
@@ -897,6 +898,12 @@ static __always_inline int camera_reset_counterless_boot(struct platform_device 
      (readl(wdt->wdt_base + TB132FU_WDT_REQ_MODE) & TB132FU_WDT_REQ_STATE_MASK) != req ||
      (readl(wdt->wdt_base + TB132FU_WDT_REQ_IRQ_EN) & TB132FU_WDT_REQ_STATE_MASK) != irq)
   return -EIO;
+ /* A native capture provider can initialize and retain this shared SRAM
+  * record before device probes. Do not claim or erase its backing again.
+  * The provider reports ready only after the same bounded readback proof.
+  */
+ if (tb132fu_aee_linux_record_ready(&linux_off, &linux_bytes))
+  goto publish_linux_stage;
  /* K52 initializes its Linux-owned boot-record area on each new boot.
   * With AEE disabled, stale exp_type markers otherwise survive and send
   * Lenovo LK into its crash parser even after the stage marker is fixed.
@@ -968,6 +975,7 @@ out_record:
  release_mem_region(description[0], description[1]);
  if (ret)
   return ret;
+publish_linux_stage:
  /* Publish CURRENT Linux ownership after the boot record is initialized.
   * Preserve the independent target and previous-stage fields.
   */

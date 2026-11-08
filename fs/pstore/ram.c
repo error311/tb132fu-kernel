@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/version.h>
 #include <linux/pstore.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/platform_device.h>
@@ -195,6 +196,8 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 	struct persistent_ram_zone *prz = NULL;
 	int header_length = 0;
 	bool free_prz = false;
+	const char *previous_aee = NULL;
+	size_t previous_aee_size = 0;
 
 	/*
 	 * Ramoops headers provide time stamps for PSTORE_TYPE_DMESG, but
@@ -222,8 +225,20 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 		}
 	}
 
-	if (!prz_ok(prz) && !cxt->console_read_cnt++)
+	if (!prz_ok(prz) && !cxt->console_read_cnt++) {
 		prz = ramoops_get_next_prz(&cxt->cprz, 0 /* single */, record);
+		if (cxt->phys_addr == 0x48090000 && cxt->size == 0xe0000)
+			previous_aee = tb132fu_aee_previous_report(&previous_aee_size);
+		/* Append cached evidence to the standard Android bugreport path.
+		 * This changes only the allocated read result, never retained RAM,
+		 * ECC, or crash policy. A missing console does not hide the report.
+		 */
+		if (!prz_ok(prz) && previous_aee_size) {
+			record->type = PSTORE_TYPE_CONSOLE;
+			record->id = 0;
+			goto allocate_record;
+		}
+	}
 
 	if (!prz_ok(prz) && !cxt->pmsg_read_cnt++ &&
 	    !cxt->tb132fu_diag_exclusive)
@@ -280,20 +295,25 @@ static ssize_t ramoops_pstore_read(struct pstore_record *record)
 
 	size = persistent_ram_old_size(prz) - header_length;
 
+allocate_record:
 	/* ECC correction notice */
-	record->ecc_notice_size = persistent_ram_ecc_string(prz, NULL, 0);
+	record->ecc_notice_size = prz_ok(prz) ? persistent_ram_ecc_string(prz, NULL, 0) : 0;
 
-	record->buf = kvzalloc(size + record->ecc_notice_size + 1, GFP_KERNEL);
+	record->buf = kvzalloc(size + previous_aee_size + record->ecc_notice_size + 1, GFP_KERNEL);
 	if (record->buf == NULL) {
 		size = -ENOMEM;
 		goto out;
 	}
 
-	memcpy(record->buf, (char *)persistent_ram_old(prz) + header_length,
-	       size);
+	if (size)
+		memcpy(record->buf, (char *)persistent_ram_old(prz) + header_length, size);
+	if (previous_aee_size) {
+		memcpy(record->buf + size, previous_aee, previous_aee_size);
+		size += previous_aee_size;
+	}
 
-	persistent_ram_ecc_string(prz, record->buf + size,
-				  record->ecc_notice_size + 1);
+	if (record->ecc_notice_size)
+		persistent_ram_ecc_string(prz, record->buf + size, record->ecc_notice_size + 1);
 
 out:
 	if (free_prz) {

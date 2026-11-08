@@ -5,6 +5,18 @@
 menu "MediaTek SoC drivers"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
 
+config MTK_TB132FU_AEE_CAPTURE
+	bool "TB132FU MRDUMP11 crash capture and retained boot progress"
+	depends on ARM64 && OF && SYSFS && PSTORE_RAM && TRACEPOINTS
+	depends on !MTK_AEE_IPANIC
+	depends on !MTK_DRAM_LOG_STORE
+	select CRC32
+	help
+	  Native capture for the fitted Lenovo MRDUMP11 firmware contract.
+	  Records genuine faults and boot/suspend progress, configures the
+	  board DDR-retention bit and exposes previous-boot snapshots.
+	  Does not enable vendor hang detection, reset timers or panic-on-warn.
+
 config MTK_CMDQ
 	tristate "MediaTek CMDQ Support"
 	depends on ARCH_MEDIATEK || COMPILE_TEST
