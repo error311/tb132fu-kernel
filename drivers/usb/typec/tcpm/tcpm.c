@@ -8104,6 +8104,20 @@ MODULE_AUTHOR("Guenter Roeck <groeck@chromium.org>");
 MODULE_DESCRIPTION("USB Type-C Port Manager");
 MODULE_LICENSE("GPL");
 
+/* TCPCI has no BC1.2 current callback on this board. For a default-Rp
+ * legacy USB source its native current_limit is therefore zero: the separate
+ * PMU detector must classify D+/D-. Preserve that raw TCPM observation;
+ * it permits classification, not charger enable or a fabricated PD contract.
+ */
+static __always_inline bool tcpm_tb132fu_default_usb(struct tcpm_port *port)
+{
+ enum typec_cc_status cc = port->polarity ? port->cc2 : port->cc1;
+
+ return !port->explicit_contract && !port->pps_data.active &&
+        port->supply_voltage == 5000 && !port->current_limit &&
+        cc == TYPEC_CC_RP_DEF;
+}
+
 /* Selected fitted sink/no-PD owner only. Read real CC/VBUS under the same
  * state mutex, reject pending events and any source change during those reads.
  * Advertisement is a ceiling, never proof of applied charger current. */
@@ -8119,7 +8133,7 @@ int tcpm_tb132fu_sink_snapshot(struct tcpm_port *port, struct tb132fu_sink_snaps
      !tcpm_tb132fu_sink_role(port) || port->state != SNK_READY ||
      !port->attached || !port->vbus_present || !port->vbus_charge ||
      port->pwr_role != TYPEC_SINK || port->supply_voltage != 5000 ||
-     port->current_limit < 500) goto done;
+     (port->current_limit < 500 && !tcpm_tb132fu_default_usb(port))) goto done;
  spin_lock(&port->pd_event_lock);
  gen = port->source_generation;
  ret = port->pd_events ? -EAGAIN : 0;
@@ -8191,6 +8205,7 @@ static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot
  vbus = port->tcpc->get_vbus(port->tcpc);
  if (vbus < 0) return vbus;
  if (!vbus || cc1 != port->cc1 || cc2 != port->cc2) return -ESTALE;
+ if (!port->current_limit && !tcpm_tb132fu_default_usb(port)) return -EOPNOTSUPP;
  spin_lock(&port->pd_event_lock);
  ret = port->pd_events || gen != port->source_generation || boundary != port->fitted_boundary ? -ESTALE : 0;
  spin_unlock(&port->pd_event_lock);

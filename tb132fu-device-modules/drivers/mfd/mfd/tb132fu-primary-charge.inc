@@ -231,9 +231,14 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
   if (source.pd) {
    if (source.current_mA < 500 || source.current_mA > 3000 ||
        source.current_mA % 10) return -ERANGE;
-  } else if (source.current_mA != 500 && source.current_mA != 900 &&
-             source.current_mA != 1500 && source.current_mA != 3000)
-   return -EOPNOTSUPP;
+  } else {
+   /* Zero is the fitted TCPM's authenticated default-Rp/no-PD state,
+    * not a negotiated current. Let AUTO reach BC1.2/configured-PC detection;
+    * charge_classify and charge_same_source still precede CHG_EN. */
+   if (source.current_mA != 0 && source.current_mA != 500 && source.current_mA != 900 &&
+       source.current_mA != 1500 && source.current_mA != 3000)
+    return -EOPNOTSUPP;
+  }
  }
  /* A fixed-PD source can also be a real configured PC. Learn that fact
   * outside the supplier mutex, including enumeration after initial classify.
