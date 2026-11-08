@@ -10,6 +10,7 @@
 #include <linux/ioport.h>
 #include <linux/kdebug.h>
 #include <linux/kobject.h>
+#include <linux/kmsg_dump.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/of.h>
@@ -23,6 +24,7 @@
 #include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/spinlock.h>
+#include <linux/stacktrace.h>
 #include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/sysfs.h>
 #include <linux/unaligned.h>
@@ -38,6 +40,7 @@
 #include <trace/events/power.h>
 #include "tb132fu-aee-abi.h"
 #include "tb132fu-aee-record.h"
+#include "tb132fu-aee-fault.h"
 
 #define TB_SRAM_PA 0x11d000
 #define TB_SRAM_SIZE 0x1000
@@ -423,6 +426,8 @@ static int fill_mini(void)
 	add_misc(target, 1, "SYS_PSTORE_RAW", 0, TB_PSTORE_PA, TB_PSTORE_SIZE);
 	add_misc(target, 2, "TB132FU_AEE_TRACE", (unsigned long)(mini_mapping + TB_AEE_TRACE_OFFSET),
 		 TB_AEE_MINI_PA + TB_AEE_TRACE_OFFSET, sizeof(*trace));
+	add_misc(target, 3, "TB132FU_AEE_FAULT", (unsigned long)(mini_mapping + TB_AEE_FAULT_OFFSET),
+		 TB_AEE_MINI_PA + TB_AEE_FAULT_OFFSET, TB_AEE_FAULT_BYTES);
 	header = &staged_trace->header;
 	memcpy(header->magic, "TB132AEE", 8);
 	header->version = 1;
@@ -448,15 +453,41 @@ const char *tb132fu_aee_previous_report(size_t *bytes)
 	return *bytes ? previous_report : NULL;
 }
 
+static bool fault_detail_valid(const struct tb_aee_fault_detail *detail,
+			       const struct tb_aee_trace_header *trace_header)
+{
+	struct tb_aee_fault_header header;
+	u32 expected, actual;
+
+	memcpy(&header, &detail->header, sizeof(header));
+	if (memcmp(header.magic, "TB132FLT", 8) || header.version != 1 ||
+	    header.total_size != sizeof(*detail) || header.cpu >= TB_AEE_FITTED_CPUS ||
+	    (header.mode != 1 && header.mode != 2) ||
+	    header.nr_frames > TB_AEE_FAULT_FRAMES ||
+	    header.log_bytes > sizeof(detail->log) ||
+	    header.control_bytes != sizeof(struct tb_aee_cblock11) ||
+	    header.capture_epoch != trace_header->capture_epoch ||
+	    memcmp(header.attempt, trace_header->attempt, sizeof(header.attempt)) ||
+	    memcmp(header.build_id, trace_header->build_id, sizeof(header.build_id)))
+		return false;
+	expected = header.crc;
+	header.crc = 0;
+	actual = crc32_le(0, (u8 *)&header, sizeof(header));
+	actual = crc32_le(actual, (const u8 *)detail + sizeof(header),
+			  sizeof(*detail) - sizeof(header));
+	return actual == expected;
+}
+
 static int prepare_previous_report(void)
 {
 	struct tb_aee_trace_header header;
 	struct tb_aee_cblock11 *old = previous_control;
 	const struct tb_aee_trace *old_trace = previous_mini + TB_AEE_TRACE_OFFSET;
+	const struct tb_aee_fault_detail *old_fault = previous_mini + TB_AEE_FAULT_OFFSET;
 	const u8 *raw;
-	size_t used, i;
+	size_t used, i, capacity = SZ_16K;
 	u32 expected;
-	bool valid;
+	bool valid, fault_valid;
 
 	memcpy(&header, &old_trace->header, sizeof(header));
 	expected = header.crc;
@@ -466,39 +497,95 @@ static int prepare_previous_report(void)
 		header.slot_size == sizeof(struct tb_aee_trace_event) &&
 		header.slot_count == TB_AEE_TRACE_SLOTS &&
 		crc32_le(0, (u8 *)&header, sizeof(header)) == expected;
-	previous_report = kzalloc(SZ_16K, GFP_KERNEL);
+	fault_valid = valid && fault_detail_valid(old_fault, &header);
+	if (fault_valid)
+		capacity = SZ_128K;
+	previous_report = kzalloc(capacity, GFP_KERNEL);
 	if (!previous_report)
 		return -ENOMEM;
-	used = scnprintf(previous_report, SZ_16K,
+	used = scnprintf(previous_report, capacity,
 		"\n--- TB132FU AEE PREVIOUS V1 (cached pre-initialization bytes) ---\n"
 		"trace_header_valid=%u hardware_retention_proven=0 "
 		"fault_cause_requires_attempt_and_ELF_match=1\n", valid);
 	if (!valid)
 		goto done;
 	/* Bound every textual field; old firmware bytes are untrusted input. */
-	used += scnprintf(previous_report + used, SZ_16K - used,
+	used += scnprintf(previous_report + used, capacity - used,
 		"attempt=%.*s build_id=%20phN capture_epoch=%016llx\ntrace_hex=",
 		32, header.attempt, header.build_id, header.capture_epoch);
 	raw = (const u8 *)old_trace;
 	for (i = 0; i < sizeof(*old_trace); i++)
-		used += scnprintf(previous_report + used, SZ_16K - used, "%02x", raw[i]);
+		used += scnprintf(previous_report + used, capacity - used, "%02x", raw[i]);
 	valid = !memcmp(old->signature, "MRDUMP11", 8) &&
 		old->machine.nr_cpus && old->machine.nr_cpus <= TB_AEE_FITTED_CPUS &&
 		crc32_le(0, (u8 *)&old->machine, sizeof(old->machine)) == old->machine_crc;
-	used += scnprintf(previous_report + used, SZ_16K - used,
+	used += scnprintf(previous_report + used, capacity - used,
 		"\ncontrol_valid=%u\n", valid);
 	if (valid) {
-		used += scnprintf(previous_report + used, SZ_16K - used, "control_hex=");
+		used += scnprintf(previous_report + used, capacity - used, "control_hex=");
 		raw = (const u8 *)old;
 		for (i = 0; i < sizeof(*old); i++)
-			used += scnprintf(previous_report + used, SZ_16K - used, "%02x", raw[i]);
-		used += scnprintf(previous_report + used, SZ_16K - used, "\n");
+			used += scnprintf(previous_report + used, capacity - used, "%02x", raw[i]);
+		used += scnprintf(previous_report + used, capacity - used, "\n");
+	}
+	if (fault_valid) {
+		used += scnprintf(previous_report + used, capacity - used, "fault_hex=");
+		raw = (const u8 *)old_fault;
+		for (i = 0; i < sizeof(*old_fault); i++)
+			used += scnprintf(previous_report + used, capacity - used, "%02x", raw[i]);
+		used += scnprintf(previous_report + used, capacity - used, "\n");
 	}
 done:
-	used += scnprintf(previous_report + used, SZ_16K - used,
+	used += scnprintf(previous_report + used, capacity - used,
 		"--- END TB132FU AEE PREVIOUS V1 ---\n");
 	smp_store_release(&previous_report_bytes, used);
 	return 0;
+}
+
+static void capture_fault_detail(struct pt_regs *regs, int mode, const char *message)
+{
+	struct tb_aee_fault_detail *detail = mini_mapping + TB_AEE_FAULT_OFFSET;
+	struct tb_aee_fault_header *header = &detail->header;
+	struct kmsg_dump_iter iter;
+	size_t bytes = 0;
+	u32 checksum;
+
+	/* Only the already claimed genuine fault enters here. No allocation, MMIO
+	 * read, new owner, reset, task kill or printk is needed in this path.
+	 */
+	memset(detail, 0, sizeof(*detail));
+	header->version = 1;
+	header->total_size = sizeof(*detail);
+	header->capture_epoch = trace->header.capture_epoch;
+	header->time_ns = ktime_get_mono_fast_ns();
+	header->text_base = (unsigned long)_text;
+	memcpy(header->attempt, trace->header.attempt, sizeof(header->attempt));
+	memcpy(header->build_id, trace->header.build_id, sizeof(header->build_id));
+	header->mode = mode;
+	header->cpu = raw_smp_processor_id();
+	header->pid = current->pid;
+	header->tgid = current->tgid;
+	memcpy(header->comm, current->comm, sizeof(header->comm));
+	strscpy(header->message, message ?: "kernel fault", sizeof(header->message));
+	header->control_bytes = sizeof(image);
+	memcpy(detail->control, &image, sizeof(image));
+	if (regs)
+		header->nr_frames = stack_trace_save_regs(regs, (unsigned long *)detail->frames,
+						TB_AEE_FAULT_FRAMES, 0);
+	else
+		header->nr_frames = stack_trace_save((unsigned long *)detail->frames,
+					   TB_AEE_FAULT_FRAMES, 0);
+	kmsg_dump_rewind(&iter);
+	if (kmsg_dump_get_buffer(&iter, true, (char *)detail->log, sizeof(detail->log), &bytes))
+		header->log_bytes = bytes;
+	/* CRC the eventual magic without publishing it. A physical reset during
+	 * any earlier write leaves an invalid record, never a fabricated cause.
+	 */
+	checksum = crc32_le(0, (const u8 *)"TB132FLT", 8);
+	header->crc = crc32_le(checksum, (const u8 *)detail + 8, sizeof(*detail) - 8);
+	flush_record(detail, sizeof(*detail));
+	memcpy(header->magic, "TB132FLT", 8);
+	flush_record(header->magic, sizeof(header->magic));
 }
 
 static void capture_fault(struct pt_regs *regs, int mode, const char *message)
@@ -539,6 +626,8 @@ static void capture_fault(struct pt_regs *regs, int mode, const char *message)
 	wmb();
 	record_event(mode == 2 ? TB_AEE_REAL_PANIC : TB_AEE_REAL_OOPS,
 		     fault_regs.pc, mode, false, current->comm, true);
+	/* Preserve the minimal first-fault record before optional stack/log walking. */
+	capture_fault_detail(regs, mode, message);
 }
 
 static int panic_capture(struct notifier_block *block, unsigned long event, void *message)
