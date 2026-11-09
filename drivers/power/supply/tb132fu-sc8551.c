@@ -45,6 +45,7 @@ static struct tb132fu_sc8551 *fitted_pump;
 
 static void pump_latch(struct tb132fu_sc8551 *p, u8 reg, u8 value)
 {
+ u32 before = p->latched_faults;
  /* Capture flags before any second read clears them. Preserve raw bit lanes. */
  if (reg == 0x11 || reg == 0x10) p->latched_faults |= value;
  if (reg == 0x0e || reg == 0x0d) p->latched_faults |= (u32)(value & 0xf0) << 8;
@@ -53,6 +54,12 @@ static void pump_latch(struct tb132fu_sc8551 *p, u8 reg, u8 value)
  if (reg == 0x05 && (value & 0xc0)) p->latched_faults |= BIT(25);
  if (reg == 0x2f && (value & 0x0f)) p->latched_faults |= BIT(26);
  if (reg == 0x2d && (value & 0x30)) p->latched_faults |= BIT(27);
+ /* Separate current status from a read-to-clear historical flag in the
+  * first observation. Healthy sampling and expected WD proof stay quiet. */
+ if ((reg == 0x10 || reg == 0x11) && value && !(before & 0xff))
+  dev_err(&p->client->dev,
+          "first pump fault reg=%02x raw=%02x session=%llu epoch=%llu generation=%llu latched=%08x\n",
+          reg,value,p->session,p->owner_epoch,p->generation,p->latched_faults);
 }
 static int pump_read(struct tb132fu_sc8551 *p, u8 reg, u8 *value)
 {
@@ -174,8 +181,9 @@ static int pump_init(struct tb132fu_sc8551 *p)
  if (p->device_id != SC8551A_ID) return -ENODEV;
  ret = pump_off(p);
  if (ret) return ret;
- /* No reset command: preserve proven OFF while setting checked fields.
-  * WD stays enabled; production must independently qualify its inverse. */
+ /* This shared initializer also runs after WD expiry while the adapter
+  * still supplies PPS voltage. The local reset belongs only to a new 5V
+  * prepare below. WD stays enabled; its existing live proof is required. */
  ret = pump_update(p,0x0b,0x07,WD_5S);
  if (ret) return ret;
  ret = pump_update(p,0x0c,0xe6,0x06); /* standalone, fitted K52 thermistor policy */
@@ -314,17 +322,42 @@ off:
 int tb132fu_charge_pump_prepare(u64 session, u64 epoch, u64 generation)
 {
  struct tb132fu_sc8551 *p;
- int ret;
+ u8 control, fault_status, fault_flag, identity;
+ int i, ret;
  if (!session || !epoch || !generation) return -EINVAL;
  mutex_lock(&pump_lock); p = fitted_pump;
  if (!p) { ret = -ENODEV; goto out; }
  if (!p->authenticated) { ret = -EACCES; goto out; }
+ if (p->device_id != SC8551A_ID) { ret = -ENODEV; goto out; }
  if (p->prepared || p->watchdog_testing) { ret = -EBUSY; goto out; }
  /* Bind before the first write. Partial initialization remains owned and
   * must go through stop/emergency inverse before any other prepare. */
  p->session=session; p->owner_epoch=epoch; p->generation=generation;
  p->prepared=true; p->watchdog_proven=false;
  p->activation_voltage_mV=p->activation_current_mA=0;
+ /* The primary admits a new preparation only at authenticated ordinary
+  * 5V, with its main path OFF. K52 resets this exact IC on source presence.
+  * Preserve a current fault; acknowledge historical flags only after OFF
+  * is proven. No reset is added to high-voltage WD/inverse initialization.
+  */
+ ret = pump_off(p); if (ret) goto out;
+ ret = pump_read(p,0x10,&fault_status); if (ret) goto out;
+ ret = pump_read(p,0x11,&fault_flag); if (ret) goto out;
+ if (fault_status || fault_flag)
+  dev_info(&p->client->dev,"OFF preparation fault_status=%02x fault_flag=%02x\n",
+           fault_status,fault_flag);
+ if (fault_status) { ret = -EHWPOISON; goto out; }
+ ret = pump_read(p,0x0b,&control); if (ret) goto out;
+ ret = pump_write(p,0x0b,control | BIT(7)); if (ret) goto out;
+ for (i = 0; i < 20; i++) {
+  usleep_range(1000,1500);
+  ret = pump_read(p,0x0b,&control); if (ret) goto out;
+  if (!(control & BIT(7))) break;
+ }
+ if (i == 20) { ret = -ETIMEDOUT; goto out; }
+ ret = pump_off(p); if (ret) goto out;
+ ret = pump_read(p,0x13,&identity); if (ret) goto out;
+ if (identity != p->device_id) { ret = -ENODEV; goto out; }
  ret = pump_init(p);
  if (!ret) p->latched_faults=0;
 out: mutex_unlock(&pump_lock); return ret;

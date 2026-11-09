@@ -22,7 +22,10 @@ int tb132fu_primary_pump_auth_begin(void);
 void tb132fu_primary_pump_auth_end(int result);
 /* Cached probe reads: observer does not perform I2C or alter health. */
 int tb132fu_charge_pump_fingerprint(struct tb132fu_charge_pump_fingerprint *out);
-/* Failed prepare after authentication retains ownership until checked stop. */
+/* The primary admits new PREPARE only at authenticated ordinary 5V with
+ * main OFF. It resets/revalidates the local IC; high-voltage WD inverse uses
+ * the separate resetless initializer. Failed preparation retains ownership
+ * until checked stop, including uncertain reset/configuration writes. */
 int tb132fu_charge_pump_prepare(u64 session, u64 owner_epoch, u64 generation);
 int tb132fu_charge_pump_enable(u64 session, u64 owner_epoch, u64 generation,
                               u32 voltage_mV, u32 current_mA);
