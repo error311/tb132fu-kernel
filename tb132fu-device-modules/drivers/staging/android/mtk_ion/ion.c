@@ -2114,6 +2114,14 @@ static struct sg_table *ion_map_dma_buf(struct dma_buf_attachment *attachment,
 			mutex_unlock(&buffer->lock);
 			return ERR_PTR(-EINVAL);
 		}
+		/* CPU end may have preceded this map. SEC uses opaque handles,
+		 * not physical CPU backing, and must never enter this sync.
+		 */
+		if (buffer->heap->type == (int)ION_HEAP_TYPE_SYSTEM &&
+		    ion_buffer_cached(buffer) &&
+		    !(attachment->dma_map_attrs & DMA_ATTR_SKIP_CPU_SYNC))
+			dma_sync_sg_for_device(a->dev, table->sgl, table->nents,
+					       direction);
 		a->sync_ready = true;
 		mutex_unlock(&buffer->lock);
 	} else {
@@ -2246,6 +2254,12 @@ retry:
 			mutex_lock(&buffer->lock);
 			a->dma_direction = direction;
 			a->dma_mapped = true;
+			/* End-CPU can run between DMA map's clean and this lock.
+			 * Complete that handoff before publishing sync readiness.
+			 */
+			if (ion_buffer_cached(buffer) &&
+			    !(a->dma_attrs & DMA_ATTR_SKIP_CPU_SYNC))
+				dma_sync_sgtable_for_device(a->dev, a->table, direction);
 			a->sync_ready = true;
 			mutex_unlock(&buffer->lock);
 #ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
@@ -2290,6 +2304,11 @@ retry:
 			mutex_unlock(&buffer->lock);
 			return ERR_PTR(-EINVAL);
 		}
+		/* Legacy phys may reuse an MVA or map with SKIP_CPU_SYNC. */
+		if (ion_buffer_cached(buffer) &&
+		    !(attachment->dma_map_attrs & DMA_ATTR_SKIP_CPU_SYNC))
+			dma_sync_sg_for_device(a->dev, table->sgl, table->nents,
+					       direction);
 		a->sync_ready = true;
 		mutex_unlock(&buffer->lock);
 #ifdef MTK_ION_MAPPING_PERF_DEBUG

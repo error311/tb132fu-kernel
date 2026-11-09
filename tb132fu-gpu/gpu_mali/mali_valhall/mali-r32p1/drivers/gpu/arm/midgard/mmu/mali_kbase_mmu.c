@@ -49,6 +49,18 @@
 
 #include <backend/gpu/mali_kbase_pm_internal.h>
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+#include <linux/moduleparam.h>
+#include <linux/soc/mediatek/mtk_tb132fu_mfg.h>
+/* These pages still own their DMA mappings. A queued reset is not a drain
+ * acknowledgment; retain them alongside the existing sticky context fault.
+ */
+static LIST_HEAD(tb132fu_quarantined_pgds);
+static DEFINE_SPINLOCK(tb132fu_quarantined_pgds_lock);
+static unsigned int tb132fu_quarantined_pgd_count;
+module_param_named(fitted_quarantined_pgds, tb132fu_quarantined_pgd_count, uint, 0444);
+#endif
+
 #if IS_ENABLED(CONFIG_MALI_MTK_DEBUG)
 #include <platform/mtk_platform_common.h>
 #endif
@@ -216,6 +228,21 @@ static void kbase_mmu_free_pgds_list(struct kbase_device *kbdev, struct kbase_mm
 {
 	struct page *page, *next_page;
 	mutex_lock(&mmut->mmu_lock);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (kbase_tb132fu_gpu_error(kbdev)) {
+		unsigned long flags;
+		unsigned int count = 0;
+
+		list_for_each_entry(page, free_pgds_list, lru)
+			count++;
+		spin_lock_irqsave(&tb132fu_quarantined_pgds_lock, flags);
+		list_splice_tail_init(free_pgds_list, &tb132fu_quarantined_pgds);
+		tb132fu_quarantined_pgd_count += count;
+		spin_unlock_irqrestore(&tb132fu_quarantined_pgds_lock, flags);
+		mutex_unlock(&mmut->mmu_lock);
+		return;
+	}
+#endif
 	list_for_each_entry_safe(page, next_page, free_pgds_list, lru) {
 		list_del_init(&page->lru);
 		kbase_mmu_free_pgd(kbdev, mmut, page_to_phys(page));
@@ -1507,7 +1534,7 @@ int kbase_mmu_insert_single_page(struct kbase_context *kctx, u64 vpfn,
 	}
 	mutex_unlock(&kctx->mmu.mmu_lock);
     mmu_flush_invalidate_insert_pages(kbdev, &kctx->mmu, start_vpfn, nr);
-	return 0;
+	return kbase_tb132fu_gpu_error(kbdev);
 
 fail_unlock:
 	mutex_unlock(&kctx->mmu.mmu_lock);
@@ -1700,7 +1727,7 @@ int kbase_mmu_insert_pages(struct kbase_device *kbdev,
 		kbase_mmu_flush_invalidate_no_ctx(kbdev, vpfn, nr, false,
 				as_nr);
 
-	return 0;
+	return kbase_tb132fu_gpu_error(kbdev);
 }
 
 KBASE_EXPORT_TEST_API(kbase_mmu_insert_pages);
@@ -1739,6 +1766,12 @@ static void kbase_mmu_flush_invalidate_noretain(struct kbase_context *kctx,
 				&kbdev->as[kctx->as_nr],
 				vpfn, nr, op, 0);
 	if (err) {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		/* Atomic latch only: pm.lock cannot be acquired under these locks.
+		 * Publish uncertainty before any caller can retire its backing.
+		 */
+		tb132fu_gpufreq_fault(err);
+#endif
 		/* Flush failed to complete, assume the
 		 * GPU has hung and perform a reset to recover
 		 */
@@ -1801,6 +1834,9 @@ static void kbase_mmu_flush_invalidate_as(struct kbase_device *kbdev,
 	mmu_hw_operation_end(kbdev);
 
 	if (err) {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		tb132fu_gpufreq_fault(err);
+#endif
 		/* Flush failed to complete, assume the GPU has hung and
 		 * perform a reset to recover
 		 */
@@ -2103,6 +2139,11 @@ next:
 out:
 	mutex_unlock(&mmut->mmu_lock);
 
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	if (err)
+		tb132fu_gpufreq_fault(err);
+#endif
+
 	if (mmut->kctx)
 		kbase_mmu_flush_invalidate(mmut->kctx, start_vpfn, requested_nr,
 				true);
@@ -2111,8 +2152,7 @@ out:
 				true, as_nr);
 
     kbase_mmu_free_pgds_list(kbdev, mmut, &free_pgds_list);
-        
-	return err;
+	return err ? err : kbase_tb132fu_gpu_error(kbdev);
 }
 
 KBASE_EXPORT_TEST_API(kbase_mmu_teardown_pages);

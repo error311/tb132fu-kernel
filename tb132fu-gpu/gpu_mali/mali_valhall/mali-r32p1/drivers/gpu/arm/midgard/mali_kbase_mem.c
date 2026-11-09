@@ -1628,7 +1628,7 @@ bad_insert:
 
 KBASE_EXPORT_TEST_API(kbase_gpu_mmap);
 
-static void kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc,
+static int kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc,
 				    struct kbase_va_region *reg, bool writeable);
 
 int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
@@ -1702,9 +1702,13 @@ int kbase_gpu_munmap(struct kbase_context *kctx, struct kbase_va_region *reg)
 
 				/* The allocation could still have active mappings. */
 				if (user_buf->current_mapping_usage_count == 0) {
-					kbase_jd_user_buf_unmap(kctx, reg->gpu_alloc, reg,
+					err = kbase_jd_user_buf_unmap(kctx, reg->gpu_alloc, reg,
 									(reg->flags &
 									(KBASE_REG_CPU_WR | KBASE_REG_GPU_WR)));
+					if (err) {
+						user_buf->current_mapping_usage_count |= PINNED_ON_IMPORT;
+						return err;
+					}
 				}
 			}
 		}
@@ -4770,6 +4774,9 @@ static int kbase_jd_user_buf_map(struct kbase_context *kctx,
 
 	lockdep_assert_held(&kctx->reg_lock);
 
+	err = kbase_tb132fu_gpu_error(kctx->kbdev);
+	if (err)
+		return err;
 	err = kbase_jd_user_buf_pin_pages(kctx, reg);
 	
 	if (err)
@@ -4812,6 +4819,11 @@ static int kbase_jd_user_buf_map(struct kbase_context *kctx,
 			pa, kbase_reg_current_backed_size(reg),
 			reg->flags & gwt_mask, kctx->as_nr,
 			alloc->group_id);
+	/* Retain the original region, pins and DMA addresses on an uncertain
+	 * inverse. The MMU owner publishes a sticky fault before returning.
+	 */
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return err ? err : kbase_tb132fu_gpu_error(kctx->kbdev);
 	if (err == 0)
 		return 0;
 
@@ -4852,7 +4864,7 @@ unwind:
  * GPUs, which implies that a call to kbase_jd_user_buf_pin_pages() will NOT
  * have a corresponding call to kbase_jd_user_buf_unpin_pages().
  */
-static void kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc,
+static int kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem_phy_alloc *alloc,
 				    struct kbase_va_region *reg, bool writeable)
 {
 	long i;
@@ -4861,6 +4873,8 @@ static void kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem
 
 	lockdep_assert_held(&kctx->reg_lock);
 
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return kbase_tb132fu_gpu_error(kctx->kbdev);
 	KBASE_DEBUG_ASSERT(alloc->type == KBASE_MEM_TYPE_IMPORTED_USER_BUF);
 	pages = alloc->imported.user_buf.pages;
 
@@ -4889,6 +4903,7 @@ static void kbase_jd_user_buf_unmap(struct kbase_context *kctx, struct kbase_mem
 #if !MALI_USE_CSF
 	alloc->nents = 0;
 #endif
+	return 0;
 }
 
 int kbase_mem_copy_to_pinned_user_pages(struct page **dest_pages,
@@ -4939,6 +4954,9 @@ int kbase_map_external_resource(struct kbase_context *kctx, struct kbase_va_regi
 
 	lockdep_assert_held(&kctx->reg_lock);
 
+	err = kbase_tb132fu_gpu_error(kctx->kbdev);
+	if (err)
+		return err;
 	/* decide what needs to happen for this resource */
 	switch (reg->gpu_alloc->type) {
 	case KBASE_MEM_TYPE_IMPORTED_USER_BUF: {
@@ -4983,6 +5001,8 @@ void kbase_unmap_external_resource(struct kbase_context *kctx, struct kbase_va_r
 
 	lockdep_assert_held(&kctx->reg_lock);
 
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return; /* The job references remain real retained ownership. */
 	switch (alloc->type) {
 	case KBASE_MEM_TYPE_IMPORTED_UMM: {
 		kbase_mem_umm_unmap(kctx, reg, alloc);
@@ -4993,6 +5013,7 @@ void kbase_unmap_external_resource(struct kbase_context *kctx, struct kbase_va_r
 
 		if (alloc->imported.user_buf.current_mapping_usage_count == 0) {
 			bool writeable = true;
+			int inverse;
 
 			if (!kbase_is_region_invalid_or_free(reg)) {
 				kbase_mmu_teardown_pages(
@@ -5006,7 +5027,11 @@ void kbase_unmap_external_resource(struct kbase_context *kctx, struct kbase_va_r
 			if ((reg->flags & (KBASE_REG_CPU_WR | KBASE_REG_GPU_WR)) == 0)
 				writeable = false;
 
-			kbase_jd_user_buf_unmap(kctx, alloc, reg, writeable);
+			inverse = kbase_jd_user_buf_unmap(kctx, alloc, reg, writeable);
+			if (inverse) {
+				alloc->imported.user_buf.current_mapping_usage_count++;
+				return;
+			}
 		}
 	}
 	break;
@@ -5015,6 +5040,8 @@ void kbase_unmap_external_resource(struct kbase_context *kctx, struct kbase_va_r
 			alloc->type);
 			return;
 	}
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return;
 	kbase_mem_phy_alloc_put(alloc);
 	kbase_va_region_alloc_put(kctx, reg);
 }

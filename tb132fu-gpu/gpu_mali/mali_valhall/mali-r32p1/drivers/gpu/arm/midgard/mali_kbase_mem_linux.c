@@ -1197,11 +1197,13 @@ int kbase_mem_do_sync_imported(struct kbase_context *kctx,
  * This will unmap a dma-buf. Must be called after the GPU page tables for the
  * region have been torn down.
  */
-static void kbase_mem_umm_unmap_attachment(struct kbase_context *kctx,
+static int kbase_mem_umm_unmap_attachment(struct kbase_context *kctx,
 					   struct kbase_mem_phy_alloc *alloc)
 {
 	struct tagged_addr *pa = alloc->pages;
 
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return kbase_tb132fu_gpu_error(kctx->kbdev);
 	/* GPU page tables are gone; this caller does not own dma_buf->resv.
 	 * Core takes it around the exporter callback, then drops it before
 	 * the usage-accounting locks below. Do not lock inside the exporter.
@@ -1214,6 +1216,7 @@ static void kbase_mem_umm_unmap_attachment(struct kbase_context *kctx,
 
 	memset(pa, 0xff, sizeof(*pa) * alloc->nents);
 	alloc->nents = 0;
+	return 0;
 }
 
 /**
@@ -1377,6 +1380,9 @@ int kbase_mem_umm_map(struct kbase_context *kctx,
 
 	lockdep_assert_held(&kctx->reg_lock);
 
+	err = kbase_tb132fu_gpu_error(kctx->kbdev);
+	if (err)
+		return err;
 	alloc = reg->gpu_alloc;
 
 	alloc->imported.umm.current_mapping_usage_count++;
@@ -1441,7 +1447,10 @@ bad_pad_insert:
 				 alloc->nents,
 				 kctx->as_nr);
 bad_insert:
-	kbase_mem_umm_unmap_attachment(kctx, alloc);
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return err ? err : kbase_tb132fu_gpu_error(kctx->kbdev);
+	if (kbase_mem_umm_unmap_attachment(kctx, alloc))
+		return err ? err : kbase_tb132fu_gpu_error(kctx->kbdev);
 bad_map_attachment:
 	alloc->imported.umm.current_mapping_usage_count--;
 
@@ -1451,6 +1460,8 @@ bad_map_attachment:
 void kbase_mem_umm_unmap(struct kbase_context *kctx,
 		struct kbase_va_region *reg, struct kbase_mem_phy_alloc *alloc)
 {
+	if (kbase_tb132fu_gpu_error(kctx->kbdev))
+		return;
 	alloc->imported.umm.current_mapping_usage_count--;
 	if (alloc->imported.umm.current_mapping_usage_count) {
 		if (IS_ENABLED(CONFIG_MALI_DMA_BUF_LEGACY_COMPAT) ||
@@ -1475,7 +1486,8 @@ void kbase_mem_umm_unmap(struct kbase_context *kctx,
 		WARN_ON(err);
 	}
 
-	kbase_mem_umm_unmap_attachment(kctx, alloc);
+	if (kbase_mem_umm_unmap_attachment(kctx, alloc))
+		alloc->imported.umm.current_mapping_usage_count++;
 }
 
 static int get_umm_memory_group_id(struct kbase_context *kctx,
