@@ -70,9 +70,10 @@ static int mtk_ipi_sspm_error(struct mtk_ipi_device *ipidev)
 }
 
 /* The legacy WAIT mutex and POLLING spinlock are different locks. Claim
- * SSPM's channel across the whole send/ACK operation before using either,
- * so concurrent callers receive a real refusal rather than corrupt an ACK
- * owner or reach the legacy conflict BUG. Other tinysys routes are unchanged.
+ * SSPM's channel inside its native mutex/spin serialization for the active
+ * wire/ACK transaction. Queued same-mode callers retain the original ordering;
+ * cross-mode conflicts are refused without corrupting ACK ownership or
+ * reaching the legacy BUG. Other tinysys routes are unchanged.
  */
 static int mtk_ipi_sspm_channel_get(struct mtk_ipi_device *ipidev, int id)
 {
@@ -830,10 +831,6 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 		len = pin->msg_size;
 
 
-	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
-	if (channel_held < 0)
-		IPI_SEND_RETURN(channel_held);
-
 	if (ipidev->pre_cb && ipidev->pre_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] pre_cb fail\n", ipidev->table[ipi_id].rpchan->info.name);
 		IPI_SEND_RETURN(IPI_PRE_CB_FAIL);
@@ -866,6 +863,13 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 		mutex_lock(&pin->mutex_send);
 	}
 
+	/* Native mutex/spin serialization comes first: legitimate queued
+	 * WAIT callers must not be converted into a new -EBUSY refusal. */
+	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
+	if (channel_held < 0) {
+		ret = channel_held;
+		goto send_unlock;
+	}
 	ret = mtk_ipi_sspm_error(ipidev);
 	if (ret)
 		goto send_unlock;
@@ -889,6 +893,8 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 	}
 
 send_unlock:
+	mtk_ipi_sspm_channel_put(channel_held, ipi_id);
+	channel_held = 0;
 	if (opt == IPI_SEND_POLLING)
 		spin_unlock_irqrestore(&pin->pin_lock, flags);
 	else
@@ -1019,10 +1025,6 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 		len = pin_s->msg_size;
 
 
-	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
-	if (channel_held < 0)
-		IPI_COMPL_RETURN(channel_held);
-
 	if (ipidev->pre_cb && ipidev->pre_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] pre_cb fail\n", ipidev->table[ipi_id].rpchan->info.name);
 		IPI_COMPL_RETURN(IPI_PRE_CB_FAIL);
@@ -1054,6 +1056,12 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 		mutex_lock(&pin_s->mutex_send);
 	}
 
+	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
+	if (channel_held < 0) {
+		ret = channel_held;
+		goto compl_unlock;
+	}
+
 	atomic_inc(&ipidev->table[ipi_id].holder);
 
 	timeover = cpu_clock(0) + MS_TO_NS(timeout);
@@ -1074,12 +1082,18 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 	}
 
 	if (ret) {
+		/* Retire our holder before a queued SSPM sender can enter. */
+		if (lifetime == 2)
+			atomic_set(&ipidev->table[ipi_id].holder, 0);
+		mtk_ipi_sspm_channel_put(channel_held, ipi_id);
+		channel_held = 0;
 		if (opt == IPI_SEND_POLLING)
 			spin_unlock_irqrestore(&pin_s->pin_lock, flags);
 		else
 			mutex_unlock(&pin_s->mutex_send);
 
-		atomic_set(&ipidev->table[ipi_id].holder, 0);
+		if (lifetime != 2)
+			atomic_set(&ipidev->table[ipi_id].holder, 0);
 
 		if (ipidev->post_cb && ipidev->post_cb(ipidev->prdata)) {
 			pr_notice("Error: IPI [%s] post_cb fail\n",
@@ -1138,6 +1152,11 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 		ret = IPI_COMPL_TIMEOUT;
 	}
 
+compl_unlock:
+	/* No wire/ACK state remains owned after this point. Drop the claim
+	 * before unlocking, so the next native WAIT owner sees a free channel. */
+	mtk_ipi_sspm_channel_put(channel_held, ipi_id);
+	channel_held = 0;
 	if (opt == IPI_SEND_POLLING)
 		spin_unlock_irqrestore(&pin_s->pin_lock, flags);
 	else
@@ -1349,10 +1368,6 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 		pin_r->mbox_pin_cb(ipi_id, pin_r->prdata, pin_r->pin_buf,
 			pin_r->msg_size);
 
-	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
-	if (channel_held < 0)
-		IPI_REPLY_RETURN(channel_held);
-
 	/* send the response*/
 	if (ipidev->pre_cb && ipidev->pre_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] pre_cb fail\n", ipidev->table[ipi_id].rpchan->info.name);
@@ -1361,6 +1376,12 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 
 	/* lock this pin until send ack*/
 	spin_lock_irqsave(&pin_s->pin_lock, flags);
+
+	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
+	if (channel_held < 0) {
+		ret = channel_held;
+		goto reply_unlock;
+	}
 
 	ret = mtk_ipi_sspm_error(ipidev);
 	if (!ret)
@@ -1371,6 +1392,9 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 		ipidev->ipi_last_done = ipi_id;
 	}
 
+reply_unlock:
+	mtk_ipi_sspm_channel_put(channel_held, ipi_id);
+	channel_held = 0;
 	spin_unlock_irqrestore(&pin_s->pin_lock, flags);
 
 	if (ipidev->post_cb && ipidev->post_cb(ipidev->prdata)) {
@@ -1379,6 +1403,8 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 		IPI_REPLY_RETURN(IPI_POST_CB_FAIL);
 	}
 
+	if (lifetime == 2 && ret == -EBUSY)
+		IPI_REPLY_RETURN(ret);
 	if (ret == MBOX_PIN_BUSY)
 		IPI_REPLY_RETURN(IPI_PIN_BUSY);
 	else if (ret != IPI_ACTION_DONE) {
