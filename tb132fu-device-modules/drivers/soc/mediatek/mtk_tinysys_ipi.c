@@ -36,6 +36,7 @@ static void ipi_isr_cb(struct mtk_mbox_pin_recv *pin, void *priv);
 static void ipi_isr_timeout_cb(struct mtk_mbox_pin_recv *pin, void *priv);
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+#include <soc/mediatek/mt6893_sspm_owner.h>
 extern struct mtk_ipi_device sspm_ipidev;
 extern struct mtk_mbox_device sspm_mboxdev;
 extern void sspm_ipi_timeout_cb(int ipi_id);
@@ -49,6 +50,8 @@ extern void sspm_ipi_timeout_cb(int ipi_id);
 #define TB132FU_SSPM_RECV_COUNT		17
 #define TB132FU_SSPM_MBOX_COUNT		5
 #define TB132FU_SSPM_QOS_TIMEOUT_MAX_MS	2000
+static DEFINE_SPINLOCK(tb132fu_sspm_channel_lock);
+static unsigned long tb132fu_sspm_channels;
 #endif
 
 static bool mtk_ipi_scp_lifetime_device(struct mtk_ipi_device *ipidev)
@@ -57,9 +60,73 @@ static bool mtk_ipi_scp_lifetime_device(struct mtk_ipi_device *ipidev)
 	       !strcmp(ipidev->name, "scp_ipidev");
 }
 
-/* Return one only when an SCP table lifetime reference was acquired. */
+static int mtk_ipi_sspm_error(struct mtk_ipi_device *ipidev)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	return mt6893_sspm_transport_error(ipidev);
+#else
+	return 0;
+#endif
+}
+
+/* The legacy WAIT mutex and POLLING spinlock are different locks. Claim
+ * SSPM's channel across the whole send/ACK operation before using either,
+ * so concurrent callers receive a real refusal rather than corrupt an ACK
+ * owner or reach the legacy conflict BUG. Other tinysys routes are unchanged.
+ */
+static int mtk_ipi_sspm_channel_get(struct mtk_ipi_device *ipidev, int id)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	unsigned long flags;
+	int ret;
+
+	if (ipidev != &sspm_ipidev)
+		return 0;
+	if (id < 0 || id >= TB132FU_SSPM_CHANNEL_COUNT)
+		return -EINVAL;
+	spin_lock_irqsave(&tb132fu_sspm_channel_lock, flags);
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (!ret) {
+		if (tb132fu_sspm_channels & BIT(id))
+			ret = -EBUSY;
+		else {
+			tb132fu_sspm_channels |= BIT(id);
+			ret = 1;
+		}
+	}
+	spin_unlock_irqrestore(&tb132fu_sspm_channel_lock, flags);
+	return ret;
+#else
+	return 0;
+#endif
+}
+
+static void mtk_ipi_sspm_channel_put(int held, int id)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	unsigned long flags;
+
+	if (held <= 0)
+		return;
+	spin_lock_irqsave(&tb132fu_sspm_channel_lock, flags);
+	tb132fu_sspm_channels &= ~BIT(id);
+	spin_unlock_irqrestore(&tb132fu_sspm_channel_lock, flags);
+#endif
+}
+
+/* One owns an SCP table reference; two owns a retained SSPM operation. */
 static int mtk_ipi_scp_lifetime_get(struct mtk_ipi_device *ipidev)
 {
+	if (!ipidev)
+		return -EINVAL;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	{
+		int held = mt6893_sspm_transport_get(ipidev);
+
+		if (held)
+			return held > 0 ? 2 : held;
+	}
+#endif
 	if (!mtk_ipi_scp_lifetime_device(ipidev))
 		return 0;
 	if (!smp_load_acquire(&ipidev->ipi_inited))
@@ -76,6 +143,12 @@ static int mtk_ipi_scp_lifetime_get(struct mtk_ipi_device *ipidev)
 static void mtk_ipi_scp_lifetime_put(struct mtk_ipi_device *ipidev,
 				      int held)
 {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	if (held == 2) {
+		mt6893_sspm_transport_put(ipidev);
+		return;
+	}
+#endif
 	if (held > 0)
 		atomic_dec(&ipidev->scp_lifetime_users);
 }
@@ -222,6 +295,9 @@ int mtk_ipi_device_register(struct mtk_ipi_device *ipidev,
 	    (mbox->send_count && !mbox->pin_send_table) ||
 	    (mbox->recv_count && !mbox->pin_recv_table))
 		return -EINVAL;
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (ret)
+		return ret;
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	ret = tb132fu_mcupm_transport_register(ipidev, mbox);
 	if (ret)
@@ -311,6 +387,11 @@ int mtk_ipi_device_register(struct mtk_ipi_device *ipidev,
 						&mbox->pin_recv_table[index];
 	}
 
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (ret) {
+		index = ipi_chan_count - 1;
+		goto free_channels;
+	}
 	/* No fallible work remains. Publish complete state before either IRQ
 	 * callback; paired acquire loads in the real mailbox reader are required.
 	 * This does not drain an old IRQ or permit a successful-device unregister.
@@ -435,11 +516,19 @@ EXPORT_SYMBOL_GPL(mtk_ipi_scp_device_unregister);
 int mtk_ipi_device_reset(struct mtk_ipi_device *ipidev)
 {
 	int index, chan_count;
+	int error = mtk_ipi_sspm_error(ipidev);
 	unsigned long flags = 0;
 	struct mtk_ipi_chan_table *chan_table;
 
-	if (!ipidev->table)
+	if (error)
+		return error;
+	if (!ipidev || !ipidev->table)
 		return -ENXIO;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	/* No reset protocol may discard a live SSPM channel/ACK lifetime. */
+	if (ipidev == &sspm_ipidev)
+		return -EBUSY;
+#endif
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	/* No-table behavior is preserved. Acquire publication must precede
@@ -492,31 +581,53 @@ int mtk_ipi_register(struct mtk_ipi_device *ipidev, int ipi_id,
 {
 	struct mtk_mbox_pin_recv *pin_recv;
 	int ret;
+	int held = 0;
 
+	if (!ipidev)
+		return -EINVAL;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	held = mt6893_sspm_transport_get(ipidev);
+	if (held < 0)
+		return mtk_ipi_sspm_error(ipidev) ?: IPI_DEV_ILLEGAL;
+#endif
+#define IPI_REGISTER_RETURN(value) do { \
+	int result = (value); \
+	if (held) { \
+		mtk_ipi_scp_lifetime_put(ipidev, 2); \
+	} \
+	return result; \
+} while (0)
 	if (!smp_load_acquire(&ipidev->ipi_inited))
-		return IPI_DEV_ILLEGAL;
+		IPI_REGISTER_RETURN(IPI_DEV_ILLEGAL);
+	if (!ipidev->mrpdev || ipi_id < 0 || ipi_id >= ipidev->mrpdev->rpdev.src)
+		IPI_REGISTER_RETURN(-EINVAL);
 
 	if (!msg)
-		return IPI_NO_MSGBUF;
+		IPI_REGISTER_RETURN(IPI_NO_MSGBUF);
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	if (ipidev->mbdev == &mcupm_mboxdev && (ipi_id < 0 || ipi_id >= 5))
-		return -EINVAL;
+		IPI_REGISTER_RETURN(-EINVAL);
 #endif
 	pin_recv = ipidev->table[ipi_id].pin_recv;
 	if (!pin_recv)
-		return IPI_UNAVAILABLE;
+		IPI_REGISTER_RETURN(IPI_UNAVAILABLE);
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	ret = tb132fu_mcupm_transport_access(ipidev->mbdev, pin_recv->mbox);
 	if (ret)
-		return ret;
+		IPI_REGISTER_RETURN(ret);
 #endif
 
 	mutex_lock(&ipidev->mutex_ipi_reg);
 
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (ret) {
+		mutex_unlock(&ipidev->mutex_ipi_reg);
+		IPI_REGISTER_RETURN(ret);
+	}
 	if (pin_recv->pin_buf != NULL) {
 		mutex_unlock(&ipidev->mutex_ipi_reg);
-		return IPI_DUPLEX;
+		IPI_REGISTER_RETURN(IPI_DUPLEX);
 	}
 	pin_recv->mbox_pin_cb = cb;
 	pin_recv->pin_buf = msg;
@@ -524,7 +635,8 @@ int mtk_ipi_register(struct mtk_ipi_device *ipidev, int ipi_id,
 
 	mutex_unlock(&ipidev->mutex_ipi_reg);
 
-	return IPI_ACTION_DONE;
+	IPI_REGISTER_RETURN(IPI_ACTION_DONE);
+#undef IPI_REGISTER_RETURN
 }
 EXPORT_SYMBOL(mtk_ipi_register);
 
@@ -533,8 +645,17 @@ int mtk_ipi_unregister(struct mtk_ipi_device *ipidev, int ipi_id)
 	unsigned long flags = 0;
 	struct mtk_mbox_pin_recv *pin_recv;
 
-	if (!smp_load_acquire(&ipidev->ipi_inited))
+	if (!ipidev || !smp_load_acquire(&ipidev->ipi_inited))
 		return IPI_DEV_ILLEGAL;
+	if (!ipidev->mrpdev || ipi_id < 0 || ipi_id >= ipidev->mrpdev->rpdev.src)
+		return -EINVAL;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	/* SSPM has no published-channel withdrawal protocol. Keep its actual
+	 * buffer/callback/notify backing intact, including after a timeout.
+	 */
+	if (ipidev == &sspm_ipidev)
+		return -EBUSY;
+#endif
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
 	if (ipidev->mbdev == &mcupm_mboxdev && (ipi_id < 0 || ipi_id >= 5))
@@ -669,18 +790,24 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 	struct mtk_mbox_pin_send *pin;
 	unsigned long flags = 0;
 	u64 timeover;
-	int ret = 1, lifetime;
+	int ret = 1, lifetime, channel_held = 0;
 
 	lifetime = mtk_ipi_scp_lifetime_get(ipidev);
 	if (lifetime < 0)
-		return IPI_DEV_ILLEGAL;
+		return mtk_ipi_sspm_error(ipidev) ?: IPI_DEV_ILLEGAL;
 #define IPI_SEND_RETURN(_ret) do { \
+	int result = (_ret); \
+	int error = mtk_ipi_sspm_error(ipidev); \
+	if (error) result = error; \
+	mtk_ipi_sspm_channel_put(channel_held, ipi_id); \
 	mtk_ipi_scp_lifetime_put(ipidev, lifetime); \
-	return (_ret); \
+	return result; \
 } while (0)
 
 	if (!smp_load_acquire(&ipidev->ipi_inited))
 		IPI_SEND_RETURN(IPI_DEV_ILLEGAL);
+	if (!ipidev->mrpdev || ipi_id < 0 || ipi_id >= ipidev->mrpdev->rpdev.src)
+		IPI_SEND_RETURN(-EINVAL);
 
 	pin = ipidev->table[ipi_id].pin_send;
 	if (!pin)
@@ -691,11 +818,21 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 		IPI_SEND_RETURN(ret);
 #endif
 
+	if (lifetime == 2 && (len < 0 || !data || timeout < 0 ||
+	    (opt != IPI_SEND_WAIT && opt != IPI_SEND_POLLING)))
+		IPI_SEND_RETURN(-EINVAL);
+	if (lifetime == 2 && opt == IPI_SEND_WAIT &&
+	    (preempt_count() || in_interrupt() || irqs_disabled()))
+		IPI_SEND_RETURN(-EWOULDBLOCK);
 	if (len > pin->msg_size)
 		IPI_SEND_RETURN(IPI_NO_MEMORY);
 	else if (!len)
 		len = pin->msg_size;
 
+
+	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
+	if (channel_held < 0)
+		IPI_SEND_RETURN(channel_held);
 
 	if (ipidev->pre_cb && ipidev->pre_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] pre_cb fail\n", ipidev->table[ipi_id].rpchan->info.name);
@@ -707,6 +844,10 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 		if (mutex_is_locked(&pin->mutex_send)) {
 			pr_err("Error: IPI '%s' has been used in WAIT mode\n",
 				ipidev->table[ipi_id].rpchan->info.name);
+			if (lifetime == 2) {
+				ret = -EBUSY;
+				goto send_post;
+			}
 			BUG_ON(1);
 		}
 		spin_lock_irqsave(&pin->pin_lock, flags);
@@ -716,11 +857,18 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 			pr_err("IPI Panic: %s pin# %d, atomic=%d, interrupt=%ld, irq disabled=%d\n",
 				ipidev->name, ipi_id, preempt_count(),
 				in_interrupt(), irqs_disabled());
+			if (lifetime == 2) {
+				ret = -EWOULDBLOCK;
+				goto send_post;
+			}
 			BUG_ON(1);
 		}
 		mutex_lock(&pin->mutex_send);
 	}
 
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (ret)
+		goto send_unlock;
 	timeover = cpu_clock(0) + MS_TO_NS(timeout);
 
 	ret = rpmsg_trysend(ipidev->table[ipi_id].ept, data, len);
@@ -728,6 +876,9 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 
 	while (ret && ts_before(timeover)) {
 		ipi_delay();
+		ret = mtk_ipi_sspm_error(ipidev);
+		if (ret)
+			break;
 		ret = rpmsg_trysend(ipidev->table[ipi_id].ept, data, len);
 		ipidev->table[ipi_id].trysend_count++;
 	}
@@ -737,17 +888,23 @@ int mtk_ipi_send(struct mtk_ipi_device *ipidev, int ipi_id,
 		ipidev->ipi_last_done = ipi_id;
 	}
 
+send_unlock:
 	if (opt == IPI_SEND_POLLING)
 		spin_unlock_irqrestore(&pin->pin_lock, flags);
 	else
 		mutex_unlock(&pin->mutex_send);
 
+send_post:
 	if (ipidev->post_cb && ipidev->post_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] post_cb fail\n",
 			ipidev->table[ipi_id].rpchan->info.name);
 		IPI_SEND_RETURN(IPI_POST_CB_FAIL);
 	}
 
+	if (mtk_ipi_sspm_error(ipidev))
+		IPI_SEND_RETURN(mtk_ipi_sspm_error(ipidev));
+	if (ret == -EBUSY)
+		IPI_SEND_RETURN(ret);
 	if (ret == MBOX_PIN_BUSY) {
 		ipi_timeout_dump(ipidev, ipi_id);
 		if (ipidev->timeout_handler)
@@ -771,14 +928,19 @@ int mtk_ipi_recv(struct mtk_ipi_device *ipidev, int ipi_id)
 
 	lifetime = mtk_ipi_scp_lifetime_get(ipidev);
 	if (lifetime < 0)
-		return IPI_DEV_ILLEGAL;
+		return mtk_ipi_sspm_error(ipidev) ?: IPI_DEV_ILLEGAL;
 #define IPI_RECV_RETURN(_ret) do { \
+	int result = (_ret); \
+	int error = mtk_ipi_sspm_error(ipidev); \
+	if (!result && error) result = error; \
 	mtk_ipi_scp_lifetime_put(ipidev, lifetime); \
-	return (_ret); \
+	return result; \
 } while (0)
 
 	if (!smp_load_acquire(&ipidev->ipi_inited))
 		IPI_RECV_RETURN(IPI_DEV_ILLEGAL);
+	if (!ipidev->mrpdev || ipi_id < 0 || ipi_id >= ipidev->mrpdev->rpdev.src)
+		IPI_RECV_RETURN(-EINVAL);
 
 	pin = ipidev->table[ipi_id].pin_recv;
 	if (!pin)
@@ -792,6 +954,9 @@ int mtk_ipi_recv(struct mtk_ipi_device *ipidev, int ipi_id)
 	 */
 	if (ret)
 		IPI_RECV_RETURN(IPI_FAKE_SIGNAL);
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (ret)
+		IPI_RECV_RETURN(ret);
 
 	ipi_monitor(ipidev, ipi_id, RECV_MSG);
 	ipidev->ipi_last_done = ipi_id;
@@ -813,18 +978,24 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 	struct mtk_mbox_pin_recv *pin_r;
 	unsigned long flags = 0;
 	u64 timeover;
-	int ret, lifetime;
+	int ret, lifetime, channel_held = 0;
 
 	lifetime = mtk_ipi_scp_lifetime_get(ipidev);
 	if (lifetime < 0)
-		return IPI_DEV_ILLEGAL;
+		return mtk_ipi_sspm_error(ipidev) ?: IPI_DEV_ILLEGAL;
 #define IPI_COMPL_RETURN(_ret) do { \
+	int result = (_ret); \
+	int error = mtk_ipi_sspm_error(ipidev); \
+	if (error) result = error; \
+	mtk_ipi_sspm_channel_put(channel_held, ipi_id); \
 	mtk_ipi_scp_lifetime_put(ipidev, lifetime); \
-	return (_ret); \
+	return result; \
 } while (0)
 
 	if (!smp_load_acquire(&ipidev->ipi_inited))
 		IPI_COMPL_RETURN(IPI_DEV_ILLEGAL);
+	if (!ipidev->mrpdev || ipi_id < 0 || ipi_id >= ipidev->mrpdev->rpdev.src)
+		IPI_COMPL_RETURN(-EINVAL);
 
 	pin_s = ipidev->table[ipi_id].pin_send;
 	pin_r = ipidev->table[ipi_id].pin_recv;
@@ -836,11 +1007,21 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 		IPI_COMPL_RETURN(ret);
 #endif
 
+	if (lifetime == 2 && (len < 0 || !data ||
+	    (opt != IPI_SEND_WAIT && opt != IPI_SEND_POLLING)))
+		IPI_COMPL_RETURN(-EINVAL);
+	if (lifetime == 2 && opt == IPI_SEND_WAIT &&
+	    (preempt_count() || in_interrupt() || irqs_disabled()))
+		IPI_COMPL_RETURN(-EWOULDBLOCK);
 	if (len > pin_s->msg_size)
 		IPI_COMPL_RETURN(IPI_NO_MEMORY);
 	else if (!len)
 		len = pin_s->msg_size;
 
+
+	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
+	if (channel_held < 0)
+		IPI_COMPL_RETURN(channel_held);
 
 	if (ipidev->pre_cb && ipidev->pre_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] pre_cb fail\n", ipidev->table[ipi_id].rpchan->info.name);
@@ -851,6 +1032,10 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 		if (mutex_is_locked(&pin_s->mutex_send)) {
 			pr_err("Error: IPI '%s' has been used in WAIT mode\n",
 				ipidev->table[ipi_id].rpchan->info.name);
+			if (lifetime == 2) {
+				ret = -EBUSY;
+				goto compl_post;
+			}
 			BUG_ON(1);
 		}
 		spin_lock_irqsave(&pin_s->pin_lock, flags);
@@ -860,6 +1045,10 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 			pr_err("IPI Panic: %s pin# %d, atomic=%d, interrupt=%ld, irq disabled=%d\n",
 				ipidev->name, ipi_id, preempt_count(),
 				in_interrupt(), irqs_disabled());
+			if (lifetime == 2) {
+				ret = -EWOULDBLOCK;
+				goto compl_post;
+			}
 			BUG_ON(1);
 		}
 		mutex_lock(&pin_s->mutex_send);
@@ -869,12 +1058,17 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 
 	timeover = cpu_clock(0) + MS_TO_NS(timeout);
 
-	ret = rpmsg_trysend(ipidev->table[ipi_id].ept, data, len);
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (!ret)
+		ret = rpmsg_trysend(ipidev->table[ipi_id].ept, data, len);
 	ipidev->table[ipi_id].trysend_count = 1;
 	ipidev->table[ipi_id].polling_count = 0;
 
-	while (ret && ts_before(timeover)) {
+	while (ret && !mtk_ipi_sspm_error(ipidev) && ts_before(timeover)) {
 		ipi_delay();
+		ret = mtk_ipi_sspm_error(ipidev);
+		if (ret)
+			break;
 		ret = rpmsg_trysend(ipidev->table[ipi_id].ept, data, len);
 		ipidev->table[ipi_id].trysend_count++;
 	}
@@ -903,6 +1097,9 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 
 	if (opt == IPI_SEND_POLLING) {
 		do {
+			ret = mtk_ipi_sspm_error(ipidev);
+			if (ret)
+				break;
 			ipidev->table[ipi_id].polling_count++;
 			if (mtk_mbox_polling(ipidev->mbdev, pin_r->mbox,
 				pin_r->pin_buf, pin_r) == MBOX_DONE) {
@@ -926,7 +1123,10 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 
 	atomic_set(&ipidev->table[ipi_id].holder, 0);
 
-	if (ret > 0) {
+	/* A quarantine wakeup cancels the wait; it is never a firmware ACK. */
+	if (mtk_ipi_sspm_error(ipidev)) {
+		ret = mtk_ipi_sspm_error(ipidev);
+	} else if (ret > 0) {
 		ipi_monitor(ipidev, ipi_id, RECV_ACK);
 		ipidev->ipi_last_done = ipi_id;
 		ret = IPI_ACTION_DONE;
@@ -943,6 +1143,7 @@ static int mtk_ipi_send_compl_core(struct mtk_ipi_device *ipidev, int ipi_id,
 	else
 		mutex_unlock(&pin_s->mutex_send);
 
+compl_post:
 	if (ipidev->post_cb && ipidev->post_cb(ipidev->prdata)) {
 		pr_notice("Error: IPI [%s] post_cb fail\n",
 			ipidev->table[ipi_id].rpchan->info.name);
@@ -1094,18 +1295,24 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 	struct mtk_mbox_pin_send *pin_s;
 	struct mtk_mbox_pin_recv *pin_r;
 	unsigned long flags = 0;
-	int ret, lifetime;
+	int ret, lifetime, channel_held = 0;
 
 	lifetime = mtk_ipi_scp_lifetime_get(ipidev);
 	if (lifetime < 0)
-		return IPI_DEV_ILLEGAL;
+		return mtk_ipi_sspm_error(ipidev) ?: IPI_DEV_ILLEGAL;
 #define IPI_REPLY_RETURN(_ret) do { \
+	int result = (_ret); \
+	int error = mtk_ipi_sspm_error(ipidev); \
+	if (error) result = error; \
+	mtk_ipi_sspm_channel_put(channel_held, ipi_id); \
 	mtk_ipi_scp_lifetime_put(ipidev, lifetime); \
-	return (_ret); \
+	return result; \
 } while (0)
 
 	if (!smp_load_acquire(&ipidev->ipi_inited))
 		IPI_REPLY_RETURN(IPI_DEV_ILLEGAL);
+	if (!ipidev->mrpdev || ipi_id < 0 || ipi_id >= ipidev->mrpdev->rpdev.src)
+		IPI_REPLY_RETURN(-EINVAL);
 
 	pin_r = ipidev->table[ipi_id].pin_recv;
 	pin_s = ipidev->table[ipi_id].pin_send;
@@ -1117,6 +1324,8 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 		IPI_REPLY_RETURN(ret);
 #endif
 
+	if (lifetime == 2 && (len < 0 || !reply_data))
+		IPI_REPLY_RETURN(-EINVAL);
 	if (len > pin_s->msg_size)
 		IPI_REPLY_RETURN(IPI_NO_MEMORY);
 	else if (len == 0)
@@ -1130,12 +1339,19 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 	 */
 	if (ret)
 		IPI_REPLY_RETURN(IPI_FAKE_SIGNAL);
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (ret)
+		IPI_REPLY_RETURN(ret);
 
 	ipi_monitor(ipidev, ipi_id, RECV_MSG);
 
 	if (pin_r->mbox_pin_cb && pin_r->cb_ctx_opt == MBOX_CB_IN_PROCESS)
 		pin_r->mbox_pin_cb(ipi_id, pin_r->prdata, pin_r->pin_buf,
 			pin_r->msg_size);
+
+	channel_held = mtk_ipi_sspm_channel_get(ipidev, ipi_id);
+	if (channel_held < 0)
+		IPI_REPLY_RETURN(channel_held);
 
 	/* send the response*/
 	if (ipidev->pre_cb && ipidev->pre_cb(ipidev->prdata)) {
@@ -1146,7 +1362,9 @@ int mtk_ipi_recv_reply(struct mtk_ipi_device *ipidev, int ipi_id,
 	/* lock this pin until send ack*/
 	spin_lock_irqsave(&pin_s->pin_lock, flags);
 
-	ret = rpmsg_trysend(ipidev->table[ipi_id].ept, reply_data, len);
+	ret = mtk_ipi_sspm_error(ipidev);
+	if (!ret)
+		ret = rpmsg_trysend(ipidev->table[ipi_id].ept, reply_data, len);
 
 	if (ret == IPI_ACTION_DONE) {
 		ipi_monitor(ipidev, ipi_id, SEND_ACK);

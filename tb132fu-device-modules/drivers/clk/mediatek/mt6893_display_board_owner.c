@@ -460,11 +460,11 @@ static int tb132fu_bootfb_owner(struct mt6893_display_board *board)
 
 static int tb132fu_bootfb_reservation(struct tb132fu_bootfb_snapshot *snapshot)
 {
-	struct device_node *chosen, *reserved;
+	struct device_node *chosen, *reserved, *parent;
 	struct resource resource;
 	const u8 *tag;
 	u64 end;
-	int length, ret = -ENODATA;
+	int length, matches = 0, ret = -ENODATA;
 
 	chosen = of_find_node_by_path("/chosen");
 	if (!chosen)
@@ -480,17 +480,30 @@ static int tb132fu_bootfb_reservation(struct tb132fu_bootfb_snapshot *snapshot)
 	    snapshot->fb_bytes != (u64)TB132FU_BOOTFB_IMAGE_BYTES * 3 ||
 	    check_add_overflow(snapshot->fb_base, snapshot->fb_bytes, &end))
 		goto out_chosen;
-	reserved = of_find_node_by_path("/reserved-memory/mblock-20-framebuffer");
-	if (!reserved)
+	/* LK numbers its mblock nodes from its fitted reservation roster.
+	 * Observe the compatible and exact allocation, not the CN ordinal.
+	 * This observer runs before MM0's full PFN/DMA admission.
+	 */
+	parent = of_find_node_by_path("/reserved-memory");
+	if (!parent)
 		goto out_chosen;
-	if (!of_node_check_flag(reserved, OF_DYNAMIC) &&
-	    of_device_is_available(reserved) &&
-	    !of_address_to_resource(reserved, 0, &resource) &&
-	    resource.start == snapshot->fb_base &&
-	    resource_size(&resource) == snapshot->fb_bytes &&
-	    (resource.flags & IORESOURCE_MEM))
+	for_each_available_child_of_node(parent, reserved) {
+		if (!of_device_is_compatible(reserved, "mediatek,framebuffer"))
+			continue;
+		if (++matches != 1 || of_node_check_flag(parent, OF_DYNAMIC) ||
+		    of_node_check_flag(reserved, OF_DYNAMIC) ||
+		    of_address_to_resource(reserved, 0, &resource) ||
+		    resource.start != snapshot->fb_base ||
+		    resource_size(&resource) != snapshot->fb_bytes ||
+		    !(resource.flags & IORESOURCE_MEM)) {
+			of_node_put(reserved);
+			matches = 0;
+			break;
+		}
+	}
+	if (matches == 1)
 		ret = 0;
-	of_node_put(reserved);
+	of_node_put(parent);
 out_chosen:
 	of_node_put(chosen);
 	return ret;

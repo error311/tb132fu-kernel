@@ -660,7 +660,8 @@ static int tb132fu_reset_owner_ready(struct platform_device *pdev)
 }
 
 struct mtk_tb132fu_thermal_reset *
-devm_mtk_tb132fu_thermal_reset_get(struct device *consumer)
+devm_mtk_tb132fu_thermal_reset_get_owned(struct device *consumer,
+				       struct device *owner)
 {
 	struct mtk_tb132fu_thermal_reset *reset;
 	struct platform_device *pdev;
@@ -669,7 +670,7 @@ devm_mtk_tb132fu_thermal_reset_get(struct device *consumer)
 	struct resource *res;
 	int ret;
 
-	if (!consumer || !of_machine_is_compatible("lenovo,tb132fu") ||
+	if (!consumer || !owner || !of_machine_is_compatible("lenovo,tb132fu") ||
 	    !of_device_is_compatible(consumer->of_node, "mediatek,mt6893-lvts"))
 		return ERR_PTR(-ENODEV);
 	if (in_atomic() || in_interrupt() || irqs_disabled())
@@ -699,7 +700,7 @@ devm_mtk_tb132fu_thermal_reset_get(struct device *consumer)
 		ret = -EINVAL;
 		goto unlock;
 	}
-	reset = devm_kzalloc(consumer, sizeof(*reset), GFP_KERNEL);
+	reset = devm_kzalloc(owner, sizeof(*reset), GFP_KERNEL);
 	if (!reset) {
 		ret = -ENOMEM;
 		goto unlock;
@@ -716,7 +717,7 @@ devm_mtk_tb132fu_thermal_reset_get(struct device *consumer)
 	reset->supplier = pdev;
 	reset->consumer = consumer;
 	device_unlock(&pdev->dev);
-	ret = devm_add_action_or_reset(consumer, tb132fu_reset_put_device, &pdev->dev);
+	ret = devm_add_action_or_reset(owner, tb132fu_reset_put_device, &pdev->dev);
 	if (ret)
 		return ERR_PTR(ret);
 	return reset;
@@ -725,6 +726,12 @@ unlock:
 put:
 	put_device(&pdev->dev);
 	return ERR_PTR(ret);
+}
+
+struct mtk_tb132fu_thermal_reset *
+devm_mtk_tb132fu_thermal_reset_get(struct device *consumer)
+{
+	return devm_mtk_tb132fu_thermal_reset_get_owned(consumer, consumer);
 }
 
 static int tb132fu_reset_operation(struct mtk_tb132fu_thermal_reset *reset,

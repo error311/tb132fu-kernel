@@ -5,6 +5,7 @@
 
 #ifndef __MTK_SOC_TEMP_LVTS_H__
 #define __MTK_SOC_TEMP_LVTS_H__
+#include <linux/notifier.h>
 /*==================================================
  * Definition or macro function
  *==================================================
@@ -259,6 +260,10 @@ struct lvts_data {
 	/* MT6893 requires complete real calibration and valid samples. */
 	bool require_valid_data;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	struct device *mt6893_resource_owner;
+	struct notifier_block mt6893_failed_owner_pm;
+	int mt6893_startup_error;
+	int mt6893_protection_error;
 	struct mutex mt6893_lifecycle_lock;
  u32 mt6893_pm_phase;
  int mt6893_pm_first_error;

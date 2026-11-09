@@ -17,6 +17,8 @@
 #include <linux/atomic.h>
 #include <linux/ratelimit.h>
 #include <linux/iommu.h>
+#include <linux/overflow.h>
+#include <linux/tb132fu_native_screen.h>
 #include <arm/arm-smmu-v3/arm-smmu-v3.h>
 #ifndef DRM_CMDQ_DISABLE
 #include <linux/soc/mediatek/mtk-cmdq-ext.h>
@@ -4731,7 +4733,6 @@ static dma_addr_t read_ext_layer_hdr_addr(struct mtk_ddp_comp *comp, int id)
  * identity bridge and owns the startup transaction.  A NULL handle performs
  * the same complete observation without queueing any register write.
  */
-#define TB132FU_BOOT_FB_BASE		0x7a500000ULL
 #define TB132FU_BOOT_FB_SIZE		0x02d00000ULL
 #define TB132FU_BOOT_FB_PITCH		0x00002800U
 #define TB132FU_BOOT_FB_PANEL_WIDTH	2560U
@@ -4768,6 +4769,8 @@ static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
 	struct mtk_drm_gem_obj *gem;
 	struct mtk_disp_ovl *ovl;
 	dma_addr_t replacement_base;
+	phys_addr_t boot_base;
+	size_t boot_bytes;
 	u64 inherited_end, replacement_end, relative, span;
 	u32 src_on, ext_con, datapath, secure, clr_fmt_ext, allowed, active_src;
 	unsigned int layer_num, active = 0;
@@ -4779,9 +4782,14 @@ static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
 	ovl = comp_to_ovl(comp);
 	if (!ovl || !ovl->data)
 		return -ENODEV;
+	ret = tb132fu_native_bootfb_range(&boot_base, &boot_bytes, NULL);
+	if (ret)
+		return ret;
+	if (boot_bytes != TB132FU_BOOT_FB_SIZE)
+		return -ERANGE;
 	gem = fb_info->fb_gem;
 	replacement_base = gem->dma_addr;
-	if (fb_info->fb_pa != TB132FU_BOOT_FB_BASE ||
+	if (fb_info->fb_pa != boot_base ||
 	    fb_info->width != TB132FU_BOOT_FB_PANEL_WIDTH ||
 	    fb_info->height != TB132FU_BOOT_FB_PANEL_HEIGHT * 3U ||
 	    fb_info->pitch != TB132FU_BOOT_FB_PITCH ||
@@ -4791,9 +4799,10 @@ static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
 	    gem->base.size != TB132FU_BOOT_FB_SIZE ||
 	    replacement_base > U32_MAX - (TB132FU_BOOT_FB_SIZE - 1))
 		return -ERANGE;
-	inherited_end = TB132FU_BOOT_FB_BASE + TB132FU_BOOT_FB_SIZE;
+	if (check_add_overflow((u64)boot_base, (u64)boot_bytes, &inherited_end))
+		return -ERANGE;
 	replacement_end = (u64)replacement_base + TB132FU_BOOT_FB_SIZE;
-	if (!((u64)replacement_end <= TB132FU_BOOT_FB_BASE ||
+	if (!((u64)replacement_end <= boot_base ||
 	      (u64)replacement_base >= inherited_end))
 		return -EXDEV;
 
@@ -4873,10 +4882,10 @@ static int mtk_ovl_replace_bootup_mva(struct mtk_ddp_comp *comp,
 			return -EOPNOTSUPP;
 
 		addr = read_phy_layer_addr(comp, i);
-		if ((u64)addr < TB132FU_BOOT_FB_BASE ||
+		if ((u64)addr < boot_base ||
 		    (u64)addr >= inherited_end)
 			return -ERANGE;
-		relative = (u64)addr - TB132FU_BOOT_FB_BASE;
+		relative = (u64)addr - boot_base;
 		/* Nonzero clip only reduces this conservative linear footprint. */
 		span = ((u64)height - 1) * pitch_bytes + (u64)width * 4U;
 		if (span > TB132FU_BOOT_FB_SIZE - relative)

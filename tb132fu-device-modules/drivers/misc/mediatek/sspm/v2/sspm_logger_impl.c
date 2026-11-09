@@ -22,6 +22,7 @@
 #include <linux/io.h>
 #include <linux/types.h>
 #include <linux/atomic.h>
+#include <soc/mediatek/mt6893_sspm_owner.h>
 #include "sspm_define.h"
 #include "sspm_ipi_id.h"
 #include "sspm_helper.h"
@@ -66,6 +67,8 @@ static DEFINE_MUTEX(sspm_log_mutex);
 
 static inline void sspm_log_timer_add(void)
 {
+	if (mt6893_sspm_transport_error(&sspm_ipidev))
+		return;
 	if (sspm_log_timer.expires == 0) {
 		sspm_log_timer.expires = jiffies + SSPM_TIMER_TIMEOUT;
 		add_timer(&sspm_log_timer);
@@ -74,6 +77,8 @@ static inline void sspm_log_timer_add(void)
 
 static void sspm_log_timeout(struct timer_list *unused)
 {
+	if (mt6893_sspm_transport_error(&sspm_ipidev))
+		return;
 	if (buf_info->r_pos != buf_info->w_pos) {
 		sspm_log_if_wake();
 		sspm_log_timer.expires = 0;
@@ -96,6 +101,10 @@ ssize_t sspm_log_read(char __user *data, size_t len)
 
 	r_pos = buf_info->r_pos;
 	w_pos = buf_info->w_pos;
+	if (r_pos >= BUF_LEN || w_pos >= BUF_LEN) {
+		mutex_unlock(&sspm_log_mutex);
+		return -EPROTO;
+	}
 
 	if (r_pos == w_pos)
 		goto error;
@@ -127,7 +136,9 @@ ssize_t sspm_log_read(char __user *data, size_t len)
 	if (r_pos >= BUF_LEN)
 		r_pos -= BUF_LEN;
 
-	buf_info->r_pos = r_pos;
+	/* Retained log memory remains readable for diagnosis after a fault. */
+	if (!mt6893_sspm_transport_error(&sspm_ipidev))
+		buf_info->r_pos = r_pos;
 
 error:
 	mutex_unlock(&sspm_log_mutex);
@@ -137,6 +148,8 @@ error:
 
 unsigned int sspm_log_poll(void)
 {
+	if (mt6893_sspm_transport_error(&sspm_ipidev))
+		return POLLERR | POLLHUP;
 	if (!sspm_logger_inited)
 		return 0;
 
@@ -146,6 +159,16 @@ unsigned int sspm_log_poll(void)
 	sspm_log_timer_add();
 
 	return 0;
+}
+
+void sspm_logger_quarantine(void)
+{
+	/* inited is published only after timer_setup; shutdown prevents a
+	 * concurrent old poll from rearming it. Keep the log backing intact.
+	 */
+	if (READ_ONCE(sspm_logger_inited))
+		timer_shutdown_sync(&sspm_log_timer);
+	sspm_log_if_wake();
 }
 
 static int sspm_log_enable_set(unsigned int enable)

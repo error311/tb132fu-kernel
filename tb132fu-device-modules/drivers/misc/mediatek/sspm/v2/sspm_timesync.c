@@ -10,6 +10,7 @@
 #include <linux/soc/mediatek/mtk-mbox.h>
 #include <linux/timecounter.h>
 #include <linux/workqueue.h>
+#include <soc/mediatek/mt6893_sspm_owner.h>
 #include <asm/arch_timer.h>
 #include "sspm_define.h"
 #include "sspm_timesync.h"
@@ -178,8 +179,33 @@ static void timesync_ws(struct work_struct *ws)
 	if (timesync_ctx.enabled && !timesync_ctx.suspended && !timesync_ctx.failed)
 		ret = timesync_publish_locked(false);
 	spin_unlock_irqrestore(&timesync_ctx.lock, flags);
-	if (ret)
+	if (ret) {
 		pr_err_ratelimited(TIMESYNC_TAG " periodic publication failed: %d\n", ret);
+		mt6893_sspm_fail(ret);
+	}
+}
+
+void sspm_timesync_quarantine(int error)
+{
+	unsigned long flags;
+
+	/* This is software retirement, not another firmware freeze/restore. */
+	mutex_lock(&timesync_lifecycle_lock);
+	if (!timesync_workqueue) {
+		if (!timesync_ctx.failed)
+			timesync_ctx.failed = error;
+		goto out;
+	}
+	spin_lock_irqsave(&timesync_ctx.lock, flags);
+	if (!timesync_ctx.failed)
+		timesync_ctx.failed = error;
+	timesync_ctx.enabled = false;
+	timesync_ctx.suspended = true;
+	spin_unlock_irqrestore(&timesync_ctx.lock, flags);
+	hrtimer_cancel(&timesync_refresh_timer);
+	cancel_work_sync(&timesync_ctx.work);
+out:
+	mutex_unlock(&timesync_lifecycle_lock);
 }
 
 int sspm_timesync_init(void)

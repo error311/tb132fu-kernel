@@ -139,6 +139,11 @@ struct tb132fu_bootfb_preview {
 	u8 rgba[TB132FU_BOOTFB_PREVIEW_BYTES];
 };
 
+struct device_node;
+/* Validated bootloader allocation only; does not establish a DMA lease. */
+int tb132fu_native_bootfb_range(phys_addr_t *base, size_t *bytes,
+			       struct device_node **owner);
+
 int tb132fu_native_bootfb_snapshot(struct tb132fu_bootfb_snapshot *out);
 
 #endif

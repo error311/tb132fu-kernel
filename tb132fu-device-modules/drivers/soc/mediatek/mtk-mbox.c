@@ -15,6 +15,20 @@
 #include <linux/soc/mediatek/mtk-mcupm-smem-stage.h>
 #endif
 #include <linux/of.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+#include <soc/mediatek/mt6893_sspm_owner.h>
+extern struct mtk_ipi_device sspm_ipidev;
+extern struct mtk_mbox_device sspm_mboxdev;
+#endif
+
+static int mtk_mbox_sspm_error(struct mtk_mbox_device *mbdev)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+	if (mbdev == &sspm_mboxdev)
+		return mt6893_sspm_transport_error(&sspm_ipidev);
+#endif
+	return 0;
+}
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/mbox.h>
@@ -561,6 +575,13 @@ static irqreturn_t mtk_mbox_isr(int irq, void *dev_id)
 
 	/*execute all receive pin handler*/
 	for (i = 0; i < mbdev->recv_count; i++) {
+		if (mtk_mbox_sspm_error(mbdev)) {
+			/* Clear the AP's pending receive bits below; no buffer copy,
+			 * client callback or synthetic firmware ACK follows a fault.
+			 */
+			irq_temp = irq_status;
+			break;
+		}
 		pin_recv = &(mbdev->pin_recv_table[i]);
 		if (pin_recv->mbox != mbox)
 			continue;
@@ -572,6 +593,12 @@ static irqreturn_t mtk_mbox_isr(int irq, void *dev_id)
 			if (!pin_recv->pin_buf) {
 				pr_err("[MBOX Error]null ptr dev=%s ipi_id=%d",
 					mbdev->name, pin_recv->chan_id);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_SSPM_OWNER)
+				if (mbdev == &sspm_mboxdev) {
+					mt6893_sspm_fail(-ENXIO);
+					continue;
+				}
+#endif
 				BUG_ON(1);
 			}
 			if (minfo->opt == MBOX_OPT_QUEUE_DIR ||
@@ -668,6 +695,8 @@ skip:
 	spin_unlock_irqrestore(&minfo->mbox_lock, flags);
 
 	post_mbox_op_time = cpu_clock(0);
+	if (mtk_mbox_sspm_error(mbdev))
+		return IRQ_HANDLED;
 
 	if (irq_temp == 0 && irq_status != 0) {
 		pr_err("[MBOX ISR]dev=%s pin table err, status=%x",
@@ -1003,7 +1032,8 @@ static void mtk_mbox_managed_disable(void *data)
 }
 
 static int mtk_mbox_probe_internal(struct platform_device *pdev,
-		struct mtk_mbox_device *mbdev, unsigned int mbox, bool managed)
+		struct mtk_mbox_device *mbdev, unsigned int mbox, bool managed,
+		struct device *resource_owner)
 {
 	struct mtk_mbox_info *minfo;
 	char name[32];
@@ -1018,7 +1048,10 @@ static int mtk_mbox_probe_internal(struct platform_device *pdev,
 	if (mbdev == &mcupm_mboxdev)
 		return -EBUSY;
 #endif
-	dev = &pdev->dev;
+	/* Resource/IRQ/firmware lookups still use the real platform device.
+	 * A retained owner may hold devres independently of failed binding.
+	 */
+	dev = resource_owner ? resource_owner : &pdev->dev;
 	minfo = &mbdev->info_table[mbox];
 	/* SSPM's static table already sets enable=1 before any probe. mbdev
 	 * is its initially NULL runtime owner, not that configuration flag.
@@ -1145,15 +1178,24 @@ mtk_mbox_probe_fail:
 int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 		unsigned int mbox)
 {
-	return mtk_mbox_probe_internal(pdev, mbdev, mbox, false);
+	return mtk_mbox_probe_internal(pdev, mbdev, mbox, false, NULL);
 }
 
 int mtk_mbox_probe_managed(struct platform_device *pdev,
 		struct mtk_mbox_device *mbdev, unsigned int mbox)
 {
-	return mtk_mbox_probe_internal(pdev, mbdev, mbox, true);
+	return mtk_mbox_probe_internal(pdev, mbdev, mbox, true, NULL);
 }
 EXPORT_SYMBOL_GPL(mtk_mbox_probe_managed);
+
+int mtk_mbox_probe_managed_owner(struct platform_device *pdev,
+		struct mtk_mbox_device *mbdev, unsigned int mbox,
+		struct device *resource_owner)
+{
+	if (!resource_owner)
+		return -EINVAL;
+	return mtk_mbox_probe_internal(pdev, mbdev, mbox, true, resource_owner);
+}
 
 EXPORT_SYMBOL_GPL(mtk_mbox_probe);
 

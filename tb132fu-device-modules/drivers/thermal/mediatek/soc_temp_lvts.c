@@ -42,6 +42,15 @@
 #include "gpueb_common.h"
 #endif
 #include <linux/math64.h>
+
+static struct device *lvts_resource_dev(struct lvts_data *data)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	if (data->mt6893_resource_owner)
+		return data->mt6893_resource_owner;
+#endif
+	return data->dev;
+}
 /*==================================================
  * LVTS debug patch
  *==================================================
@@ -1171,15 +1180,6 @@ enum mt6893_lvts_controller_enum {
 
 static int mt6893_validate_topology(struct lvts_data *lvts_data);
 
-static void mt6893_protection_release_guard(void *data)
-{
-	struct lvts_data *lvts_data = data;
-
-	/* Installed before the first critical MMIO write; this also prevents
-	 * a later probe error from silently devm-freeing an armed controller. */
-	if (lvts_data->mt6893_protection_started)
-		panic("TB132FU critical protection cannot be detached");
-}
 
 /* Caller holds the initialized lifecycle lock, with IRQ/readers excluded and
  * source clock live. This admits only the real calibrated K52 topology. */
@@ -1300,18 +1300,48 @@ static int mt6893_protection_readback(struct lvts_data *lvts_data,
 {
 	u32 control, expected;
 	void __iomem *base;
-	unsigned int i;
+	unsigned int i, j, sensor;
+	struct sensor_cal_data *cal = &lvts_data->cal_data;
+	int ret = -EIO;
+
+	if (!lvts_data->mt6893_source_clock_enabled ||
+	    !__clk_is_enabled(lvts_data->clk) || !lvts_data->mt6893_rck_valid ||
+	    !lvts_data->mt6893_rck_storage ||
+	    cal->count_rc_now != lvts_data->mt6893_rck_storage ||
+	    cal->efuse_data != lvts_data->mt6893_rck_storage + MT6893_NUM_TS)
+		goto failed;
 
 	for (i = 0; i < MT6893_LVTS_CTRL_NUM; i++) {
 		base = GET_BASE_ADDR(i);
+		if (!(readl(base + LVTSCLKEN_0) & ENABLE_LVTS_CTRL_CLK) ||
+		    readl(base + LVTSMONCTL0_0) !=
+			(LVTS_SINGLE_SENSE | GENMASK(lvts_data->tc[i].num_sensor - 1, 0)))
+			goto failed;
+		for (j = 0; j < lvts_data->tc[i].num_sensor; j++) {
+			sensor = lvts_data->tc[i].sensor_map[j];
+			if (!cal->count_rc_now[sensor] ||
+			    readl(base + LVTSEDATA00_0 + 4 * j) != cal->efuse_data[sensor] ||
+			    !(readl(base + LVTSMSR0_0 + 4 * j) & GENMASK(15, 0)))
+				goto failed;
+		}
 		expected = ((lvts_data->tc[i].dominator_sensing_point << 2) + 2) << 16;
 		control = readl(base + LVTSPROTCTL_0);
 		if ((control & GENMASK(19, 16)) != expected || (control & PROTOFFSET) ||
 		    readl(base + LVTSPROTTC_0) != raw[i] ||
 		    !(readl(base + LVTSMONINT_0) & STAGE3_INT_EN))
-			return -EIO;
+			goto failed;
 	}
-	return mtk_tb132fu_thermal_reset_check(lvts_data->mt6893_reset);
+	ret = mtk_tb132fu_thermal_reset_check(lvts_data->mt6893_reset);
+	if (!ret)
+		return 0;
+failed:
+	/* Negative hardware proof is distinct from a failed SSPM command after
+	 * positive proof. Never leave a stale protection-ready observation.
+	 */
+	lvts_data->mt6893_protection_ready = false;
+	lvts_data->mt6893_protection_failed = true;
+	lvts_data->mt6893_protection_error = ret;
+	return ret;
 }
 
 static int __maybe_unused mt6893_initial_protection_checked(struct lvts_data *lvts_data)
@@ -1325,8 +1355,9 @@ static int __maybe_unused mt6893_initial_protection_checked(struct lvts_data *lv
 	if (in_atomic() || in_interrupt() || irqs_disabled())
 		return -EWOULDBLOCK;
 	lockdep_assert_held(&lvts_data->mt6893_lifecycle_lock);
-	/* Set only by a future reviewed startup after its real SSPM INIT succeeds.
-	 * This package installs no setter, probe call or fabricated success. */
+	/* Actual AP calibration/sensing readiness is separate from the command-6
+	 * result. Failed IPC does not prevent retaining autonomous protection.
+	 */
 	if (!lvts_data->mt6893_protection_inputs_ready)
 		return -EAGAIN;
 	if (lvts_data->mt6893_protection_failed)
@@ -1337,19 +1368,16 @@ static int __maybe_unused mt6893_initial_protection_checked(struct lvts_data *lv
 	ret = mt6893_initial_trip_dt(lvts_data);
 	if (ret)
 		return ret;
-	if (!lvts_data->mt6893_reset) {
-		lvts_data->mt6893_reset = devm_mtk_tb132fu_thermal_reset_get(lvts_data->dev);
-		if (IS_ERR(lvts_data->mt6893_reset)) {
-			ret = PTR_ERR(lvts_data->mt6893_reset);
-			lvts_data->mt6893_reset = NULL;
-			return ret;
-		}
-	}
+	if (!lvts_data->mt6893_reset || !lvts_data->mt6893_resource_owner ||
+	    !lvts_data->mt6893_protection_guard_installed)
+		return -EACCES;
 	if (lvts_data->mt6893_protection_ready) {
 		ret = mt6893_protection_readback(lvts_data, raw);
-		if (ret)
-			panic("TB132FU established critical protection was lost");
-		return 0;
+		if (ret) {
+			lvts_data->mt6893_protection_failed = true;
+			lvts_data->mt6893_protection_error = ret;
+		}
+		return ret;
 	}
 	/* Check every sensor through the selected strict valid-bit/raw path now;
 	 * cached nonzero values alone do not establish current initialization. */
@@ -1357,7 +1385,7 @@ static int __maybe_unused mt6893_initial_protection_checked(struct lvts_data *lv
 	if (temperature == THERMAL_TEMP_INVALID)
 		return -EAGAIN;
 	if (temperature >= MT6893_INITIAL_CRITICAL_MC)
-		return -ERANGE;
+		panic("TB132FU verified LVTS protection overtemperature (%d mC)", temperature);
 	for (i = 0; i < MT6893_LVTS_CTRL_NUM; i++) {
 		base = GET_BASE_ADDR(i);
 		/* K52 does not establish a donor synthetic-offset transition policy. */
@@ -1365,16 +1393,10 @@ static int __maybe_unused mt6893_initial_protection_checked(struct lvts_data *lv
 			return -EINVAL;
 		interrupts[i] = readl(base + LVTSMONINT_0);
 	}
-	if (!lvts_data->mt6893_protection_guard_installed) {
-		ret = devm_add_action_or_reset(lvts_data->dev,
-					      mt6893_protection_release_guard, lvts_data);
-		if (ret)
-			return ret;
-		lvts_data->mt6893_protection_guard_installed = true;
-	}
-	/* No errors below may be reported as a recoverable failed probe while
-	 * leaving partially changed critical protection running. No RGU-disable
-	 * rollback is invented. This source proposal chooses explicit fail-stop. */
+	/* The independent owner was fully staged before controller reset. Keep
+	 * partially programmed hardware on any error; never disable TOPRGU or
+	 * unwind its resources through a failed platform probe.
+	 */
 	lvts_data->mt6893_protection_started = true;
 	for (i = 0; i < MT6893_LVTS_CTRL_NUM; i++) {
 		base = GET_BASE_ADDR(i);
@@ -1390,7 +1412,8 @@ static int __maybe_unused mt6893_initial_protection_checked(struct lvts_data *lv
 		ret = mt6893_protection_readback(lvts_data, raw);
 	if (ret) {
 		lvts_data->mt6893_protection_failed = true;
-		panic("TB132FU critical thermal protection could not be established");
+		lvts_data->mt6893_protection_error = ret;
+		return ret;
 	}
 	/* This is protection-ready only, not full driver/PM/GPU readiness. */
 	lvts_data->mt6893_protection_ready = true;
@@ -1414,8 +1437,18 @@ static int mt6893_fixed_critical_trip(struct lvts_data *lvts_data, int temp)
 	ret = mt6893_protection_prepare(lvts_data, raw);
 	if (!ret)
 		ret = mt6893_protection_readback(lvts_data, raw);
-	if (ret)
-		panic("TB132FU established critical protection was lost");
+	if (ret) {
+		if (!lvts_data->mt6893_startup_error)
+			lvts_data->mt6893_startup_error = ret;
+		lvts_data->mt6893_pm_readers_closed = true;
+		smp_store_release(&lvts_data->mt6893_startup_ready, false);
+		if (!lvts_data->mt6893_pm_irqs_disabled) {
+			disable_irq(lvts_data->domain[MT6893_AP_DOMAIN].irq_num);
+			disable_irq(lvts_data->domain[MT6893_MCU_DOMAIN].irq_num);
+			lvts_data->mt6893_pm_irqs_disabled = true;
+		}
+		dev_err(lvts_data->dev, "LVTS: critical-trip verification failed (%d); resources retained\n", ret);
+	}
 out:
 	mutex_unlock(&lvts_data->mt6893_lifecycle_lock);
 	return ret;
@@ -1597,18 +1630,18 @@ static int prepare_calibration_data(struct lvts_data *lvts_data)
 	int i, offset, size, ret;
 	char buffer[512];
 
-	cal_data->count_r = devm_kcalloc(dev, lvts_data->num_sensor,
+	cal_data->count_r = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_sensor,
 				sizeof(*cal_data->count_r), GFP_KERNEL);
 	if (!cal_data->count_r)
 		return -ENOMEM;
 
-	cal_data->count_rc = devm_kcalloc(dev, lvts_data->num_sensor,
+	cal_data->count_rc = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_sensor,
 				sizeof(*cal_data->count_rc), GFP_KERNEL);
 	if (!cal_data->count_rc)
 		return -ENOMEM;
 
 	if (lvts_data->op_cali_support) {
-		cal_data->op_cali = devm_kcalloc(dev, lvts_data->num_tc,
+		cal_data->op_cali = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_tc,
 				sizeof(*cal_data->op_cali), GFP_KERNEL);
 		if (!cal_data->op_cali)
 			return -ENOMEM;
@@ -1780,7 +1813,7 @@ static int get_calibration_data(struct lvts_data *lvts_data)
 	int i, j, index = 0, ret;
 	int opt_in_length;
 
-	lvts_data->efuse = devm_kcalloc(dev, lvts_data->num_efuse_addr,
+	lvts_data->efuse = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_efuse_addr,
 				sizeof(*lvts_data->efuse), GFP_KERNEL);
 	if (!lvts_data->efuse)
 		return -ENOMEM;
@@ -1947,10 +1980,92 @@ static void mt6893_startup_release_guard(void *data)
 	/* Installed before clock enable. Resource/clock deferral before the first
 	 * reset operation is recoverable; after that operation no full checked
 	 * restoration of the bootloader's thermal state is established. */
+	/* The original-device release action retains the independent owner
+	 * after mutation, so its devres inverse runs only before reset.
+	 */
 	if (lvts_data->mt6893_startup_started)
-		panic("TB132FU initialized thermal hardware cannot be detached");
+		return;
 	if (lvts_data->mt6893_source_clock_enabled)
 		clk_disable_unprepare(lvts_data->clk);
+}
+
+static int mt6893_failed_owner_pm(struct notifier_block *nb,
+				 unsigned long action, void *unused)
+{
+	struct lvts_data *data = container_of(nb, struct lvts_data,
+					    mt6893_failed_owner_pm);
+
+	if ((action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE ||
+	     action == PM_RESTORE_PREPARE) && READ_ONCE(data->mt6893_startup_started) &&
+	    READ_ONCE(data->mt6893_startup_error))
+		return NOTIFY_BAD;
+	return NOTIFY_DONE;
+}
+
+static void mt6893_pm_notifier_put(void *data)
+{
+	struct lvts_data *lvts_data = data;
+
+	unregister_pm_notifier(&lvts_data->mt6893_failed_owner_pm);
+}
+
+static void mt6893_clk_put(void *data)
+{
+	clk_put(data);
+}
+
+static void mt6893_reset_put(void *data)
+{
+	reset_control_put(data);
+}
+
+static void mt6893_device_put(void *data)
+{
+	put_device(data);
+}
+
+static void mt6893_probe_owner_release(void *arg)
+{
+	struct device *owner = arg;
+	struct lvts_data *data = dev_get_drvdata(owner);
+
+	if (data && READ_ONCE(data->mt6893_startup_started)) {
+		/* Partial software zones and publication belong to the original
+		 * device and have already drained. Retain calibration, clock/reset
+		 * handles, MMIO, IRQ cookies, OF reservation and supplier references.
+		 * Built-in suppliers suppress unbind; the PM notifier covers the
+		 * now-unbound consumer, whose device links are removed by core.
+		 */
+		mt6893_gpu_reader_withdraw(data);
+		mutex_lock(&data->mt6893_lifecycle_lock);
+		if (!data->mt6893_startup_error)
+			data->mt6893_startup_error = -ESHUTDOWN;
+		data->mt6893_pm_readers_closed = true;
+		smp_store_release(&data->mt6893_startup_ready, false);
+		if (data->init_done && !data->mt6893_pm_irqs_disabled) {
+			disable_irq(data->domain[MT6893_AP_DOMAIN].irq_num);
+			disable_irq(data->domain[MT6893_MCU_DOMAIN].irq_num);
+			data->mt6893_pm_irqs_disabled = true;
+		}
+		dev_err(data->dev,
+			"LVTS: failed owner retained first=%d protection=%u protection_error=%d clock_hold=%u\n",
+			data->mt6893_startup_error, data->mt6893_protection_ready,
+			data->mt6893_protection_error, data->mt6893_source_clock_enabled);
+		mutex_unlock(&data->mt6893_lifecycle_lock);
+		return;
+	}
+	root_device_unregister(owner);
+}
+
+static int mt6893_probe_publication_error(struct lvts_data *data, int error)
+{
+	mutex_lock(&data->mt6893_lifecycle_lock);
+	if (!data->mt6893_startup_error)
+		data->mt6893_startup_error = error;
+	data->mt6893_pm_readers_closed = true;
+	smp_store_release(&data->mt6893_startup_ready, false);
+	mutex_unlock(&data->mt6893_lifecycle_lock);
+	return error;
 }
 
 static int mt6893_calibration_registers_checked(struct lvts_data *lvts_data)
@@ -2033,13 +2148,22 @@ static int mt6893_startup_checked(struct lvts_data *lvts_data)
 	ret = mt6893_sspm_startup_admit(lvts_data->dev);
 	if (ret)
 		goto unlock;
-	lvts_data->mt6893_reset = devm_mtk_tb132fu_thermal_reset_get(lvts_data->dev);
+	lvts_data->mt6893_reset = devm_mtk_tb132fu_thermal_reset_get_owned(
+		lvts_data->dev, lvts_resource_dev(lvts_data));
 	if (IS_ERR(lvts_data->mt6893_reset)) {
 		ret = PTR_ERR(lvts_data->mt6893_reset);
 		lvts_data->mt6893_reset = NULL;
 		goto unlock;
 	}
-	ret = devm_add_action_or_reset(lvts_data->dev, mt6893_startup_release_guard, lvts_data);
+	/* Complete fallible software preparation before either controller reset. */
+	lvts_data->mt6893_rck_storage = devm_kcalloc(lvts_resource_dev(lvts_data),
+		2 * MT6893_NUM_TS, sizeof(*lvts_data->mt6893_rck_storage), GFP_KERNEL);
+	if (!lvts_data->mt6893_rck_storage) {
+		ret = -ENOMEM;
+		goto unlock;
+	}
+	ret = devm_add_action_or_reset(lvts_resource_dev(lvts_data),
+		mt6893_startup_release_guard, lvts_data);
 	if (ret)
 		goto unlock;
 	ret = clk_prepare_enable(lvts_data->clk);
@@ -2090,20 +2214,32 @@ static int mt6893_startup_checked(struct lvts_data *lvts_data)
 		goto fatal;
 	}
 	if (temperature >= MT6893_INITIAL_CRITICAL_MC) {
-		ret = -ERANGE;
-		goto fatal;
+		/* Complete calibrated samples prove physical danger here. Retain
+		 * the native critical response, unlike timeout/cleanup uncertainty.
+		 */
+		panic("TB132FU verified LVTS startup overtemperature (%d mC)", temperature);
 	}
+	/* All actual AP inputs are ready. Keep the healthy K52 command order,
+	 * while allowing an IPC error to retain independently checked protection.
+	 */
+	lvts_data->mt6893_protection_inputs_ready = true;
 	ret = mt6893_thermal_sspm_exchange(MT6893_THERMAL_LVTS_INIT,
 		lvts_data->cal_data.golden_temp, &reply);
 	if (ret || !reply.send_called || !reply.ack_valid || reply.transport_status ||
 	    reply.firmware_ack) {
 		ret = ret ?: -EIO;
+		lvts_data->mt6893_protection_error = ops->init_protection_checked(lvts_data);
+		dev_err(lvts_data->dev,
+			"LVTS: INIT failed first=%d send=%u transport=%d ack_valid=%u ack=%d protection_attempt=%d\n",
+			ret, reply.send_called, reply.transport_status, reply.ack_valid,
+			reply.firmware_ack, lvts_data->mt6893_protection_error);
 		goto fatal;
 	}
-	lvts_data->mt6893_protection_inputs_ready = true;
 	ret = ops->init_protection_checked(lvts_data);
-	if (ret)
+	if (ret) {
+		lvts_data->mt6893_protection_error = ret;
 		goto fatal;
+	}
 	/* Publish only after real protection. IRQ registration and zone-enable
 	 * happen later in the same probe. This is not GPU/PM/full-tablet readiness. */
 	lvts_data->init_done = true;
@@ -2111,7 +2247,14 @@ static int mt6893_startup_checked(struct lvts_data *lvts_data)
 	mutex_unlock(&lvts_data->mt6893_lifecycle_lock);
 	return 0;
 fatal:
-	panic("TB132FU thermal startup failed after controller reset (%d)", ret);
+	if (!lvts_data->mt6893_startup_error)
+		lvts_data->mt6893_startup_error = ret ?: -EIO;
+	lvts_data->mt6893_pm_readers_closed = true;
+	smp_store_release(&lvts_data->mt6893_startup_ready, false);
+	dev_err(lvts_data->dev,
+		"LVTS: startup unavailable first=%d inputs=%u protection=%u protection_error=%d; hardware owner retained\n",
+		lvts_data->mt6893_startup_error, lvts_data->mt6893_protection_inputs_ready,
+		lvts_data->mt6893_protection_ready, lvts_data->mt6893_protection_error);
 unlock:
 	mutex_unlock(&lvts_data->mt6893_lifecycle_lock);
 	return ret;
@@ -2164,12 +2307,22 @@ static int of_update_lvts_data(struct lvts_data *lvts_data,
 	int irq;
 
 	if (!lvts_data->clock_gate_no_need) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+		lvts_data->clk = clk_get(dev, "lvts_clk");
+		if (!IS_ERR(lvts_data->clk)) {
+			ret = devm_add_action_or_reset(lvts_resource_dev(lvts_data),
+				mt6893_clk_put, lvts_data->clk);
+			if (ret)
+				return ret;
+		}
+#else
 		lvts_data->clk = devm_clk_get(dev, "lvts_clk");
+#endif
 		if (IS_ERR(lvts_data->clk))
 			return PTR_ERR(lvts_data->clk);
 
 	}
-	domain = devm_kcalloc(dev, lvts_data->num_domain, sizeof(*domain),
+	domain = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_domain, sizeof(*domain),
 			GFP_KERNEL);
 	if (!domain)
 		return -ENOMEM;
@@ -2185,7 +2338,7 @@ static int of_update_lvts_data(struct lvts_data *lvts_data,
 				return -ENXIO;
 			}
 
-			domain[i].base = devm_ioremap_resource(dev, res);
+			domain[i].base = devm_ioremap_resource(lvts_resource_dev(lvts_data), res);
 			if (IS_ERR(domain[i].base)) {
 				// Check service FAIL !, Cosimo suggested using pr_info
 				//dev_err(dev, "Failed to remap io, index %d\n", i);
@@ -2205,7 +2358,17 @@ static int of_update_lvts_data(struct lvts_data *lvts_data,
 
 		if (!lvts_data->reset_no_need) {
 			/* Get reset control */
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+			domain[i].reset = of_reset_control_get_exclusive_by_index(dev->of_node, i);
+			if (!IS_ERR(domain[i].reset)) {
+				ret = devm_add_action_or_reset(lvts_resource_dev(lvts_data),
+					mt6893_reset_put, domain[i].reset);
+				if (ret)
+					return ret;
+			}
+#else
 			domain[i].reset = devm_reset_control_get_by_index(dev, i);
+#endif
 			if (IS_ERR(domain[i].reset)) {
 				dev_err(dev, "Failed to get, index %d\n", i);
 				return PTR_ERR(domain[i].reset);
@@ -2215,7 +2378,7 @@ static int of_update_lvts_data(struct lvts_data *lvts_data,
 
 	lvts_data->domain = domain;
 
-	lvts_data->sen_data = devm_kcalloc(dev, lvts_data->num_sensor,
+	lvts_data->sen_data = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_sensor,
 				sizeof(*lvts_data->sen_data), GFP_KERNEL);
 	if (!lvts_data->sen_data)
 		return -ENOMEM;
@@ -2489,7 +2652,7 @@ static int lvts_register_irq_handler(struct lvts_data *lvts_data)
 	unsigned int i, *irq_bitmap;
 	int ret;
 
-	irq_bitmap = devm_kcalloc(dev, lvts_data->num_domain, sizeof(*irq_bitmap),
+	irq_bitmap = devm_kcalloc(lvts_resource_dev(lvts_data), lvts_data->num_domain, sizeof(*irq_bitmap),
 			GFP_KERNEL);
 	if (!irq_bitmap) {
 		dev_err(dev, "Error: Failed to allocate memory for irq_bitmap\n");
@@ -2502,14 +2665,14 @@ static int lvts_register_irq_handler(struct lvts_data *lvts_data)
 			if (i == 0)
 				continue;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
-		ret = devm_request_irq(dev, lvts_data->domain[i].irq_num,
+		ret = devm_request_irq(lvts_resource_dev(lvts_data), lvts_data->domain[i].irq_num,
 			mt6893_startup_irq, IRQF_TRIGGER_HIGH | IRQF_NO_AUTOEN, "mtk_lvts", lvts_data);
 #else
 		if(i == MT6993_MCU2_DOMAIN_INDEX) {
-			ret = devm_request_irq(dev, lvts_data->domain[i].irq_num,
+			ret = devm_request_irq(lvts_resource_dev(lvts_data), lvts_data->domain[i].irq_num,
 				irq_handler_ldro, IRQF_TRIGGER_HIGH, "mtk_lvts_ldro", lvts_data);
 		} else {
-			ret = devm_request_irq(dev, lvts_data->domain[i].irq_num,
+			ret = devm_request_irq(lvts_resource_dev(lvts_data), lvts_data->domain[i].irq_num,
 				irq_handler, IRQF_TRIGGER_HIGH, "mtk_lvts", lvts_data);
 		}
 #endif
@@ -2646,6 +2809,7 @@ static int lvts_get_chipid(void)
 static int lvts_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct device *resource_owner = dev;
 	struct lvts_data *lvts_data;
 	int ret;
 
@@ -2654,6 +2818,19 @@ static int lvts_probe(struct platform_device *pdev)
 		dev_err(dev, "Error: Failed to get lvts platform data\n");
 		return -ENODATA;
 	}
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	if (!of_machine_is_compatible("lenovo,tb132fu") || !lvts_data->require_valid_data)
+		return -ENODEV;
+	resource_owner = root_device_register("tb132fu-lvts-resources");
+	if (IS_ERR(resource_owner))
+		return PTR_ERR(resource_owner);
+	ret = devm_add_action_or_reset(dev, mt6893_probe_owner_release, resource_owner);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(resource_owner, mt6893_device_put, get_device(dev));
+	if (ret)
+		return ret;
+#endif
 
 	/* The MT6893 match object and controller table are templates, not
 	 * device lifetime state. Calibration updates controller coefficients and
@@ -2666,10 +2843,14 @@ static int lvts_probe(struct platform_device *pdev)
 
 		if (template->num_tc <= 0 || !template->tc)
 			return -EINVAL;
-		lvts_data = devm_kmemdup(dev, template, sizeof(*template), GFP_KERNEL);
+		lvts_data = devm_kmemdup(resource_owner, template, sizeof(*template), GFP_KERNEL);
 		if (!lvts_data)
 			return -ENOMEM;
-		tc = devm_kmemdup(dev, template->tc,
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+		lvts_data->mt6893_resource_owner = resource_owner;
+		dev_set_drvdata(resource_owner, lvts_data);
+#endif
+		tc = devm_kmemdup(resource_owner, template->tc,
 			array_size(template->num_tc, sizeof(*tc)), GFP_KERNEL);
 		if (!tc)
 			return -ENOMEM;
@@ -2680,6 +2861,14 @@ static int lvts_probe(struct platform_device *pdev)
 	if (!of_machine_is_compatible("lenovo,tb132fu") || !lvts_data->require_valid_data)
 		return -ENODEV;
 	mutex_init(&lvts_data->mt6893_lifecycle_lock);
+	lvts_data->mt6893_protection_guard_installed = true;
+	lvts_data->mt6893_failed_owner_pm.notifier_call = mt6893_failed_owner_pm;
+	ret = register_pm_notifier(&lvts_data->mt6893_failed_owner_pm);
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(resource_owner, mt6893_pm_notifier_put, lvts_data);
+	if (ret)
+		return ret;
 #endif
 	lvts_data->dev = &pdev->dev;
 
@@ -2721,13 +2910,17 @@ static int lvts_probe(struct platform_device *pdev)
 	enable_irq(lvts_data->domain[MT6893_MCU_DOMAIN].irq_num);
 #endif
 	ret = lvts_register_thermal_zones(lvts_data);
-	if (ret)
+	if (ret) {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+		return mt6893_probe_publication_error(lvts_data, ret);
+#endif
 		return ret;
+	}
 
 #if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
 	ret = mt6893_gpu_reader_publish(lvts_data);
 	if (ret)
-		return ret;
+		return mt6893_probe_publication_error(lvts_data, ret);
 #endif
 #if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
  IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
@@ -3686,7 +3879,7 @@ static int mt6893_gpu_reader_reserve(struct lvts_data *lvts_data,
 	mt6893_gpu_reader_reservation = lvts_data;
 	mutex_unlock(&mt6893_gpu_reader_registry_lock);
 
-	ret = devm_add_action_or_reset(lvts_data->dev,
+	ret = devm_add_action_or_reset(lvts_resource_dev(lvts_data),
 		mt6893_gpu_reader_reservation_release, lvts_data);
 	return ret;
 }
@@ -4159,12 +4352,9 @@ static int mt6893_device_read_count_rc_n(struct lvts_data *lvts_data)
 	lvts_data->mt6893_rck_valid = false;
 	cal_data->count_rc_now = NULL;
 	cal_data->efuse_data = NULL;
-	if (!lvts_data->mt6893_rck_storage) {
-		lvts_data->mt6893_rck_storage = devm_kcalloc(dev, 2 * 17,
-			sizeof(*lvts_data->mt6893_rck_storage), GFP_KERNEL);
-		if (!lvts_data->mt6893_rck_storage)
-			return -ENOMEM;
-	}
+	/* Startup staged this backing before its first controller reset. */
+	if (!lvts_data->mt6893_rck_storage)
+		return -ENODATA;
 
 	for (i = 0; i < lvts_data->num_tc; i++) {
 		base = GET_BASE_ADDR(i);
@@ -8961,7 +9151,6 @@ static int mt6893_pm_fail(struct lvts_data *d, int error, bool poison)
  if (!d->mt6893_pm_first_error) d->mt6893_pm_first_error = error ?: -EIO;
  if (poison) {
   d->mt6893_pm_phase = LVTS_PM_POISON;
-  d->mt6893_protection_failed = true;
   d->mt6893_pm_readers_closed = true;
   smp_store_release(&d->mt6893_startup_ready, false);
  }
@@ -8971,13 +9160,19 @@ static int mt6893_pm_fail(struct lvts_data *d, int error, bool poison)
          d->mt6893_pm_irqs_disabled);
  return error ?: -EIO;
 }
-/* A resume/complete error is not a rollback when the critical protector is
- * quiesced. DPM logs callback failures and continues normal execution. Keep the
- * established cold-start fail-stop contract for every unprovable inverse. */
-static void __noreturn mt6893_pm_inverse_fail_stop(struct lvts_data *d, int error)
+/* A failed inverse retains the source clock, mappings and calibration and
+ * closes future PM/readers. It is neither a successful restore nor evidence
+ * of a physical overtemperature requiring a private whole-device reset. */
+static void mt6893_pm_inverse_fail(struct lvts_data *d, int error)
 {
+ if (!d->mt6893_startup_error) d->mt6893_startup_error = error ?: -EIO;
+ if (!d->mt6893_protection_ready) {
+  d->mt6893_protection_failed = true;
+  d->mt6893_protection_error = error ?: -EIO;
+ }
  mt6893_pm_fail(d, error, true);
- panic("TB132FU thermal PM inverse cannot establish critical protection (%d)", error);
+ dev_err(d->dev, "LVTS: failed PM inverse retained, protection=%u clock_hold=%u\n",
+         d->mt6893_protection_ready, d->mt6893_source_clock_enabled);
 }
 static bool mt6893_pm_inverse_required(struct lvts_data *d)
 {
@@ -9127,13 +9322,15 @@ static int mt6893_pm_restore(struct lvts_data *d)
   if (temp != THERMAL_TEMP_INVALID) break;
   if (attempt != 19) usleep_range(2000,2100);
  }
- if (temp == THERMAL_TEMP_INVALID || temp >= MT6893_INITIAL_CRITICAL_MC) {
-  ret = temp == THERMAL_TEMP_INVALID ? -ETIMEDOUT : -ERANGE; goto fatal;
- }
+ if (temp == THERMAL_TEMP_INVALID) { ret = -ETIMEDOUT; goto fatal; }
+ if (temp >= MT6893_INITIAL_CRITICAL_MC)
+  panic("TB132FU verified LVTS resume overtemperature (%d mC)", temp);
  ret = mt6893_pm_reprogram_protection(d); if (ret) goto fatal;
  ret = mt6893_thermal_sspm_exchange(MT6893_THERMAL_SUSPEND_RESUME, 0, &reply);
  if (ret || !reply.send_called || !reply.ack_valid || reply.transport_status || reply.firmware_ack) {
-  ret = ret ?: -EIO; goto fatal;
+  /* Autonomous AP protection has already passed full readback. Preserve the
+   * failed SSPM protocol without resetting/replaying restored controllers. */
+  return mt6893_pm_fail(d, ret ?: -EIO, true);
  }
  d->mt6893_pm_sspm_acked = false;
  /* A failed forward mutation is not relabelled healthy after inverse. Keep
@@ -9149,7 +9346,7 @@ static int mt6893_pm_restore(struct lvts_data *d)
 fatal:
  /* Includes pre-reset clock/precondition failures, not just failed writes
   * after reset. A restored flag alone never substitutes for checked inverse. */
- mt6893_pm_inverse_fail_stop(d, ret);
+ mt6893_pm_inverse_fail(d, ret);
  return ret;
 }
 static int mt6893_pm_resume_early(struct device *dev)
@@ -9159,12 +9356,12 @@ static int mt6893_pm_resume_early(struct device *dev)
  if (d->mt6893_pm_phase == LVTS_PM_PREPARED) return 0;
  if (d->mt6893_pm_phase == LVTS_PM_POISON) {
   ret = d->mt6893_pm_first_error ?: -EUCLEAN;
-  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail_stop(d, ret);
+  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail(d, ret);
   return ret;
  }
  ret = mt6893_pm_lock(d);
  if (ret) {
-  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail_stop(d, ret);
+  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail(d, ret);
   return mt6893_pm_fail(d, ret, true);
  }
  ret = mt6893_pm_restore(d); mt6893_pm_unlock(d); return ret;
@@ -9185,14 +9382,14 @@ static void mt6893_pm_complete(struct device *dev)
  struct lvts_data *d = dev_get_drvdata(dev); u32 raw[7]; unsigned int i; int ret;
  if (!d || d->mt6893_pm_phase == LVTS_PM_IDLE) return;
  if (d->mt6893_pm_phase == LVTS_PM_POISON && mt6893_pm_inverse_required(d))
-  mt6893_pm_inverse_fail_stop(d, d->mt6893_pm_first_error ?: -EUCLEAN);
+  mt6893_pm_inverse_fail(d, d->mt6893_pm_first_error ?: -EUCLEAN);
  if (!mutex_trylock(&mt6893_pm_trial_lock)) {
-  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail_stop(d, -EBUSY);
+  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail(d, -EBUSY);
   mt6893_pm_fail(d, -EBUSY, true); return;
  }
  ret = mt6893_pm_lock(d);
  if (ret) {
-  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail_stop(d, ret);
+  if (mt6893_pm_inverse_required(d)) mt6893_pm_inverse_fail(d, ret);
   mt6893_pm_fail(d, ret, true); mutex_unlock(&mt6893_pm_trial_lock); return;
  }
  if (d->mt6893_pm_phase == LVTS_PM_ACKED || d->mt6893_pm_phase == LVTS_PM_QUIESCED)
@@ -9201,7 +9398,7 @@ static void mt6893_pm_complete(struct device *dev)
   /* Clean no-send refusal: protection never changed; verify before reopening. */
   ret = mt6893_protection_prepare(d, raw);
   if (!ret) ret = mt6893_protection_readback(d, raw);
-  if (ret) { mt6893_pm_inverse_fail_stop(d, ret); goto out; }
+  if (ret) { mt6893_pm_inverse_fail(d, ret); goto out; }
   d->mt6893_pm_readers_closed = false;
   smp_store_release(&d->mt6893_startup_ready, true);
   for (i = 0; i < 2; i++) enable_irq(d->domain[i].irq_num);

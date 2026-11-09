@@ -6,6 +6,7 @@
 #include <linux/types.h>
 
 struct device;
+struct mtk_ipi_device;
 
 /* Public K52 allocation window and exact whole-region sizes, not addresses
  * read from any device. The entire reserved range is protected, including gaps.
@@ -29,6 +30,14 @@ static inline int mt6893_sspm_check_reserved_range(phys_addr_t base,
 int mtk_emimpu_protect_sspm(struct device *consumer, phys_addr_t base,
 			  phys_addr_t size,
 			  int (*begin_write)(struct device *consumer));
+int mtk_emimpu_admit_sspm(struct device *consumer);
 int mt6893_sspm_startup_admit(struct device *consumer);
+/* Cached refusal and active-operation references; no hardware reads/reset. */
+int mt6893_sspm_transport_error(struct mtk_ipi_device *ipidev);
+int mt6893_sspm_transport_get(struct mtk_ipi_device *ipidev);
+void mt6893_sspm_transport_put(struct mtk_ipi_device *ipidev);
+void mt6893_sspm_fail(int error);
+struct device *mt6893_sspm_resource_owner(void);
+bool mt6893_sspm_ipi_published(void);
 
 #endif

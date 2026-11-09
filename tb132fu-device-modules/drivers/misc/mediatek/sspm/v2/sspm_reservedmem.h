@@ -28,6 +28,7 @@ phys_addr_t sspm_reserve_mem_get_virt(unsigned int id);
 phys_addr_t sspm_reserve_mem_get_size(unsigned int id);
 int sspm_reserve_memory_init(struct sspm_boot_memory *view);
 int sspm_reserve_memory_publish(void);
+int sspm_reserve_memory_abort_unpublished(void);
 int sspm_set_emi_mpu(phys_addr_t base, phys_addr_t size);
 int sspm_lock_emi_mpu(void);
 struct device;

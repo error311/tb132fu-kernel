@@ -304,8 +304,11 @@ static int emimpu_set_protection_for_owner(struct emimpu_dev_t *emimpu_dev_ptr,
 
 		arm_smccc_smc(MTK_SIP_EMIMPU_CONTROL, MTK_EMIMPU_SET,
 			start, end, group_apc, 0, 0, 0, &smc_res);
-		if (smc_res.a0)
+		if (smc_res.a0) {
+			pr_err_ratelimited("EMIMPU: SET region=%u group=%d status=%#lx start=%#x end=%#x apc=%#x\n",
+				rg_info->rg_num, i, smc_res.a0, start, end, group_apc);
 			return -EPERM;
+		}
 	}
 
 	return 0;
@@ -1060,6 +1063,8 @@ static atomic_t emimpu_board_claim = ATOMIC_INIT(0);
 static bool emimpu_board_retry;
 static DEFINE_MUTEX(emimpu_board_ap_lock);
 static bool emimpu_board_ap_late;
+static int emimpu_board_ap_error;
+module_param_named(fitted_emimpu_ap_error, emimpu_board_ap_error, int, 0444);
 
 /* Process-context checkpoints only. These raw, potentially concurrent samples
  * use the same three read-only CEN offsets as the K52 ISR. No value is a gate.
@@ -1091,23 +1096,35 @@ static void emimpu_screen_checkpoint(enum tb132fu_screen_phase phase)
 	emimpu_screen_observe(mpu);
 	ret = tb132fu_screen_stage(phase);
 	if (ret)
-		panic("TB132FU EMI: screen checkpoint %u failed (%d)", phase, ret);
+		pr_err_ratelimited("TB132FU EMI: diagnostic checkpoint %u refused (%d)\n",
+			phase, ret);
 }
 
 /* Caller holds emimpu_board_ap_lock. Both late-init and a deferred probe
  * rendezvous here; a late initcall return alone does not retry a probe.
  */
-static void emimpu_board_apply_pending_ap(void)
+static int emimpu_board_apply_pending_ap(void)
 {
 	int ret;
 
-	if (!emimpu_board_ap_late || !smp_load_acquire(&emimpu_owner_ready))
-		return;
+	if (!emimpu_board_ap_late)
+		return 0;
+	if (emimpu_board_ap_error)
+		return emimpu_board_ap_error;
+	if (!smp_load_acquire(&emimpu_owner_ready))
+		return -EPROBE_DEFER;
 	emimpu_screen_checkpoint(TB132FU_SCREEN_BEFORE_AP_POLICY);
 	ret = emimpu_ap_region_init();
-	if (ret)
-		panic("EMIMPU: late AP protection failed (%d); provider retained", ret);
+	if (ret) {
+		/* Preserve the partially applied descriptor/provider. No retry,
+		 * release or dependent native launch follows this real failure.
+		 */
+		emimpu_board_ap_error = ret;
+		pr_err("EMIMPU: AP protection failed (%d); descriptor/provider retained\n", ret);
+		return ret;
+	}
 	emimpu_screen_checkpoint(TB132FU_SCREEN_AP_POLICY_DONE);
+	return 0;
 }
 
 static void emimpu_board_release_claim(void *data)
@@ -1359,8 +1376,11 @@ static int emimpu_board_probe(struct platform_device *pdev)
 	mutex_lock(&emimpu_board_ap_lock);
 	smp_store_release(&emimpu_owner_ready, true);
 	emimpu_screen_checkpoint(TB132FU_SCREEN_IRQ_READY);
-	emimpu_board_apply_pending_ap();
+	ret = emimpu_board_apply_pending_ap();
 	mutex_unlock(&emimpu_board_ap_lock);
+	if (ret)
+		dev_err(dev, "controller registered; AP policy unavailable (%d)\n", ret);
+	/* Binding retains the controller/IRQ. AP policy success is separate. */
 	ret = 0;
 out_put:
 	of_node_put(cen);
@@ -1635,46 +1655,38 @@ static int emimpu_probe(struct platform_device *pdev)
  * Not a standalone driver, SMC implementation or invented provider.
  */
 #if IS_ENABLED(CONFIG_MTK_TB132FU_SSPM_OWNER)
-int mtk_emimpu_protect_sspm(struct device *consumer, phys_addr_t base,
-			  phys_addr_t size,
-			  int (*begin_write)(struct device *consumer))
+/* Return the referenced, locked physical provider; caller releases both. */
+static struct platform_device *emimpu_sspm_supplier_get(struct device *consumer)
 {
 	struct device_node *node;
 	struct platform_device *supplier;
 	struct emimpu_dev_t *mpu;
-	struct emimpu_region_t region = { };
 	struct resource *res;
 	int i, ret;
 
-	/* No fallback: the selected builtin consumer must arm its real guard. */
-	if (!begin_write)
-		return -EINVAL;
 	if (!consumer || !consumer->of_node ||
 	    !of_machine_is_compatible("lenovo,tb132fu") ||
 	    !of_device_is_compatible(consumer->of_node, "mediatek,sspm") ||
 	    of_node_check_flag(consumer->of_node, OF_DYNAMIC))
-		return -ENODEV;
-	ret = mt6893_sspm_check_reserved_range(base, size);
-	if (ret)
-		return ret;
+		return ERR_PTR(-ENODEV);
 	if (of_property_count_u32_elems(consumer->of_node, "lenovo,sspm-emi-mpu") != 1)
-		return -EINVAL;
+		return ERR_PTR(-EINVAL);
 	node = of_parse_phandle(consumer->of_node, "lenovo,sspm-emi-mpu", 0);
 	if (!node)
-		return -EINVAL;
+		return ERR_PTR(-EINVAL);
 	if (of_node_check_flag(node, OF_DYNAMIC) || !of_device_is_available(node) ||
 	    !of_device_is_compatible(node, "mediatek,mt6885-emimpu") ||
 	    !of_device_is_compatible(node, "mediatek,common-emimpu")) {
 		of_node_put(node);
-		return -ENODEV;
+		return ERR_PTR(-ENODEV);
 	}
 	supplier = of_find_device_by_node(node);
 	of_node_put(node);
 	if (!supplier)
-		return -EPROBE_DEFER;
+		return ERR_PTR(-EPROBE_DEFER);
 	if (&supplier->dev == consumer) {
 		put_device(&supplier->dev);
-		return -EINVAL;
+		return ERR_PTR(-EINVAL);
 	}
 	device_lock(&supplier->dev);
 	if (!device_is_bound(&supplier->dev) ||
@@ -1687,11 +1699,6 @@ int mtk_emimpu_protect_sspm(struct device *consumer, phys_addr_t base,
 	mpu = platform_get_drvdata(supplier);
 	if (!mpu || mpu->region_cnt != 32 || mpu->domain_cnt != 16 ||
 	    mpu->addr_align != 16 || READ_ONCE(bypass)) {
-		ret = -EINVAL;
-		goto out_unlock;
-	}
-	if (base < mpu->dram_start || base > mpu->dram_end ||
-	    size - 1 > mpu->dram_end - base) {
 		ret = -EINVAL;
 		goto out_unlock;
 	}
@@ -1708,6 +1715,47 @@ int mtk_emimpu_protect_sspm(struct device *consumer, phys_addr_t base,
 		goto out_unlock;
 	}
 	if (!device_link_add(consumer, &supplier->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	return supplier;
+out_unlock:
+	device_unlock(&supplier->dev);
+	put_device(&supplier->dev);
+	return ERR_PTR(ret);
+}
+
+int mtk_emimpu_admit_sspm(struct device *consumer)
+{
+	struct platform_device *supplier = emimpu_sspm_supplier_get(consumer);
+
+	if (IS_ERR(supplier))
+		return PTR_ERR(supplier);
+	device_unlock(&supplier->dev);
+	put_device(&supplier->dev);
+	return 0;
+}
+
+int mtk_emimpu_protect_sspm(struct device *consumer, phys_addr_t base,
+			  phys_addr_t size,
+			  int (*begin_write)(struct device *consumer))
+{
+	struct platform_device *supplier;
+	struct emimpu_dev_t *mpu;
+	struct emimpu_region_t region = { };
+	int ret;
+
+	if (!begin_write)
+		return -EINVAL;
+	ret = mt6893_sspm_check_reserved_range(base, size);
+	if (ret)
+		return ret;
+	supplier = emimpu_sspm_supplier_get(consumer);
+	if (IS_ERR(supplier))
+		return PTR_ERR(supplier);
+	mpu = platform_get_drvdata(supplier);
+	if (base < mpu->dram_start || base > mpu->dram_end ||
+	    size - 1 > mpu->dram_end - base) {
 		ret = -EINVAL;
 		goto out_unlock;
 	}
@@ -1735,10 +1783,9 @@ int mtk_emimpu_protect_sspm(struct device *consumer, phys_addr_t base,
 	if (ret)
 		goto out_free;
 	ret = mtk_emimpu_set_protection(&region);
-	if (ret)
-		panic("SSPM: region-5 protection failed after guard onset (%d)", ret);
-	/* No ordinary error/rollback/unmap is possible after guard onset.
-	 * In particular, a partial two-group SMC must not return to probe.
+	/* The descriptor is CPU-only; SMC consumes scalar values. Return the
+	 * actual error without rollback/retry. SSPM's independent resource owner
+	 * retains every firmware-visible supplier/map/IRQ on this path.
 	 */
 out_free:
 	mtk_emimpu_free_region(&region);
@@ -1754,11 +1801,9 @@ static int __init emimpu_drv_init(void)
 {
 	int ret;
 
-	/* This isolated diagnostic must stop, not silently skip protection,
-	 * if its permanent screen owner did not finish at device init.
-	 */
+	/* Screen bookkeeping is not a physical EMI registration prerequisite. */
 	if (!tb132fu_screen_stage_ready())
-		panic("TB132FU EMI: screen prerequisite not complete");
+		pr_info("EMIMPU: display checkpoint unavailable; registering real provider\n");
 	ret = platform_driver_register(&emimpu_drv);
 	if (ret) {
 		pr_info("%s: init fail, ret 0x%x\n", __func__, ret);
@@ -1767,7 +1812,7 @@ static int __init emimpu_drv_init(void)
 
 	/* Registration success alone is not successful binding/probing. */
 	if (!smp_load_acquire(&emimpu_owner_ready))
-		panic("TB132FU EMI: provider not ready after registration");
+		pr_info("EMIMPU: registered; provider binding unavailable or pending\n");
 #if !IS_ENABLED(CONFIG_MTK_TB132FU_SSPM_OWNER)
 	ret = emimpu_ap_region_init();
 	/* Registration has published this driver's callbacks. Generic removal
@@ -1796,13 +1841,20 @@ static int __init emimpu_board_ap_region_init(void)
 
 	mutex_lock(&emimpu_board_ap_lock);
 	emimpu_board_ap_late = true;
-	emimpu_board_apply_pending_ap();
+	ret = emimpu_board_apply_pending_ap();
 	mutex_unlock(&emimpu_board_ap_lock);
+	if (ret)
+		return ret;
 	/* After real AP completion; never invoke native probes under the EMI lock. */
 	ret = tb132fu_native_screen_launch();
 	if (ret)
-		panic("TB132FU native display handoff failed (%d); owners retained", ret);
-	return 0;
+		pr_err("TB132FU native display handoff failed (%d); registered owners retained, dependent launch stopped\n",
+			ret);
+	/* The launcher stops before the next dependent registration on failure.
+	 * Its already-published providers stay owned. Return the actual error;
+	 * a startup wait deadline is not grounds for a whole-kernel panic.
+	 */
+	return ret;
 }
 late_initcall_sync(emimpu_board_ap_region_init);
 #endif

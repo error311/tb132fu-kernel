@@ -203,7 +203,8 @@ static void sspm_plt_screen_result(enum tb132fu_screen_phase phase,
 	pr_info("TB132FU_SSPM_OP op=%s ret=%d aux=%u\n", op, result, aux);
 	ret = tb132fu_screen_stage(phase);
 	if (ret)
-		panic("SSPM: operation screen failed phase=%u ret=%d", phase, ret);
+		pr_err_ratelimited("SSPM: diagnostic operation checkpoint refused phase=%u ret=%d\n",
+			phase, ret);
 }
 
 int sspm_plt_init(const struct sspm_boot_memory *view)

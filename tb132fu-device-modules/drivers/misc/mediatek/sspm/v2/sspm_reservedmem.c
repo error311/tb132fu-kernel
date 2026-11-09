@@ -92,7 +92,7 @@ RESERVEDMEM_OF_DECLARE(sspm_reservedmem, SSPM_MEM_RESERVED_KEY,
 
 phys_addr_t sspm_reserve_mem_get_phys(unsigned int id)
 {
-	if (!smp_load_acquire(&sspm_reserved_protected))
+	if (!is_sspm_ready() || !smp_load_acquire(&sspm_reserved_protected))
 		return 0;
 
 	if (id >= NUMS_MEM_ID) {
@@ -105,7 +105,7 @@ EXPORT_SYMBOL_GPL(sspm_reserve_mem_get_phys);
 
 phys_addr_t sspm_reserve_mem_get_virt(unsigned int id)
 {
-	if (!smp_load_acquire(&sspm_reserved_protected))
+	if (!is_sspm_ready() || !smp_load_acquire(&sspm_reserved_protected))
 		return 0;
 
 	if (id >= NUMS_MEM_ID) {
@@ -118,7 +118,7 @@ EXPORT_SYMBOL_GPL(sspm_reserve_mem_get_virt);
 
 phys_addr_t sspm_reserve_mem_get_size(unsigned int id)
 {
-	if (!smp_load_acquire(&sspm_reserved_protected))
+	if (!is_sspm_ready() || !smp_load_acquire(&sspm_reserved_protected))
 		return 0;
 
 	if (id >= NUMS_MEM_ID) {
@@ -219,16 +219,32 @@ int sspm_reserve_memory_publish(void)
 	 */
 	if (!READ_ONCE(sspm_reserved_prepared) ||
 	    smp_load_acquire(&sspm_reserved_protected))
-		panic("SSPM: invalid post-firmware memory publication");
+		return -EINVAL;
 	ret = sspm_set_emi_mpu(sspm_mem_base_phys, sspm_mem_size);
 	if (ret)
-		panic("SSPM: post-firmware protection failed (%d)", ret);
+		return ret;
 	for (id = 0; id < NUMS_MEM_ID; id++) {
 		sspm_reserve_mblock[id].start_phys = sspm_mem_base_phys + offset;
 		sspm_reserve_mblock[id].start_virt = sspm_mem_base_virt + offset;
 		offset += sspm_reserve_mblock[id].size;
 	}
 	smp_store_release(&sspm_reserved_protected, true);
+	return 0;
+}
+
+/* Only the probe's proved-unpublished IPI-constructor failure calls this.
+ * Once callbacks or a firmware view have escaped, this mapping is retained.
+ */
+int sspm_reserve_memory_abort_unpublished(void)
+{
+	if (mt6893_sspm_ipi_published() ||
+	    smp_load_acquire(&sspm_reserved_protected))
+		return -EBUSY;
+	if (READ_ONCE(sspm_reserved_prepared)) {
+		iounmap((void __iomem *)(uintptr_t)sspm_mem_base_virt);
+		sspm_mem_base_virt = 0;
+		WRITE_ONCE(sspm_reserved_prepared, false);
+	}
 	return 0;
 }
 
@@ -262,14 +278,15 @@ EXPORT_SYMBOL_GPL(sspm_sbuf_get);
 int sspm_sbuf_init(void)
 {
 	struct resource *res;
+	struct device *resource_owner = mt6893_sspm_resource_owner();
 	void __iomem *mapping;
 
-	if (!sspm_pdev)
+	if (!sspm_pdev || !resource_owner)
 		return -ENODEV;
 	res = platform_get_resource_byname(sspm_pdev, IORESOURCE_MEM, "sspm_base");
 	if (!res || resource_size(res) < SSPM_SHARE_REGION_BASE + SSPM_SHARE_REGION_SIZE)
 		return -EINVAL;
-	mapping = devm_ioremap_resource(&sspm_pdev->dev, res);
+	mapping = devm_ioremap_resource(resource_owner, res);
 	if (IS_ERR(mapping))
 		return PTR_ERR(mapping);
 	sspm_base = mapping;

@@ -305,6 +305,9 @@ int mtk_mbox_probe(struct platform_device *pdev, struct mtk_mbox_device *mbdev,
 /* Managed IRQ variant: caller must preserve devres for every live client. */
 int mtk_mbox_probe_managed(struct platform_device *pdev,
 		struct mtk_mbox_device *mbdev, unsigned int mbox);
+int mtk_mbox_probe_managed_owner(struct platform_device *pdev,
+		struct mtk_mbox_device *mbdev, unsigned int mbox,
+		struct device *resource_owner);
 void mtk_mbox_clr_index_record(struct mtk_mbox_device *mbdev,
 		unsigned int mbox);
 unsigned int mtk_mbox_get_index_record(struct mtk_mbox_device *mbdev,

@@ -26,4 +26,5 @@
 int sspm_timesync_suspend(void);
 int sspm_timesync_resume(void);
 int sspm_timesync_init(void);
+void sspm_timesync_quarantine(int error);
 #endif // _SSPM_TIMESYNC_H_

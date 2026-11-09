@@ -9211,7 +9211,12 @@ static const struct iommu_domain_ops tb132fu_iommu_k52_panel_domain_ops = {
 };
 
 #define TB132FU_BRIDGE_BYTES 0x02d00000UL
-#define TB132FU_BRIDGE_BASE ((phys_addr_t)0x7a500000)
+/* Immutable after complete bootloader/reservation/PFN admission. This is
+ * metadata, not permission to release backing or bypass a DMA readiness gate.
+ */
+static phys_addr_t tb132fu_bridge_base;
+static struct device_node *tb132fu_bridge_owner;
+static bool tb132fu_bridge_admitted;
 
 static bool tb132fu_native_bridge_overlap(phys_addr_t a, phys_addr_t size,
 					 phys_addr_t b, phys_addr_t other)
@@ -9226,7 +9231,8 @@ static bool tb132fu_native_bridge_overlap(phys_addr_t a, phys_addr_t size,
 
 /* Every enabled reserved-memory extent is checked, not just one reg tuple. */
 static int tb132fu_native_bridge_reservations(struct device_node *parent,
-					    struct device_node **owner)
+					    struct device_node **owner,
+					    phys_addr_t frame_base)
 {
 	struct device_node *node;
 	unsigned int matches = 0;
@@ -9238,12 +9244,14 @@ static int tb132fu_native_bridge_reservations(struct device_node *parent,
 		int bytes, i;
 		bool fb = of_device_is_compatible(node, "mediatek,framebuffer");
 
+		if (of_node_check_flag(node, OF_DYNAMIC))
+			goto bad_node;
 		reg = of_get_property(node, "reg", &bytes);
 		if (fb) {
 			if (++matches != 1 || !reg || bytes != 16 ||
 			    of_property_present(node, "no-map") ||
 			    of_property_present(node, "reusable") ||
-			    !rmem || rmem->base != TB132FU_BRIDGE_BASE ||
+			    !rmem || rmem->base != frame_base ||
 			    rmem->size != TB132FU_BRIDGE_BYTES || rmem->ops)
 				goto bad_node;
 			*owner = of_node_get(node);
@@ -9263,9 +9271,9 @@ static int tb132fu_native_bridge_reservations(struct device_node *parent,
 				    res.start != base || resource_size(&res) != size)
 					goto bad_node;
 				if (fb) {
-					if (base != TB132FU_BRIDGE_BASE || size != TB132FU_BRIDGE_BYTES)
+					if (base != frame_base || size != TB132FU_BRIDGE_BYTES)
 						goto bad_node;
-				} else if (tb132fu_native_bridge_overlap(base, size, TB132FU_BRIDGE_BASE,
+				} else if (tb132fu_native_bridge_overlap(base, size, frame_base,
 							 TB132FU_BRIDGE_BYTES)) {
 					goto bad_node;
 				}
@@ -9273,7 +9281,7 @@ static int tb132fu_native_bridge_reservations(struct device_node *parent,
 		}
 		/* Dynamic reservations also have an allocated runtime extent. */
 		if (!fb && rmem && rmem->size &&
-		    tb132fu_native_bridge_overlap(rmem->base, rmem->size, TB132FU_BRIDGE_BASE, TB132FU_BRIDGE_BYTES))
+		    tb132fu_native_bridge_overlap(rmem->base, rmem->size, frame_base, TB132FU_BRIDGE_BYTES))
 			goto bad_node;
 		if (!reg && !rmem && !of_property_present(node, "size")) {
 			struct property *prop;
@@ -9305,23 +9313,35 @@ static int tb132fu_native_bridge_admit(void)
 	struct device_node *chosen = NULL, *parent = NULL, *owner = NULL;
 	const u8 *tag;
 	const void *ranges;
-	phys_addr_t start, end;
+	phys_addr_t start, end, frame_base = 0, frame_end;
 	unsigned long pfn;
 	bool contained = false;
 	u64 index;
 	u32 value;
 	int length, ret = -EINVAL;
 
+	if (smp_load_acquire(&tb132fu_bridge_admitted))
+		return 0;
 	if (!of_machine_is_compatible("mediatek,MT6893"))
 		return -ENODEV;
 	chosen = of_find_node_by_path("/chosen");
-	if (!chosen)
+	if (!chosen || of_node_check_flag(chosen, OF_DYNAMIC))
 		goto out;
 	tag = of_get_property(chosen, "atag,videolfb", &length);
-	if (!tag || length != 48 || get_unaligned_le64(tag) != TB132FU_BRIDGE_BASE ||
+	if (tag && length >= (int)sizeof(frame_base))
+		frame_base = get_unaligned_le64(tag);
+	if (!tag || length != 48 ||
 	    get_unaligned_le32(tag + 8) != 1 ||
 	    get_unaligned_le32(tag + 16) != TB132FU_BRIDGE_BYTES ||
 	    memcmp(tag + 20, panel, sizeof(panel)))
+		goto out;
+	frame_base = get_unaligned_le64(tag);
+	/* The fitted domain-0 aperture is unchanged: 1 GiB through 4 GiB.
+	 * LK chooses the PA from its own reservation map; CN and ROW differ.
+	 */
+	if (!PAGE_ALIGNED(frame_base) || frame_base < 0x40000000ULL ||
+	    check_add_overflow(frame_base, (phys_addr_t)TB132FU_BRIDGE_BYTES,
+			       &frame_end) || frame_end > 0x100000000ULL)
 		goto out;
 	value = get_unaligned_le32(tag + 12);
 	if (value < 5900 || value > 6100)
@@ -9330,39 +9350,72 @@ static int tb132fu_native_bridge_admit(void)
 
 	parent = of_find_node_by_path("/reserved-memory");
 	if (!parent || !of_device_is_available(parent) ||
+	    of_node_check_flag(parent, OF_DYNAMIC) ||
 	    of_property_read_u32(parent, "#address-cells", &value) || value != 2 ||
 	    of_property_read_u32(parent, "#size-cells", &value) || value != 2)
 		goto out;
 	ranges = of_get_property(parent, "ranges", &length);
 	if (!ranges || length)
 		goto out;
-	ret = tb132fu_native_bridge_reservations(parent, &owner);
+	ret = tb132fu_native_bridge_reservations(parent, &owner, frame_base);
 	if (ret)
 		goto out;
 	ret = -EINVAL;
 	/* ARCH_KEEP_MEMBLOCK is required below; do not use a discarded table. */
-	if (!memblock_is_region_memory(TB132FU_BRIDGE_BASE, TB132FU_BRIDGE_BYTES))
+	if (!memblock_is_region_memory(frame_base, TB132FU_BRIDGE_BYTES))
 		goto out;
 	for_each_reserved_mem_range(index, &start, &end)
-		if (start <= TB132FU_BRIDGE_BASE && end >= TB132FU_BRIDGE_BASE + TB132FU_BRIDGE_BYTES) {
+		if (start <= frame_base && end >= frame_base + TB132FU_BRIDGE_BYTES) {
 			contained = true;
 			break;
 		}
-	if (!contained || region_intersects(TB132FU_BRIDGE_BASE, TB132FU_BRIDGE_BYTES,
+	if (!contained || region_intersects(frame_base, TB132FU_BRIDGE_BYTES,
 				  IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE) != REGION_INTERSECTS)
 		goto out;
 	/* Full reservation, not merely its first PFN or an overlap predicate. */
-	for (pfn = PHYS_PFN(TB132FU_BRIDGE_BASE);
-	     pfn < PHYS_PFN(TB132FU_BRIDGE_BASE + TB132FU_BRIDGE_BYTES); pfn++)
+	for (pfn = PHYS_PFN(frame_base);
+	     pfn < PHYS_PFN(frame_base + TB132FU_BRIDGE_BYTES); pfn++)
 		if (!pfn_valid(pfn) || !pfn_is_map_memory(pfn) ||
 		    !PageReserved(pfn_to_page(pfn)))
 			goto out;
+	/* MM0 probe holds its device lock. Publish one complete immutable
+	 * extent before any provider/DMA client can observe it.
+	 */
+	tb132fu_bridge_base = frame_base;
+	tb132fu_bridge_owner = owner;
+	owner = NULL; /* retained canonical OF reference, not a temporary lookup */
+	smp_store_release(&tb132fu_bridge_admitted, true);
+	pr_info("TB132FU_NATIVE_BRIDGE admitted base=%pap bytes=0x%lx\n",
+		&tb132fu_bridge_base, TB132FU_BRIDGE_BYTES);
 	ret = 0;
 out:
+	if (ret)
+		pr_err_once("TB132FU_NATIVE_BRIDGE refused base=%pap ret=%d before MM0 initialization\n",
+			    &frame_base, ret);
 	of_node_put(owner);
 	of_node_put(parent);
 	of_node_put(chosen);
 	return ret;
+}
+
+/* Read-only metadata for the CRTC/OVL handoff. Callers still need the actual
+ * DMA domain/lease and powered transaction admission before hardware access.
+ * The optional owner receives an OF reference which the caller must put.
+ */
+int tb132fu_native_bootfb_range(phys_addr_t *base, size_t *bytes,
+			       struct device_node **owner)
+{
+	if (owner)
+		*owner = NULL;
+	if (!base || !bytes)
+		return -EINVAL;
+	if (!smp_load_acquire(&tb132fu_bridge_admitted))
+		return -EPROBE_DEFER;
+	*base = READ_ONCE(tb132fu_bridge_base);
+	*bytes = TB132FU_BRIDGE_BYTES;
+	if (owner)
+		*owner = of_node_get(tb132fu_bridge_owner);
+	return 0;
 }
 
 /* SPDX-License-Identifier: GPL-2.0-only */
@@ -9390,12 +9443,14 @@ static void tb132fu_native_bridge_regions(struct device *dev,
 		return;
 	if (stage->data->plat_data != &tb132fu_k52_data_iommu0)
 		panic("TB132FU native reservation provider mismatch");
-	region = iommu_alloc_resv_region(TB132FU_BRIDGE_BASE,
+	region = iommu_alloc_resv_region(tb132fu_bridge_base,
 		TB132FU_BRIDGE_BYTES, IOMMU_READ | IOMMU_WRITE,
-		IOMMU_RESV_DIRECT, GFP_KERNEL);
-	/* The void callback cannot report allocation failure to the core. */
-	if (!region)
-		panic("TB132FU native framebuffer bridge reservation allocation failed");
+		IOMMU_RESV_DIRECT, GFP_KERNEL | __GFP_NOFAIL);
+	/* The core's void callback cannot propagate allocation failure. This
+	 * mandatory descriptor is a tiny process-context allocation: wait for
+	 * memory rather than omit the live reservation or reset the device.
+	 */
+	BUILD_BUG_ON(sizeof(*region) > PAGE_SIZE);
 	list_add_tail(&region->list, head);
 }
 
@@ -10195,10 +10250,15 @@ int mtk_iommu_k52_first_panel_bridge_ready(struct device *dev)
 	struct iommu_domain *domain;
 	struct iommu_resv_region *region;
 	LIST_HEAD(regions);
+	phys_addr_t frame_base;
+	size_t frame_bytes;
 	u64 address;
 	unsigned int count = 0;
 	int ret;
 
+	ret = tb132fu_native_bootfb_range(&frame_base, &frame_bytes, NULL);
+	if (ret)
+		return ret;
 	ret = mtk_iommu_k52_first_panel_dma_ready(dev);
 	if (ret)
 		return ret;
@@ -10213,8 +10273,8 @@ int mtk_iommu_k52_first_panel_bridge_ready(struct device *dev)
 	ret = 0;
 	list_for_each_entry(region, &regions, list) {
 		count++;
-		if (region->start != TB132FU_BRIDGE_BASE ||
-		    region->length != TB132FU_BRIDGE_BYTES ||
+		if (region->start != frame_base ||
+		    region->length != frame_bytes ||
 		    region->type != IOMMU_RESV_DIRECT ||
 		    region->prot != (IOMMU_READ | IOMMU_WRITE))
 			ret = -EXDEV;
@@ -10223,8 +10283,8 @@ int mtk_iommu_k52_first_panel_bridge_ready(struct device *dev)
 	if (ret || count != 1)
 		return ret ? ret : -ENOENT;
 	/* Core DIRECT setup may skip an existing nonidentity mapping. Check all. */
-	for (address = TB132FU_BRIDGE_BASE;
-	     address < TB132FU_BRIDGE_BASE + TB132FU_BRIDGE_BYTES;
+	for (address = frame_base;
+	     address < frame_base + frame_bytes;
 	     address += SZ_4K)
 		if (iommu_iova_to_phys(domain, address) != address)
 			return -EFAULT;

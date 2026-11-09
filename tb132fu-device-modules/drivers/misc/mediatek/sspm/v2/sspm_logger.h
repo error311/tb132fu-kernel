@@ -12,4 +12,5 @@ extern void sspm_log_lastk_recv(unsigned int exists);
 extern unsigned int sspm_logger_init(phys_addr_t start,
 	phys_addr_t limit);
 extern int sspm_logger_init_done(void);
+void sspm_logger_quarantine(void);
 #endif

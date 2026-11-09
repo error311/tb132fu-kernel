@@ -32,6 +32,8 @@
 #include <linux/limits.h>
 #include <linux/of_platform.h>
 #include <linux/workqueue.h>
+#include <linux/wait.h>
+#include <linux/completion.h>
 #include <soc/mediatek/mt6893_sspm_owner.h>
 #include <linux/tb132fu_screen_stage.h>
 
@@ -51,6 +53,9 @@
 #include "sspm_sysfs.h"
 #include "sspm_reservedmem.h"
 #include "sspm_timesync.h"
+#if SSPM_LOGGER_SUPPORT
+#include "sspm_logger.h"
+#endif
 
 #define SEM_TIMEOUT	5000
 #define SSPM_INIT_FLAG	0x1
@@ -63,6 +68,90 @@ int sspm_plt_ackdata;
 static struct workqueue_struct *sspm_workqueue;
 static atomic_t sspm_dev_inited = ATOMIC_INIT(0);
 static unsigned int sspm_ready;
+static struct device *sspm_resources;
+static struct device *sspm_platform_ref;
+static bool sspm_ipi_published;
+static int sspm_first_error;
+static atomic_t sspm_transport_users = ATOMIC_INIT(0);
+static DECLARE_WAIT_QUEUE_HEAD(sspm_transport_idle);
+static DEFINE_SPINLOCK(sspm_work_admission_lock);
+static DEFINE_MUTEX(sspm_quarantine_lock);
+static bool sspm_quiesced;
+static void sspm_quarantine_work(struct work_struct *work);
+static DECLARE_WORK(sspm_quarantine, sspm_quarantine_work);
+module_param_named(fitted_sspm_error, sspm_first_error, int, 0444);
+module_param_named(fitted_sspm_published, sspm_ipi_published, bool, 0444);
+
+int mt6893_sspm_transport_error(struct mtk_ipi_device *ipidev)
+{
+	int error;
+
+	if (ipidev != &sspm_ipidev)
+		return 0;
+	error = READ_ONCE(sspm_first_error);
+	/* A failed published owner cannot be retried as a dependency defer. */
+	return error == -EPROBE_DEFER ? -ESHUTDOWN : error;
+}
+
+int mt6893_sspm_transport_get(struct mtk_ipi_device *ipidev)
+{
+	int error;
+
+	if (ipidev != &sspm_ipidev)
+		return 0;
+	error = mt6893_sspm_transport_error(ipidev);
+	if (error)
+		return error;
+	if (!READ_ONCE(sspm_ipi_published))
+		return -ENODEV;
+	atomic_inc(&sspm_transport_users);
+	smp_mb__after_atomic();
+	error = mt6893_sspm_transport_error(ipidev);
+	if (error) {
+		mt6893_sspm_transport_put(ipidev);
+		return error;
+	}
+	return 1;
+}
+
+void mt6893_sspm_transport_put(struct mtk_ipi_device *ipidev)
+{
+	if (ipidev == &sspm_ipidev && atomic_dec_and_test(&sspm_transport_users))
+		wake_up_all(&sspm_transport_idle);
+}
+
+void mt6893_sspm_fail(int error)
+{
+	unsigned long flags;
+	bool first;
+
+	if (!error)
+		return;
+	if (error > 0)
+		error = -EIO;
+	/* Atomic timeout callbacks may hold a mailbox pin lock. Only close
+	 * admission and queue process-context drain here; never sleep/reset.
+	 */
+	spin_lock_irqsave(&sspm_work_admission_lock, flags);
+	first = cmpxchg(&sspm_first_error, 0, error) == 0;
+	smp_store_release(&sspm_ready, 0);
+	spin_unlock_irqrestore(&sspm_work_admission_lock, flags);
+	if (first)
+		pr_err("SSPM: unavailable error=%d published=%u\n", error,
+			READ_ONCE(sspm_ipi_published));
+	if (READ_ONCE(sspm_ipi_published))
+		queue_work(system_unbound_wq, &sspm_quarantine);
+}
+
+struct device *mt6893_sspm_resource_owner(void)
+{
+	return READ_ONCE(sspm_resources);
+}
+
+bool mt6893_sspm_ipi_published(void)
+{
+	return READ_ONCE(sspm_ipi_published);
+}
 
 /*
  * acquire a hardware semaphore
@@ -150,9 +239,17 @@ EXPORT_SYMBOL_GPL(release_sspm_semaphore);
  */
 void sspm_schedule_work(struct sspm_work_struct *sspm_ws)
 {
-	if (!is_sspm_ready() || !sspm_ws)
-		panic("SSPM: work submitted before completed owner admission");
-	queue_work(sspm_workqueue, &sspm_ws->work);
+	unsigned long flags;
+	bool accepted = false;
+
+	spin_lock_irqsave(&sspm_work_admission_lock, flags);
+	if (is_sspm_ready() && sspm_ws && sspm_workqueue) {
+		queue_work(sspm_workqueue, &sspm_ws->work);
+		accepted = true;
+	}
+	spin_unlock_irqrestore(&sspm_work_admission_lock, flags);
+	if (!accepted)
+		pr_err_ratelimited("SSPM: work refused before readiness or after failure\n");
 }
 EXPORT_SYMBOL_GPL(sspm_schedule_work);
 
@@ -161,40 +258,74 @@ EXPORT_SYMBOL_GPL(sspm_schedule_work);
  */
 unsigned int is_sspm_ready(void)
 {
-	return smp_load_acquire(&sspm_ready);
+	return !READ_ONCE(sspm_first_error) && smp_load_acquire(&sspm_ready);
 }
 EXPORT_SYMBOL_GPL(is_sspm_ready);
 
 /* Included in the real builtin SSPM helper, replacing its old init/probe. */
 static bool sspm_owner_guard_installed;
 static bool sspm_owner_live;
-static bool sspm_owner_retry;
 static bool sspm_firmware_init_done;
 static bool sspm_protection_started;
 
-static void mt6893_sspm_initial_release(void *data)
+static int sspm_failed_owner_pm(struct notifier_block *nb,
+				unsigned long action, void *unused)
 {
-	/* Registered first and released last, after every managed IRQ/map.
-	 * Do not expose a new probe attempt while old IRQ devres still exists.
+	/* Failed platform binding has no device PM callbacks. The independent
+	 * owner still holds firmware-visible hardware, so system sleep must not
+	 * bypass its unavailable handshake. Healthy automatic PM is unchanged.
 	 */
-	if (READ_ONCE(sspm_owner_retry))
-		atomic_set(&sspm_dev_inited, 0);
+	if ((action == PM_SUSPEND_PREPARE || action == PM_HIBERNATION_PREPARE ||
+	     action == PM_RESTORE_PREPARE) && READ_ONCE(sspm_first_error) &&
+	    READ_ONCE(sspm_resources) &&
+	    (READ_ONCE(sspm_owner_live) || READ_ONCE(sspm_ipi_published)))
+		return NOTIFY_BAD;
+	return NOTIFY_DONE;
 }
 
-static void mt6893_sspm_owner_release(void *data)
+static struct notifier_block sspm_failed_owner_pm_notifier = {
+	.notifier_call = sspm_failed_owner_pm,
+};
+
+static int sspm_resources_create(struct platform_device *pdev)
 {
-	/* This is deliberately a first-test, non-removable builtin owner.
-	 * The real callback/channel/logger teardown has not been qualified.
-	 * This action is installed after all cfg/sbuf/mailbox devres, therefore
-	 * it executes before any live IRQ or register mapping can be released.
+	struct device *owner;
+
+	if (sspm_resources || sspm_platform_ref)
+		return -EBUSY;
+	owner = root_device_register("tb132fu-sspm-resources");
+	if (IS_ERR(owner))
+		return PTR_ERR(owner);
+	sspm_platform_ref = get_device(&pdev->dev);
+	sspm_resources = owner;
+	return 0;
+}
+
+static int sspm_resources_release_unpublished(void)
+{
+	/* Caller proved no IPI callback/firmware publication. Device deletion
+	 * synchronously frees/synchronizes IRQs before clearing mailbox owners
+	 * and releasing their earlier maps. Never unregister after publication.
 	 */
-	if (READ_ONCE(sspm_owner_live))
-		panic("SSPM: refusing teardown of published builtin owner");
+	if (READ_ONCE(sspm_ipi_published))
+		return -EBUSY;
+	if (sspm_resources) {
+		root_device_unregister(sspm_resources);
+		sspm_resources = NULL;
+	}
+	put_device(sspm_platform_ref);
+	sspm_platform_ref = NULL;
 	WRITE_ONCE(sspm_owner_guard_installed, false);
+	WRITE_ONCE(sspm_owner_live, false);
+	return 0;
 }
 
 int mt6893_sspm_owner_begin_write(struct device *consumer)
 {
+	int ret = mt6893_sspm_transport_error(&sspm_ipidev);
+
+	if (ret)
+		return ret;
 	/* Probe holds the consumer device lock and its exclusive owner claim.
 	 * Private memory preparation calls this before handing PLT its view.
 	 */
@@ -216,6 +347,8 @@ int mt6893_sspm_owner_begin_protection(struct device *consumer)
 	 */
 	if (!sspm_pdev || consumer != &sspm_pdev->dev)
 		return -ENODEV;
+	if (mt6893_sspm_transport_error(&sspm_ipidev))
+		return mt6893_sspm_transport_error(&sspm_ipidev);
 	if (!READ_ONCE(sspm_owner_guard_installed) ||
 	    !READ_ONCE(sspm_owner_live) || !READ_ONCE(sspm_firmware_init_done))
 		return -EACCES;
@@ -225,6 +358,37 @@ int mt6893_sspm_owner_begin_protection(struct device *consumer)
 	return 0;
 }
 
+static void sspm_quarantine_work(struct work_struct *work)
+{
+	unsigned int i;
+	int error = mt6893_sspm_transport_error(&sspm_ipidev);
+
+	if (!error || !READ_ONCE(sspm_ipi_published))
+		return;
+	mutex_lock(&sspm_quarantine_lock);
+	if (sspm_quiesced)
+		goto out;
+	sspm_timesync_quarantine(error);
+#if SSPM_LOGGER_SUPPORT
+	sspm_logger_quarantine();
+#endif
+	/* Cancellation wakeups are not firmware ACKs: the transport checks the
+	 * sticky error after waking and before dispatching a successful result.
+	 */
+	for (i = 0; i < sspm_mboxdev.recv_count; i++)
+		complete_all(&sspm_mboxdev.pin_recv_table[i].notify);
+	if (sspm_workqueue)
+		flush_workqueue(sspm_workqueue);
+	wait_event(sspm_transport_idle, !atomic_read(&sspm_transport_users));
+	for (i = 0; i < SSPM_MBOX_TOTAL; i++)
+		disable_irq(sspm_mboxdev.info_table[i].irq_num);
+	/* No unregister, unmap, table free, retry or fake ready publication. */
+	sspm_quiesced = true;
+	pr_err("SSPM: error=%d operations drained; backing retained until reboot\n", error);
+out:
+	mutex_unlock(&sspm_quarantine_lock);
+}
+
 static void sspm_screen_checkpoint(enum tb132fu_screen_phase phase)
 {
 	int ret;
@@ -232,7 +396,8 @@ static void sspm_screen_checkpoint(enum tb132fu_screen_phase phase)
 	pr_info("TB132FU_SSPM checkpoint=%u ready=%u\n", phase, is_sspm_ready());
 	ret = tb132fu_screen_stage(phase);
 	if (ret)
-		panic("SSPM: diagnostic screen failed phase=%u ret=%d", phase, ret);
+		pr_err_ratelimited("SSPM: diagnostic checkpoint refused phase=%u ret=%d\n",
+			phase, ret);
 }
 
 static int sspm_module_init(const struct sspm_boot_memory *view)
@@ -246,18 +411,19 @@ static int sspm_module_init(const struct sspm_boot_memory *view)
 	if (ret)
 		return ret;
 	ret = sspm_plt_init(view);
-	if (ret) {
-		/* Preserve the returned-error card briefly; failure stays fatal. */
-		msleep(3000);
+	if (ret)
 		return ret;
-	}
+	ret = mt6893_sspm_transport_error(&sspm_ipidev);
+	if (ret)
+		return ret;
 	ret = sspm_timesync_init();
 	pr_info("TB132FU_SSPM_OP op=%s ret=%d aux=%u\n", "timesync", ret, 0U);
 	sspm_screen_checkpoint(TB132FU_SCREEN_SSPM_TIMESYNC_RESULT);
-	if (ret) {
-		msleep(3000);
+	if (ret)
 		return ret;
-	}
+	ret = mt6893_sspm_transport_error(&sspm_ipidev);
+	if (ret)
+		return ret;
 	WRITE_ONCE(sspm_firmware_init_done, true);
 	return sspm_reserve_memory_publish();
 }
@@ -267,25 +433,33 @@ static int sspm_device_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct resource *res;
 	struct sspm_boot_memory view = {};
+	unsigned long flags;
 	int i, ret;
 
 	if (!dev->of_node || !of_machine_is_compatible("lenovo,tb132fu") ||
 	    of_node_check_flag(dev->of_node, OF_DYNAMIC) ||
 	    !of_device_is_compatible(dev->of_node, "mediatek,sspm"))
 		return -ENODEV;
+	if (READ_ONCE(sspm_first_error))
+		return -ESHUTDOWN;
 	if (atomic_cmpxchg(&sspm_dev_inited, 0, 1))
 		return -EBUSY;
-	WRITE_ONCE(sspm_owner_retry, false);
-	ret = devm_add_action_or_reset(dev, mt6893_sspm_initial_release, NULL);
+	/* A missing real protection supplier must defer before callbacks or
+	 * firmware memory escape, not become a post-publication error.
+	 */
+	ret = mtk_emimpu_admit_sspm(dev);
 	if (ret)
-		return ret;
+		goto fail;
+	ret = sspm_resources_create(pdev);
+	if (ret)
+		goto fail;
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "cfgreg");
 	if (!res || resource_size(res) < SSPM_CFG_OFS_SEMA + sizeof(u32) ||
 	    resource_size(res) > UINT_MAX) {
 		ret = -EINVAL;
 		goto fail;
 	}
-	sspmreg.cfg = devm_ioremap_resource(dev, res);
+	sspmreg.cfg = devm_ioremap_resource(sspm_resources, res);
 	if (IS_ERR(sspmreg.cfg)) {
 		ret = PTR_ERR(sspmreg.cfg);
 		goto fail;
@@ -301,7 +475,11 @@ static int sspm_device_probe(struct platform_device *pdev)
 	if (ret)
 		goto fail;
 	for (i = 0; i < SSPM_MBOX_TOTAL; i++) {
-		ret = mtk_mbox_probe_managed(pdev, &sspm_mboxdev, i);
+		ret = mtk_mbox_probe_managed_owner(pdev, &sspm_mboxdev, i,
+						sspm_resources);
+		if (ret)
+			goto fail;
+		ret = mt6893_sspm_transport_error(&sspm_ipidev);
 		if (ret)
 			goto fail;
 	}
@@ -310,10 +488,9 @@ static int sspm_device_probe(struct platform_device *pdev)
 		ret = -ENOMEM;
 		goto fail;
 	}
-	/* No later devm mappings/resources may be added after this guard. */
-	ret = devm_add_action_or_reset(dev, mt6893_sspm_owner_release, NULL);
-	if (ret)
-		goto fail;
+	/* Independent devres owner: failed platform binding cannot free live
+	 * mailbox maps/IRQs after IPI callback publication.
+	 */
 	WRITE_ONCE(sspm_owner_guard_installed, true);
 	/* Validate/map privately and arm the permanent guard before handing
 	 * PLT its first-block view. Generic getters remain zero until policy.
@@ -326,6 +503,11 @@ static int sspm_device_probe(struct platform_device *pdev)
 				     SSPM_IPI_COUNT);
 	if (ret)
 		goto fail;
+	/* The constructor has no fallible work after publishing its callbacks. */
+	WRITE_ONCE(sspm_ipi_published, true);
+	ret = mt6893_sspm_transport_error(&sspm_ipidev);
+	if (ret)
+		goto fail;
 	ret = mtk_ipi_register(&sspm_ipidev, IPIS_C_PLATFORM, NULL, NULL,
 			      &sspm_plt_ackdata);
 	if (ret)
@@ -336,11 +518,33 @@ static int sspm_device_probe(struct platform_device *pdev)
 	/* The only ready=true publication: every actual initialization returned
 	 * success. Admission additionally requires that core binding completed.
 	 */
-	smp_store_release(&sspm_ready, 1);
+	spin_lock_irqsave(&sspm_work_admission_lock, flags);
+	ret = mt6893_sspm_transport_error(&sspm_ipidev);
+	if (!ret)
+		smp_store_release(&sspm_ready, 1);
+	spin_unlock_irqrestore(&sspm_work_admission_lock, flags);
+	if (ret)
+		goto fail;
+	sspm_screen_checkpoint(TB132FU_SCREEN_SSPM_READY);
 	return 0;
 fail:
-	if (READ_ONCE(sspm_owner_live))
-		panic("SSPM: initialization failed after publication (%d)", ret);
+	if (READ_ONCE(sspm_ipi_published)) {
+		mt6893_sspm_fail(ret);
+		flush_work(&sspm_quarantine);
+		/* Return the functional failure. The independent resource owner,
+		 * original pdev reference, IPI tables and firmware mapping remain.
+		 */
+		return ret;
+	}
+	if (sspm_reserve_memory_abort_unpublished()) {
+		/* Unexpected publication evidence is not permission to release it. */
+		mt6893_sspm_fail(ret);
+		return ret;
+	}
+	if (sspm_resources_release_unpublished()) {
+		mt6893_sspm_fail(ret);
+		return ret;
+	}
 	if (sspm_workqueue) {
 		destroy_workqueue(sspm_workqueue);
 		sspm_workqueue = NULL;
@@ -352,8 +556,18 @@ fail:
 	 * Permission errors/partial firmware updates must not silently retry.
 	 */
 	if (ret == -EPROBE_DEFER)
-		WRITE_ONCE(sspm_owner_retry, true);
+		atomic_set(&sspm_dev_inited, 0);
+	else
+		mt6893_sspm_fail(ret);
 	return ret;
+}
+
+static void sspm_device_remove(struct platform_device *pdev)
+{
+	/* Binding may disappear, retained backing may not. Queue asynchronous
+	 * quiescence without waiting under the driver-core device lock.
+	 */
+	mt6893_sspm_fail(-ESHUTDOWN);
 }
 
 EXPORT_SYMBOL_GPL(sspm_ipidev);
@@ -361,12 +575,24 @@ EXPORT_SYMBOL_GPL(sspm_ipidev);
 #ifdef CONFIG_PM
 static int sspm_suspend(struct device *dev)
 {
-	return sspm_timesync_suspend();
+	int ret = mt6893_sspm_transport_error(&sspm_ipidev);
+
+	if (!ret)
+		ret = sspm_timesync_suspend();
+	if (ret)
+		mt6893_sspm_fail(ret);
+	return ret;
 }
 
 static int sspm_resume(struct device *dev)
 {
-	return sspm_timesync_resume();
+	int ret = mt6893_sspm_transport_error(&sspm_ipidev);
+
+	if (!ret)
+		ret = sspm_timesync_resume();
+	if (ret)
+		mt6893_sspm_fail(ret);
+	return ret;
 }
 
 static const struct dev_pm_ops sspm_dev_pm_ops = {
@@ -387,7 +613,7 @@ static const struct platform_device_id sspm_id_table[] = {
 
 static struct platform_driver mtk_sspm_driver = {
 	.probe = sspm_device_probe,
-	.remove = NULL,
+	.remove = sspm_device_remove,
 	.shutdown = NULL,
 	.suspend = NULL,
 	.resume = NULL,
@@ -410,19 +636,22 @@ static int __init sspm_pdrv_init(void)
 {
 	int ret;
 
-	/* The exact root archive orders EMI6s before this SSPM6s call.
-	 * A completed phase2 is required by the screen state machine. No early
-	 * probe or asynchronous retry may silently replace this diagnostic.
+	/* Registration may complete before a real supplier can bind. Functional
+	 * readiness remains published only by the successful probe itself.
 	 */
+	ret = register_pm_notifier(&sspm_failed_owner_pm_notifier);
+	if (ret)
+		return ret;
 	sspm_screen_checkpoint(TB132FU_SCREEN_BEFORE_SSPM);
 	ret = platform_driver_register(&mtk_sspm_driver);
-	if (ret)
-		panic("SSPM: diagnostic driver registration failed (%d)", ret);
+	if (ret) {
+		unregister_pm_notifier(&sspm_failed_owner_pm_notifier);
+		return ret;
+	}
 	if (!sspm_pdev || !is_sspm_ready() ||
 	    READ_ONCE(sspm_pdev->dev.driver) != &mtk_sspm_driver.driver ||
 	    !READ_ONCE(sspm_owner_live) || sspm_lock_emi_mpu())
-		panic("SSPM: diagnostic requires completed protected provider binding");
-	sspm_screen_checkpoint(TB132FU_SCREEN_SSPM_READY);
+		pr_info("SSPM: registered; protected provider binding unavailable or pending\n");
 	return 0;
 }
 
@@ -440,6 +669,9 @@ int mt6893_sspm_startup_admit(struct device *consumer)
 		return -ENODEV;
 	if (of_property_count_u32_elems(consumer->of_node, "lenovo,thermal-sspm") != 1)
 		return -EINVAL;
+	ret = mt6893_sspm_transport_error(&sspm_ipidev);
+	if (ret)
+		return ret;
 	node = of_parse_phandle(consumer->of_node, "lenovo,thermal-sspm", 0);
 	if (!node)
 		return -EINVAL;
@@ -457,6 +689,9 @@ int mt6893_sspm_startup_admit(struct device *consumer)
 		return -EINVAL;
 	}
 	device_lock(&supplier->dev);
+	ret = mt6893_sspm_transport_error(&sspm_ipidev);
+	if (ret)
+		goto out_unlock;
 	if (!device_is_bound(&supplier->dev) ||
 	    supplier->dev.driver != &mtk_sspm_driver.driver ||
 	    READ_ONCE(sspm_pdev) != supplier || !smp_load_acquire(&sspm_ready)) {

@@ -11669,7 +11669,8 @@ static int tb132fu_white_storage_preflight(struct mtk_drm_crtc *mtk_crtc,
 	struct mtk_ddp_comp *left, *right;
 	struct mtk_drm_gem_obj *gem;
 	struct mtk_tb132fu_ovl_status live_left = {0}, live_right = {0};
-	phys_addr_t fb_base;
+	phys_addr_t fb_base, admitted_base;
+	size_t admitted_bytes;
 	u64 fb_end, iova, last;
 	u32 vramsize, left_guard, right_guard;
 	bool used[TB132FU_FB_SLICES] = {0};
@@ -11713,8 +11714,14 @@ static int tb132fu_white_storage_preflight(struct mtk_drm_crtc *mtk_crtc,
 	}
 	fb_base = tag->fb_base;
 	vramsize = tag->vram;
-	reserved = of_find_node_by_path("/reserved-memory/mblock-20-framebuffer");
-	ret = reserved ? of_address_to_resource(reserved, 0, &res) : -ENODATA;
+	ret = tb132fu_native_bootfb_range(&admitted_base, &admitted_bytes,
+					 &reserved);
+	if (ret || admitted_base != fb_base || admitted_bytes != vramsize) {
+		of_node_put(reserved);
+		of_node_put(chosen);
+		return ret ?: -ENODATA;
+	}
+	ret = of_address_to_resource(reserved, 0, &res);
 	if (ret || res.start != fb_base || resource_size(&res) != vramsize ||
 	    check_add_overflow((u64)fb_base, (u64)vramsize, &fb_end)) {
 		of_node_put(reserved);
@@ -12160,7 +12167,7 @@ static int tb132fu_native_crtc_takeover(struct mtk_drm_crtc *mtk_crtc,
 {
 	struct mtk_drm_private *priv = mtk_crtc->base.dev->dev_private;
 	struct mtk_ddp_comp *comp;
-	int i, j;
+	int i, j, ret, ovls = 0;
 
 	if (!handle || drm_crtc_index(&mtk_crtc->base) != 0 ||
 	    mtk_crtc->ddp_mode != DDP_MAJOR ||
@@ -12171,14 +12178,35 @@ static int tb132fu_native_crtc_takeover(struct mtk_drm_crtc *mtk_crtc,
 		return -EOPNOTSUPP;
 
 	mtk_crtc_enable_iommu(mtk_crtc, handle);
-	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j)
-		mtk_ddp_comp_io_cmd(comp, handle, OVL_REPLACE_BOOTUP_MVA,
-				    &priv->fb_info);
-	if (mtk_crtc->is_dual_pipe) {
-		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j)
-			mtk_ddp_comp_io_cmd(comp, handle,
-				OVL_REPLACE_BOOTUP_MVA, &priv->fb_info);
+	for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
+		if (!comp)
+			return -ENODEV;
+		if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
+			continue;
+		ret = mtk_ddp_comp_io_cmd(comp, handle, OVL_REPLACE_BOOTUP_MVA,
+					   &priv->fb_info);
+		if (ret)
+			return ret;
+		ovls++;
 	}
+	if (mtk_crtc->is_dual_pipe) {
+		for_each_comp_in_dual_pipe(comp, mtk_crtc, i, j) {
+			if (!comp)
+				return -ENODEV;
+			if (mtk_ddp_comp_get_type(comp->id) != MTK_DISP_OVL)
+				continue;
+			ret = mtk_ddp_comp_io_cmd(comp, handle,
+				OVL_REPLACE_BOOTUP_MVA, &priv->fb_info);
+			if (ret)
+				return ret;
+			ovls++;
+		}
+	}
+	if (!ovls)
+		return -ENODEV;
+	/* Caller discards an unsubmitted packet on error. No completed DMA or
+	 * backing retirement is claimed by queueing this handoff.
+	 */
 	dev_info(mtk_crtc->base.dev->dev,
 		"R61 direct display takeover queued; awaiting checked flush\n");
 	return 0;
