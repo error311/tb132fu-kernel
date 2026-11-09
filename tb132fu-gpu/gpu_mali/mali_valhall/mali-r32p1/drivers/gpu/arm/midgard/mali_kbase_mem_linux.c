@@ -1360,7 +1360,10 @@ retry:
 	return 0;
 
 err_unmap_attachment:
-	kbase_mem_umm_unmap_attachment(kctx, alloc);
+	/* The table was acquired, but usage is published only on success. */
+	dma_buf_unmap_attachment_unlocked(alloc->imported.umm.dma_attachment,
+					 alloc->imported.umm.sgt, DMA_BIDIRECTIONAL);
+	alloc->imported.umm.sgt = NULL;
 
 	return err;
 }
@@ -1597,6 +1600,17 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 
 	reg->cpu_alloc = kbase_mem_phy_alloc_get(reg->gpu_alloc);
 
+	/* From here the allocation owns both acquisitions, including failures
+	 * before flags validation, ION import or attachment mapping completes.
+	 */
+	reg->gpu_alloc->nents = 0;
+	reg->gpu_alloc->imported.umm.sgt = NULL;
+	reg->gpu_alloc->imported.umm.dma_buf = dma_buf;
+	reg->gpu_alloc->imported.umm.dma_attachment = dma_attachment;
+	reg->gpu_alloc->imported.umm.current_mapping_usage_count = 0;
+	reg->gpu_alloc->imported.umm.need_sync = need_sync;
+	reg->gpu_alloc->imported.umm.kctx = kctx;
+
 	if (kbase_update_region_flags(kctx, reg, *flags) != 0)
 		goto error_out;
 
@@ -1614,29 +1628,23 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 		reg->flags |= KBASE_REG_IMPORT_PAD;
 
 	reg->gpu_alloc->type = KBASE_MEM_TYPE_IMPORTED_UMM;
-	reg->gpu_alloc->imported.umm.sgt = NULL;
-	reg->gpu_alloc->imported.umm.dma_buf = dma_buf;
-	reg->gpu_alloc->imported.umm.dma_attachment = dma_attachment;
-	reg->gpu_alloc->imported.umm.current_mapping_usage_count = 0;
-	reg->gpu_alloc->imported.umm.need_sync = need_sync;
-	reg->gpu_alloc->imported.umm.kctx = kctx;
 	reg->extension = 0;
 
 #if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
 	/* 64-bit address range is the max */
 	if (*va_pages > (U64_MAX / PAGE_SIZE))
-		return NULL;
+		goto error_out;
 
 	if (kctx->kbdev->client == NULL) {
 		dev_warn(kctx->kbdev->dev, "invalid ion client!\n");
-		return NULL;
+		goto error_out;
 	}
 
 	ion_handle = ion_import_dma_buf(kctx->kbdev->client, dma_buf);
 
 	if (IS_ERR(ion_handle)) {
 		dev_warn(kctx->kbdev->dev, "import ion handle failed!\n");
-		return NULL;
+		goto error_out;
 	}
 
 	reg->gpu_alloc->imported.umm.ion_client = kctx->kbdev->client;
@@ -1646,20 +1654,15 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 	if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND)) {
 		int err;
 
-		reg->gpu_alloc->imported.umm.current_mapping_usage_count = 1;
-
 		err = kbase_mem_umm_map_attachment(kctx, reg);
 		if (err) {
-#if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
-			ion_free(kctx->kbdev->client, ion_handle);
-			ion_handle = NULL;
-#endif
 			dev_warn(kctx->kbdev->dev,
 				 "Failed to map dma-buf %pK on GPU: %d\n",
 				 dma_buf, err);
 			goto error_out;
 		}
 
+		reg->gpu_alloc->imported.umm.current_mapping_usage_count = 1;
 		*flags |= KBASE_MEM_IMPORT_HAVE_PAGES;
 	}
 
@@ -1668,7 +1671,11 @@ static struct kbase_va_region *kbase_mem_from_umm(struct kbase_context *kctx,
 error_out:
 	kbase_mem_phy_alloc_put(reg->gpu_alloc);
 	kbase_mem_phy_alloc_put(reg->cpu_alloc);
+	goto free_region;
 no_alloc:
+	dma_buf_detach(dma_buf, dma_attachment);
+	dma_buf_put(dma_buf);
+free_region:
 	kfree(reg);
 
 	return NULL;
@@ -1891,10 +1898,19 @@ KERNEL_VERSION(4, 5, 0) > LINUX_VERSION_CODE
 	return reg;
 
 unwind_dma_map:
-	while (i--) {
-		dma_unmap_page(kctx->kbdev->dev,
-				user_buf->dma_addrs[i],
-				PAGE_SIZE, DMA_BIDIRECTIONAL);
+	{
+		long mapped_pages = i;
+		unsigned long remaining = user_buf->size;
+		unsigned long offset = user_buf->address & ~PAGE_MASK;
+
+		for (i = 0; i < mapped_pages; i++) {
+			unsigned long length = KBASE_MIN(PAGE_SIZE - offset, remaining);
+
+			dma_unmap_page(kctx->kbdev->dev, user_buf->dma_addrs[i],
+					length, DMA_BIDIRECTIONAL);
+			remaining -= length;
+			offset = 0;
+		}
 	}
 fault_mismatch:
 	if (pages) {

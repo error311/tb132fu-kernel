@@ -1627,6 +1627,11 @@ struct ion_dma_buf_attachment {
 	struct device *dev;
 	struct sg_table *table;
 	struct list_head list;
+	/* Generic cache sync readiness is separate from DMA-API ownership:
+	 * the GPU's physical-table clone never owns a dma_map_sgtable inverse.
+	 * Both publication and retirement serialize with CPU access below.
+	 */
+	bool sync_ready;
 #ifdef TB132FU_ION_CAMERA_OWNED
 	bool camera;
 	struct dma_buf_attachment *attachment;
@@ -1889,6 +1894,7 @@ static int ion_dma_buf_attach(struct dma_buf *dmabuf,
 
 	a->table = table;
 	a->dev = attachment->dev;
+	a->sync_ready = false;
 #ifdef TB132FU_ION_CAMERA_OWNED
 	/* Classify before publication: CPU cache callbacks must never sync an
 	 * unmapped camera table through the generic legacy branch.
@@ -2103,8 +2109,13 @@ static struct sg_table *ion_map_dma_buf(struct dma_buf_attachment *attachment,
 		pr_debug("%s heap type:%d\n", __func__,
 			 buffer->heap->type);
 		table = a->table;
-		if (clone_sg_table(buffer->sg_table, table))
+		mutex_lock(&buffer->lock);
+		if (clone_sg_table(buffer->sg_table, table)) {
+			mutex_unlock(&buffer->lock);
 			return ERR_PTR(-EINVAL);
+		}
+		a->sync_ready = true;
+		mutex_unlock(&buffer->lock);
 	} else {
 #if !defined(ION_NOT_SUPPORT_RETRY)
 retry:
@@ -2137,14 +2148,17 @@ retry:
 								ret = -EINVAL;
 						}
 					}
-					mutex_unlock(&buffer->lock);
-					if (ret)
+					if (ret) {
+						mutex_unlock(&buffer->lock);
 						return ERR_PTR(ret);
+					}
 
 					dma_sync_sg_for_device(attachment->dev,
 							       a->table->sgl,
 							       a->table->nents,
 							       direction);
+					a->sync_ready = true;
+					mutex_unlock(&buffer->lock);
 
 					return a->table;
 				}
@@ -2229,8 +2243,11 @@ retry:
 				       dev_name(a->dev), ret);
 				return ERR_PTR(ret);
 			}
+			mutex_lock(&buffer->lock);
 			a->dma_direction = direction;
 			a->dma_mapped = true;
+			a->sync_ready = true;
+			mutex_unlock(&buffer->lock);
 #ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
 			tb132fu_v82_afbc_event("display_ready", buffer,
 					 a->dev, direction, a->dma_attrs, 0,
@@ -2273,6 +2290,7 @@ retry:
 			mutex_unlock(&buffer->lock);
 			return ERR_PTR(-EINVAL);
 		}
+		a->sync_ready = true;
 		mutex_unlock(&buffer->lock);
 #ifdef MTK_ION_MAPPING_PERF_DEBUG
 		if (buffer->sg_table && ((end - start) /
@@ -2329,19 +2347,21 @@ static void ion_unmap_dma_buf(struct dma_buf_attachment *attachment,
 	}
 #endif
 
-#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#ifdef MTK_ION_DMABUF_SUPPORT
 	{
 		struct ion_dma_buf_attachment *a = attachment->priv;
-
-#ifdef TB132FU_ION_CAMERA_OWNED
 		struct ion_buffer *buffer = attachment->dmabuf->priv;
-		bool camera = a && a->camera;
 
-		if (camera)
-			mutex_lock(&buffer->lock);
-#endif
+		if (!a)
+			return;
+		mutex_lock(&buffer->lock);
+		/* Wait for CPU sync, then retire readiness before any SG inverse.
+		 * Core's cached SG remains prepared until its actual exporter unmap.
+		 */
+		a->sync_ready = false;
 
-		if (a && a->dma_mapped) {
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+		if (a->dma_mapped) {
 			WARN_ON(table != a->table);
 			WARN_ON(direction != a->dma_direction);
 			dma_unmap_sgtable(a->dev, a->table, a->dma_direction,
@@ -2349,11 +2369,8 @@ static void ion_unmap_dma_buf(struct dma_buf_attachment *attachment,
 			a->dma_mapped = false;
 			a->table->nents = a->table->orig_nents;
 		}
-#ifdef TB132FU_ION_CAMERA_OWNED
-		if (camera)
-			mutex_unlock(&buffer->lock);
 #endif
-
+		mutex_unlock(&buffer->lock);
 	}
 #else
 	/*
@@ -2666,6 +2683,8 @@ static int ion_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 			}
 #endif
 
+			if (!a->sync_ready)
+				continue;
 			dma_sync_sg_for_cpu(a->dev,
 					    a->table->sgl,
 					    a->table->nents,
@@ -2746,6 +2765,8 @@ static int ion_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 			}
 #endif
 
+			if (!a->sync_ready)
+				continue;
 			dma_sync_sg_for_device(a->dev,
 					       a->table->sgl,
 					       a->table->nents,

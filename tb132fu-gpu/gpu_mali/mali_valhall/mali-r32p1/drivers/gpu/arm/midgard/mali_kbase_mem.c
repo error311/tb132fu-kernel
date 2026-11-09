@@ -2958,7 +2958,8 @@ void kbase_mem_kref_free(struct kref *kref)
 		/* raw pages, external cleanup */
 		break;
 	case KBASE_MEM_TYPE_IMPORTED_UMM:
-		if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND)) {
+		if (!IS_ENABLED(CONFIG_MALI_DMA_BUF_MAP_ON_DEMAND) &&
+		    alloc->imported.umm.sgt) {
 			WARN_ONCE(alloc->imported.umm.current_mapping_usage_count != 1,
 					"WARNING: expected excatly 1 mapping, got %d",
 					alloc->imported.umm.current_mapping_usage_count);
@@ -4817,10 +4818,20 @@ static int kbase_jd_user_buf_map(struct kbase_context *kctx,
 	/* fall down */
 unwind:
 	alloc->nents = 0;
-	while (i--) {
-		dma_unmap_page(kctx->kbdev->dev,
-				alloc->imported.user_buf.dma_addrs[i],
-				PAGE_SIZE, DMA_BIDIRECTIONAL);
+	{
+		long mapped_pages = i;
+
+		offset = address & ~PAGE_MASK;
+		local_size = alloc->imported.user_buf.size;
+		for (i = 0; i < mapped_pages; i++) {
+			unsigned long length = KBASE_MIN(PAGE_SIZE - offset, local_size);
+
+			dma_unmap_page(kctx->kbdev->dev,
+					alloc->imported.user_buf.dma_addrs[i],
+					length, DMA_BIDIRECTIONAL);
+			local_size -= length;
+			offset = 0;
+		}
 	}
 
 	/* The user buffer could already have been previously pinned before
@@ -4829,7 +4840,7 @@ unwind:
 	 */
 	kbase_mem_shrink_cpu_mapping(kctx, reg, 0, pinned_pages);
 
-	while (++i < pinned_pages) {
+	for (i = 0; i < pinned_pages; i++) {
 		kbase_unpin_user_buf_page(pages[i]);
 		pages[i] = NULL;
 	}
