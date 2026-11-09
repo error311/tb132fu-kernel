@@ -18272,8 +18272,10 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		DDPINFO("%s crtc%u, enable iommu\n", __func__, drm_crtc_index(crtc));
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 		ret = mtk_crtc_enable_iommu_runtime(mtk_crtc, cmdq_handle);
-		if (ret)
+		if (ret) {
+			cmdq_pkt_destroy(cmdq_handle);
 			return ret;
+		}
 #else
 		mtk_crtc_enable_iommu_runtime(mtk_crtc, cmdq_handle);
 #endif
