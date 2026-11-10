@@ -747,18 +747,6 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
- IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
- IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
-	if (of_machine_is_compatible("lenovo,tb132fu") && di->chip == BQ27541) {
-		ret = bq27xxx_legacy_thermal_register(di);
-		if (ret) {
-			bq27xxx_battery_teardown(di);
-			return ret;
-		}
-	}
-#endif
-
 	/* Schedule a polling after about 1 min */
 	schedule_delayed_work(&di->work, 60 * HZ);
 
@@ -773,11 +761,6 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 			dev_err(&client->dev,
 				"Unable to register IRQ %d error %d\n",
 				client->irq, ret);
-#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
- IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
- IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
-			bq27xxx_legacy_thermal_unregister(di);
-#endif
 			bq27xxx_battery_teardown(di);
 			return ret;
 		}
@@ -811,6 +794,21 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
     dev_warn(&client->dev, "optional gauge variant unavailable: %d\n", diagnostic);
   }
  }
+#endif
+
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	/* Keep the working gauge/charging provider if this optional reporting
+	 * view cannot be registered. The helper retains its error/inverse rather
+	 * than claiming telemetry success or tearing down charging.
+	 */
+	if (of_machine_is_compatible("lenovo,tb132fu") && di->chip == BQ27541) {
+		ret = bq27xxx_legacy_thermal_register(di);
+		if (ret)
+			dev_warn(&client->dev,
+				 "legacy Thermal HAL battery view unavailable: %d\n", ret);
+	}
 #endif
 
 	return 0;

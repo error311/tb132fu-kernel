@@ -2792,11 +2792,7 @@ static int lvts_register_thermal_zones(struct lvts_data *lvts_data)
 		}
 	}
 
-#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
-	return mt6893_register_legacy_zone(lvts_data);
-#else
 	return ret;
-#endif
 }
 
 static void check_runtime_log_from_dts(struct lvts_data *lvts_data,
@@ -2977,6 +2973,15 @@ static int lvts_probe(struct platform_device *pdev)
   dev_warn(dev, "camera thermal provider unavailable: %d\n", ret);
 #endif
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	/* Reporting is independent of native sensing/protection publication.
+	 * The adapter returns its real error and unwinds itself; a failed optional
+	 * HAL view must not withdraw the healthy physical provider.
+	 */
+	ret = mt6893_register_legacy_zone(lvts_data);
+	if (ret)
+		dev_warn(dev, "legacy Thermal HAL SoC view unavailable: %d\n", ret);
+#endif
 
 	return 0;
 }
