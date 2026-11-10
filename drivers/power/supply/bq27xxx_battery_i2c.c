@@ -16,6 +16,7 @@
 #include <linux/ktime.h>
 #include <linux/soc/mediatek/mtk_tb132fu_flash_battery.h>
 #include <linux/power_supply.h>
+#include <linux/overflow.h>
 #include <linux/soc/mediatek/mtk_tb132fu_camera_thermal.h>
 
 #include <linux/power/bq27xxx_battery.h>
@@ -44,6 +45,65 @@ static int bq27xxx_camera_thermal_auth(struct thermal_zone_device *tz,
   ret = -ENODEV;
  mutex_unlock(&di->lock);
  return ret;
+}
+
+static int bq27xxx_legacy_thermal_read(struct thermal_zone_device *tz, int *temp)
+{
+	struct bq27xxx_device_info *di = thermal_zone_device_priv(tz);
+	union power_supply_propval val;
+	int ret, temperature_mc;
+
+	ret = power_supply_get_property(di->bat, POWER_SUPPLY_PROP_TEMP, &val);
+	if (ret)
+		return ret;
+	/* The power-supply ABI is tenths C; the thermal ABI is millidegrees C. */
+	if (check_mul_overflow(val.intval, 100, &temperature_mc))
+		return -ERANGE;
+	*temp = temperature_mc;
+	return 0;
+}
+
+static void bq27xxx_legacy_thermal_unregister(void *data)
+{
+	struct bq27xxx_device_info *di = data;
+
+	if (!di->tb132fu_legacy_tzd)
+		return;
+	/* Drain sysfs/thermal callbacks before the battery or di can be freed. */
+	thermal_zone_device_unregister(di->tb132fu_legacy_tzd);
+	di->tb132fu_legacy_tzd = NULL;
+}
+
+static int bq27xxx_legacy_thermal_register(struct bq27xxx_device_info *di)
+{
+	static const struct thermal_zone_device_ops ops = {
+		.get_temp = bq27xxx_legacy_thermal_read,
+	};
+	const struct thermal_zone_params params = { .no_hwmon = true };
+	struct thermal_zone_device *zone;
+	int ret;
+
+	/* Reuse fitted-provider validation, without camera-owner/admission gates.
+	 * The original power-supply thermal zone remains the camera provider.
+	 */
+	if (IS_ERR_OR_NULL(di->bat->tzd))
+		return -ENODEV;
+	ret = bq27xxx_camera_thermal_auth(di->bat->tzd, 0, di);
+	if (ret)
+		return ret;
+	zone = thermal_tripless_zone_device_register("mtktsbattery", di,
+						   &ops, &params);
+	if (IS_ERR(zone))
+		return PTR_ERR(zone);
+	di->tb132fu_legacy_tzd = zone;
+	ret = devm_add_action_or_reset(di->dev,
+				       bq27xxx_legacy_thermal_unregister, di);
+	if (ret)
+		return ret;
+	ret = thermal_zone_device_enable(zone);
+	if (ret)
+		devm_release_action(di->dev, bq27xxx_legacy_thermal_unregister, di);
+	return ret;
 }
 #endif
 
@@ -670,6 +730,18 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	if (of_machine_is_compatible("lenovo,tb132fu") && di->chip == BQ27541) {
+		ret = bq27xxx_legacy_thermal_register(di);
+		if (ret) {
+			bq27xxx_battery_teardown(di);
+			return ret;
+		}
+	}
+#endif
+
 	/* Schedule a polling after about 1 min */
 	schedule_delayed_work(&di->work, 60 * HZ);
 
@@ -684,6 +756,11 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 			dev_err(&client->dev,
 				"Unable to register IRQ %d error %d\n",
 				client->irq, ret);
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+			bq27xxx_legacy_thermal_unregister(di);
+#endif
 			bq27xxx_battery_teardown(di);
 			return ret;
 		}
@@ -725,6 +802,12 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 static void bq27xxx_battery_i2c_remove(struct i2c_client *client)
 {
 	struct bq27xxx_device_info *di = i2c_get_clientdata(client);
+
+#if IS_BUILTIN(CONFIG_THERMAL) && IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
+ IS_BUILTIN(CONFIG_MTK_SOC_THERMAL_LVTS) && \
+ IS_BUILTIN(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	bq27xxx_legacy_thermal_unregister(di);
+#endif
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MT6360_TORCH)
  /* Drain active sysfs readers before withdrawing/freeing the provider. */

@@ -2717,6 +2717,48 @@ static int lvts_register_thermal_zone(int id, struct lvts_data *lvts_data,
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+static void mt6893_legacy_zone_unregister(void *data)
+{
+	thermal_zone_device_unregister(data);
+}
+
+/* Lenovo's fitted Thermal HAL names the actual SoC maximum "mtktscpu".
+ * Keep every lvts_* zone and its provider identity.  This additional tripless
+ * view uses the existing id-0 reader, including its lifecycle/PM exclusion;
+ * it adds no polling, cooling policy, cached value or hardware configuration.
+ */
+static int mt6893_register_legacy_zone(struct lvts_data *lvts_data)
+{
+	static const struct thermal_zone_device_ops ops = {
+		.get_temp = soc_temp_lvts_read_temp,
+	};
+	const struct thermal_zone_params params = { .no_hwmon = true };
+	struct device *dev = lvts_data->dev;
+	struct thermal_zone_device *zone;
+	struct soc_temp_tz *sensor;
+	int ret;
+
+	sensor = thermal_zone_device_priv(lvts_data->tz_dev);
+	if (!sensor || sensor->lvts_data != lvts_data || sensor->id)
+		return -EXDEV;
+	zone = thermal_tripless_zone_device_register("mtktscpu", sensor,
+						   &ops, &params);
+	if (IS_ERR(zone))
+		return PTR_ERR(zone);
+	/* Registered after the original zone/context: unregister this view before
+	 * either can be released, including every failed-probe unwind.
+	 */
+	ret = devm_add_action_or_reset(dev, mt6893_legacy_zone_unregister, zone);
+	if (ret)
+		return ret;
+	ret = thermal_zone_device_enable(zone);
+	if (ret)
+		devm_release_action(dev, mt6893_legacy_zone_unregister, zone);
+	return ret;
+}
+#endif
+
 static int lvts_register_thermal_zones(struct lvts_data *lvts_data)
 {
 	struct thermal_zone_device *tzdev;
@@ -2750,7 +2792,11 @@ static int lvts_register_thermal_zones(struct lvts_data *lvts_data)
 		}
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	return mt6893_register_legacy_zone(lvts_data);
+#else
 	return ret;
+#endif
 }
 
 static void check_runtime_log_from_dts(struct lvts_data *lvts_data,

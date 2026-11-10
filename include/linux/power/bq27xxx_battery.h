@@ -66,6 +66,7 @@ struct bq27xxx_device_info {
 	union power_supply_propval last_status;
 	struct delayed_work work;
 	struct power_supply *bat;
+	struct thermal_zone_device *tb132fu_legacy_tzd;
 	struct list_head list;
 	struct mutex lock;
 	u8 *regs;
