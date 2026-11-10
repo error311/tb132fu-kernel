@@ -122,6 +122,10 @@ struct tb_ddr {
 	u32 peak_admissions;
 	/* One serialized fitted GPU first-ON reservation, available under pressure. */
 	mempool_t *gpu_peak_pool;
+	/* Registration belongs to this permanent provider, not each frame epoch.
+	 * Actual floor-list membership owns the active wake hold under owner_lock.
+	 */
+	struct wakeup_source *codec_wake[2];
 };
 static int tb_mm_runtime_suspend(struct device *dev);
 static int tb_mm_runtime_resume(struct device *dev);
@@ -1682,6 +1686,18 @@ static struct mtk_tb132fu_vdec_floor *vdec_floor_member(struct tb_ddr *d,
 	return NULL;
 }
 
+static bool vcodec_floor_wake_busy_locked(struct tb_ddr *d,
+		struct wakeup_source *wake)
+{
+	struct mtk_tb132fu_vdec_floor *h;
+
+	lockdep_assert_held(&owner_lock);
+	list_for_each_entry(h, &d->decoder_floors, node)
+		if (h->wake == wake)
+			return true;
+	return false;
+}
+
 static int vdec_floor_poison(struct tb_ddr *d,
 		struct mtk_tb132fu_vdec_floor *h, int ret)
 {
@@ -1706,6 +1722,8 @@ static int vdec_floor_fresh(struct tb_ddr *d, struct mtk_tb132fu_vdec_floor *h)
 		return ret;
 	if (h->provider != d || h->poisoned || d->poisoned)
 		return -EIO;
+	if (!h->wake || h->wake != d->codec_wake[h->encoder ? 1 : 0])
+		return -ESTALE;
 	ret = h->encoder ? venc_floor_encoder_identity(h->decoder) :
 		vdec_floor_decoder_identity(h->decoder);
 	if (ret)
@@ -1787,12 +1805,11 @@ static int vcodec_floor_get(struct device *decoder,
 		h->mode = TB_VDEC_BOOTSTRAP_FLOOR;
 		h->bootstrap = d->bootstrap;
 	}
-	h->wake = wakeup_source_register(decoder, "tb132fu-vdec-floor");
-	if (!h->wake) { ret = -ENOMEM; goto free; }
+	h->wake = d->codec_wake[encoder ? 1 : 0];
+	if (!h->wake) { ret = -ENODEV; goto free; }
 	h->link = device_link_add(decoder, d->dev, DL_FLAG_STATELESS);
 	if (!h->link) {
 		ret = -ENOMEM;
-		wakeup_source_unregister(h->wake);
 		goto free;
 	}
 	get_device(decoder);
@@ -1855,13 +1872,17 @@ int mtk_tb132fu_vdec_floor_put(struct mtk_tb132fu_vdec_floor **handle)
 	ret = mm_peak_retire_locked(&h->peak, &demand_dev);
 	if (ret) { vdec_floor_poison(owner, h, ret); goto retain; }
 	list_del(&h->node);
+	/* A failed/poisoned peer remains on the real list and keeps this source
+	 * active. Serialize the last relax with a new get's stay_awake: relaxing
+	 * after owner_lock would accidentally cancel a successor's wake hold.
+	 */
+	if (!vcodec_floor_wake_busy_locked(owner, h->wake))
+		__pm_relax(h->wake);
 	*handle = NULL; /* No remaining operation below can report an error. */
 	mutex_unlock(&owner_lock);
 	pm_runtime_mark_last_busy(demand_dev);
 	pm_request_autosuspend(demand_dev);
 	put_device(demand_dev);
-	__pm_relax(h->wake);
-	wakeup_source_unregister(h->wake);
 	device_link_del(h->link);
 	put_device(h->decoder);
 	put_device(h->provider->dev);
@@ -2244,6 +2265,7 @@ static int tb_ddr_probe(struct platform_device *pdev)
 	struct resource *r, second, s;
 	struct of_phandle_args irq;
 	struct tb_ddr *d;
+	unsigned int i;
 	int ret = -ENODEV;
 	if (!of_machine_is_compatible("lenovo,tb132fu") ||
 	    !of_machine_is_compatible("mediatek,MT6893"))
@@ -2278,6 +2300,10 @@ static int tb_ddr_probe(struct platform_device *pdev)
 	if (!d->regs) { ret = -ENOMEM; goto region; }
 	d->wake = wakeup_source_register(&pdev->dev, "tb132fu-camera-ddr");
 	if (!d->wake) { ret = -ENOMEM; goto mapping; }
+	d->codec_wake[0] = wakeup_source_register(&pdev->dev, "tb132fu-vdec-floor");
+	if (!d->codec_wake[0]) { ret = -ENOMEM; goto wake; }
+	d->codec_wake[1] = wakeup_source_register(&pdev->dev, "tb132fu-venc-floor");
+	if (!d->codec_wake[1]) { ret = -ENOMEM; goto wake; }
 	d->dev = &pdev->dev;
 	INIT_LIST_HEAD(&d->decoder_floors);
 	INIT_LIST_HEAD(&d->peak_refs);
@@ -2326,6 +2352,9 @@ runtime_forbid:
 	pm_runtime_allow(&pdev->dev);
 	platform_set_drvdata(pdev, NULL);
 wake:
+	for (i = 0; i < ARRAY_SIZE(d->codec_wake); i++)
+		if (d->codec_wake[i])
+			wakeup_source_unregister(d->codec_wake[i]);
 	wakeup_source_unregister(d->wake);
 mapping:
 	iounmap(d->regs);

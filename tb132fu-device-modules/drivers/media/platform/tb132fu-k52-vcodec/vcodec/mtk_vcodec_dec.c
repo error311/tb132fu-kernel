@@ -3424,9 +3424,10 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  enum v4l2_buf_type type)
 {
  struct mtk_vcodec_ctx *ctx = fh_to_ctx(priv);
+ struct mtk_q_data next_capture_shape;
  struct vb2_queue *q;
  int ret;
- bool reset_acked = false;
+ bool reset_acked = false, commit_capture_shape = false;
  if (type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
      type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) return -EINVAL;
  q = v4l2_m2m_get_vq(ctx->m2m_ctx, type);
@@ -3453,7 +3454,21 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  }
  ret = tb132fu_vdec_queue_empty_stopped(ctx, type);
  if (ret == -EBUSY) ret = mtk_vdec_drain_stopped_buffers(ctx, type, reset_acked);
+ /* G_FMT is deliberately read-only: unlike K52, it cannot repair stale
+  * geometry by mutating an already imported queue. Once RESET and the real
+  * selected-buffer inverse have completed, stage the complete new picture
+  * format before VB2 acknowledges the source change. Its stop callback
+  * commits picinfo; publish the matching format before reopening QBUF.
+  */
+ if (!ret && type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+     ctx->state >= MTK_STATE_HEADER) {
+  next_capture_shape = ctx->q_data[MTK_Q_DATA_DST];
+  ret = mtk_vdec_picture_shape(&ctx->last_decoded_picinfo, &next_capture_shape);
+  if (!ret) commit_capture_shape = true;
+ }
  if (!ret) ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
+ if (!ret && commit_capture_shape)
+  ctx->q_data[MTK_Q_DATA_DST] = next_capture_shape;
  if (!ret) ret = tb132fu_vdec_queue_reopen_stopped(ctx, type);
 out:
  if (ret) {
