@@ -453,14 +453,15 @@ const char *tb132fu_aee_previous_report(size_t *bytes)
 	return *bytes ? previous_report : NULL;
 }
 
-static bool fault_detail_valid(const struct tb_aee_fault_detail *detail,
+static bool fault_detail_exportable(const struct tb_aee_fault_detail *detail,
 			       const struct tb_aee_trace_header *trace_header)
 {
 	struct tb_aee_fault_header header;
 	u32 expected, actual;
 
 	memcpy(&header, &detail->header, sizeof(header));
-	if (memcmp(header.magic, "TB132FLT", 8) || header.version != 1 ||
+	if (memcmp(header.magic, "TB132FLT", 8) ||
+	    (header.version != 1 && header.version != 2) ||
 	    header.total_size != sizeof(*detail) || header.cpu >= TB_AEE_FITTED_CPUS ||
 	    (header.mode != 1 && header.mode != 2) ||
 	    header.nr_frames > TB_AEE_FAULT_FRAMES ||
@@ -470,6 +471,16 @@ static bool fault_detail_valid(const struct tb_aee_fault_detail *detail,
 	    memcmp(header.attempt, trace_header->attempt, sizeof(header.attempt)) ||
 	    memcmp(header.build_id, trace_header->build_id, sizeof(header.build_id)))
 		return false;
+	if (header.version == 2) {
+		/* Export raw bytes when the identity/checksum header is intact.
+		 * The host independently rejects damaged controls, frames and log
+		 * chunks; exportability is not a complete-record validity claim.
+		 */
+		expected = header.header_crc;
+		header.crc = 0;
+		header.header_crc = 0;
+		return crc32_le(0, (u8 *)&header, sizeof(header)) == expected;
+	}
 	expected = header.crc;
 	header.crc = 0;
 	actual = crc32_le(0, (u8 *)&header, sizeof(header));
@@ -487,7 +498,7 @@ static int prepare_previous_report(void)
 	const u8 *raw;
 	size_t used, i, capacity = SZ_16K;
 	u32 expected;
-	bool valid, fault_valid;
+	bool valid, fault_exportable;
 
 	memcpy(&header, &old_trace->header, sizeof(header));
 	expected = header.crc;
@@ -497,8 +508,8 @@ static int prepare_previous_report(void)
 		header.slot_size == sizeof(struct tb_aee_trace_event) &&
 		header.slot_count == TB_AEE_TRACE_SLOTS &&
 		crc32_le(0, (u8 *)&header, sizeof(header)) == expected;
-	fault_valid = valid && fault_detail_valid(old_fault, &header);
-	if (fault_valid)
+	fault_exportable = valid && fault_detail_exportable(old_fault, &header);
+	if (fault_exportable)
 		capacity = SZ_128K;
 	previous_report = kzalloc(capacity, GFP_KERNEL);
 	if (!previous_report)
@@ -528,7 +539,7 @@ static int prepare_previous_report(void)
 			used += scnprintf(previous_report + used, capacity - used, "%02x", raw[i]);
 		used += scnprintf(previous_report + used, capacity - used, "\n");
 	}
-	if (fault_valid) {
+	if (fault_exportable) {
 		used += scnprintf(previous_report + used, capacity - used, "fault_hex=");
 		raw = (const u8 *)old_fault;
 		for (i = 0; i < sizeof(*old_fault); i++)
@@ -549,12 +560,13 @@ static void capture_fault_detail(struct pt_regs *regs, int mode, const char *mes
 	struct kmsg_dump_iter iter;
 	size_t bytes = 0;
 	u32 checksum;
+	unsigned int i;
 
 	/* Only the already claimed genuine fault enters here. No allocation, MMIO
 	 * read, new owner, reset, task kill or printk is needed in this path.
 	 */
 	memset(detail, 0, sizeof(*detail));
-	header->version = 1;
+	header->version = 2;
 	header->total_size = sizeof(*detail);
 	header->capture_epoch = trace->header.capture_epoch;
 	header->time_ns = ktime_get_mono_fast_ns();
@@ -578,6 +590,23 @@ static void capture_fault_detail(struct pt_regs *regs, int mode, const char *mes
 	kmsg_dump_rewind(&iter);
 	if (kmsg_dump_get_buffer(&iter, true, (char *)detail->log, sizeof(detail->log), &bytes))
 		header->log_bytes = bytes;
+	header->control_crc = crc32_le(0, detail->control,
+				     sizeof(detail->control));
+	header->frames_crc = crc32_le(0, (const u8 *)detail->frames,
+				    header->nr_frames * sizeof(detail->frames[0]));
+	for (i = 0; i * TB_AEE_FAULT_LOG_CHUNK_BYTES < header->log_bytes; i++) {
+		size_t offset = i * TB_AEE_FAULT_LOG_CHUNK_BYTES;
+		size_t count = min_t(size_t, header->log_bytes - offset,
+				     TB_AEE_FAULT_LOG_CHUNK_BYTES);
+
+		header->log_crc[i] = crc32_le(0, detail->log + offset, count);
+	}
+	/* Header CRC binds the independent checksums to the exact fault. Its
+	 * own field and the later whole-record CRC are still zero here.
+	 */
+	checksum = crc32_le(0, (const u8 *)"TB132FLT", 8);
+	header->header_crc = crc32_le(checksum, (const u8 *)header + 8,
+				    sizeof(*header) - 8);
 	/* CRC the eventual magic without publishing it. A physical reset during
 	 * any earlier write leaves an invalid record, never a fabricated cause.
 	 */
