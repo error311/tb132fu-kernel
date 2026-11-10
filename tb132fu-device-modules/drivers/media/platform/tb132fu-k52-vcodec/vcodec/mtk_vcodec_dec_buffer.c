@@ -264,6 +264,7 @@ void tb132fu_vdec_buffers_init(struct mtk_vcodec_ctx *ctx)
  INIT_LIST_HEAD(&ctx->native_buffer_owners);
  INIT_LIST_HEAD(&ctx->native_buffer_retained);
  ctx->native_buffer_next_generation = 0;
+ ctx->native_display_next_sequence = 0;
  ctx->native_qbuf_inflight = 0;
  ctx->native_buffer_owner_count = 0;
  ctx->native_buffer_stopping = false;
@@ -797,6 +798,10 @@ int tb132fu_vdec_take_fb(struct mtk_vcodec_ctx *ctx, struct ring_fb_list *ring,
  if (ctx->fb_list[key] != (uintptr_t)&o->frame) { ret = -ESTALE; goto bad; }
  if (display ? o->displayed : o->free_seen) { ret = -EALREADY; goto bad; }
  if (display) {
+  if (ctx->native_display_next_sequence == U64_MAX) {
+   ret = -EOVERFLOW; goto bad;
+  }
+  o->display_sequence = ++ctx->native_display_next_sequence;
   o->displayed = true;
   o->frame.timestamp = READ_ONCE(ring->fb_list[read].timestamp);
   o->frame.status |= FB_ST_DISPLAY;
@@ -952,6 +957,7 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
   o->state = TB_VDEC_BUFFER_READY;
   o->displayed = false; o->free_seen = false; o->fd_attempted = false;
   o->display_delivered = false; o->start_pending = false;
+  o->display_sequence = 0;
   o->start_serial = 0; o->start_epoch = 0; o->completed_serial = 0;
   o->replay_serial = 0; o->replay_generation = 0; o->replay_issued_serial = 0;
   o->start_status = 0;

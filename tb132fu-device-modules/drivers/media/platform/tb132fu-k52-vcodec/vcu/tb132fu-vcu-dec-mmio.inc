@@ -95,6 +95,23 @@ static bool tb_mmio_closed_locked(struct tb_mmio_provider *p,
  return p->closing || p->first_error ||
   (s->context==key->context && s->epoch==key->epoch && s->sequence>=key->sequence);
 }
+/* A common-page builder can select CORE while LAT remains live, then race
+ * CORE's normal seal before publishing its first PTE. Nothing was published
+ * and the map/provider are healthy: unwind the transient pins and use the
+ * existing deadline-bounded fault retry to acquire a freshly checked job.
+ * Never reopen this sealed key or reinterpret actual shutdown as contention.
+ */
+static int tb_mmio_publication_error(struct tb_mmio_provider *p,
+ struct tb_mmio_map *m, const struct tb_mmio_grant *g,
+ const struct tb_mmio_grant *existing)
+{
+ lockdep_assert_held(&p->lock);
+ if (m->closing || p->closing || p->first_error)
+  return -ESHUTDOWN;
+ if (!tb_mmio_closed_locked(p, &g->key))
+  return 0;
+ return g->shared && !existing ? -EAGAIN : -ESHUTDOWN;
+}
 /* Publication already holds a new actual job/IO pin and the provider lock.
  * A common-page PTE may have been zapped through another VMA of the same VCU
  * file while this VMA's original sibling grant is still retained. Both engines
@@ -395,11 +412,12 @@ static vm_fault_t tb_mmio_fault(struct vm_fault *vmf)
  if(g->key.engine<MTK_VDEC_HW_NUM){diag_sealed=p->sealed[g->key.engine];diag_state_seen|=4;}
  diag_has_existing=!!existing;
  if(existing)diag_existing=existing->key;
- if(m->closing || tb_mmio_closed_locked(p,&g->key))ret=-ESHUTDOWN;
- else if(existing && !tb_mmio_same(&existing->key,&g->key))
-  ret=tb_mmio_common_existing(p,existing,g);
- else if(!existing){m->grant[index]=g;g=NULL;pinned=false;ret=0;}
- else ret=0;
+ ret=tb_mmio_publication_error(p,m,g,existing);
+ if(!ret) {
+  if(existing && !tb_mmio_same(&existing->key,&g->key))
+   ret=tb_mmio_common_existing(p,existing,g);
+  else if(!existing){m->grant[index]=g;g=NULL;pinned=false;}
+ }
  spin_unlock_irqrestore(&p->lock,f);if(ret)goto out;
  /* No provider lock spans potentially allocating PTE insertion. Registered
   * builder stays live until it returns; revoke seals then waits builders. */

@@ -274,6 +274,28 @@ static void clean_free_fm_buffer(struct mtk_vcodec_ctx *ctx)
 	} while (framptr);
 }
 
+/* Stable firmware DISPLAY order through deferred retirement. Source and
+ * non-display owners keep their relative order; timestamps remain opaque.
+ * Every pointer already has this completion batch's independent reference.
+ */
+static void mtk_vdec_order_display_completions(
+ struct tb132fu_vdec_buffer_owner **owners, unsigned int count)
+{
+ unsigned int i, n;
+ for (i = 1; i < count; i++) {
+  struct tb132fu_vdec_buffer_owner *next = owners[i];
+  u64 sequence = next->display_sequence;
+  if (!sequence) continue;
+  n = i;
+  while (n && (!owners[n - 1]->display_sequence ||
+               owners[n - 1]->display_sequence > sequence)) {
+   owners[n] = owners[n - 1];
+   n--;
+  }
+  owners[n] = next;
+ }
+}
+
 /* Caller serializes completion with worker_lock, never by blocking ordinary
  * QBUF under dev_mutex. Every owner reference survives the publication fence:
  * final puts may unmap and enter the native memory provider. */
@@ -282,7 +304,7 @@ static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
  struct tb132fu_vdec_buffer_owner *owners[DEC_MAX_BS_NUM + DEC_MAX_FB_NUM];
  struct tb132fu_vdec_buffer_owner *o;
  bool deliver[ARRAY_SIZE(owners)] = { };
- bool deferred_completion = false;
+ bool deferred_completion = false, display_blocked = false;
  LIST_HEAD(deferred);
  struct vb2_buffer *queued_source;
  unsigned int count = 0, n, plane;
@@ -305,14 +327,26 @@ static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
  clean_free_fm_buffer(ctx);
  clean_free_bs_buffer(ctx, NULL);
  if (ctx->state == MTK_STATE_ABORT) { first = -EPROTO; goto unlock; }
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ mtk_vdec_order_display_completions(owners, count);
+ mutex_unlock(&ctx->native_buffer_owner_lock);
  queued_source = mtk_vdec_vb2_buffer(v4l2_m2m_next_src_buf(ctx->m2m_ctx));
  for (n = 0; n < count; n++) {
   struct mtk_video_dec_buf *buf;
   bool queued, new_display = false;
   o = owners[n];
   if (o->state != TB_VDEC_BUFFER_SUBMITTED || o->start_pending ||
-      !o->completed_serial || o->completed_serial != o->start_serial)
+      !o->completed_serial || o->completed_serial != o->start_serial) {
+   if (o->state == TB_VDEC_BUFFER_SUBMITTED &&
+       !V4L2_TYPE_IS_OUTPUT(o->type) && o->displayed &&
+       !o->display_delivered) {
+    /* Keep later DISPLAYs and their backing pending until this earlier
+     * event's actual START/retirement proof is available on a retry. */
+    display_blocked = true;
+    deferred_completion = true;
+   }
    continue;
+  }
   buf = container_of(to_vb2_v4l2_buffer(o->vb), struct mtk_video_dec_buf, vb);
   if (V4L2_TYPE_IS_OUTPUT(o->type)) {
    if (o->vb == queued_source && !o->start_status) {
@@ -327,6 +361,8 @@ static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
    } else continue; /* Consumed CSD can remain owned until terminal close. */
   } else {
    if (o->displayed && !o->display_delivered) {
+    if (!o->display_sequence) { first = -EPROTO; break; }
+    if (display_blocked) { deferred_completion = true; continue; }
     if (!o->native_picture_valid || !o->shape.fmt ||
         o->planes != o->shape.fmt->num_planes ||
         o->vb->state != VB2_BUF_STATE_ACTIVE) { first = -ESTALE; break; }

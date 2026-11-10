@@ -53,6 +53,9 @@ struct tb132fu_vdec_buffer_owner {
  u64 replay_serial, replay_generation, replay_issued_serial;
  int start_status;
  bool start_pending, display_delivered;
+ /* Kernel-only ordinal of the consumed firmware DISPLAY event. Never sort
+  * presentation timestamps or expose this tag through the firmware ABI. */
+ u64 display_sequence;
  /* Queued metadata can change while the plane remains a decoder reference.
   * Active descriptor/map/FD stay immutable until checked backend retirement. */
  struct tb132fu_vdec_general_update *pending_general, *retired_general;

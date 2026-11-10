@@ -488,6 +488,7 @@ struct mtk_vcodec_ctx {
 struct mutex native_buffer_owner_lock;
 struct list_head native_buffer_owners;
 u64 native_buffer_next_generation;
+u64 native_display_next_sequence;
 unsigned int native_qbuf_inflight;
 unsigned int native_buffer_owner_count; /* Includes detached owners with refs. */
 bool native_buffer_stopping;
