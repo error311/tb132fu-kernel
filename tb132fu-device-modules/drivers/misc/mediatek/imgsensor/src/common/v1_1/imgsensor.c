@@ -40,6 +40,7 @@
 
 #include "imgsensor_cfg_table.h"
 #include "imgsensor_sensor_list.h"
+#include "tb132fu_fitted_sensors.h"
 #include "imgsensor_hw.h"
 #include "imgsensor_sensor.h"
 #include "imgsensor_i2c.h"
@@ -460,7 +461,19 @@ imgsensor_sensor_feature_control(
 
 	IMGSENSOR_FUNCTION_EXIT();
 
-	tb132fu_sensor_result((MINT32)ret);
+	/* A fitted read-only ID miss is not an uncertain streaming operation.
+	 * The enumerator must still prove receiver idle and physical power OFF
+	 * before trying the next candidate. Matching-ID/OTP errors stay fatal.
+	 */
+	if (!(tb132fu_camera_frontend_managed() &&
+	      tb132fu_imgsensor_fitted(psensor_inst->sensor_idx,
+				      psensor_inst->psensor_list) &&
+	      FeatureId == SENSOR_FEATURE_CHECK_SENSOR_ID &&
+	      ret == ERROR_SENSOR_CONNECT_FAIL && pFeaturePara &&
+	      pFeatureParaLen && *pFeatureParaLen == sizeof(MUINT32) &&
+	      (*(MUINT32 *)pFeaturePara == 0 ||
+	       *(MUINT32 *)pFeaturePara == 0xffffffff)))
+		tb132fu_sensor_result((MINT32)ret);
 	return ret;
 }
 
@@ -638,14 +651,7 @@ static int tb132fu_imgsensor_quiesce_locked(struct pid *owner, bool poweroff)
 		if (!sensor->inst.psensor_list || !sensor->pfunc ||
 		    !sensor->pfunc->SensorClose ||
 		    !sensor->pfunc->SensorFeatureControl ||
-		    !((i == IMGSENSOR_SENSOR_IDX_MAIN &&
-		       sensor->inst.psensor_list->id == 0x00000d42 &&
-		       !strcmp(sensor->inst.psensor_list->name,
-			       SENSOR_DRVNAME_OV13B10_MIPI_RAW)) ||
-		      (i == IMGSENSOR_SENSOR_IDX_SUB &&
-		       sensor->inst.psensor_list->id == 0x000008a3 &&
-		       !strcmp(sensor->inst.psensor_list->name,
-			       SENSOR_DRVNAME_GC08A3_MIPI_RAW)))) {
+		    !tb132fu_imgsensor_fitted(i, sensor->inst.psensor_list)) {
 			tb132fu_sensor_fail(-EUCLEAN);
 			return -EUCLEAN;
 		}
@@ -766,7 +772,9 @@ static inline int imgsensor_check_is_alive(struct IMGSENSOR_SENSOR *psensor)
 	ret = (MINT32)imgsensor_sensor_feature_control(psensor,
 				SENSOR_FEATURE_CHECK_SENSOR_ID,
 				(MUINT8 *)&sensorID, &retLen);
-	if (managed && ret) {
+	if (managed && ret &&
+	    !(ret == ERROR_SENSOR_CONNECT_FAIL &&
+	      (sensorID == 0 || sensorID == 0xffffffff))) {
 		/* Power ON already completed. A failed lease/readiness or transport
 		 * check retains it; do not turn this into a retryable ID mismatch.
 		 */
@@ -861,6 +869,12 @@ int imgsensor_set_driver(struct IMGSENSOR_SENSOR *psensor)
 				list_idx = preferred;
 			else if (i <= preferred)
 				list_idx = i - 1;
+		}
+		if (tb132fu_camera_frontend_managed() &&
+		    !tb132fu_imgsensor_fitted(psensor_inst->sensor_idx,
+					 pimgsensor->psensor_list[list_idx])) {
+			i++;
+			continue;
 		}
 
 		PK_DBG("[%s]:[Load Sensor Init][%s]\n", __func__, pimgsensor->psensor_list[list_idx]->name);
@@ -2757,10 +2771,7 @@ static bool tb132fu_imgsensor_metadata_fitted(unsigned int idx, bool crop)
 	if (gimgsensor.imgsensor_sec_flag)
 		return false;
 #endif
-	if (idx == IMGSENSOR_SENSOR_IDX_MAIN)
-		return sensor->inst.psensor_list->init == OV13B10_MIPI_RAW_SensorInit;
-	return idx == IMGSENSOR_SENSOR_IDX_SUB &&
-		sensor->inst.psensor_list->init == GC08A3_MIPI_RAW_SensorInit;
+	return tb132fu_imgsensor_fitted(idx, sensor->inst.psensor_list);
 }
 
 static int tb132fu_imgsensor_static_feature(

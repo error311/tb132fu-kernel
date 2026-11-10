@@ -128,11 +128,10 @@ struct IMGSENSOR_HW_POWER_SEQ sensor_power_sequence[] = {
 			{
 				{RST, Vol_Low, 1},
 				{DOVDD, Vol_1800, 1},
-				{AVDD, Vol_2800, 0},
-				{DVDD, Vol_1200, 0},
-				{AFVDD, Vol_2800, 0},
+				{AVDD, Vol_High, 1},
+				{DVDD, Vol_High, 5},
 				{SensorMCLK, Vol_High, 1},
-				{RST, Vol_High, 2}
+				{RST, Vol_High, 1}
 			},
 		},
 #endif

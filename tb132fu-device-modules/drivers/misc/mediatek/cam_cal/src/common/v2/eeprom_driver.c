@@ -24,8 +24,9 @@
 static_assert(sizeof(struct CAM_CAL_SENSOR_INFO) == 4);
 static_assert(CAM_CALIOC_S_SENSOR_INFO == 0x4004690a);
 
-static const unsigned int fitted_sensor_ids[MAX_EEPROM_NUMBER] = {
-	OV13B10LZ_SENSOR_ID, GC08A3_SENSOR_ID,
+static const unsigned int fitted_sensor_ids[MAX_EEPROM_NUMBER][2] = {
+	{OV13B10LZ_SENSOR_ID, 0},
+	{GC08A3_SENSOR_ID, S5K4H7_SENSOR_ID},
 };
 
 static const char *const eeprom_class_names[MAX_EEPROM_NUMBER] = {
@@ -219,7 +220,8 @@ static long eeprom_ioctl(struct file *file, unsigned int command, unsigned long 
 		return -ENOTTY;
 	if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
 		return -EFAULT;
-	if (info.sensor_id != fitted_sensor_ids[pdata->pdrv->index] ||
+	if ((info.sensor_id != fitted_sensor_ids[pdata->pdrv->index][0] &&
+	     info.sensor_id != fitted_sensor_ids[pdata->pdrv->index][1]) ||
 	    !get_list(info.sensor_id))
 		return -EINVAL;
 	mutex_lock(&pdata->mutex);
@@ -333,8 +335,9 @@ static int eeprom_probe(struct i2c_client *client)
 		goto unregister;
 	}
 	i2c_set_clientdata(client, pdrv);
-	dev_info(&client->dev, "%s ready sensor=%#x\n",
-		 dev_name(&pdrv->dev), fitted_sensor_ids[index]);
+	dev_info(&client->dev, "%s ready; calibration IDs=%#x/%#x\n",
+		 dev_name(&pdrv->dev), fitted_sensor_ids[index][0],
+		 fitted_sensor_ids[index][1]);
 	return 0;
 unregister:
 	unregister_chrdev_region(pdrv->dev.devt, 1);

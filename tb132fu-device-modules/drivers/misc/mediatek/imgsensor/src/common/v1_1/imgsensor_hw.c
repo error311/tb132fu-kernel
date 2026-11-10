@@ -14,6 +14,7 @@
 
 #include "imgsensor_sensor.h"
 #include "imgsensor_hw.h"
+#include "tb132fu_fitted_sensors.h"
 
 /*the index is consistent with enum IMGSENSOR_HW_PIN*/
 char * const imgsensor_hw_pin_names[] = {
@@ -349,11 +350,8 @@ enum IMGSENSOR_RETURN imgsensor_hw_power(
 	     (sensor_idx != IMGSENSOR_SENSOR_IDX_MAIN &&
 	      sensor_idx != IMGSENSOR_SENSOR_IDX_SUB)))
 		return -EACCES;
-	if (managed &&
-	    !((psensor->inst.psensor_list->id == 0x00000d42 &&
-	       !strcmp(name, SENSOR_DRVNAME_OV13B10_MIPI_RAW)) ||
-	      (psensor->inst.psensor_list->id == 0x000008a3 &&
-	       !strcmp(name, SENSOR_DRVNAME_GC08A3_MIPI_RAW))))
+	if (managed && !tb132fu_imgsensor_fitted(sensor_idx,
+					       psensor->inst.psensor_list))
 		return -ENODEV;
 	if (phw->enable_sensor_by_index[sensor_idx] &&
 	    !strstr(phw->enable_sensor_by_index[sensor_idx], name))
