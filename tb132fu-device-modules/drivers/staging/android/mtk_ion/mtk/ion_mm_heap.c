@@ -18,6 +18,9 @@
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/dma-buf.h>
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
+#endif
 
 #if defined(CONFIG_MTK_TB132FU_DRM_V1_COHORT) && \
     defined(CONFIG_MTK_IOMMU_V2) && IS_BUILTIN(CONFIG_ION) && IS_BUILTIN(CONFIG_MTK_CAMERA_ISP_RAW_SUPPORT)
@@ -82,6 +85,10 @@ struct ion_mm_buffer_info {
 	/* kzalloc initializes before priv_virt publishes this metadata. */
 	struct tb132fu_ion_camera_owner_counts camera_owners;
  int release_error;bool release_prepared;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* The deferred free can outlive the producer's power reservation. */
+	struct mtk_tb132fu_mm_peak *retire_peak;
+#endif
 };
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
@@ -611,6 +618,19 @@ static int ion_mm_heap_retire_iovas(struct ion_buffer *buffer)
  for(domain=0;domain<DOMAIN_NUM;domain++)
   present+=!!info->MVA[domain]+!!info->FIXED_MVA[domain];
  if(present!=info->mva_cnt)return info->release_error=-EUCLEAN;
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (present && !info->retire_peak) {
+		/* Wake the existing DDR/MM0/MM1 owners before the first unmap.
+		 * Their activity reservation excludes runtime park until checked
+		 * IOVA retirement and zeroing finish. A failed inverse retains this
+		 * exact handle with the already quarantined buffer and suppliers.
+		 */
+		ret = mtk_tb132fu_mm_peak_get(TB132FU_MM_MDP,
+					     &info->retire_peak);
+		if (ret)
+			return info->release_error = ret;
+	}
+#endif
  for(domain=0;domain<DOMAIN_NUM;domain++) {
 #if defined(CONFIG_MTK_IOMMU_PGTABLE_EXT) && (CONFIG_MTK_IOMMU_PGTABLE_EXT > 32)
   table=&info->table[domain];
@@ -660,6 +680,27 @@ void ion_mm_heap_free(struct ion_buffer *buffer)
  sg_free_table(table);kfree(table);kfree(info);
  buffer->priv_virt=NULL;buffer->sg_table=NULL;buffer->sg_table_orig=NULL;
 }
+
+bool ion_mm_heap_has_mappings(struct ion_buffer *buffer)
+{
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct ion_mm_buffer_info *info;
+	unsigned int domain;
+
+	if (buffer->heap->ops->free != ion_mm_heap_free)
+		return false;
+	info = buffer->priv_virt;
+	if (!info)
+		return false;
+	if (info->mva_cnt || info->retire_peak)
+		return true;
+	for (domain = 0; domain < DOMAIN_NUM; domain++)
+		if (info->MVA[domain] || info->FIXED_MVA[domain])
+			return true;
+#endif
+	return false;
+}
+
 int ion_mm_heap_release_error(struct ion_buffer *buffer)
 {
  struct ion_mm_buffer_info *info=buffer->priv_virt;
@@ -686,6 +727,13 @@ int ion_mm_heap_prepare_free(struct ion_buffer *buffer)
   ret=ion_heap_buffer_zero(buffer);
   if(ret)return info->release_error=ret;
  }
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (info->retire_peak) {
+		ret = mtk_tb132fu_mm_peak_put(&info->retire_peak);
+		if (ret)
+			return info->release_error = ret;
+	}
+#endif
  info->release_prepared=true;return 0;
 }
 

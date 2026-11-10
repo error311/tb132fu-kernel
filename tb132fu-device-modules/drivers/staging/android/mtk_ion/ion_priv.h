@@ -99,9 +99,11 @@ int ion_buffer_destroy(struct ion_buffer *buffer);
 #if IS_ENABLED(CONFIG_MTK_ION)
 int ion_mm_heap_prepare_free(struct ion_buffer *buffer);
 int ion_mm_heap_release_error(struct ion_buffer *buffer);
+bool ion_mm_heap_has_mappings(struct ion_buffer *buffer);
 #else
 static inline int ion_mm_heap_prepare_free(struct ion_buffer *b) {return 0;}
 static inline int ion_mm_heap_release_error(struct ion_buffer *b) {return -EUCLEAN;}
+static inline bool ion_mm_heap_has_mappings(struct ion_buffer *b) {return false;}
 #endif
 int ion_comm_init(struct ion_device *dev);
 void ion_comm_start(struct ion_device *dev);

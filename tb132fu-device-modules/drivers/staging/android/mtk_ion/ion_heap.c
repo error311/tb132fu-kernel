@@ -256,19 +256,35 @@ static size_t _ion_heap_freelist_drain(struct ion_heap *heap, size_t size,
 {
 	struct ion_buffer *buffer;
 	size_t total_drained = 0,buffer_size;
+	size_t scan_budget;
+	bool deferred = false;
 
 	if (ion_heap_freelist_size(heap) == 0)
 		return 0;
 
 	spin_lock(&heap->free_lock);
+	scan_budget = heap->free_list_size;
 	if (size == 0)
 		size = heap->free_list_size;
 
-	while (!list_empty(&heap->free_list)) {
+	while (!list_empty(&heap->free_list) && scan_budget) {
 		if (total_drained >= size)
 			break;
 		buffer = list_first_entry(&heap->free_list, struct ion_buffer,
 					  list);
+		buffer_size = buffer->size;
+		scan_budget -= min(buffer_size, scan_budget);
+		/* Reclaim must not synchronously resume multimedia suppliers: a
+		 * supplier's own allocation can have entered this shrinker. Keep
+		 * mapped backing on the existing worker's list, count no reclaimed
+		 * bytes, and bound this scan so skipped entries cannot spin here.
+		 */
+		if ((skip_pools || (current->flags & PF_MEMALLOC)) &&
+		    ion_mm_heap_has_mappings(buffer)) {
+			list_move_tail(&buffer->list, &heap->free_list);
+			deferred = true;
+			continue;
+		}
 		list_del(&buffer->list);
 		heap->free_list_size -= buffer->size;
 		if (skip_pools)
@@ -279,6 +295,8 @@ static size_t _ion_heap_freelist_drain(struct ion_heap *heap, size_t size,
 		spin_lock(&heap->free_lock);
 	}
 	spin_unlock(&heap->free_lock);
+	if (deferred)
+		wake_up(&heap->waitqueue);
 
 	return total_drained;
 }
