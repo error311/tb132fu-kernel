@@ -47,13 +47,18 @@ static int bq27xxx_camera_thermal_auth(struct thermal_zone_device *tz,
  return ret;
 }
 
+struct bq27xxx_legacy_thermal {
+	struct bq27xxx_device_info *di;
+	struct thermal_zone_device *zone;
+};
+
 static int bq27xxx_legacy_thermal_read(struct thermal_zone_device *tz, int *temp)
 {
-	struct bq27xxx_device_info *di = thermal_zone_device_priv(tz);
+	struct bq27xxx_legacy_thermal *legacy = thermal_zone_device_priv(tz);
 	union power_supply_propval val;
 	int ret, temperature_mc;
 
-	ret = power_supply_get_property(di->bat, POWER_SUPPLY_PROP_TEMP, &val);
+	ret = power_supply_get_property(legacy->di->bat, POWER_SUPPLY_PROP_TEMP, &val);
 	if (ret)
 		return ret;
 	/* The power-supply ABI is tenths C; the thermal ABI is millidegrees C. */
@@ -63,15 +68,22 @@ static int bq27xxx_legacy_thermal_read(struct thermal_zone_device *tz, int *temp
 	return 0;
 }
 
-static void bq27xxx_legacy_thermal_unregister(void *data)
+static void bq27xxx_legacy_thermal_release(struct device *dev, void *data)
 {
-	struct bq27xxx_device_info *di = data;
+	struct bq27xxx_legacy_thermal *legacy = data;
 
-	if (!di->tb132fu_legacy_tzd)
-		return;
+	(void)dev;
 	/* Drain sysfs/thermal callbacks before the battery or di can be freed. */
-	thermal_zone_device_unregister(di->tb132fu_legacy_tzd);
-	di->tb132fu_legacy_tzd = NULL;
+	thermal_zone_device_unregister(legacy->zone);
+}
+
+static void bq27xxx_legacy_thermal_unregister(struct bq27xxx_device_info *di)
+{
+	/* An absent resource is ordinary after an earlier failed enable/unwind.
+	 * This explicit inverse precedes battery teardown, rather than leaving
+	 * the devres callback until after the power-supply provider is gone.
+	 */
+	devres_release(di->dev, bq27xxx_legacy_thermal_release, NULL, NULL);
 }
 
 static int bq27xxx_legacy_thermal_register(struct bq27xxx_device_info *di)
@@ -80,6 +92,7 @@ static int bq27xxx_legacy_thermal_register(struct bq27xxx_device_info *di)
 		.get_temp = bq27xxx_legacy_thermal_read,
 	};
 	const struct thermal_zone_params params = { .no_hwmon = true };
+	struct bq27xxx_legacy_thermal *legacy;
 	struct thermal_zone_device *zone;
 	int ret;
 
@@ -91,18 +104,22 @@ static int bq27xxx_legacy_thermal_register(struct bq27xxx_device_info *di)
 	ret = bq27xxx_camera_thermal_auth(di->bat->tzd, 0, di);
 	if (ret)
 		return ret;
-	zone = thermal_tripless_zone_device_register("mtktsbattery", di,
+	legacy = devres_alloc(bq27xxx_legacy_thermal_release, sizeof(*legacy), GFP_KERNEL);
+	if (!legacy)
+		return -ENOMEM;
+	legacy->di = di;
+	zone = thermal_tripless_zone_device_register("mtktsbattery", legacy,
 						   &ops, &params);
-	if (IS_ERR(zone))
-		return PTR_ERR(zone);
-	di->tb132fu_legacy_tzd = zone;
-	ret = devm_add_action_or_reset(di->dev,
-				       bq27xxx_legacy_thermal_unregister, di);
-	if (ret)
+	if (IS_ERR(zone)) {
+		ret = PTR_ERR(zone);
+		devres_free(legacy);
 		return ret;
+	}
+	legacy->zone = zone;
+	devres_add(di->dev, legacy);
 	ret = thermal_zone_device_enable(zone);
 	if (ret)
-		devm_release_action(di->dev, bq27xxx_legacy_thermal_unregister, di);
+		bq27xxx_legacy_thermal_unregister(di);
 	return ret;
 }
 #endif
