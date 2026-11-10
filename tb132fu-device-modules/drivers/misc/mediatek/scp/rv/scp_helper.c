@@ -373,17 +373,37 @@ struct scp_ipi_irq scp_ipi_irqs[] = {
 static int scp_firmware_reserve_authenticate(void)
 {
 #if IS_ENABLED(CONFIG_OF_RESERVED_MEM)
-	struct device_node *node;
+	struct device_node *parent, *child, *node = NULL;
 	struct reserved_mem *rmem;
 	phys_addr_t limit;
 	int ret = 0;
 
-	node = of_find_node_by_path("/reserved-memory/mblock-23-SCP-reserved");
-	if (!node)
+	/* LK numbers mblocks according to its fitted allocation list. ROW and
+	 * CN can give this same firmware reservation different ordinal names.
+	 * Authenticate one compatible child of the canonical reserved-memory
+	 * node; do not select an arbitrary first match or the SCP share pool.
+	 */
+	parent = of_find_node_by_path("/reserved-memory");
+	if (!parent)
 		return -ENODEV;
+	for_each_child_of_node(parent, child) {
+		if (!of_device_is_compatible(child, "mediatek,SCP-reserved"))
+			continue;
+		if (node) {
+			ret = -EINVAL;
+			of_node_put(child);
+			goto out;
+		}
+		node = of_node_get(child);
+	}
+	if (!node) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (!of_device_is_available(node) ||
 	    !of_device_is_compatible(node, "mediatek,SCP-reserved") ||
-	    !of_property_read_bool(node, "no-map")) {
+	    !of_property_read_bool(node, "no-map") ||
+	    of_property_read_bool(node, "reusable")) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -399,6 +419,7 @@ static int scp_firmware_reserve_authenticate(void)
 	scp_fw_mem_size = rmem->size;
 out:
 	of_node_put(node);
+	of_node_put(parent);
 	return ret;
 #else
 	return -EOPNOTSUPP;
