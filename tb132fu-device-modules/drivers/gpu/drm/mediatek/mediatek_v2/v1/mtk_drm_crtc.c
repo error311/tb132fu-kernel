@@ -18167,11 +18167,13 @@ mtk_crtc_first_enable_ddp_config(struct mtk_drm_crtc *mtk_crtc)
 		cfg.tile_overhead.right_in_width = cfg.w / 2;
 
 		mtk_crtc_all_layer_off(mtk_crtc, cmdq_handle);
-		ret = mtk_crtc_enable_iommu_runtime(mtk_crtc, cmdq_handle);
-		if (ret) {
-			cmdq_pkt_destroy(cmdq_handle);
-			return ret;
-		}
+		/* This transaction replaces the inherited planes completely below.
+		 * Enable their ports without running the separate legacy boot-address
+		 * relocation: LK's fitted pitch flags need not satisfy that path's
+		 * in-place relocation contract. Storage/domain admission was checked
+		 * before this packet; replacement configuration and readback remain.
+		 */
+		mtk_crtc_enable_iommu(mtk_crtc, cmdq_handle);
 		for_each_comp_in_cur_crtc_path(comp, mtk_crtc, i, j) {
 			mtk_ddp_comp_first_cfg(comp, &cfg, cmdq_handle);
 			mtk_ddp_comp_io_cmd(comp, cmdq_handle, IRQ_LEVEL_ALL, NULL);
