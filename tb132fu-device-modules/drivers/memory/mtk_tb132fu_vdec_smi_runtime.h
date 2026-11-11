@@ -32,7 +32,7 @@ struct mtk_smi_tb132fu_vdec_ops {
  * and native guardian backing; never discard it or claim cleanup success. */
 int mtk_smi_tb132fu_vdec_get(const struct tb132fu_vdec_iommu_handle *memory,
  u32 larbid, struct device *owner, const struct mtk_smi_tb132fu_vdec_ops *ops,
- void *cookie, struct mtk_smi_tb132fu_vdec_ref *result);
+ void *cookie, u8 pred_wr_limit, struct mtk_smi_tb132fu_vdec_ref *result);
 int mtk_smi_tb132fu_vdec_ref(const struct mtk_smi_tb132fu_vdec_ref *ref,
  struct mtk_smi_tb132fu_vdec_ref *result);
 int mtk_smi_tb132fu_vdec_ready(const struct mtk_smi_tb132fu_vdec_ref *ref);

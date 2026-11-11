@@ -6,6 +6,12 @@ struct device;
 struct pid;
 struct mtk_vcodec_pm;
 struct tb132fu_vdec_native;
+/* K52 AV1/VP9 CORE bandwidth at the native546MHz step:2199MB/s, fitted
+ * PRED_WR ratio7 => ceil(2199/128)=18. Other codecs keep baseline1. */
+enum tb132fu_vdec_smi_profile {
+ TB_VDEC_SMI_BASELINE = 1,
+ TB_VDEC_SMI_AV1_VP9 = 18,
+};
 
 #include <linux/soc/mediatek/mtk_tb132fu_vdec_memory.h>
 
@@ -60,10 +66,11 @@ struct tb132fu_vdec_native *tb132fu_vdec_native_create(struct mtk_vcodec_pm *pm,
 int tb132fu_vdec_native_destroy(struct tb132fu_vdec_native *native);
 int tb132fu_vdec_native_begin(struct tb132fu_vdec_native *native, void *context,
  struct pid *codec, struct pid *daemon, u64 session_generation,
- u64 daemon_generation);
+ u64 daemon_generation, enum tb132fu_vdec_smi_profile profile);
 int tb132fu_vdec_native_begin_retirement(struct tb132fu_vdec_native *native,
  void *context, struct pid *codec, struct pid *daemon,
- u64 session_generation, u64 daemon_generation);
+ u64 session_generation, u64 daemon_generation,
+ enum tb132fu_vdec_smi_profile profile);
 /* Sequence is kernel allocated. On an error *sequence can remain nonzero:
  * retained ownership, not a successful submission. No caller may dispatch
  * firmware/GCE/IRQ-producing work until begin_job returned zero. */

@@ -510,7 +510,7 @@ static int native_start_observation_wait_locked(struct tb132fu_vdec_native *n,
 
 static int native_begin(struct tb132fu_vdec_native *n, void *context,
  struct pid *codec, struct pid *daemon, u64 session, u64 daemon_generation,
- bool retirement)
+ bool retirement, enum tb132fu_vdec_smi_profile profile)
 {
  struct tb132fu_vdec_guard_lease *guard = NULL;
  unsigned long flags;
@@ -524,6 +524,8 @@ static int native_begin(struct tb132fu_vdec_native *n, void *context,
  long remaining;
  s64 observed;
  if (!n || !context || !codec || !daemon || !session || !daemon_generation)
+  return -EINVAL;
+ if (profile != TB_VDEC_SMI_BASELINE && profile != TB_VDEC_SMI_AV1_VP9)
   return -EINVAL;
  mutex_lock(&n->lock);
  while (n->phase != N_IDLE || n->context || n->destroying || !n->power_bound) {
@@ -651,7 +653,8 @@ static int native_begin(struct tb132fu_vdec_native *n, void *context,
   unsigned int index = i - 1;
   start_stage = "physical_SMI";
   ret = mtk_smi_tb132fu_vdec_get(&n->memory, 4 + index, n->dev,
-   &native_smi_ops, n, &n->physical[index]);
+   &native_smi_ops, n, index ? TB_VDEC_SMI_BASELINE : profile,
+   &n->physical[index]);
   if (ret) {
    if (n->physical[index].lease) { native_poison(n, ret); goto complete; }
    goto unwind;
@@ -713,13 +716,14 @@ unlock:
 }
 
 int tb132fu_vdec_native_begin(struct tb132fu_vdec_native *n, void *context,
- struct pid *codec, struct pid *daemon, u64 session, u64 daemon_generation)
-{ return native_begin(n,context,codec,daemon,session,daemon_generation,false); }
+ struct pid *codec, struct pid *daemon, u64 session, u64 daemon_generation,
+ enum tb132fu_vdec_smi_profile profile)
+{ return native_begin(n,context,codec,daemon,session,daemon_generation,false,profile); }
 
 int tb132fu_vdec_native_begin_retirement(struct tb132fu_vdec_native *n,
  void *context, struct pid *codec, struct pid *daemon, u64 session,
- u64 daemon_generation)
-{ return native_begin(n,context,codec,daemon,session,daemon_generation,true); }
+ u64 daemon_generation, enum tb132fu_vdec_smi_profile profile)
+{ return native_begin(n,context,codec,daemon,session,daemon_generation,true,profile); }
 
 int tb132fu_vdec_native_begin_job(struct tb132fu_vdec_native *n,
  unsigned int engine, u64 deadline, u64 *sequence)

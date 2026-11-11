@@ -625,6 +625,17 @@ bool tb132fu_vdec_buffer_replay_ready(struct tb132fu_vdec_buffer_owner *o)
  mutex_unlock(&ctx->native_buffer_owner_lock);
  return ready;
 }
+/* Only the STREAMOFF wrapper owns stopping+FLUSH with ordinary lifetime still
+ * live. A previous owner failure, close or IPI seal is not this cancellation.
+ * Caller must already have checked its exact owner/context generation. */
+static bool tb_vdec_completion_cancel_locked(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *o)
+{
+ lockdep_assert_held(&ctx->native_buffer_owner_lock);
+ return ctx->native_buffer_stopping && ctx->state == MTK_STATE_FLUSH &&
+  !READ_ONCE(ctx->native_closing) && !READ_ONCE(ctx->native_ipi_draining) &&
+  !READ_ONCE(ctx->native_queue_mutating) && !o->first_error;
+}
 int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *o,
  u64 generation)
 {
@@ -637,7 +648,11 @@ int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *o,
      o->context_generation != ctx->native_context_generation) ret = -ESTALE;
  else if (ctx->native_qbuf_inflight) ret = -EBUSY;
  else if (ctx->native_buffer_stopping || ctx->native_closing ||
-          ctx->native_ipi_draining) ret = -ESHUTDOWN;
+          ctx->native_ipi_draining) {
+  /* This exact refusal precedes replay metadata mutation. The caller still
+   * owes stopped RESET/retirement; defer it rather than fabricate ABORT. */
+  ret = tb_vdec_completion_cancel_locked(ctx, o) ? -EAGAIN : -ESHUTDOWN;
+ }
  else if (!V4L2_TYPE_IS_OUTPUT(o->type) ||
           o->state != TB_VDEC_BUFFER_SUBMITTED || o->start_pending ||
           o->start_status || !o->start_epoch || !o->completed_serial ||
@@ -881,7 +896,12 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
      (o->start_pending || !o->start_epoch || !o->completed_serial ||
       o->completed_serial != o->start_serial)) { ret = -EAGAIN; goto out; }
  if (ctx->native_qbuf_inflight) { ret = -EBUSY; goto out; }
- if (rearm && (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing))) { ret = -ESHUTDOWN; goto out; }
+ if (rearm && (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing))) {
+  /* No RETIRING/GCE/FD/map mutation has happened on this refusal. A real
+   * later inverse error keeps its own errno and quarantine path. */
+  ret = tb_vdec_completion_cancel_locked(ctx, o) ? -EAGAIN : -ESHUTDOWN;
+  goto out;
+ }
  if (rearm && (V4L2_TYPE_IS_OUTPUT(o->type) ||
                ctx->native_buffer_next_generation == U64_MAX)) {
   ret = -EOVERFLOW; goto out;

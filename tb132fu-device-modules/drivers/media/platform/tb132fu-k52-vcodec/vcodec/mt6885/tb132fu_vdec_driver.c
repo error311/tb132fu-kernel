@@ -437,6 +437,8 @@ int tb132fu_vdec_driver_destroy(struct mtk_vcodec_ctx *ctx)
 static int activate(struct tb132fu_vdec_driver *b, bool retirement)
 {
  struct tb132fu_vdec_owner_ids ids={0}; unsigned long f; bool active; int ret;
+ struct mtk_video_fmt *fmt;
+ enum tb132fu_vdec_smi_profile profile = TB_VDEC_SMI_BASELINE;
  bool live=false;
  spin_lock_irqsave(&b->gate,f); active=b->manager_active;
  if(b->poison) { ret=b->first_error ?: -EUCLEAN; goto out; }
@@ -451,11 +453,16 @@ static int activate(struct tb132fu_vdec_driver *b, bool retirement)
    b->generation,&ids,&live) :
   tb132fu_vdec_session_identities_get(b->decoder,b->daemon,&ids);
  if(ret) return ret;
+ /* Queue geometry/format cannot change while this context owns native
+  * backing. Snapshot once before admission; SMI receives no opaque ctx. */
+ fmt = READ_ONCE(b->ctx->q_data[MTK_Q_DATA_SRC].fmt);
+ if (fmt && (fmt->fourcc == V4L2_PIX_FMT_AV1 || fmt->fourcc == V4L2_PIX_FMT_VP9))
+  profile = TB_VDEC_SMI_AV1_VP9;
  ret=retirement ?
   tb132fu_vdec_native_begin_retirement(b->manager,b->ctx,ids.codec,ids.daemon,
-   ids.session_generation,ids.daemon_generation) :
+   ids.session_generation,ids.daemon_generation,profile) :
   tb132fu_vdec_native_begin(b->manager,b->ctx,ids.codec,ids.daemon,
-   ids.session_generation,ids.daemon_generation);
+   ids.session_generation,ids.daemon_generation,profile);
  tb132fu_vdec_session_identities_put(&ids);
  if(ret) return ret; /* manager owns any retained failed arm; no fake release */
  spin_lock_irqsave(&b->gate,f);

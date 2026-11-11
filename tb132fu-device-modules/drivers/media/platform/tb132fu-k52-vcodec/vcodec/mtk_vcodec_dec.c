@@ -421,6 +421,9 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
  bool deferred_completion = false, display_blocked = false;
  bool display_cpu_retry = false;
  bool pending_eos;
+ const char *stage = "owner-references";
+ unsigned int failure_type = 0, failure_index = 0;
+ u64 failure_generation = 0;
  LIST_HEAD(deferred);
  struct vb2_buffer *queued_source;
  unsigned int count = 0, n, plane;
@@ -469,6 +472,7 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
  /* These existing readers record bounded authenticated ring events. Neither
   * their temporary reference puts nor a list detach can be final while this
   * batch's independently counted references remain held. */
+ stage = "ring-observation";
  clean_display_buffer(ctx, early_eos);
  clean_free_fm_buffer(ctx);
  clean_free_bs_buffer(ctx, NULL);
@@ -481,6 +485,8 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
   struct mtk_video_dec_buf *buf;
   bool queued, new_display = false;
   o = owners[n];
+  failure_type = o->type; failure_index = o->index;
+  failure_generation = o->generation;
   if (o->state != TB_VDEC_BUFFER_SUBMITTED || o->start_pending ||
       !o->completed_serial || o->completed_serial != o->start_serial) {
    if (o->state == TB_VDEC_BUFFER_SUBMITTED &&
@@ -497,6 +503,7 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
   if (V4L2_TYPE_IS_OUTPUT(o->type)) {
    if (o->vb == queued_source && !o->start_status) {
     bool was_replay = tb132fu_vdec_buffer_replay_ready(o);
+    stage = "source-replay";
     ret = tb132fu_vdec_buffer_allow_replay(o, o->generation);
     if (!ret && !was_replay) tb132fu_vdec_completion_progress(ctx);
    } else if (o->free_seen) {
@@ -504,11 +511,13 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
      first = -ESTALE;
      break;
     }
+    stage = "source-retirement";
     ret = tb132fu_vdec_buffer_retire_after_backend(o, o->generation, &deferred);
     if (!ret) deliver[n] = true;
    } else continue; /* Consumed CSD can remain owned until terminal close. */
   } else {
    if (o->displayed && !o->display_delivered) {
+    stage = "display-publication";
     if (!o->display_sequence) { first = -EPROTO; break; }
     if (display_blocked) { deferred_completion = true; continue; }
     if (!o->native_picture_valid || !o->shape.fmt ||
@@ -539,6 +548,7 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
    mutex_unlock(&ctx->buf_lock);
    /* A newly displayed buffer is about to leave VB2, not a user requeue. */
    if (queued && !new_display) {
+    stage = "capture-rearm";
     ret = tb132fu_vdec_buffer_rearm_after_backend(o, o->generation, &deferred);
     if (!ret) {
      mutex_lock(&ctx->buf_lock);
@@ -550,6 +560,7 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
      tb132fu_vdec_completion_progress(ctx);
     }
    } else {
+    stage = "capture-retirement";
     ret = tb132fu_vdec_buffer_retire_after_backend(o, o->generation, &deferred);
    }
   }
@@ -566,7 +577,11 @@ unlock:
   /* Map inverses can enter exporters/providers; the completion fence is
    * released, while this batch's counted owner references remain held. */
   ret = tb132fu_vdec_buffer_reap_general(o);
-  if (ret && !first) first = ret;
+  if (ret && !first) {
+   first = ret; stage = "general-retirement";
+   failure_type = o->type; failure_index = o->index;
+   failure_generation = o->generation;
+  }
   if (!first && deliver[n]) {
    struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(o->vb);
    if (V4L2_TYPE_IS_OUTPUT(o->type)) {
@@ -580,6 +595,9 @@ unlock:
     if (removed < 0 ||
         o->vb->state != VB2_BUF_STATE_ACTIVE) {
      first = removed < 0 ? removed : -ESTALE;
+     stage = "source-ready-removal";
+     failure_type = o->type; failure_index = o->index;
+     failure_generation = o->generation;
      tb132fu_vdec_buffer_put(o);
      continue;
     }
@@ -598,6 +616,10 @@ unlock:
  }
  tb132fu_vdec_gce_put_detached(&deferred);
  if (first) {
+  dev_err(&ctx->dev->plat_dev->dev,
+   "VDEC context %d completion stage=%s type=%u index=%u generation=%llu error=%d stopping=%u state=%u; backing retained\n",
+   ctx->id, stage, failure_type, failure_index, failure_generation, first,
+   READ_ONCE(ctx->native_buffer_stopping), READ_ONCE(ctx->state));
   tb132fu_vdec_buffers_stop(ctx);
   ctx->state = MTK_STATE_ABORT;
  }
