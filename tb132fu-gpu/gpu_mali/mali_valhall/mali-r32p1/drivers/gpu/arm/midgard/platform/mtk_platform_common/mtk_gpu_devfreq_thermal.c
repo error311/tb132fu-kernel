@@ -15,16 +15,25 @@ int mtk_common_get_real_power(struct devfreq *df,
 										  unsigned long freq /* Hz */,
 										  unsigned long voltage /* mV */)
 {
+	u64 total;
+
+	if (!power || freq < 1000 || !voltage ||
+	    freq / 1000 > UINT_MAX || voltage > UINT_MAX / 100)
+		return -EINVAL;
+	if (mtk_common_gpufreq_bringup())
+		return -EAGAIN;
 #if defined(CONFIG_MTK_GPUFREQ_V2)
-	return mtk_common_gpufreq_bringup() ?
-		0 : (gpufreq_get_leakage_power(TARGET_DEFAULT, voltage * 100) +
-		gpufreq_get_dynamic_power(TARGET_DEFAULT, freq / 1000, voltage * 100));
+	total = (u64)gpufreq_get_leakage_power(TARGET_DEFAULT, voltage * 100) +
+		gpufreq_get_dynamic_power(TARGET_DEFAULT, freq / 1000, voltage * 100);
 #else
 	(void)(voltage);
-	return mtk_common_gpufreq_bringup() ?
-		0 : (mt_gpufreq_get_leakage_mw() +
-		mt_gpufreq_get_dyn_power(freq / 1000, voltage * 100));
+	total = (u64)mt_gpufreq_get_leakage_mw() +
+		mt_gpufreq_get_dyn_power(freq / 1000, voltage * 100);
 #endif /* CONFIG_MTK_GPUFREQ_V2 */
+	if (total > U32_MAX)
+		return -EOVERFLOW;
+	*power = total;
+	return 0;
 }
 
 struct devfreq_cooling_power mtk_common_cooling_power_ops = {

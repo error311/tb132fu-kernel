@@ -72,7 +72,9 @@ static int mtk_common_devfreq_target(struct device *dev,
 	int opp_idx = 0;
 	unsigned int pow = 0;
 	unsigned long freq_khz = 0;
+	unsigned long cur_hz;
 	static int resume;
+	int ret;
 	struct kbase_device *kbdev = (struct kbase_device *)mtk_common_get_kbdev();
 
 	/* Now only thermal throttle will limit opps in devfreq
@@ -81,22 +83,26 @@ static int mtk_common_devfreq_target(struct device *dev,
 	 * and apply legacy throttle flow
 	 */
 
+	if (!freq || *freq < 1000 || *freq / 1000 > UINT_MAX)
+		return -EINVAL;
 	freq_khz = *freq / 1000;
 
-	if (mtk_common_gpufreq_bringup() || IS_ERR_OR_NULL(kbdev)) {
-		kbdev->current_nominal_freq = 0;
-		return 0;
-	}
+	if (IS_ERR_OR_NULL(kbdev))
+		return -ENODEV;
+	if (mtk_common_gpufreq_bringup())
+		return -EAGAIN;
 
 #if defined(CONFIG_MTK_GPUFREQ_V2)
 	(void)(pow);
 	(void)(opp_idx);
 	(void)(resume);
 
-	gpufreq_set_limit(TARGET_DEFAULT, LIMIT_THERMAL_AP, freq_khz, GPUPPM_KEEP_IDX);
+	ret = gpufreq_set_limit(TARGET_DEFAULT, LIMIT_THERMAL_AP,
+		freq_khz, GPUPPM_KEEP_IDX);
+	if (ret)
+		return ret;
 
-	kbdev->current_nominal_freq =
-		gpufreq_get_cur_freq(TARGET_DEFAULT) * 1000; /* khz to hz*/
+	cur_hz = (unsigned long)gpufreq_get_cur_freq(TARGET_DEFAULT) * 1000;
 #else
 	opp_idx = mt_gpufreq_get_opp_idx_by_freq(freq_khz);
 	if (opp_idx) {
@@ -111,8 +117,12 @@ static int mtk_common_devfreq_target(struct device *dev,
 	}
 
 	opp_idx = mt_gpufreq_get_cur_freq_index();
-	kbdev->current_nominal_freq = mt_gpufreq_get_freq_by_idx(opp_idx) * 1000;
+	cur_hz = (unsigned long)mt_gpufreq_get_freq_by_idx(opp_idx) * 1000;
 #endif /* CONFIG_MTK_GPUFREQ_V2 */
+	if (!cur_hz)
+		return -EAGAIN;
+	kbdev->current_nominal_freq = cur_hz;
+	*freq = cur_hz;
 
 	return 0;
 }
@@ -121,18 +131,24 @@ static int mtk_common_devfreq_get_cur_freq(struct device *dev, unsigned long *fr
 {
 	struct kbase_device *kbdev = (struct kbase_device *)mtk_common_get_kbdev();
 
+	if (!freq)
+		return -EINVAL;
 	if (!IS_ERR_OR_NULL(kbdev)) {
-		*freq = kbdev->current_nominal_freq;
+		unsigned long cur_hz;
+#if defined(CONFIG_MTK_GPUFREQ_V2)
+		cur_hz = (unsigned long)gpufreq_get_cur_freq(TARGET_DEFAULT) * 1000;
+#else
+		cur_hz = (unsigned long)mt_gpufreq_get_freq_by_idx(
+			mt_gpufreq_get_cur_freq_index()) * 1000;
+#endif
+		if (!cur_hz)
+			return -EAGAIN;
+		kbdev->current_nominal_freq = cur_hz;
+		*freq = cur_hz;
 	} else {
-		*freq = 0;
+		return -ENODEV;
 	}
 
-	return 0;
-}
-
-static int
-mtk_common_devfreq_status(struct device *dev, struct devfreq_dev_status *stat)
-{
 	return 0;
 }
 
@@ -140,7 +156,8 @@ void mtk_common_devfreq_update_profile(struct devfreq_dev_profile *dp)
 {
 	dp->polling_ms = 0;
 	dp->target = mtk_common_devfreq_target;
-	dp->get_dev_status = mtk_common_devfreq_status;
+	/* Keep kbase's software JM utilization snapshot, including a real current
+	 * frequency. A successful empty status breaks devfreq statistics/limits. */
 	dp->get_cur_freq = mtk_common_devfreq_get_cur_freq;
 	dp->exit = NULL;
 }

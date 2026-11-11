@@ -45,8 +45,6 @@ static struct mtk_tb132fu_mm_peak *guard_mm_peak;
 #include <linux/soc/mediatek/mtk_tb132fu_camera_retire.h>
 #include <linux/soc/mediatek/mtk_tb132fu_cpu_idle.h>
 
-#define GUARD_ADMIT_MC 55000
-#define GUARD_CUTOFF_MC 65000
 #define GUARD_SWEEP_NS (500ULL * NSEC_PER_MSEC)
 #define GUARD_FRESH_NS (750ULL * NSEC_PER_MSEC)
 #define GUARD_WINDOW_NS (45ULL * NSEC_PER_SEC)
@@ -229,8 +227,12 @@ static int guard_health_admit(const struct guard_health *h, u64 now)
 	if (!h->complete || !guard_fresh(now, h->cpu_ns) ||
 	    !guard_fresh(now, h->thermal_ns))
 		return -EAGAIN;
-	if (h->max_mC >= GUARD_ADMIT_MC)
-		return -ERANGE;
+	/* The fitted LVTS provider authenticates calibrated sensing and native
+	 * critical protection. Native thermal governors own cooling; camera,
+	 * decoder and idle admission add no separate SoC temperature threshold.
+	 * Measurement errors, completeness, freshness and CPU ownership still
+	 * reject admission independently of that operating policy.
+	 */
 	return tb132fu_camera_cpu_guard_failure();
 }
 
@@ -241,11 +243,6 @@ static int guard_health_retire(const struct guard_health *h, u64 now)
 	if (!h->complete || !guard_fresh(now, h->cpu_ns) ||
 	    !guard_fresh(now, h->thermal_ns))
 		return -EAGAIN;
-	/* Healthy idle closure does not create a new producer. 55C is first
-	 * admission; an existing cohort remains healthy only below its65C cutoff.
-	 */
-	if (h->max_mC >= GUARD_CUTOFF_MC)
-		return -ERANGE;
 	return tb132fu_camera_cpu_guard_failure();
 }
 
@@ -497,7 +494,6 @@ int tb132fu_idle_guard_start(unsigned int seconds, unsigned int maximum, bool ba
  u32 reason;
  u64 generation, arming_deadline;
  int ret;
- bool clean_refusal = false;
  /* State3 uses the same bounded owner, CPU_PM completion and provider inverse. */
  if (!seconds || seconds > 20 || maximum < 1 || maximum > 3 || !READ_ONCE(guard_initialized) ||
      !atomic_read(&guard_enabled) || in_atomic() || in_interrupt() || irqs_disabled())
@@ -515,13 +511,9 @@ int tb132fu_idle_guard_start(unsigned int seconds, unsigned int maximum, bool ba
  raw_spin_unlock_irqrestore(&guard_state_lock, flags);
  if (ret) goto out;
  ret = guard_measure(&h, &reason);
- if (!ret) {
-  ret = guard_health_admit(&h, ktime_get_boottime_ns());
-  clean_refusal = ret == -ERANGE && !h.error && h.complete &&
-                  h.max_mC >= GUARD_ADMIT_MC && !tb132fu_camera_cpu_guard_failure();
- }
+ if (!ret) ret = guard_health_admit(&h, ktime_get_boottime_ns());
  if (ret) {
-  if (background && !clean_refusal) {
+  if (background) {
    raw_spin_lock_irqsave(&guard_state_lock, flags);
    guard_idle_background_error = guard_idle_background_error ?: ret;
    atomic_cmpxchg(&guard_terminal_error, 0, ret);
@@ -590,13 +582,6 @@ int tb132fu_idle_guard_start(unsigned int seconds, unsigned int maximum, bool ba
  ret = guard_measure(&h, &reason); guard_publish_health(&h, ret);
  if (guard_idle_arming_expired(arming_deadline)) ret = -ETIME;
  if (!ret) ret = guard_health_admit(&h, ktime_get_boottime_ns());
- if (ret == -ERANGE && !h.error && h.complete && h.max_mC >= GUARD_ADMIT_MC &&
-     h.max_mC < GUARD_CUTOFF_MC && !tb132fu_camera_cpu_guard_failure()) {
-  int refused = ret;
-  ret = guard_idle_drain_locked(false);
-  if (!ret) ret = refused;
-  goto out;
- }
  raw_spin_lock_irqsave(&guard_state_lock, flags);
  ret = ret ?: atomic_read(&guard_terminal_error);
  if (!ret && guard_idle_arming_expired(arming_deadline)) ret = -ETIME;
@@ -947,8 +932,6 @@ static int guard_idle_failed_drain_locked(bool preempt)
  if (!ret) ret = guard_health_admit(&h, ktime_get_boottime_ns());
  if ((ret == -EAGAIN || ret == -EBUSY || ret == -EPROBE_DEFER) &&
      !tb132fu_camera_cpu_guard_failure()) return -EAGAIN;
- if (ret == -ERANGE && h.complete && !h.error && h.max_mC >= GUARD_ADMIT_MC &&
-     !tb132fu_camera_cpu_guard_failure()) return -EAGAIN; /* Cleanup done; await cooldown. */
  if (!ret && guard_idle_maximum == 3 && guard_idle_mcusys_prepared)
   ret = tb132fu_mcupm_mcusys_check(false);
  if (ret) goto failed;
@@ -1180,7 +1163,11 @@ static void guard_sample(struct work_struct *work)
  if (!atomic_read(&guard_enabled) || atomic_read(&guard_phase) == GUARD_PM_PARKED)
   return;
  ret = guard_measure(&next, &sample_reason);
- ret = ret ?: ((!next.complete || next.max_mC >= GUARD_CUTOFF_MC) ? -ERANGE : 0);
+ /* Publish real sensing/CPU failures, not the former bring-up-only55/65C
+  * envelope. Native CPU cooling and checked LVTS critical protection remain
+  * independent of this software ownership coordinator.
+  */
+ ret = ret ?: (!next.complete ? -ERANGE : 0);
  if (ret) {
   if (guard_live_phase(atomic_read(&guard_phase)))
    pr_notice_once("TB132FU_CAMERA_HEALTH first_failure=%d reason=%u sample_error=%d complete=%u max_mC=%d cpu_ns=%llu thermal_ns=%llu generation=%llu\n",
@@ -1252,7 +1239,7 @@ static void guard_watch(struct timer_list *timer)
   * completion still bounds a stuck writer independently. */
  if (health_available) {
   if (h.error || !h.complete || !guard_fresh(now, h.cpu_ns) ||
-      !guard_fresh(now, h.thermal_ns) || h.max_mC >= GUARD_CUTOFF_MC) {
+      !guard_fresh(now, h.thermal_ns)) {
    ret = h.error ?: -ERANGE; reason = TB132FU_CAMREC_WATCH_SNAPSHOT;
    goto terminal;
   }
@@ -1444,40 +1431,25 @@ int tb132fu_camera_guard_stream_start(struct pid *owner)
 	return ret;
 }
 
-/* Restricting CPU MAX grants no camera resources. Let the owned restriction
- * settle and a launch spike cool BEFORE requiring fresh55C hardware admission.
- * A quiescent cohort may cool above65C with only this restriction held; active
- * cohorts still fail immediately at65C. Provider/CPU faults never wait.
+/* CPU MAX acquisition has already checked asynchronous QoS settlement and
+ * grants no camera resources. Require fresh authenticated sensing and CPU
+ * ownership before camera publication; native cooling owns temperature policy.
  */
 static int guard_capture_condition(struct pid *owner, bool active,
 		struct guard_health *h)
 {
-	u64 deadline = ktime_get_boottime_ns() + NSEC_PER_SEC;
 	u32 reason;
 	int ret;
 
 	lockdep_assert_held(&guard_owner_lock);
-	for (;;) {
-		if (active) {
-			ret = tb132fu_camera_guard_validate(owner);
-			if (ret)
-				return ret;
-		}
-		ret = guard_measure(h, &reason);
-		guard_publish_health(h, ret);
+	if (active) {
+		ret = tb132fu_camera_guard_validate(owner);
 		if (ret)
 			return ret;
-		ret = guard_health_admit(h, ktime_get_boottime_ns());
-		if (!ret)
-			return 0;
-		if (ret != -ERANGE || !h->complete || h->error ||
-		    h->max_mC < GUARD_ADMIT_MC ||
-		    (active && h->max_mC >= GUARD_CUTOFF_MC) ||
-		    tb132fu_camera_cpu_guard_failure() ||
-		    ktime_get_boottime_ns() >= deadline)
-			return ret;
-		usleep_range(20000, 25000);
 	}
+	ret = guard_measure(h, &reason);
+	guard_publish_health(h, ret);
+	return ret ?: guard_health_admit(h, ktime_get_boottime_ns());
 }
 
 static bool guard_camera_identity_locked(struct pid *origin)
@@ -1623,9 +1595,9 @@ static int guard_torch_frontend_locked(struct pid *owner,
  }
  ret = guard_measure(&h, &reason);
  guard_publish_health(&h, ret);
- /* Standalone torch uses its existing65C active health ceiling. The55C
-  * imaging-cohort admission remains in guard_admit_locked(). All freshness,
-  * CPU health, ownership, terminal and PM checks still apply here. */
+ /* The independent FLED driver retains battery/electrical/thermal protection.
+  * This shared coordinator checks sensing, freshness, CPU health, ownership,
+  * terminal and PM state without imposing another SoC operating threshold. */
  if (!ret) ret = guard_health_retire(&h, ktime_get_boottime_ns());
  if (ret) goto out;
  raw_spin_lock_irqsave(&guard_state_lock, flags);
@@ -1702,14 +1674,9 @@ static int guard_admit_locked(struct pid *owner, bool capture)
 				ret = tb132fu_camera_guard_check(owner);
 			if (!ret) {
 				guard_capture_admitted = true;
-			} else if (!(ret == -ERANGE && h.complete && !h.error &&
-				     h.max_mC >= GUARD_ADMIT_MC && h.max_mC < GUARD_CUTOFF_MC &&
-				     !tb132fu_camera_guard_check(owner))) {
+			} else {
 				guard_terminal(ret, TB132FU_CAMREC_CLAIM_HEALTH);
 			}
-			/* Warm refusal retains the clamp through real retirement, but
-			 * every retry must still earn a fresh55C imaging admission.
-			 */
 		}
 		goto out;
 	}
@@ -1730,17 +1697,8 @@ static int guard_admit_locked(struct pid *owner, bool capture)
 	}
 	now = ktime_get_boottime_ns();
 	ret = capture ? guard_health_retire(&h, now) : guard_health_admit(&h, now);
-	if (ret) {
-		/* READY has no camera grants. A fresh, otherwise valid hot sample
-		 * may acquire only the CPU restriction, then cool under the same
-		 * bounded preparation. The complete fresh55C check below must pass
-		 * before owner/ACTIVE publication or any frontend ticket is issued.
-		 */
-		if (!capture || ret != -ERANGE || h.error || !h.complete ||
-		    h.max_mC < GUARD_CUTOFF_MC ||
-		    tb132fu_camera_cpu_guard_failure())
-			goto out;
-	}
+	if (ret)
+		goto out;
 	ret = mtk_tb132fu_camera_thermal_ready();
 	if (ret)
 		goto out;
@@ -2469,12 +2427,9 @@ int tb132fu_camera_guard_system_pm_prepare(void)
  if (!ret) ret = guard_health_admit(&h, ktime_get_boottime_ns());
  raw_spin_lock_irqsave(&guard_state_lock, flags);
  ret = ret ?: guard_system_empty_locked(GUARD_PM_PARKED);
- /* Early notifier failure need not receive POST. A clean hot/busy refusal
-  * rolls back locally; provider/poison failures remain inhibited. */
- if (ret && (ret == -ERANGE && !h.error && h.complete && h.max_mC >= GUARD_ADMIT_MC) &&
-     !atomic_read(&guard_terminal_error)) {
-  guard_pm_early = false; atomic_set_release(&guard_phase, GUARD_READY);
- } else if (ret) atomic_cmpxchg(&guard_terminal_error, 0, ret);
+ /* Early notifier failure need not receive POST. Sensor/CPU/provider faults
+  * remain inhibited; there is no separate warm-temperature policy refusal. */
+ if (ret) atomic_cmpxchg(&guard_terminal_error, 0, ret);
  raw_spin_unlock_irqrestore(&guard_state_lock, flags);
 out:
  if (ret) {
@@ -2514,12 +2469,6 @@ int tb132fu_camera_guard_pm_prepare(int (*reserve)(void *), void *data)
  held = 5;
  ret = guard_health_read(&h) ?
        guard_health_admit(&h, ktime_get_boottime_ns()) : -EAGAIN;
- /* Nothing is reserved yet. Fresh valid heat is a reversible admission
-  * refusal, as in early PREPARE; preserve real sensor/CPU faults as sticky.
-  */
- if (ret == -ERANGE && !h.error && h.complete &&
-     h.max_mC >= GUARD_ADMIT_MC && !tb132fu_camera_cpu_guard_failure())
-  ret = -EAGAIN;
  if (ret) goto checked;
  ret = reserve(data);
 checked:
@@ -2569,8 +2518,8 @@ int tb132fu_camera_guard_system_pm_complete(void)
  if (ret) goto blocked;
  /* Thermal POST must have cleared flag AND released thermal_list_lock.
   * This retires an existing empty PM reservation, not new camera work.
-  * Fresh checked health below65C permits its real inverse;55C remains
-  * the admission limit for new work after the sampler restarts. */
+  * Fresh checked sensing/CPU health permits its real inverse; native
+  * thermal cooling/protection remains active after the sampler restarts. */
  ret = guard_measure(&h, &reason); guard_publish_health(&h, ret);
  if (!ret) ret = guard_health_retire(&h, ktime_get_boottime_ns());
  if (!ret && guard_pm_reserved) ret = guard_pm_release(guard_pm_data);

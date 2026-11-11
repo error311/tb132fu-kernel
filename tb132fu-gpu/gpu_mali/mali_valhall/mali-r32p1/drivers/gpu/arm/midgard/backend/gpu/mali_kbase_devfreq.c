@@ -38,6 +38,106 @@
 #if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ_THERMAL)
 #include <platform/mtk_platform_common/mtk_gpu_devfreq_thermal.h>
 #endif
+#ifdef TB132FU_LEGACY_ION_CLIENT
+#include <mtk_gpufreq.h>
+#include <linux/overflow.h>
+
+/* This fitted built-in device has no OF OPP table. Its permanent MT6893
+ * GPUFreq supplier owns the calibrated working table. Publish those same
+ * frequency/voltage pairs to Linux OPP for devfreq/cooling; this metadata
+ * operation never programs a rail or clock. Probe is the sole publisher.
+ */
+struct tb132fu_devfreq_opps {
+	struct devfreq_dev_profile *profile;
+	unsigned int count;
+	struct {
+		unsigned long hz, uv;
+	} entry[];
+};
+
+static void tb132fu_devfreq_opps_release(struct device *dev, void *resource)
+{
+	struct tb132fu_devfreq_opps *opps = resource;
+
+	while (opps->count)
+		dev_pm_opp_remove(dev, opps->entry[--opps->count].hz);
+}
+
+static int tb132fu_devfreq_opps_match(struct device *dev,
+	void *resource, void *profile)
+{
+	struct tb132fu_devfreq_opps *opps = resource;
+
+	return opps->profile == profile;
+}
+
+static void tb132fu_devfreq_opps_remove(struct kbase_device *kbdev)
+{
+	/* Release only this probe's cohort, after cooling/notifiers/devfreq stop. */
+	devres_release(kbdev->dev, tb132fu_devfreq_opps_release,
+		tb132fu_devfreq_opps_match, &kbdev->devfreq_profile);
+}
+
+static int tb132fu_devfreq_opps_add(struct kbase_device *kbdev)
+{
+	const struct gpufreq_opp_info *table;
+	struct tb132fu_devfreq_opps *opps;
+	unsigned long previous = ULONG_MAX;
+	int count, existing, i, ret;
+
+	if (!of_machine_is_compatible("lenovo,tb132fu") ||
+	    !of_machine_is_compatible("mediatek,MT6893"))
+		return -EXDEV;
+	if (mtk_common_gpufreq_bringup())
+		return -EPROBE_DEFER;
+	existing = dev_pm_opp_get_opp_count(kbdev->dev);
+	if (existing > 0)
+		return -EEXIST; /* Never adopt/remove an unowned OF/dynamic table. */
+	if (existing < 0 && existing != -ENODEV)
+		return existing;
+	count = gpufreq_get_opp_num(TARGET_DEFAULT);
+	table = gpufreq_get_working_table(TARGET_DEFAULT);
+	if (count <= 0 || !table)
+		return -EPROBE_DEFER;
+	if (count > GPUFREQ_MAX_OPP_NUM)
+		return -EOVERFLOW;
+	opps = devres_alloc(tb132fu_devfreq_opps_release,
+		struct_size(opps, entry, count), GFP_KERNEL);
+	if (!opps)
+		return -ENOMEM;
+	opps->profile = &kbdev->devfreq_profile;
+	opps->count = 0;
+	/* Validate/stage the complete native table before publishing any entry. */
+	for (i = 0; i < count; i++) {
+		if (!table[i].freq || !table[i].volt ||
+		    check_mul_overflow((unsigned long)table[i].freq, 1000UL,
+			&opps->entry[i].hz) ||
+		    check_mul_overflow((unsigned long)table[i].volt, 10UL,
+			&opps->entry[i].uv)) {
+			ret = -ERANGE;
+			goto failed;
+		}
+		if (opps->entry[i].hz >= previous) {
+			ret = -EINVAL;
+			goto failed;
+		}
+		previous = opps->entry[i].hz;
+	}
+	for (i = 0; i < count; i++) {
+		ret = dev_pm_opp_add(kbdev->dev,
+			opps->entry[i].hz, opps->entry[i].uv);
+		if (ret)
+			goto failed;
+		opps->count++;
+	}
+	devres_add(kbdev->dev, opps);
+	return 0;
+failed:
+	tb132fu_devfreq_opps_release(kbdev->dev, opps);
+	devres_free(opps);
+	return ret;
+}
+#endif
 
 /**
  * get_voltage() - Get the voltage value corresponding to the nominal frequency
@@ -270,7 +370,16 @@ kbase_devfreq_status(struct device *dev, struct devfreq_dev_status *stat)
 	stat->busy_time = diff.time_busy;
 	stat->total_time = diff.time_busy + diff.time_idle;
 #endif
+#if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ)
+	{
+		int ret = kbdev->devfreq_profile.get_cur_freq(dev,
+			&stat->current_frequency);
+		if (ret)
+			return ret;
+	}
+#else
 	stat->current_frequency = kbdev->current_nominal_freq;
+#endif
 	stat->private_data = NULL;
 
 #if MALI_USE_CSF && defined CONFIG_DEVFREQ_THERMAL
@@ -283,7 +392,7 @@ kbase_devfreq_status(struct device *dev, struct devfreq_dev_status *stat)
 static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev,
 		struct devfreq_dev_profile *dp)
 {
-	int count;
+	int count, err = 0;
 	int i = 0;
 	unsigned long freq;
 	struct dev_pm_opp *opp;
@@ -295,8 +404,8 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev,
 #if KERNEL_VERSION(4, 11, 0) > LINUX_VERSION_CODE
 	rcu_read_unlock();
 #endif
-	if (count < 0)
-		return count;
+	if (count <= 0)
+		return count ?: -ENODEV;
 
 	dp->freq_table = kmalloc_array(count, sizeof(dp->freq_table[0]),
 				GFP_KERNEL);
@@ -308,8 +417,10 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev,
 #endif
 	for (i = 0, freq = ULONG_MAX; i < count; i++, freq--) {
 		opp = dev_pm_opp_find_freq_floor(kbdev->dev, &freq);
-		if (IS_ERR(opp))
+		if (IS_ERR(opp)) {
+			err = PTR_ERR(opp);
 			break;
+		}
 #if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
 		dev_pm_opp_put(opp);
 #endif /* KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE */
@@ -320,9 +431,12 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev,
 	rcu_read_unlock();
 #endif
 
-	if (count != i)
-		dev_warn(kbdev->dev, "Unable to enumerate all OPPs (%d!=%d\n",
-				count, i);
+	if (count != i) {
+		dev_err(kbdev->dev, "Unable to enumerate all OPPs (%d!=%d)\n",
+			count, i);
+		err = err ?: -EIO;
+		goto failed;
+	}
 
 	dp->max_state = i;
 
@@ -334,13 +448,22 @@ static int kbase_devfreq_init_freq_table(struct kbase_device *kbdev,
 		opp = dev_pm_opp_find_freq_ceil(kbdev->dev, &freq);
 		if (IS_ERR(opp)) {
 			dev_err(kbdev->dev, "failed to find slowest clock");
-			return 0;
+			err = PTR_ERR(opp);
+			goto failed;
 		}
+#if KERNEL_VERSION(4, 11, 0) <= LINUX_VERSION_CODE
+		dev_pm_opp_put(opp);
+#endif
 		dev_info(kbdev->dev, "suspend clock %lu from slowest", freq);
 		kbdev->pm.backend.gpu_clock_suspend_freq = freq;
 	}
 
 	return 0;
+failed:
+	kfree(dp->freq_table);
+	dp->freq_table = NULL;
+	dp->max_state = 0;
+	return err;
 }
 
 static void kbase_devfreq_term_freq_table(struct kbase_device *kbdev)
@@ -662,17 +785,30 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 	kbdev->current_nominal_freq = kbdev->current_freqs[0];
 #endif
 
+#ifdef TB132FU_LEGACY_ION_CLIENT
+	err = tb132fu_devfreq_opps_add(kbdev);
+	if (err) {
+		dev_err(kbdev->dev, "MT6893 devfreq OPP publication failed: %d\n", err);
+		return err;
+	}
+#endif
+
 	dp = &kbdev->devfreq_profile;
 
+#if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ)
+	dp->initial_freq = kbdev->current_nominal_freq;
+#else
 	dp->initial_freq = kbdev->current_freqs[0];
+#endif
 	dp->polling_ms = 100;
 	dp->target = kbase_devfreq_target;
 	dp->get_dev_status = kbase_devfreq_status;
 	dp->get_cur_freq = kbase_devfreq_cur_freq;
 	dp->exit = kbase_devfreq_exit;
 
-	if (kbase_devfreq_init_freq_table(kbdev, dp))
-		return -EFAULT;
+	err = kbase_devfreq_init_freq_table(kbdev, dp);
+	if (err)
+		goto native_opps_failed;
 
 	if (dp->max_state > 0) {
 		/* Record the maximum frequency possible */
@@ -683,7 +819,7 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 	err = kbase_devfreq_init_core_mask_table(kbdev);
 	if (err) {
 		kbase_devfreq_term_freq_table(kbdev);
-		return err;
+		goto native_opps_failed;
 	}
 
 #if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ)
@@ -702,7 +838,7 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 		kbase_devfreq_term_core_mask_table(kbdev);
 		kbase_devfreq_term_freq_table(kbdev);
 		dev_err(kbdev->dev, "Fail to add devfreq device(%d)\n", err);
-		return err;
+		goto native_opps_failed;
 	}
 
 	/* Initialize devfreq suspend/resume workqueue */
@@ -712,8 +848,12 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 			dev_err(kbdev->dev, "Fail to rm devfreq\n");
 		kbdev->devfreq = NULL;
 		kbase_devfreq_term_core_mask_table(kbdev);
+#if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ)
+		/* MTK profile.exit is NULL; the driver still owns this table. */
+		kbase_devfreq_term_freq_table(kbdev);
+#endif
 		dev_err(kbdev->dev, "Fail to init devfreq workqueue\n");
-		return err;
+		goto native_opps_failed;
 	}
 
 	/* devfreq_add_device only copies a few of kbdev->dev's fields, so
@@ -746,7 +886,8 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 			&kbase_ipa_power_model_ops);
 #endif
 	if (IS_ERR_OR_NULL(kbdev->devfreq_cooling)) {
-		err = PTR_ERR(kbdev->devfreq_cooling);
+		err = kbdev->devfreq_cooling ? PTR_ERR(kbdev->devfreq_cooling) : -ENODEV;
+		kbdev->devfreq_cooling = NULL;
 		dev_err(kbdev->dev,
 			"Failed to register cooling device (%d)\n",
 			err);
@@ -758,8 +899,8 @@ int kbase_devfreq_init(struct kbase_device *kbdev)
 
 #if IS_ENABLED(CONFIG_DEVFREQ_THERMAL)
 cooling_reg_failed:
-	kbase_ipa_term(kbdev);
 #if !IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ_THERMAL)
+	kbase_ipa_term(kbdev);
 ipa_init_failed:
 #endif
 	devfreq_unregister_opp_notifier(kbdev->dev, kbdev->devfreq);
@@ -774,7 +915,14 @@ opp_notifier_failed:
 	kbdev->devfreq = NULL;
 
 	kbase_devfreq_term_core_mask_table(kbdev);
+#if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ)
+	kbase_devfreq_term_freq_table(kbdev);
+#endif
 
+native_opps_failed:
+#ifdef TB132FU_LEGACY_ION_CLIENT
+	tb132fu_devfreq_opps_remove(kbdev);
+#endif
 	return err;
 }
 
@@ -804,4 +952,10 @@ void kbase_devfreq_term(struct kbase_device *kbdev)
 		kbdev->devfreq = NULL;
 
 	kbase_devfreq_term_core_mask_table(kbdev);
+#if IS_ENABLED(CONFIG_MALI_MTK_DEVFREQ)
+	kbase_devfreq_term_freq_table(kbdev);
+#endif
+#ifdef TB132FU_LEGACY_ION_CLIENT
+	tb132fu_devfreq_opps_remove(kbdev);
+#endif
 }

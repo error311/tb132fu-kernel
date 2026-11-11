@@ -1117,8 +1117,8 @@ static bool tb132fu_normal_return_clean(void)
      now-g.cpu_sample_ns>750ULL*NSEC_PER_MSEC ||
      now-g.thermal_sample_ns>750ULL*NSEC_PER_MSEC)
    return false;
-  return g.ready || (g.phase==1 && !g.owner_tgid && g.max_mC>=55000) ||
-   (g.phase==2 && g.max_mC<65000 && g.owner_tgid>0 &&
+  return g.ready ||
+   (g.phase==2 && g.owner_tgid>0 &&
     g.generation && g.deadline_ns>now) ||
    tb132fu_vdec_guard_busy_healthy();
  }

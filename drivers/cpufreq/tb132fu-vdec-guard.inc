@@ -48,8 +48,8 @@ void tb132fu_vdec_guard_put(struct tb132fu_vdec_guard_lease *l)
  if (l) guard_dec_put(l);
 }
 /* Decode owns a stock-ceiling CPU profile, independently of the lower imaging
- * startup profile. Keep checked acquisition/settlement and the real thermal
- * admission/cooling/cutoff; ordinary playback must not cap unrelated UI work
+ * startup profile. Keep checked acquisition/settlement and native thermal
+ * cooling/critical protection; ordinary playback must not cap unrelated UI work
  * at camera bring-up frequencies.
  */
 static int guard_dec_cpu_prepare(struct tb132fu_vdec_guard_lease *l)
@@ -177,23 +177,6 @@ static bool guard_dec_pid_live(struct pid *pid)
  rcu_read_lock(); live=pid_has_task(pid,PIDTYPE_TGID); rcu_read_unlock();
  return live;
 }
-/* Ordinary decode epochs are repeated for real hardware jobs, not new camera
- * capture cohorts. Use the existing fresh operational65C bound at both
- * publication checks; the native56C CPU cooler must be allowed to act before
- * decoding is refused. Imaging retains its separate55C entry.
- * A transient clean refusal may retry within one fixed second, never extend
- * the deadline or admit a fresh >=65C sample. A cached >=65C sample
- * from before the owned CPU MAX settled may await a fresh sample with no
- * hardware lease published. A fresh >=65C sample or real fault stays hard. */
-static bool guard_dec_thermal_retry(const struct guard_health *h, int ret,
- unsigned long until, u64 conditioned_ns)
-{
- return ret == -ERANGE && !h->error && h->complete &&
-  h->max_mC >= GUARD_ADMIT_MC &&
-  (h->max_mC < GUARD_CUTOFF_MC || h->thermal_ns < conditioned_ns) &&
-  time_before(jiffies, until) && !fatal_signal_pending(current) &&
-  !tb132fu_camera_cpu_guard_failure();
-}
 static int guard_dec_begin(struct pid *codec, struct pid *daemon,
  u64 session_generation, u64 daemon_generation,
  const struct tb132fu_vdec_guard_ops *ops, void *cookie,
@@ -202,10 +185,9 @@ static int guard_dec_begin(struct pid *codec, struct pid *daemon,
  struct tb132fu_vdec_guard_lease *l;
  struct guard_health h;
  unsigned long flags;
- u64 now, conditioned_ns;
+ u64 now;
  int ret,inverse;
- bool clean = false, thermal_waited = false;
- unsigned long thermal_until;
+ bool clean = false;
  const char *admission_stage = "software_owner";
  if (!out || *out || !codec || !daemon || codec == daemon ||
      !session_generation || !daemon_generation || !ops || !cookie ||
@@ -249,29 +231,14 @@ mutex_lock(&guard_owner_lock);
  l->generation=get_random_u64() ?: 1;
  ret=guard_dec_cpu_prepare(l);
  if(ret)goto unpublished;
- conditioned_ns=ktime_get_boottime_ns();
- thermal_until=jiffies+msecs_to_jiffies(1000);
-retry_owned_health:
  if (!guard_health_read(&h)) { ret = -EAGAIN; goto unpublished; }
  now = ktime_get_boottime_ns();
  ret = guard_health_retire(&h, now);
- if (guard_dec_thermal_retry(&h, ret, thermal_until, conditioned_ns)) {
-  if (!thermal_waited)
-   printk_deferred(KERN_INFO "TB132FU_VDEC_ADMISSION stage=thermal_wait max_mC=%d bound_ms=1000\n", h.max_mC);
-  thermal_waited = true;
-  /* No hardware lease exists. Retain owner exclusion and exact CPU MAX
-   * through this fixed conditioning window, as camera capture already does.
-   * Sampling and native protections do not acquire guard_owner_lock. */
-  schedule_timeout_interruptible(msecs_to_jiffies(20));
-  goto retry_owned_health;
- }
  if (ret) goto unpublished;
  clean = guard_dec_pid_live(daemon);
  if (clean) clean = retirement ? guard_dec_codec_retiring(codec) :
   guard_dec_pid_live(codec);
  if (!clean) { ret = -ESRCH; goto unpublished; }
- if (thermal_waited)
-  printk_deferred(KERN_INFO "TB132FU_VDEC_ADMISSION stage=thermal_resumed max_mC=%d\n", h.max_mC);
  l->owner_deadline = now + GUARD_WINDOW_NS;
  l->admitted = true;
  __pm_stay_awake(guard_wake);
