@@ -9,6 +9,7 @@
 #include "mtk_vcodec_dec_buffer.h"
 #include "vdec_drv_base.h"
 #include "mt6885/tb132fu_vdec_gce_semantic.h"
+#include "mt6885/tb132fu_vdec_io.h"
 
 struct tb_vdec_import {
  struct dma_buf *plane[VIDEO_MAX_PLANES], *general;
@@ -1029,9 +1030,40 @@ done:
  mutex_unlock(&ctx->native_buffer_owner_lock);
  return ret;
 }
+int tb132fu_vdec_source_free_ready_locked(struct tb132fu_vdec_buffer_owner *o,
+ u64 generation)
+{
+ struct mtk_vcodec_ctx *ctx;
+ struct vb2_v4l2_buffer *head;
+ if (!o || !generation) return -EINVAL;
+ ctx = o->ctx;
+ lockdep_assert_held(&ctx->worker_lock);
+ lockdep_assert_held(&ctx->native_buffer_owner_lock);
+ if (!tb_vdec_member_locked(ctx, o) || o->generation != generation ||
+     o->context_generation != ctx->native_context_generation || !o->vb ||
+     o->vb->index != o->index) return -ESTALE;
+ if (o->first_error) return o->first_error < 0 ? o->first_error : -EPROTO;
+ if (READ_ONCE(ctx->state) == MTK_STATE_ABORT) return -EIO;
+ if (!V4L2_TYPE_IS_OUTPUT(o->type) || o->fourcc != V4L2_PIX_FMT_AV1 ||
+     o->state != TB_VDEC_BUFFER_SUBMITTED || !o->free_seen ||
+     READ_ONCE(ctx->state) != MTK_STATE_HEADER ||
+     ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing) ||
+     READ_ONCE(ctx->native_ipi_draining) ||
+     READ_ONCE(ctx->native_queue_mutating) ||
+     READ_ONCE(ctx->native_decoder_cpu_retiring) ||
+     o->vb->state != VB2_BUF_STATE_ACTIVE || o->start_pending ||
+     o->start_status || !o->start_epoch || !o->start_serial ||
+     o->completed_serial != o->start_serial || o->replay_serial ||
+     o->native_source_packets || !o->fd_attempted || !o->native_bs_fd ||
+     o->bitstream.buf_fd < 0) return TB_VDEC_SOURCE_DEFER;
+ if (ctx->native_qbuf_inflight) return TB_VDEC_SOURCE_RETRY;
+ head = v4l2_m2m_next_src_buf(ctx->m2m_ctx);
+ if (head && &head->vb2_buf == o->vb) return TB_VDEC_SOURCE_DEFER;
+ return 0;
+}
 static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
  u64 generation, bool never_submitted, bool rearm, bool epoch_ended,
- bool reset_source, struct list_head *deferred)
+ bool reset_source, bool source_free, struct list_head *deferred)
 {
  struct mtk_vcodec_ctx *ctx = o->ctx;
  unsigned int i;
@@ -1040,6 +1072,14 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
  mutex_lock(&ctx->native_buffer_owner_lock);
  if (!tb_vdec_member_locked(ctx, o) || o->generation != generation ||
      o->context_generation != ctx->native_context_generation) { ret = -ESTALE; goto out; }
+ if (source_free) {
+  ret = tb132fu_vdec_source_free_ready_locked(o, generation);
+  if (!ret) ret = tb132fu_vdec_io_source_free_check(ctx, o, generation);
+  if (ret) goto out; /* No inverse before the exact SOURCE certificate. */
+ }
+ if (V4L2_TYPE_IS_OUTPUT(o->type) && o->native_source_packets) {
+  ret = source_free ? -EUCLEAN : -EAGAIN; goto out;
+ }
  /* A completed START may retain a negative decode result (CSD source0=-1).
   * Successful RESET and the caller's stopped completion fence retire that
   * source independently of its old decode result; never require fake success. */
@@ -1056,7 +1096,9 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
  if (!never_submitted && !epoch_ended &&
      (o->start_pending || !o->start_epoch || !o->completed_serial ||
       o->completed_serial != o->start_serial)) { ret = -EAGAIN; goto out; }
- if (ctx->native_qbuf_inflight) { ret = -EBUSY; goto out; }
+ if (ctx->native_qbuf_inflight) {
+  ret = source_free ? TB_VDEC_SOURCE_RETRY : -EBUSY; goto out;
+ }
  if (rearm && (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing))) {
   /* No RETIRING/GCE/FD/map mutation has happened on this refusal. A real
    * later inverse error keeps its own errno and quarantine path. */
@@ -1074,9 +1116,12 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
  if (!never_submitted && !epoch_ended && !deferred) { ret = -EINVAL; goto out; }
  o->state = TB_VDEC_BUFFER_RETIRING;
  if (!never_submitted && !epoch_ended) {
-  ret = tb132fu_vdec_gce_detach_owner(ctx, o, generation, deferred);
+  ret = source_free ?
+   tb132fu_vdec_gce_detach_free_source(ctx, o, generation, deferred) :
+   tb132fu_vdec_gce_detach_owner(ctx, o, generation, deferred);
   if (ret) {
-   if (ret == -EBUSY) o->state = TB_VDEC_BUFFER_SUBMITTED;
+   if ((source_free && ret > 0) || (!source_free && ret == -EBUSY))
+    o->state = TB_VDEC_BUFFER_SUBMITTED;
    else tb_vdec_poison_locked(ctx, o, ret);
    goto out;
   }
@@ -1179,7 +1224,13 @@ int tb132fu_vdec_buffer_retire_after_backend(struct tb132fu_vdec_buffer_owner *o
  u64 generation, struct list_head *deferred)
 {
  if (!o) return -EINVAL;
- return tb_vdec_owner_detach(o, generation, false, false, false, false, deferred);
+ return tb_vdec_owner_detach(o, generation, false, false, false, false, false, deferred);
+}
+int tb132fu_vdec_buffer_retire_source_after_free(
+ struct tb132fu_vdec_buffer_owner *o, u64 generation, struct list_head *deferred)
+{
+ if (!o || !deferred) return -EINVAL;
+ return tb_vdec_owner_detach(o, generation, false, false, false, false, true, deferred);
 }
 /* Caller owns native_ioctl_lock and worker_lock, has received the real RESET
  * result successfully, and holds completion_lock_stopped after actual park.
@@ -1194,7 +1245,7 @@ int tb132fu_vdec_buffer_retire_source_after_reset(
  if (!o || !deferred) return -EINVAL;
  lockdep_assert_held(&o->ctx->native_ioctl_lock);
  lockdep_assert_held(&o->ctx->worker_lock);
- return tb_vdec_owner_detach(o, generation, false, false, false, true, deferred);
+ return tb_vdec_owner_detach(o, generation, false, false, false, true, false, deferred);
 }
 int tb132fu_vdec_buffer_retire_after_epoch_end(struct tb132fu_vdec_buffer_owner *o,
  u64 generation, u64 context_generation)
@@ -1207,7 +1258,7 @@ int tb132fu_vdec_buffer_retire_after_epoch_end(struct tb132fu_vdec_buffer_owner 
   * real DEINIT/backend/IRQ/reader retirement of this exact epoch; they do not
   * substitute for that proof. No firmware FREE observation is manufactured.
   */
- return tb_vdec_owner_detach(o, generation, false, false, true, false, NULL);
+ return tb_vdec_owner_detach(o, generation, false, false, true, false, false, NULL);
 }
 struct tb132fu_vdec_buffer_owner *tb132fu_vdec_buffer_first(struct mtk_vcodec_ctx *ctx)
 {
@@ -1224,7 +1275,7 @@ int tb132fu_vdec_buffer_rearm_after_backend(struct tb132fu_vdec_buffer_owner *o,
  u64 generation, struct list_head *deferred)
 {
  if (!o) return -EINVAL;
- return tb_vdec_owner_detach(o, generation, false, true, false, false, deferred);
+ return tb_vdec_owner_detach(o, generation, false, true, false, false, false, deferred);
 }
 int tb132fu_vdec_buffer_fd_attempt(struct tb132fu_vdec_buffer_owner *o)
 {
@@ -1244,7 +1295,7 @@ int tb132fu_vdec_buffer_cancel_before_submit_generation(
  struct tb132fu_vdec_buffer_owner *o, u64 generation)
 {
  if (!o || !generation) return -EINVAL;
- return tb_vdec_owner_detach(o, generation, true, false, false, false, NULL);
+ return tb_vdec_owner_detach(o, generation, true, false, false, false, false, NULL);
 }
 int tb132fu_vdec_buffer_cancel_before_submit(struct tb132fu_vdec_buffer_owner *o)
 {

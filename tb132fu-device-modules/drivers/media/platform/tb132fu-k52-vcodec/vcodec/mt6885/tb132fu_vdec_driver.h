@@ -9,6 +9,7 @@ struct vdec_inst;
 struct tb132fu_vdec_sender_ticket;
 struct tb132fu_vdec_native;
 struct tb132fu_vdec_driver;
+struct tb132fu_vdec_buffer_owner;
 struct tb132fu_vdec_job_key {
  u64 context, epoch, sequence;
  unsigned int engine; /* MTK_VDEC_CORE / MTK_VDEC_LAT, NEVER GCE thread index */
@@ -73,6 +74,12 @@ int tb132fu_vdec_driver_park(struct mtk_vcodec_ctx *);
  * Caller pins every selected buffer through unlock, then delivers/puts it.
  */
 int tb132fu_vdec_driver_completion_lock(struct mtk_vcodec_ctx *);
+/* Positive values certify unchanged pre-inverse deferral. Every negative
+ * value is a real failure, even when its errno is EAGAIN or EBUSY. */
+enum { TB_VDEC_SOURCE_DEFER = 1, TB_VDEC_SOURCE_RETRY = 2 };
+int tb132fu_vdec_driver_source_free_lock(struct mtk_vcodec_ctx *,
+ struct tb132fu_vdec_buffer_owner *, u64 generation);
+int tb132fu_vdec_driver_source_free_unlock(struct mtk_vcodec_ctx *);
 /* Positive results are clean publication cancellation/defer or software-lock
  * retry. Negative results preserve actual errors, including EAGAIN/EBUSY. */
 enum tb132fu_vdec_display_status {

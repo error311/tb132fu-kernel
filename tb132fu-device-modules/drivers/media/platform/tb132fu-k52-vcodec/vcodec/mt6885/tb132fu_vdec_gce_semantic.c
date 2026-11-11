@@ -15,6 +15,7 @@
 #include "../../vcu/mtk_vcodec_mem.h"
 #include "../../vcu/tb132fu_vcu_dec_memory.h"
 #include "tb132fu_vdec_io.h"
+#include "tb132fu_vdec_driver.h"
 #include "tb132fu_vdec_gce_transport.h"
 #include "tb132fu_vdec_gce_semantic.h"
 #include "tb132fu_vdec_registers.h"
@@ -52,7 +53,72 @@ struct tb132fu_vdec_gce_backing {
  struct vdec_pic_info picture; /* actual current CAPTURE snapshot, if present */
  bool picture_valid,preparing,cpu_end_failed;
  int first_error,cleanup_error;
+ struct tb132fu_vdec_buffer_owner *source;
+ u64 source_generation,source_context;
 };
+/* A registry entry is deduplicated; a packet's possible DMA readers are not.
+ * Bind before releasing the AP record borrower, even when owner_get found an
+ * existing registry entry. The original QBUF generation spans continuation.
+ */
+static int source_packet_get(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_gce_backing *b, struct tb132fu_vdec_buffer_owner *source,
+ u64 context)
+{
+ struct tb132fu_vdec_buffer_owner *o;
+ bool member = false;
+ int ret = 0;
+ if (!source || source->fourcc != V4L2_PIX_FMT_AV1) return 0;
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ list_for_each_entry(o, &ctx->native_buffer_owners, node)
+  if (o == source) { member = true; break; }
+ if (b->source || !member || source->ctx != ctx || !context ||
+     context != ctx->native_context_generation ||
+     source->context_generation != context || !source->generation ||
+     source->state != TB_VDEC_BUFFER_SUBMITTED ||
+     !V4L2_TYPE_IS_OUTPUT(source->type)) ret = -ESTALE;
+ else if (source->first_error)
+  ret = source->first_error < 0 ? source->first_error : -EPROTO;
+ else if (source->native_source_packets == UINT_MAX) ret = -EOVERFLOW;
+ else {
+  kref_get(&source->refs);
+  b->source = source;
+  b->source_generation = source->generation;
+  b->source_context = context;
+  source->native_source_packets++;
+ }
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ return ret;
+}
+/* Caller has proven NEVER_PUBLISHED or actual CMDQ retirement, dropped all
+ * hardware/activity pins and completed every fallible scratch/CPU inverse.
+ * No registry lock nests into owner_lock. Clear the packet certificate before
+ * publishing zero; only an independent reference put may follow that zero.
+ */
+static int source_packet_put(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_gce_backing *b)
+{
+ struct tb132fu_vdec_buffer_owner *source = b->source;
+ bool notify = false;
+ int ret = 0;
+ if (!source) return 0;
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ if (source->ctx != ctx || source->generation != b->source_generation ||
+     source->context_generation != b->source_context ||
+     b->source_context != ctx->native_context_generation ||
+     !source->native_source_packets) ret = -ESTALE;
+ else {
+  b->source = NULL;
+  b->source_generation = 0;
+  b->source_context = 0;
+  source->native_source_packets--;
+  notify = !source->native_source_packets && source->free_seen;
+ }
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ if (ret) return ret; /* Retain both the pin and its exact backing. */
+ tb132fu_vdec_buffer_put(source);
+ if (notify) tb132fu_vdec_driver_completion_notify(ctx);
+ return 0;
+}
 static int failure(struct tb132fu_vdec_gce_backing *b,int ret)
 {if(!b->first_error)b->first_error=ret;return ret;}
 static int gap(struct tb132fu_vdec_gce_backing *b,const struct gce_cmds *c,unsigned int i,int ret)
@@ -217,7 +283,9 @@ int tb132fu_vdec_gce_prepare(struct mtk_vcu_queue *q,const struct gce_cmdq_obj *
   if(ret){ret=gap(b,c,i,ret);goto fail;}
  }
  if(!engines){ret=-EOPNOTSUPP;goto fail;} /* no actual DEC engine identity in vector */
- ret=owner_get(ctx,b,src,true,context);if(!ret)ret=owner_get(ctx,b,dst,false,context);if(ret)goto fail;
+ ret=owner_get(ctx,b,src,true,context);
+ if(!ret)ret=source_packet_get(ctx,b,src,context);
+ if(!ret)ret=owner_get(ctx,b,dst,false,context);if(ret)goto fail;
  /* GET_FRAME_BUFFER may admit captures after immutable START publication.
   * Snapshot only owners bound to that exact ticket, without changing dst or
   * requiring a framebuffer for legitimate header/LAT/control work. */
@@ -254,14 +322,15 @@ int tb132fu_vdec_gce_prepared_put(struct tb132fu_vdec_gce_prepared *out,
   if(b->cpu_end_failed){ret=b->cleanup_error?:b->first_error?:-EUCLEAN;goto retained;}
   ret=tb132fu_vdec_io_cpu_end(&b->cpu);if(ret){b->cpu_end_failed=true;goto retained;}
  }
+ ret=source_packet_put(out->ctx,b);if(ret)goto retained;
  if(b->registry){mutex_lock(&b->registry->lock);b->registry->views--;mutex_unlock(&b->registry->lock);}
  kfree(b->scratch);kfree(b);tb132fu_vdec_ctx_put(out->ctx);memset(out,0,sizeof(*out));return 0;
 retained:
  if(!b->cleanup_error)b->cleanup_error=ret;return ret;
 }
-int tb132fu_vdec_gce_detach_owner(struct mtk_vcodec_ctx *ctx,
+static int detach_owner(struct mtk_vcodec_ctx *ctx,
  struct tb132fu_vdec_buffer_owner *owner, u64 generation,
- struct list_head *deferred)
+ struct list_head *deferred, bool source_free)
 {
  struct tb132fu_vdec_gce_semantic *r;
  struct trusted_owner *h, *selected = NULL;
@@ -270,11 +339,17 @@ int tb132fu_vdec_gce_detach_owner(struct mtk_vcodec_ctx *ctx,
  lockdep_assert_held(&ctx->native_buffer_owner_lock);
  if (owner->ctx != ctx || owner->generation != generation ||
      owner->state != TB_VDEC_BUFFER_RETIRING) return -ESTALE;
+ if (source_free) {
+  ret = tb132fu_vdec_io_source_free_check(ctx, owner, generation);
+  if (ret) return ret;
+ }
  r = ctx->native_gce_semantic;
  if (!r) return 0; /* No passive registry exists; not a hardware-idle claim. */
  mutex_lock(&r->lock);
  if (r->ctx != ctx || r->closed) ret = -ESHUTDOWN;
- else if (r->views || r->preparing || r->binding || r->bind_cpu) ret = -EBUSY;
+ else if (source_free && r->first_error) ret = r->first_error;
+ else if ((!source_free && r->views) || r->preparing || r->binding || r->bind_cpu)
+  ret = source_free ? TB_VDEC_SOURCE_RETRY : -EBUSY;
  else {
   list_for_each_entry(h, &r->owners, node) {
    if (h->owner != owner) continue;
@@ -286,6 +361,22 @@ int tb132fu_vdec_gce_detach_owner(struct mtk_vcodec_ctx *ctx,
  }
  mutex_unlock(&r->lock);
  return ret;
+}
+int tb132fu_vdec_gce_detach_owner(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *owner, u64 generation,
+ struct list_head *deferred)
+{
+ return detach_owner(ctx, owner, generation, deferred, false);
+}
+int tb132fu_vdec_gce_detach_free_source(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *owner, u64 generation,
+ struct list_head *deferred)
+{
+ /* Successful preparations no longer dereference the registry owner list.
+  * The exact SOURCE certificate additionally excludes its real queued DMA
+  * packets; r->views can therefore describe only unrelated live backing.
+  */
+ return detach_owner(ctx, owner, generation, deferred, true);
 }
 void tb132fu_vdec_gce_put_detached(struct list_head *deferred)
 {

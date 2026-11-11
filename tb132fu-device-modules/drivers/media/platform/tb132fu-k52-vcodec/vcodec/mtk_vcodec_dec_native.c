@@ -87,6 +87,7 @@ static void vdec_ctx_destroy_work(struct work_struct *work)
  if (WARN_ON_ONCE(ctx->native_gce_semantic || ctx->native_io || ctx->native_backend || ctx->native_decoder_binding || tb132fu_vdec_buffers_empty(ctx) ||
      ctx->m2m_ctx || ctx->native_decoder_fds ||
      ctx->native_session || ctx->native_fw_session || ctx->native_ipi_readers ||
+     ctx->native_wait_ipi_readers ||
      ctx->native_fw_used || ctx->native_fw_buffers ||
      atomic_read(&ctx->native_packet_refs)))
   return;
@@ -138,16 +139,39 @@ bool tb132fu_vdec_ipi_get(struct mtk_vcodec_ctx *ctx, bool retirement)
  mutex_unlock(&ctx->native_pm_lock);
  return got;
 }
-void tb132fu_vdec_ipi_put(struct mtk_vcodec_ctx *ctx)
+int tb132fu_vdec_wait_ipi_begin(struct mtk_vcodec_ctx *ctx)
+{
+ int ret = 0;
+ mutex_lock(&ctx->native_pm_lock);
+ if (ctx->native_wait_ipi_readers >= ctx->native_ipi_readers)
+  ret = -EUCLEAN;
+ else ctx->native_wait_ipi_readers++;
+ mutex_unlock(&ctx->native_pm_lock);
+ return ret;
+}
+static int vdec_ipi_put(struct mtk_vcodec_ctx *ctx, bool irq_wait)
 {
  mutex_lock(&ctx->native_pm_lock);
- if (WARN_ON_ONCE(!ctx->native_ipi_readers)) {
-  mutex_unlock(&ctx->native_pm_lock); return;
+ if (!ctx->native_ipi_readers ||
+     ctx->native_wait_ipi_readers > ctx->native_ipi_readers ||
+     (irq_wait ? !ctx->native_wait_ipi_readers :
+      ctx->native_wait_ipi_readers == ctx->native_ipi_readers)) {
+  mutex_unlock(&ctx->native_pm_lock); return -EUCLEAN;
  }
+ if (irq_wait) ctx->native_wait_ipi_readers--;
  ctx->native_ipi_readers--;
  wake_up_all(&ctx->native_ipi_wait);
  mutex_unlock(&ctx->native_pm_lock);
  tb132fu_vdec_ctx_put(ctx);
+ return 0;
+}
+void tb132fu_vdec_ipi_put(struct mtk_vcodec_ctx *ctx)
+{
+ WARN_ON_ONCE(vdec_ipi_put(ctx, false));
+}
+int tb132fu_vdec_wait_ipi_put(struct mtk_vcodec_ctx *ctx)
+{
+ return vdec_ipi_put(ctx, true);
 }
 int tb132fu_vdec_ctx_init(struct mtk_vcodec_ctx *ctx, struct file *file,
  struct mtk_vcodec_dev *dev)
@@ -161,6 +185,7 @@ int tb132fu_vdec_ctx_init(struct mtk_vcodec_ctx *ctx, struct file *file,
  kref_init(&ctx->native_refs);
  INIT_WORK(&ctx->native_decoder_destroy_work, vdec_ctx_destroy_work);
  atomic_set(&ctx->native_packet_refs, 0);
+ ctx->native_wait_ipi_readers = 0;
  spin_lock_init(&ctx->native_buffer_lock);
  init_waitqueue_head(&ctx->native_ipi_wait);
  mutex_init(&ctx->native_pm_lock);

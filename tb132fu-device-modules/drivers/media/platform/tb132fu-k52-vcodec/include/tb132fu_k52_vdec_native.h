@@ -22,6 +22,8 @@ bool tb132fu_vdec_ctx_publish_get(const void *context);
 void tb132fu_vdec_ctx_put(const void *context);
 bool tb132fu_vdec_ipi_get(struct mtk_vcodec_ctx *ctx, bool retirement);
 void tb132fu_vdec_ipi_put(struct mtk_vcodec_ctx *ctx);
+int tb132fu_vdec_wait_ipi_begin(struct mtk_vcodec_ctx *ctx);
+int tb132fu_vdec_wait_ipi_put(struct mtk_vcodec_ctx *ctx);
 /* CPU identities only. No clock, MMIO, firmware job or DMA admission. */
 int tb132fu_vdec_ctx_init(struct mtk_vcodec_ctx *ctx, struct file *file,
  struct mtk_vcodec_dev *dev);

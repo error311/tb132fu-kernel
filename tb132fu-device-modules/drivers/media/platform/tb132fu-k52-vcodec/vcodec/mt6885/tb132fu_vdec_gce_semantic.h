@@ -24,6 +24,8 @@ int tb132fu_vdec_gce_semantic_close_after_retire(struct mtk_vcodec_ctx *);
  * the native completion fence. Transfer passive refs; no final put here. */
 int tb132fu_vdec_gce_detach_owner(struct mtk_vcodec_ctx *,
  struct tb132fu_vdec_buffer_owner *, u64 generation, struct list_head *deferred);
+int tb132fu_vdec_gce_detach_free_source(struct mtk_vcodec_ctx *,
+ struct tb132fu_vdec_buffer_owner *, u64 generation, struct list_head *deferred);
 /* After completion fence unlock; never touches a possibly closed registry. */
 void tb132fu_vdec_gce_put_detached(struct list_head *deferred);
 int tb132fu_vdec_gce_semantic_last_gap(struct mtk_vcodec_ctx *,struct tb132fu_vdec_gce_gap *);

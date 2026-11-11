@@ -1015,6 +1015,43 @@ int tb132fu_vdec_driver_completion_lock(struct mtk_vcodec_ctx *ctx)
 {
  return completion_lock(ctx, false);
 }
+int tb132fu_vdec_driver_source_free_lock(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *source, u64 generation)
+{
+ struct tb132fu_vdec_driver *b;
+ unsigned long flags;
+ int ret = 0;
+ if (!ctx || !source || !generation) return -EINVAL;
+ lockdep_assert_held(&ctx->worker_lock);
+ b = READ_ONCE(ctx->native_backend);
+ if (!b) return -ENODEV;
+ if (!mutex_trylock(&b->call_lock)) return TB_VDEC_SOURCE_RETRY;
+ spin_lock_irqsave(&b->gate, flags);
+ if (b->ctx != ctx || b->generation != ctx->native_context_generation)
+  ret = -ESTALE;
+ else if (b->poison) ret = b->first_error ?: -EUCLEAN;
+ else if (b->destroying || b->retiring || b->retire_inst ||
+          b->completion_stopping) ret = TB_VDEC_SOURCE_DEFER;
+ spin_unlock_irqrestore(&b->gate, flags);
+ if (!ret) ret = tb132fu_vdec_io_source_free_lock(ctx, source, generation);
+ if (ret) mutex_unlock(&b->call_lock);
+ return ret;
+}
+int tb132fu_vdec_driver_source_free_unlock(struct mtk_vcodec_ctx *ctx)
+{
+ struct tb132fu_vdec_driver *b = ctx->native_backend;
+ unsigned long flags;
+ int ret;
+ lockdep_assert_held(&b->call_lock);
+ ret = tb132fu_vdec_io_source_free_unlock(ctx);
+ spin_lock_irqsave(&b->gate, flags);
+ if (!ret && (b->ctx != ctx || b->generation != ctx->native_context_generation))
+  ret = -ESTALE;
+ if (!ret && b->poison) ret = b->first_error ?: -EUCLEAN;
+ spin_unlock_irqrestore(&b->gate, flags);
+ mutex_unlock(&b->call_lock);
+ return ret;
+}
 int tb132fu_vdec_driver_completion_lock_stopped(struct mtk_vcodec_ctx *ctx)
 {
  if (!ctx || !READ_ONCE(ctx->native_buffer_stopping)) return -EINVAL;

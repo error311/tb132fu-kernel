@@ -506,6 +506,9 @@ bool native_buffer_stopping;
 	/* Scheduler hint only; worker still authenticates actual source ownership. */
 	bool native_source_waiting;
 	u64 native_completion_progress; /* Actual queue/completion progress; owner lock. */
+	/* Counted IRQ sleeps that still own an IPI reference. PM lock; distinct
+	 * from the callback join count, which survives IPI put and callback leave. */
+	unsigned int native_wait_ipi_readers;
 };
 
 /**

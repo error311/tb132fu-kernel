@@ -105,11 +105,14 @@ static int vdec_callback_join_fail_locked(struct vdec_vcu_inst *vcu, int error)
 }
 static int vdec_callback_wait_begin_locked(struct vdec_vcu_inst *vcu)
 {
+ int ret;
  lockdep_assert_held(&vcu->native_callback_lock);
  if (vcu->native_callback_join_error)
   return vcu->native_callback_join_error;
  if (vcu->native_wait_callbacks == UINT_MAX)
   return vdec_callback_join_fail_locked(vcu, -EOVERFLOW);
+ ret = tb132fu_vdec_wait_ipi_begin(vcu->ctx);
+ if (ret) return vdec_callback_join_fail_locked(vcu, ret);
  WRITE_ONCE(vcu->native_wait_callbacks, vcu->native_wait_callbacks + 1);
  return 0;
 }
@@ -658,11 +661,23 @@ out:
  if (ret < 0 && authenticated) vdec_ipc_error(vcu, ret);
  if (callback_locked) mutex_unlock(&vcu->native_callback_lock);
  if (engine_locked) mutex_unlock(&vcu->native_engine_callback_lock[engine]);
- if (ipi) tb132fu_vdec_ipi_put(inst->ctx);
+ if (ipi) {
+  if (wait_counted) {
+   inverse = tb132fu_vdec_wait_ipi_put(inst->ctx);
+   if (inverse) {
+    callback_tail_error = inverse;
+    if (authenticated) vdec_ipc_error(vcu, inverse);
+    if (ret >= 0) {
+     if (!msg->status) msg->status = inverse;
+     ret = 1;
+    }
+   }
+  } else tb132fu_vdec_ipi_put(inst->ctx);
+ }
  if (callback.active) {
   inverse = tb132fu_vdec_driver_callback_leave(&callback);
   if (inverse) {
-   callback_tail_error = inverse;
+   if (!callback_tail_error) callback_tail_error = inverse;
    if (authenticated) vdec_ipc_error(vcu, inverse);
    if (ret >= 0) {
     if (!msg->status) msg->status = inverse;

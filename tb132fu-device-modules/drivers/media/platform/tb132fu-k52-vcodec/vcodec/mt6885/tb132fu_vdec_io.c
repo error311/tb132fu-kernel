@@ -11,6 +11,7 @@
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
+#include <linux/sched.h>
 #include "mtk_vcodec_drv.h"
 #include "vdec_drv_if.h"
 #include "mtk_vcodec_dec_buffer.h"
@@ -58,6 +59,11 @@ struct tb132fu_vdec_io {
  struct vdec_inst *barrier_inst;
  bool frozen,destroying,unknown;
  int first_error;
+ /* One same-thread SOURCE inverse, protected by final_mutex and the CPU
+  * publication barriers. It does not freeze or retire the hardware epoch. */
+ struct tb132fu_vdec_buffer_owner *source_retiring;
+ struct task_struct *source_task;
+ u64 source_generation,source_serial;
  struct list_head registered; /* protected by dec_current_lock */
 };
 /* Fitted native manager admits one DEC physical device. This registry refuses
@@ -683,6 +689,129 @@ out:
 int tb132fu_vdec_io_completion_lock(struct mtk_vcodec_ctx *ctx, u64 context)
 {
  return completion_lock(ctx, context, false);
+}
+static int source_free_error(struct tb132fu_vdec_io *io)
+{
+ struct vdec_inst *inst = io->barrier_inst;
+ unsigned long flags;
+ int ret;
+ spin_lock_irqsave(&inst->vcu.native_state_lock, flags);
+ ret = inst->vcu.native_first_error ?: inst->vcu.native_pending_error;
+ if (!ret && inst->vcu.native_send_unknown) ret = -EUCLEAN;
+ spin_unlock_irqrestore(&inst->vcu.native_state_lock, flags);
+ if (ret > 0) ret = -EPROTO;
+ if (!ret && (READ_ONCE(inst->vcu.abort) ||
+              READ_ONCE(io->ctx->state) == MTK_STATE_ABORT)) ret = -EIO;
+ spin_lock_irqsave(&io->state, flags);
+ if (!ret && io->unknown) ret = io->first_error ?: -EUCLEAN;
+ spin_unlock_irqrestore(&io->state, flags);
+ return ret;
+}
+int tb132fu_vdec_io_source_free_lock(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *source, u64 generation)
+{
+ struct tb132fu_vdec_io *io = ctx->native_io;
+ struct vdec_inst *inst;
+ unsigned long flags;
+ bool pending, unknown, published;
+ int ret;
+ lockdep_assert_held(&ctx->worker_lock);
+ if (!io || !source || !generation) return -EINVAL;
+ if (!mutex_trylock(&io->final_mutex)) return TB_VDEC_SOURCE_RETRY;
+ ret = acquire_barriers(io, NULL);
+ if (ret) {
+  if (ret == -EBUSY) ret = TB_VDEC_SOURCE_RETRY;
+  goto out;
+ }
+ inst = io->barrier_inst;
+ if (io->source_retiring || io->ctx != ctx || io->inst != inst ||
+     io->context != ctx->native_context_generation || inst->ctx != ctx ||
+     !inst->native_initialized || !inst->native_published ||
+     inst->native_temporary || inst->native_retired || inst->native_sealed) {
+  ret = -ESTALE; goto out;
+ }
+ ret = source_free_error(io);
+ if (ret) goto out;
+ ret = tb132fu_vdec_source_free_ready_locked(source, generation);
+ if (ret) goto out;
+ spin_lock_irqsave(&inst->vcu.native_state_lock, flags);
+ pending = inst->vcu.native_pending;
+ unknown = inst->vcu.native_send_unknown;
+ spin_unlock_irqrestore(&inst->vcu.native_state_lock, flags);
+ /* completed_serial follows old AP clear/borrower drain. The held binding,
+  * IPC, callback and registry barriers prevent a new AP record/builder.
+  * Later hardware-only borrowers have no SOURCE or descriptor access.
+  */
+ spin_lock_irqsave(&dec_current_lock, flags);
+ published = dec_current != NULL;
+ spin_unlock_irqrestore(&dec_current_lock, flags);
+ /* The callback mutex covers mutable CPU sections. The only readers that
+  * can remain outside it are the explicitly counted IRQ sleeps; they keep
+  * immutable engine/instance tickets and do not access SOURCE descriptors.
+  * Any queued/unclassified callback still makes this barrier defer.
+  */
+ if (ctx->native_ipi_readers < ctx->native_wait_ipi_readers ||
+     inst->vcu.native_wait_callbacks < ctx->native_wait_ipi_readers) {
+  ret = -EUCLEAN; goto out;
+ }
+ if (pending || unknown || published ||
+     ctx->native_ipi_readers != ctx->native_wait_ipi_readers) {
+  ret = TB_VDEC_SOURCE_RETRY; goto out;
+ }
+ spin_lock_irqsave(&io->state, flags);
+ if (io->unknown) ret = io->first_error ?: -EUCLEAN;
+ else if (io->destroying || io->frozen) ret = TB_VDEC_SOURCE_DEFER;
+ else if (!list_empty(&io->senders) || !list_empty(&io->cpu_ops))
+  ret = TB_VDEC_SOURCE_RETRY;
+ else ret = 0;
+ spin_unlock_irqrestore(&io->state, flags);
+ if (ret) goto out;
+ io->source_retiring = source;
+ io->source_generation = generation;
+ io->source_serial = source->start_serial;
+ io->source_task = current;
+ /* Mechanical FD/owner inverses take their leaf locks. Keep AP exclusion,
+  * not a global HW freeze, across them; final-capable puts remain deferred. */
+ mutex_unlock(&ctx->native_pm_lock); io->held &= ~HOLD_PM;
+ mutex_unlock(&ctx->native_buffer_owner_lock); io->held &= ~HOLD_BUFFER;
+ mutex_unlock(&ctx->native_decoder_fd_lock); io->held &= ~HOLD_FD;
+ return 0;
+out:
+ release_barriers(io);
+ return ret ?: -EPROTO;
+}
+int tb132fu_vdec_io_source_free_check(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *source, u64 generation)
+{
+ struct tb132fu_vdec_io *io = ctx->native_io;
+ const unsigned int held = HOLD_BINDING | HOLD_IPC | HOLD_CALLBACK | HOLD_REGISTRY;
+ if (!io || !source) return -EINVAL;
+ lockdep_assert_held(&ctx->worker_lock);
+ lockdep_assert_held(&ctx->native_buffer_owner_lock);
+ lockdep_assert_held(&io->final_mutex);
+ if (io->source_task != current || io->source_retiring != source ||
+     (io->held & held) != held || io->source_generation != generation ||
+     source->ctx != ctx || source->generation != generation ||
+     source->context_generation != io->context ||
+     io->context != ctx->native_context_generation ||
+     !V4L2_TYPE_IS_OUTPUT(source->type) || source->fourcc != V4L2_PIX_FMT_AV1 ||
+     !source->free_seen || source->native_source_packets ||
+     source->start_pending || source->start_status || source->replay_serial ||
+     !io->source_serial || source->start_serial != io->source_serial ||
+     source->completed_serial != io->source_serial) return -ESTALE;
+ return source_free_error(io);
+}
+int tb132fu_vdec_io_source_free_unlock(struct mtk_vcodec_ctx *ctx)
+{
+ struct tb132fu_vdec_io *io = ctx->native_io;
+ int ret;
+ lockdep_assert_held(&io->final_mutex);
+ ret = source_free_error(io); /* Do not publish DONE after a late failure. */
+ io->source_retiring = NULL;
+ io->source_generation = io->source_serial = 0;
+ io->source_task = NULL;
+ release_barriers(io);
+ return ret;
 }
 int tb132fu_vdec_io_completion_lock_stopped(struct mtk_vcodec_ctx *ctx, u64 context)
 {

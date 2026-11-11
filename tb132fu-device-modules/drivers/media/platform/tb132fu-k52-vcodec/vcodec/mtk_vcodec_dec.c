@@ -409,6 +409,96 @@ out:
  * QBUF under dev_mutex. Every owner reference survives the publication fence:
  * final puts may unmap and enter the native memory provider. */
 static void mtk_vdec_queue_error_event(struct mtk_vcodec_ctx *ctx);
+static int mtk_vdec_return_retired_source(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *owner, enum vb2_buffer_state state)
+{
+ struct vb2_v4l2_buffer *vbuf = to_vb2_v4l2_buffer(owner->vb);
+ int ret;
+ lockdep_assert_held(&ctx->worker_lock);
+ ret = mtk_vdec_ready_remove_exact(&ctx->m2m_ctx->out_q_ctx, vbuf);
+ if (ret < 0 || owner->vb->state != VB2_BUF_STATE_ACTIVE)
+  return ret < 0 ? ret : -ESTALE;
+ v4l2_m2m_buf_done(vbuf, state);
+ tb132fu_vdec_completion_progress(ctx);
+ return 0;
+}
+/* Fitted FREE_BS ends that SOURCE's use, not every later frame in this epoch.
+ * The per-SOURCE packet pin additionally covers native deferred submissions.
+ * Only recorded FREE events are consumed here; ring parsing, CAPTURE reuse,
+ * EOS and non-AV1 sources retain their original complete-epoch routes.
+ */
+static int mtk_vdec_publish_free_av1_sources(struct mtk_vcodec_ctx *ctx,
+ bool *cpu_retry)
+{
+ struct tb132fu_vdec_buffer_owner *owners[DEC_MAX_BS_NUM], *o;
+ bool retain[ARRAY_SIZE(owners)] = { };
+ unsigned int count = 0, n;
+ LIST_HEAD(deferred);
+ int first = 0, ret, inverse;
+ lockdep_assert_held(&ctx->worker_lock);
+ if (cpu_retry) *cpu_retry = false;
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ list_for_each_entry(o, &ctx->native_buffer_owners, node) {
+  if (!V4L2_TYPE_IS_OUTPUT(o->type) || o->fourcc != V4L2_PIX_FMT_AV1 ||
+      o->state != TB_VDEC_BUFFER_SUBMITTED || !o->free_seen) continue;
+  if (count == ARRAY_SIZE(owners)) { first = -EOVERFLOW; break; }
+  kref_get(&o->refs);
+  owners[count++] = o;
+ }
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ for (n = 0; !first && n < count; n++) {
+  u64 generation;
+  o = owners[n];
+  mutex_lock(&ctx->native_buffer_owner_lock);
+  generation = o->generation;
+  ret = tb132fu_vdec_source_free_ready_locked(o, generation);
+  mutex_unlock(&ctx->native_buffer_owner_lock);
+  if (ret > 0) {
+   if (cpu_retry && ret == TB_VDEC_SOURCE_RETRY) *cpu_retry = true;
+   continue;
+  }
+  if (ret) { first = ret; break; }
+  ret = tb132fu_vdec_driver_source_free_lock(ctx, o, generation);
+  if (ret > 0) {
+   if (cpu_retry && ret == TB_VDEC_SOURCE_RETRY) *cpu_retry = true;
+   continue;
+  }
+  if (ret) { first = ret; break; }
+  ret = tb132fu_vdec_buffer_retire_source_after_free(o, generation, &deferred);
+  inverse = tb132fu_vdec_driver_source_free_unlock(ctx);
+  if (inverse) {
+   /* A successful slot/FD inverse must not leave an unlisted ACTIVE VB2
+    * source behind after a late failure. Return that exact retired input as
+    * ERROR; failed/uncertain inverses remain owned and are not published.
+    */
+   if (!ret) {
+    int publication = mtk_vdec_return_retired_source(ctx, o, VB2_BUF_STATE_ERROR);
+    if (publication) {
+     retain[n] = true; /* Exact retired owner/VB storage stays accountable. */
+     mtk_v4l2_err("[%d] SOURCE error-return failed index=%u generation=%llu error=%d; retained",
+      ctx->id, o->index, generation, publication);
+    }
+   }
+   first = ret < 0 ? ret : inverse;
+   break; /* Unlock failure is never an unchanged pre-inverse defer. */
+  }
+  if (ret > 0) {
+   if (cpu_retry && ret == TB_VDEC_SOURCE_RETRY) *cpu_retry = true;
+   continue;
+  }
+  if (ret) { first = ret; break; }
+  /* The counted batch keeps the exact old owner alive through DONE. SOURCE
+   * use and slot/FD inverse have retired; actual mapping puts remain deferred.
+   * A new QBUF gets a new generation, independent of old passive references. */
+  ret = mtk_vdec_return_retired_source(ctx, o, VB2_BUF_STATE_DONE);
+  if (ret) { retain[n] = true; first = ret; break; }
+ }
+ /* No final-capable put under source/FD/registry/backend exclusion. */
+ tb132fu_vdec_gce_put_detached(&deferred);
+ for (n = 0; n < count; n++)
+  if (!retain[n]) tb132fu_vdec_buffer_put(owners[n]);
+ return first;
+}
 static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
  bool early_eos, bool *cpu_retry)
 {
@@ -417,6 +507,7 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
  bool deliver[ARRAY_SIZE(owners)] = { };
  bool deferred_completion = false, display_blocked = false;
  bool display_cpu_retry = false;
+ bool source_cpu_retry = false;
  bool pending_eos;
  const char *stage = "owner-references";
  unsigned int failure_type = 0, failure_index = 0;
@@ -447,6 +538,14 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
    mtk_vdec_queue_error_event(ctx);
    return ret;
   }
+  ret = mtk_vdec_publish_free_av1_sources(ctx, &source_cpu_retry);
+  if (ret) {
+   mtk_v4l2_err("[%d] SOURCE FREE retirement refused error=%d", ctx->id, ret);
+   tb132fu_vdec_buffers_stop(ctx);
+   WRITE_ONCE(ctx->state, MTK_STATE_ABORT);
+   mtk_vdec_queue_error_event(ctx);
+   return ret;
+  }
  }
  ret = tb132fu_vdec_driver_completion_lock(ctx);
  if (ret) {
@@ -454,7 +553,8 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
    * event will notify us. EBUSY here is a software barrier refusal after
    * the backend has proved the epoch retired. Retry outside these locks.
    */
-  if (cpu_retry && (ret == -EBUSY || display_cpu_retry)) *cpu_retry = true;
+  if (cpu_retry && (ret == -EBUSY || display_cpu_retry || source_cpu_retry))
+   *cpu_retry = true;
   return ret;
  }
  if (cpu_retry) *cpu_retry = true;

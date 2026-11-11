@@ -132,6 +132,12 @@ int tb132fu_vdec_io_reap_closed(struct mtk_vcodec_ctx *);
  */
 int tb132fu_vdec_io_completion_lock(struct mtk_vcodec_ctx *, u64 context);
 int tb132fu_vdec_io_completion_lock_stopped(struct mtk_vcodec_ctx *, u64 context);
+/* SOURCE-free CPU exclusion, independent of unrelated hardware epochs. */
+int tb132fu_vdec_io_source_free_lock(struct mtk_vcodec_ctx *,
+ struct tb132fu_vdec_buffer_owner *, u64 generation);
+int tb132fu_vdec_io_source_free_check(struct mtk_vcodec_ctx *,
+ struct tb132fu_vdec_buffer_owner *, u64 generation);
+int tb132fu_vdec_io_source_free_unlock(struct mtk_vcodec_ctx *);
 void tb132fu_vdec_io_completion_unlock(struct mtk_vcodec_ctx *);
 /* MMIO borrows the actual registered job beyond AP ACK, paired with
  * current_put. This CPU snapshot is not producer/hardware permission.

@@ -48,7 +48,9 @@ struct tb132fu_vdec_buffer_owner {
  bool native_picture_valid;
  /* Exact START ticket and matched operation result. An ACK is not DMA
   * retirement. Recorded AV1 DISPLAY separately proves its completed writer;
-  * every reuse/retirement additionally needs the parked fence. Ordinary
+  * CAPTURE reuse/retirement additionally needs the parked fence. Certified
+  * AV1 SOURCE FREE retirement excludes its own native packet readers and
+  * AP access without waiting for unrelated hardware. Ordinary
   * replay also uses that fence; retained AV1 NEED_MORE_OUTPUT continuation
   * only grants another read of the same still-owned SOURCE packet.
   * Header replay keeps this same QBUF generation and installed FD. */
@@ -75,6 +77,11 @@ struct tb132fu_vdec_buffer_owner {
  u32 image_cache_flags, next_image_cache_flags;
  u64 next_image_cache_generation; /* Zero: no retained QBUF transaction. */
  bool next_image_cache_committed;
+ /* Every AV1 SOURCE GCE preparation, including registry-deduplicated ones,
+  * pins this immutable QBUF generation through actual packet retirement.
+  * START continuation may change serial while retaining the same generation.
+  */
+ unsigned int native_source_packets;
 };
 void tb132fu_vdec_buffers_init(struct mtk_vcodec_ctx *ctx);
 /* After structural checks, BEFORE any mutable driver or vb2 QBUF operation.
@@ -137,6 +144,13 @@ int tb132fu_vdec_take_bs(struct mtk_vcodec_ctx *ctx, struct ring_bs_list *ring,
  */
 int tb132fu_vdec_buffer_retire_after_backend(struct tb132fu_vdec_buffer_owner *owner,
  u64 generation, struct list_head *deferred);
+/* worker_lock + owner_lock. This is SOURCE readiness, not a claim that the
+ * hardware epoch, other sources or CAPTURE jobs have retired. */
+int tb132fu_vdec_source_free_ready_locked(struct tb132fu_vdec_buffer_owner *,
+ u64 generation);
+/* Requires the exact same-thread driver/IO SOURCE-free barrier. */
+int tb132fu_vdec_buffer_retire_source_after_free(
+ struct tb132fu_vdec_buffer_owner *, u64 generation, struct list_head *deferred);
 int tb132fu_vdec_buffer_retire_source_after_reset(
  struct tb132fu_vdec_buffer_owner *owner, u64 generation, struct list_head *deferred);
 /* Checked whole-epoch DEINIT/backend/reader retirement is an alternative
