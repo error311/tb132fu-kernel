@@ -9,6 +9,7 @@
 #include <linux/overflow.h>
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_tb132fu_vdec_ion_cohort.h>
+#include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
 #include "../mtk_vcodec_dec_buffer.h"
 #include "../vdec_ipi_msg.h"
 #include "../../vcu/mtk_vcodec_mem.h"
@@ -26,6 +27,10 @@ struct tb132fu_vdec_gce_semantic {
  struct tb132fu_venc_native_session *daemon;
  struct tb132fu_vdec_ion_cohort *cohort;
  struct tb132fu_vdec_io_cpu_op *bind_cpu;
+ /* Initial binding inspects LIVE translators and may enumerate DMA maps.
+  * Its short operation hold ends with the CPU transaction, never with the
+  * idle file/cohort lifetime. An uncertain inverse retains this handle. */
+ struct mtk_tb132fu_mm_peak *bind_peak;
  struct tb132fu_vdec_gce_gap gap;
  u64 context,opaque_handle;
  int firmware,first_error,cleanup_error;
@@ -143,7 +148,7 @@ int tb132fu_vdec_gce_semantic_ready(struct mtk_vcodec_ctx *ctx)
  if(!ctx)return -EINVAL;
  r=READ_ONCE(ctx->native_gce_semantic);
  if(!r || READ_ONCE(r->closed) || READ_ONCE(r->binding) || READ_ONCE(r->first_error) ||
-    !READ_ONCE(r->cohort) || READ_ONCE(r->bind_cpu))return r&&r->first_error?r->first_error:-ESHUTDOWN;
+    !READ_ONCE(r->cohort) || READ_ONCE(r->bind_cpu) || READ_ONCE(r->bind_peak))return r&&r->first_error?r->first_error:-ESHUTDOWN;
  return tb132fu_vdec_ion_cohort_ready(r->cohort);
 }
 int tb132fu_vdec_gce_prepare(struct mtk_vcu_queue *q,const struct gce_cmdq_obj *request,
@@ -302,24 +307,43 @@ int tb132fu_vdec_gce_semantic_bind(struct mtk_vcodec_ctx *ctx)
 {
  struct tb132fu_vdec_gce_semantic *r=ctx->native_gce_semantic;
  struct tb132fu_venc_native_session *daemon=NULL;int ret,inverse;
+ const char *stage="operation-peak";
  if(!r || !ctx->native_io)return -EINVAL;
  mutex_lock(&r->lock);
- if(r->closed || r->binding || r->views || r->first_error)ret=r->first_error?:-EBUSY;
+ if(r->closed || r->binding || r->views || r->first_error || r->bind_peak)ret=r->first_error?:-EBUSY;
  else if(r->cohort)ret=1;
  else{r->binding=true;ret=0;}
  mutex_unlock(&r->lock);if(ret)return ret==1?tb132fu_vdec_gce_semantic_ready(ctx):ret;
+ /* The CPU ledger does not power suppliers. Restore both translators before
+  * native_memory_get/check/enumeration, outside all registry/FD/IO locks. */
+ ret=mtk_tb132fu_mm_peak_get(TB132FU_MM_VDEC,&r->bind_peak);if(ret)goto done;
+ stage="cpu-begin";
  ret=tb132fu_vdec_io_cpu_begin(ctx,TB_VDEC_CPU_REGISTRY,&r->bind_cpu);if(ret)goto done;
+ stage="context-control";
  ret=tb132fu_vdec_ctx_control(ctx);if(ret)goto done;
+ stage="daemon-reference";
  mutex_lock(&ctx->native_decoder_fd_lock);daemon=ctx->native_fw_session;
  ret=daemon?tb132fu_venc_session_get(daemon):-ESHUTDOWN;
  mutex_unlock(&ctx->native_decoder_fd_lock);if(ret){daemon=NULL;goto done;}
  r->daemon=daemon;
+ stage="cohort-bind";
  ret=tb132fu_vdec_ion_cohort_bind(daemon,&ctx->dev->plat_dev->dev,&r->cohort);
- if(!ret)ret=tb132fu_vdec_ion_cohort_ready(r->cohort);
- if(!ret){mutex_lock(&ctx->native_decoder_fd_lock);ret=ctx->native_fw_session==daemon?0:-ESTALE;mutex_unlock(&ctx->native_decoder_fd_lock);}
+ if(!ret){stage="cohort-ready";ret=tb132fu_vdec_ion_cohort_ready(r->cohort);}
+ if(!ret){stage="daemon-identity";mutex_lock(&ctx->native_decoder_fd_lock);ret=ctx->native_fw_session==daemon?0:-ESTALE;mutex_unlock(&ctx->native_decoder_fd_lock);}
 done:
+ if(ret)dev_err(&ctx->dev->plat_dev->dev,
+  "VDEC context %d CPU bind stage=%s error=%d; no hardware admission\n",ctx->id,stage,ret);
  if(ret && !r->first_error)r->first_error=ret;
- if(r->bind_cpu){inverse=tb132fu_vdec_io_cpu_end(&r->bind_cpu);if(inverse){r->bind_cpu_failed=true;if(!r->cleanup_error)r->cleanup_error=inverse;if(!ret)ret=inverse;if(!r->first_error)r->first_error=inverse;}}
+ if(r->bind_cpu){inverse=tb132fu_vdec_io_cpu_end(&r->bind_cpu);if(!inverse && r->bind_cpu)inverse=-EUCLEAN;if(inverse){r->bind_cpu_failed=true;if(!r->cleanup_error)r->cleanup_error=inverse;if(!ret)ret=inverse;if(!r->first_error)r->first_error=inverse;
+  dev_err(&ctx->dev->plat_dev->dev,"VDEC context %d CPU bind ledger retirement error=%d; operation demand retained\n",ctx->id,inverse);}}
+ /* A failed CPU retirement still owns its operation demand. Likewise a
+  * failed peak inverse leaves the actual handle in this retained registry. */
+ if(!r->bind_cpu_failed && !r->bind_cpu && r->bind_peak){
+  inverse=mtk_tb132fu_mm_peak_put(&r->bind_peak);
+  if(!inverse && r->bind_peak)inverse=-EUCLEAN;
+  if(inverse){if(!r->cleanup_error)r->cleanup_error=inverse;if(!ret)ret=inverse;if(!r->first_error)r->first_error=inverse;
+   dev_err(&ctx->dev->plat_dev->dev,"VDEC context %d CPU bind peak retirement error=%d; registry retained\n",ctx->id,inverse);}
+ }
  mutex_lock(&r->lock);r->binding=false;mutex_unlock(&r->lock);return ret;
 }
 int tb132fu_vdec_gce_semantic_close_after_retire(struct mtk_vcodec_ctx *ctx)
@@ -330,7 +354,7 @@ int tb132fu_vdec_gce_semantic_close_after_retire(struct mtk_vcodec_ctx *ctx)
   * cycle and does not clear FW flags or infer retirement from a DEINIT ACK. */
  ret=tb132fu_vdec_driver_closed_retired(ctx);if(ret)return ret;
  ret=tb132fu_vdec_io_reap_closed(ctx);if(ret)return ret;
- mutex_lock(&r->lock);r->closed=true;ret=r->binding || r->views || r->preparing || r->bind_cpu?-EBUSY:0;mutex_unlock(&r->lock);if(ret)return ret;
+ mutex_lock(&r->lock);r->closed=true;ret=r->binding || r->views || r->preparing || r->bind_cpu || r->bind_peak?-EBUSY:0;mutex_unlock(&r->lock);if(ret)return ret;
  if(r->cohort){ret=tb132fu_vdec_ion_cohort_put_after_retire(&r->cohort);if(ret){if(!r->cleanup_error)r->cleanup_error=ret;return ret;}}
  while(!list_empty(&r->owners)){h=list_first_entry(&r->owners,struct trusted_owner,node);list_del(&h->node);tb132fu_vdec_buffer_put(h->owner);kfree(h);}
  mutex_lock(&handle_lock);if(r->claimed)list_del(&r->claim);mutex_unlock(&handle_lock);
