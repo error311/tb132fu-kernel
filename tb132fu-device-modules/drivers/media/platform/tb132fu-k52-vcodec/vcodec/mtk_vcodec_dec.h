@@ -108,5 +108,7 @@ int mtk_vcodec_dec_release(struct mtk_vcodec_ctx *ctx);
 int mtk_vcodec_dec_ctrls_setup(struct mtk_vcodec_ctx *ctx);
 
 
-void mtk_vdec_complete_pending(struct mtk_vcodec_ctx *);
+bool mtk_vdec_complete_pending(struct mtk_vcodec_ctx *, u64 *progress);
+/* 1 sealed this unchanged stalled episode; 0 obsolete/closed; -EAGAIN in-flight CPU op. */
+int mtk_vdec_complete_pending_failed(struct mtk_vcodec_ctx *, u64 progress, int);
 #endif /* _MTK_VCODEC_DEC_H_ */

@@ -503,6 +503,9 @@ bool native_buffer_stopping;
 	/* Decoder ioctl/queue serialization; never excludes another context QBUF. */
 	struct mutex native_ioctl_lock;
 	unsigned int native_frame_interval;
+	/* Scheduler hint only; worker still authenticates actual source ownership. */
+	bool native_source_waiting;
+	u64 native_completion_progress; /* Actual queue/completion progress; owner lock. */
 };
 
 /**

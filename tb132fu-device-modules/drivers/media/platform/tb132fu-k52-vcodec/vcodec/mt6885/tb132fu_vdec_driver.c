@@ -51,7 +51,10 @@ struct tb132fu_vdec_driver {
  u64 park_epoch, park_sequence, arm_epoch;
  unsigned long barrier_flags; /* reserved private layout; no saved IRQ state */
  const struct file *retire_file;
- bool file_retirement; struct work_struct completion_work; bool completion_stopping;
+ bool file_retirement; struct delayed_work completion_work; bool completion_stopping;
+ bool completion_retry_active;
+ unsigned long completion_retry_until;
+ u64 completion_retry_progress;
 };
 static void park_work(struct work_struct *work); static void completion_work(struct work_struct *work);
 static u64 latest_sequence_locked(struct tb132fu_vdec_driver *b)
@@ -387,7 +390,7 @@ struct tb132fu_vdec_driver *tb132fu_vdec_driver_create(struct mtk_vcodec_ctx *ct
  b=kzalloc(sizeof(*b),GFP_KERNEL); if(!b) return ERR_PTR(-ENOMEM);
  b->ctx=ctx; b->manager=manager; b->generation=ctx->native_context_generation;
  mutex_init(&b->call_lock); spin_lock_init(&b->gate); init_waitqueue_head(&b->wait);
- b->sealed=true; INIT_DELAYED_WORK(&b->park_work,park_work); INIT_WORK(&b->completion_work,completion_work);
+ b->sealed=true; INIT_DELAYED_WORK(&b->park_work,park_work); INIT_DELAYED_WORK(&b->completion_work,completion_work);
  mutex_lock(&ctx->native_pm_lock);
  b->decoder=ctx->native_session;
  ret=tb132fu_venc_session_get(b->decoder);
@@ -1544,7 +1547,7 @@ int tb132fu_vdec_driver_live_mask(struct mtk_vcodec_ctx *ctx,u64 context,u64 epo
  * park-work lifetime may notify. A ctx reference alone cannot borrow b.
  * One successful queue owns one ctx reference; pending requests coalesce,
  * and queue_work can enqueue one rerun while the ordered callback executes. */
-void tb132fu_vdec_driver_completion_notify(struct mtk_vcodec_ctx *ctx)
+static void completion_queue(struct mtk_vcodec_ctx *ctx, unsigned long delay)
 {
  struct tb132fu_vdec_driver *b=ctx ? ctx->native_backend : NULL;
  unsigned long flags;
@@ -1553,21 +1556,57 @@ void tb132fu_vdec_driver_completion_notify(struct mtk_vcodec_ctx *ctx)
  spin_lock_irqsave(&b->gate,flags);
  if(!b->destroying && !b->completion_stopping && b->ctx==ctx &&
     b->generation==ctx->native_context_generation)
-  queued=queue_work(ctx->dev->decode_workqueue,&b->completion_work);
+  queued=queue_delayed_work(ctx->dev->decode_workqueue,&b->completion_work,delay);
  spin_unlock_irqrestore(&b->gate,flags);
  if(!queued) tb132fu_vdec_ctx_put(ctx);
 }
+void tb132fu_vdec_driver_completion_notify(struct mtk_vcodec_ctx *ctx)
+{
+ completion_queue(ctx, 0);
+}
 static void completion_work(struct work_struct *work)
 {
- struct tb132fu_vdec_driver *b=container_of(work,struct tb132fu_vdec_driver,completion_work);
+ struct tb132fu_vdec_driver *b=container_of(to_delayed_work(work),struct tb132fu_vdec_driver,completion_work);
  struct mtk_vcodec_ctx *ctx=b->ctx;
  unsigned long flags;
- bool run;
+ bool run, retry = false, expired = false, enqueue = false;
+ u64 progress = 0;
  spin_lock_irqsave(&b->gate,flags);
  run=!b->destroying && !b->completion_stopping &&
   b->generation==ctx->native_context_generation;
  spin_unlock_irqrestore(&b->gate,flags);
- if(run) mtk_vdec_complete_pending(ctx);
+ if(run) retry = mtk_vdec_complete_pending(ctx, &progress);
+ spin_lock_irqsave(&b->gate,flags);
+ if (retry && !b->destroying && !b->completion_stopping &&
+     b->generation == ctx->native_context_generation) {
+  if (!b->completion_retry_active || b->completion_retry_progress != progress) {
+   b->completion_retry_active = true;
+   b->completion_retry_progress = progress;
+   b->completion_retry_until = jiffies + msecs_to_jiffies(1000);
+  }
+  expired = time_after_eq(jiffies, b->completion_retry_until);
+  enqueue = !expired;
+ } else {
+  b->completion_retry_active = false;
+ }
+ spin_unlock_irqrestore(&b->gate,flags);
+ /* A final global/leaf mutex refusal has no guaranteed unlock notifier.
+  * Yield the ordered workqueue for a bounded software-only retry. No worker,
+  * publication, provider or IO lock spans the delay; every check is repeated.
+  * The captured deadline is never renewed by another contention notification.
+  */
+ if (expired) {
+  int result = mtk_vdec_complete_pending_failed(ctx, progress, -ETIMEDOUT);
+  if (result == 0) {
+   spin_lock_irqsave(&b->gate,flags);
+   b->completion_retry_active = false;
+   spin_unlock_irqrestore(&b->gate,flags);
+   completion_queue(ctx, 0); /* Real progress/transition invalidated old expiry. */
+  } else if (result == -EAGAIN) {
+   completion_queue(ctx, msecs_to_jiffies(1)); /* Live CPU op, same fixed budget. */
+  }
+ }
+ else if (enqueue) completion_queue(ctx, msecs_to_jiffies(1));
  tb132fu_vdec_ctx_put(ctx); /* no b/ctx access after releasing queued ref */
 }
 /* Final close calls this BEFORE worker/ioctl/call locks and m2m teardown.
@@ -1579,6 +1618,7 @@ void tb132fu_vdec_driver_completion_stop(struct mtk_vcodec_ctx *ctx)
  unsigned long flags;
  if(!b) return;
  spin_lock_irqsave(&b->gate,flags);b->completion_stopping=true;
+ b->completion_retry_active=false;
  spin_unlock_irqrestore(&b->gate,flags);
- if(cancel_work_sync(&b->completion_work)) tb132fu_vdec_ctx_put(ctx);
+ if(cancel_delayed_work_sync(&b->completion_work)) tb132fu_vdec_ctx_put(ctx);
 }

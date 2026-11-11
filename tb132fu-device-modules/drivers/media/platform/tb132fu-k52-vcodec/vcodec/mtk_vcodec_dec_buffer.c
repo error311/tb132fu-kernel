@@ -268,6 +268,8 @@ void tb132fu_vdec_buffers_init(struct mtk_vcodec_ctx *ctx)
  ctx->native_qbuf_inflight = 0;
  ctx->native_buffer_owner_count = 0;
  ctx->native_buffer_stopping = false;
+ ctx->native_source_waiting = false;
+ ctx->native_completion_progress = 0;
 }
 static bool tb_vdec_picture_equal(const struct vdec_pic_info *a,
  const struct vdec_pic_info *b)
@@ -525,6 +527,7 @@ int tb132fu_vdec_qbuf_end(struct tb132fu_vdec_buffer_owner *o, int result)
    result = o->first_error ? o->first_error : -EIO;
   if (result && o->state == TB_VDEC_BUFFER_SUBMITTED)
    tb_vdec_poison_locked(ctx, o, result);
+  if (!result) ctx->native_completion_progress++;
  }
  mutex_unlock(&ctx->native_buffer_owner_lock);
  if (o->state != TB_VDEC_BUFFER_QUARANTINED)
@@ -1068,6 +1071,20 @@ void tb132fu_vdec_buffers_stop(struct mtk_vcodec_ctx *ctx)
  mutex_lock(&ctx->native_buffer_owner_lock);
  ctx->native_buffer_stopping = true;
  mutex_unlock(&ctx->native_buffer_owner_lock);
+}
+void tb132fu_vdec_completion_progress(struct mtk_vcodec_ctx *ctx)
+{
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ ctx->native_completion_progress++;
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+}
+u64 tb132fu_vdec_completion_progress_snapshot(struct mtk_vcodec_ctx *ctx)
+{
+ u64 progress;
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ progress = ctx->native_completion_progress;
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ return progress;
 }
 int tb132fu_vdec_buffers_empty(struct mtk_vcodec_ctx *ctx)
 {

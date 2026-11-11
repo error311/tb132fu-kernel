@@ -133,6 +133,8 @@ int tb132fu_vdec_buffer_cancel_before_submit_generation(
  * qbuf active. streamoff closes NEW admission but must still drain callbacks.
  */
 void tb132fu_vdec_buffers_stop(struct mtk_vcodec_ctx *ctx);
+void tb132fu_vdec_completion_progress(struct mtk_vcodec_ctx *ctx);
+u64 tb132fu_vdec_completion_progress_snapshot(struct mtk_vcodec_ctx *ctx);
 int tb132fu_vdec_buffers_empty(struct mtk_vcodec_ctx *ctx);
 int tb132fu_vdec_buffers_reopen_empty(struct mtk_vcodec_ctx *ctx);
 #endif

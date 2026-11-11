@@ -299,7 +299,8 @@ static void mtk_vdec_order_display_completions(
 /* Caller serializes completion with worker_lock, never by blocking ordinary
  * QBUF under dev_mutex. Every owner reference survives the publication fence:
  * final puts may unmap and enter the native memory provider. */
-static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
+static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
+ bool early_eos, bool *cpu_retry)
 {
  struct tb132fu_vdec_buffer_owner *owners[DEC_MAX_BS_NUM + DEC_MAX_FB_NUM];
  struct tb132fu_vdec_buffer_owner *o;
@@ -310,8 +311,17 @@ static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
  unsigned int count = 0, n, plane;
  int ret, first = 0;
  lockdep_assert_held(&ctx->worker_lock);
+ if (cpu_retry) *cpu_retry = false;
  ret = tb132fu_vdec_driver_completion_lock(ctx);
- if (ret) return ret;
+ if (ret) {
+  /* EAGAIN means a real active epoch/job still owns completion; its park
+   * event will notify us. EBUSY here is a software barrier refusal after
+   * the backend has proved the epoch retired. Retry outside these locks.
+   */
+  if (cpu_retry && ret == -EBUSY) *cpu_retry = true;
+  return ret;
+ }
+ if (cpu_retry) *cpu_retry = true;
  mutex_lock(&ctx->native_buffer_owner_lock);
  list_for_each_entry(o, &ctx->native_buffer_owners, node) {
   if (count == ARRAY_SIZE(owners)) { first = -EOVERFLOW; break; }
@@ -350,7 +360,9 @@ static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
   buf = container_of(to_vb2_v4l2_buffer(o->vb), struct mtk_video_dec_buf, vb);
   if (V4L2_TYPE_IS_OUTPUT(o->type)) {
    if (o->vb == queued_source && !o->start_status) {
+    bool was_replay = tb132fu_vdec_buffer_replay_ready(o);
     ret = tb132fu_vdec_buffer_allow_replay(o, o->generation);
+    if (!ret && !was_replay) tb132fu_vdec_completion_progress(ctx);
    } else if (o->free_seen) {
     if (o->vb->state != VB2_BUF_STATE_ACTIVE) {
      first = -ESTALE;
@@ -399,6 +411,7 @@ static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
      buf->queued_in_vb2 = true;
      v4l2_m2m_buf_queue_check(ctx->m2m_ctx, &buf->vb);
      mutex_unlock(&ctx->buf_lock);
+     tb132fu_vdec_completion_progress(ctx);
     }
    } else {
     ret = tb132fu_vdec_buffer_retire_after_backend(o, o->generation, &deferred);
@@ -443,6 +456,7 @@ unlock:
     ctx->decoded_frame_cnt++;
    }
    v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+   tb132fu_vdec_completion_progress(ctx);
   }
   tb132fu_vdec_buffer_put(o);
  }
@@ -452,6 +466,11 @@ unlock:
   ctx->state = MTK_STATE_ABORT;
  }
  return first ?: (deferred_completion ? -EAGAIN : 0);
+}
+
+static int mtk_vdec_complete_buffers(struct mtk_vcodec_ctx *ctx, bool early_eos)
+{
+ return mtk_vdec_complete_buffers_observed(ctx, early_eos, NULL);
 }
 
 /* RESET sender retirement can finish just after its synchronous ACK.  Reuse
@@ -878,6 +897,11 @@ eos_failed:
   ret = mtk_vdec_complete_buffers(ctx, false);
   if (ret && ret != -EAGAIN && ret != -EBUSY) goto owner_error;
   if (!tb132fu_vdec_buffer_replay_ready(src_owner)) {
+   /* job_finish immediately calls job_ready again. The same SUBMITTED
+    * head is queued control state, not actionable work; wait for an actual
+    * completion/QBUF event instead of cycling through the ordered queue.
+    */
+   WRITE_ONCE(ctx->native_source_waiting, true);
    v4l2_m2m_job_finish(dev->m2m_dev_dec, ctx->m2m_ctx);
    goto owner_exit;
   }
@@ -1085,6 +1109,35 @@ static int vidioc_try_decoder_cmd(struct file *file, void *priv,
 	return 0;
 }
 
+static int mtk_vdec_queue_stop_sentinel(struct mtk_vcodec_ctx *ctx)
+{
+ bool queued = false;
+ int ret = 0;
+
+ /* Expiry and accepted QBUF use this same lock. Publish EOS and its actual
+  * progress together; an expiry that wins must exclude this new admission.
+  * native_source_waiting is not a STOP barrier: EOS may follow that source.
+  */
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ if (ctx->native_closing || ctx->native_buffer_stopping ||
+     ctx->native_queue_mutating || ctx->native_ipi_draining ||
+     ctx->state == MTK_STATE_ABORT)
+  ret = -ESHUTDOWN;
+ else if (ctx->dec_flush_buf->lastframe == NON_EOS) {
+  ctx->dec_flush_buf->lastframe = EOS;
+  ctx->dec_flush_buf->vb.vb2_buf.planes[0].bytesused = 0;
+  v4l2_m2m_buf_queue_check(ctx->m2m_ctx, &ctx->dec_flush_buf->vb);
+  ctx->native_completion_progress++;
+  queued = true;
+ }
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ if (queued) {
+  v4l2_m2m_try_schedule(ctx->m2m_ctx);
+  tb132fu_vdec_driver_completion_notify(ctx);
+ }
+ return ret;
+}
+
 static int vidioc_decoder_cmd(struct file *file, void *priv,
 	struct v4l2_decoder_cmd *cmd)
 {
@@ -1111,14 +1164,8 @@ static int vidioc_decoder_cmd(struct file *file, void *priv,
 			mtk_v4l2_debug(1, "Capture stream is off. No need to flush.");
 			return 0;
 		}
-		if (ctx->dec_flush_buf->lastframe == NON_EOS) {
-			ctx->dec_flush_buf->lastframe = EOS;
-			ctx->dec_flush_buf->vb.vb2_buf.planes[0].bytesused = 0;
-			v4l2_m2m_buf_queue_check(ctx->m2m_ctx, &ctx->dec_flush_buf->vb);
-			v4l2_m2m_try_schedule(ctx->m2m_ctx);
-		} else {
-			mtk_v4l2_debug(1, "Stopping no need to queue cmd dec_flush_buf.");
-		}
+		ret = mtk_vdec_queue_stop_sentinel(ctx);
+		if (ret) return ret;
 		break;
 
 	case V4L2_DEC_CMD_START:
@@ -2844,7 +2891,8 @@ static int m2mops_vdec_job_ready(void *m2m_priv)
 	struct mtk_vcodec_ctx *ctx = m2m_priv;
 
 	if (READ_ONCE(ctx->native_closing) || READ_ONCE(ctx->native_queue_mutating) ||
-	    READ_ONCE(ctx->native_ipi_draining) || READ_ONCE(ctx->native_buffer_stopping))
+	    READ_ONCE(ctx->native_ipi_draining) || READ_ONCE(ctx->native_buffer_stopping) ||
+	    READ_ONCE(ctx->native_source_waiting))
 		return 0;
 
 	mtk_v4l2_debug(4, "[%d]", ctx->id);
@@ -3426,6 +3474,7 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  struct mtk_vcodec_ctx *ctx = fh_to_ctx(priv);
  struct mtk_q_data next_capture_shape;
  struct vb2_queue *q;
+ const char *stage = "worker_drain";
  int ret;
  bool reset_acked = false, commit_capture_shape = false;
  if (type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
@@ -3448,12 +3497,17 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  mutex_lock(&ctx->worker_lock);
  if (ctx->state == MTK_STATE_ABORT) { ret = -EIO; goto out; }
  if (ctx->state >= MTK_STATE_HEADER) {
+  stage = "RESET";
   ret = mtk_vdec_flush_decoder(ctx, NULL);
   if (ret) goto out;
   reset_acked = true;
  }
+ stage = "selected_queue_empty";
  ret = tb132fu_vdec_queue_empty_stopped(ctx, type);
- if (ret == -EBUSY) ret = mtk_vdec_drain_stopped_buffers(ctx, type, reset_acked);
+ if (ret == -EBUSY) {
+  stage = "selected_backing_drain";
+  ret = mtk_vdec_drain_stopped_buffers(ctx, type, reset_acked);
+ }
  /* G_FMT is deliberately read-only: unlike K52, it cannot repair stale
   * geometry by mutating an already imported queue. Once RESET and the real
   * selected-buffer inverse have completed, stage the complete new picture
@@ -3462,14 +3516,25 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
   */
  if (!ret && type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
      ctx->state >= MTK_STATE_HEADER) {
+  stage = "capture_geometry";
   next_capture_shape = ctx->q_data[MTK_Q_DATA_DST];
   ret = mtk_vdec_picture_shape(&ctx->last_decoded_picinfo, &next_capture_shape);
   if (!ret) commit_capture_shape = true;
  }
- if (!ret) ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
+ if (!ret) {
+  stage = "VB2_streamoff";
+  ret = v4l2_m2m_ioctl_streamoff(file, priv, type);
+ }
  if (!ret && commit_capture_shape)
   ctx->q_data[MTK_Q_DATA_DST] = next_capture_shape;
- if (!ret) ret = tb132fu_vdec_queue_reopen_stopped(ctx, type);
+ if (!ret) {
+  stage = "queue_reopen";
+  ret = tb132fu_vdec_queue_reopen_stopped(ctx, type);
+  if (!ret) {
+   tb132fu_vdec_completion_progress(ctx);
+   WRITE_ONCE(ctx->native_source_waiting, false);
+  }
+ }
 out:
  if (ret) {
   /* The firmware/queue inverse did not commit. A caller may discard its
@@ -3477,8 +3542,8 @@ out:
    * never reappear as apparently successful buffers of a restarted stream.
    */
   dev_err(&ctx->dev->plat_dev->dev,
-   "VDEC context %d STREAMOFF type %u error %d; queues sealed\n",
-   ctx->id, type, ret);
+   "VDEC context %d STREAMOFF stage=%s type %u error %d; queues sealed\n",
+   ctx->id, stage, type, ret);
   tb132fu_vdec_buffers_stop(ctx);
   ctx->state = MTK_STATE_ABORT;
   mtk_vdec_queue_error_event(ctx);
@@ -3596,9 +3661,11 @@ int mtk_vcodec_dec_queue_init(void *priv, struct vb2_queue *src_vq,
  * routine still requires real START/ring/free/CPU-sync/backend retirement.
  * The flush sentinel records the same early-EOS policy used by the EOS worker;
  * under worker_lock its reset/STREAMOFF transition cannot race this read. */
-void mtk_vdec_complete_pending(struct mtk_vcodec_ctx *ctx)
+bool mtk_vdec_complete_pending(struct mtk_vcodec_ctx *ctx, u64 *progress)
 {
- bool early_eos;
+ struct tb132fu_vdec_buffer_owner *source_owner = NULL;
+ struct vb2_buffer *source;
+ bool early_eos, cpu_retry = false, retry = false, ready;
  int ret;
  mutex_lock(&ctx->worker_lock);
  if(!ctx->m2m_ctx || READ_ONCE(ctx->native_closing) ||
@@ -3607,14 +3674,84 @@ void mtk_vdec_complete_pending(struct mtk_vcodec_ctx *ctx)
   goto out;
  early_eos=ctx->dec_flush_buf && ctx->dec_flush_buf->lastframe==EOS &&
   ctx->dec_flush_buf->vb.vb2_buf.planes[0].bytesused!=0U;
- ret=mtk_vdec_complete_buffers(ctx,early_eos);
- if(!ret) v4l2_m2m_try_schedule(ctx->m2m_ctx);
- else if(ret!=-EAGAIN && ret!=-EBUSY) {
-  tb132fu_vdec_buffers_stop(ctx);ctx->state=MTK_STATE_ABORT;
+ ret = mtk_vdec_complete_buffers_observed(ctx, early_eos, &cpu_retry);
+ if (ret && ret != -EAGAIN && ret != -EBUSY) goto failed;
+ /* A successful sweep need not make this source actionable, and a pending
+  * DISPLAY inverse need not block a now-ready source. Recheck the exact head.
+  * Only the private EOS sentinel lacks an imported native owner.
+  */
+ source = mtk_vdec_vb2_buffer(v4l2_m2m_next_src_buf(ctx->m2m_ctx));
+ if (!source) {
+  if (READ_ONCE(ctx->native_source_waiting))
+   tb132fu_vdec_completion_progress(ctx);
+  WRITE_ONCE(ctx->native_source_waiting, false);
+  retry = cpu_retry && ret;
+  goto out;
+ }
+ if (ctx->dec_flush_buf && source == &ctx->dec_flush_buf->vb.vb2_buf)
+  ready = true;
+ else {
+  source_owner = tb132fu_vdec_buffer_by_vb(ctx, source);
+  if (IS_ERR(source_owner)) {
+   ret = PTR_ERR(source_owner); source_owner = NULL; goto failed;
+  }
+  ready = READ_ONCE(source_owner->state) == TB_VDEC_BUFFER_READY ||
+          tb132fu_vdec_buffer_replay_ready(source_owner);
+ }
+ if (ready && READ_ONCE(ctx->native_source_waiting))
+  tb132fu_vdec_completion_progress(ctx);
+ WRITE_ONCE(ctx->native_source_waiting, !ready);
+ if (ready) {
+  v4l2_m2m_try_schedule(ctx->m2m_ctx);
+  /* Scheduling may refuse without a ready CAPTURE buffer. Do not consume
+   * the last CPU-completion notification merely because SOURCE is ready.
+   */
+  retry = cpu_retry && ret;
+ }
+ else retry = cpu_retry;
+ goto out;
+failed:
+ tb132fu_vdec_buffers_stop(ctx); ctx->state = MTK_STATE_ABORT;
+ mtk_vdec_queue_error_event(ctx);
+out:
+ if (progress) *progress = tb132fu_vdec_completion_progress_snapshot(ctx);
+ mutex_unlock(&ctx->worker_lock);
+ /* A final owner put may enter exporters/providers. No publication or
+  * worker lock survives it; this work request still owns its ctx reference.
+  */
+ tb132fu_vdec_buffer_put(source_owner);
+ return retry;
+}
+
+int mtk_vdec_complete_pending_failed(struct mtk_vcodec_ctx *ctx,
+ u64 progress, int error)
+{
+ int result = 0;
+ mutex_lock(&ctx->worker_lock);
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ if (!READ_ONCE(ctx->native_closing) && !READ_ONCE(ctx->native_buffer_stopping) &&
+     ctx->state == MTK_STATE_HEADER &&
+     ctx->native_completion_progress == progress) {
+  if (ctx->native_qbuf_inflight || ctx->native_queue_mutating ||
+      ctx->native_ipi_draining) result = -EAGAIN;
+  else {
+   /* QBUF progress and this last check share owner_lock. A successor cannot
+    * commit between validation and STOP; STREAMOFF also owns worker_lock.
+    */
+   ctx->native_buffer_stopping = true;
+   ctx->state = MTK_STATE_ABORT;
+   result = 1;
+  }
+ }
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ if (result == 1) {
+  dev_err(&ctx->dev->plat_dev->dev,
+   "VDEC context %d software completion retry exhausted error=%d; backing retained\n",
+   ctx->id, error);
   mtk_vdec_queue_error_event(ctx);
  }
-out:
  mutex_unlock(&ctx->worker_lock);
+ return result;
 }
 
 /* Indices identify real VB2 slots, not the separately allocated EOS sentinel.
