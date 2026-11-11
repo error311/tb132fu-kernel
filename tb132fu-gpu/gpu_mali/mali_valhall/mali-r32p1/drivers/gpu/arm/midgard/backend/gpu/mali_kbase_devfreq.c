@@ -41,6 +41,7 @@
 #ifdef TB132FU_LEGACY_ION_CLIENT
 #include <mtk_gpufreq.h>
 #include <linux/overflow.h>
+#include <platform/mtk_platform_common.h>
 
 /* This fitted built-in device has no OF OPP table. Its permanent MT6893
  * GPUFreq supplier owns the calibrated working table. Publish those same
