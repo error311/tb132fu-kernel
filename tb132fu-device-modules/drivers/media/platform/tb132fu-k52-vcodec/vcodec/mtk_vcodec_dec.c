@@ -411,6 +411,7 @@ out:
 /* Caller serializes completion with worker_lock, never by blocking ordinary
  * QBUF under dev_mutex. Every owner reference survives the publication fence:
  * final puts may unmap and enter the native memory provider. */
+static void mtk_vdec_queue_error_event(struct mtk_vcodec_ctx *ctx);
 static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
  bool early_eos, bool *cpu_retry)
 {
@@ -441,6 +442,9 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
    mtk_v4l2_err("[%d] recorded DISPLAY refused error=%d", ctx->id, ret);
    tb132fu_vdec_buffers_stop(ctx);
    WRITE_ONCE(ctx->state, MTK_STATE_ABORT);
+   /* Callers can classify EAGAIN/EBUSY as a clean defer, or ignore a sweep's
+    * return entirely. This branch owns the actual failure notification. */
+   mtk_vdec_queue_error_event(ctx);
    return ret;
   }
  }
