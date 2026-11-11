@@ -6,6 +6,7 @@
 #include <linux/slab.h>
 #include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
 #include <media/v4l2-event.h>
+#include <media/v4l2-mem2mem.h>
 #include "mtk_vcodec_dec_buffer.h"
 #include "vdec_drv_base.h"
 #include "mt6885/tb132fu_vdec_gce_semantic.h"
