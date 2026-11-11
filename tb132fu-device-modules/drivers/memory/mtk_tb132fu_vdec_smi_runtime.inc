@@ -24,8 +24,8 @@ struct mtk_smi_tb132fu_vdec_lease {
 	struct tb132fu_vdec_iommu_pin memory_pin;
 	u32 nonsec[11], ostd[11], common_bwl;
 	bool captured;
-	/* Owned CORE PRED_WR override. Both the full register and the genuine
-	 * provider resume cache are restored before the last powered inverse. */
+	/* Owned CORE PRED_WR override. Restore its numeric limit and provider
+	 * cache; raw readbacks are evidence, never opaque command templates. */
 	u32 pred_wr_saved;
 	u8 pred_wr_limit, pred_wr_saved_cache;
 	bool pred_wr_owned;
@@ -39,6 +39,22 @@ static struct mtk_smi_tb132fu_vdec_lease *tb132fu_vdec_active[2];
 static u64 tb132fu_vdec_generation;
 static u64 tb132fu_vdec_pred_wr_applies, tb132fu_vdec_pred_wr_restores;
 static int tb132fu_vdec_pred_wr_first_error;
+struct tb132fu_vdec_pred_wr_trace {
+	u32 operation, seen, expected, before, command, after, mask, cache_before;
+	int error;
+};
+static struct tb132fu_vdec_pred_wr_trace tb132fu_vdec_pred_wr_last_apply;
+static struct tb132fu_vdec_pred_wr_trace tb132fu_vdec_pred_wr_last_restore;
+static struct tb132fu_vdec_pred_wr_trace tb132fu_vdec_pred_wr_first_failure;
+
+static int tb132fu_vdec_pred_wr_format(char *buf, size_t size, const char *name,
+		const struct tb132fu_vdec_pred_wr_trace *t)
+{
+	return scnprintf(buf, size,
+		"%s operation=%u seen=%#x expected=%#x before=%#x command=%#x after=%#x mask=%#x cache_before=%#x error=%d\n",
+		name, t->operation, t->seen, t->expected, t->before, t->command,
+		t->after, t->mask, t->cache_before, t->error);
+}
 
 /* Software-only evidence. This never calls clk/debug/MMIO or requires camera
  * admission; acknowledged values are present only for an actual owned lease. */
@@ -47,15 +63,23 @@ static int tb132fu_vdec_pred_wr_status(char *buf, const struct kernel_param *kp)
 	struct mtk_smi_tb132fu_vdec_lease *h;
 	int length;
 
+	(void)kp;
+
 	mutex_lock(&tb132fu_vdec_runtime_lock);
 	h = tb132fu_vdec_active[0];
 	length = scnprintf(buf, PAGE_SIZE,
-		"version=1 lease=%u owned=%u requested=%u acknowledged=%u users=%u poisoned=%u applies=%llu restores=%llu first_error=%d software_only=1\n",
+		"version=2 lease=%u owned=%u requested=%u acknowledged=%u users=%u poisoned=%u applies=%llu restores=%llu first_error=%d software_only=1\n",
 		!!h, h ? h->pred_wr_owned : 0, h ? h->pred_wr_limit : 0,
 		h && h->captured ? h->ostd[4] & 0x3fU : 0,
 		h ? h->users : 0, h ? h->poisoned : 0,
 		tb132fu_vdec_pred_wr_applies, tb132fu_vdec_pred_wr_restores,
 		tb132fu_vdec_pred_wr_first_error);
+	length += tb132fu_vdec_pred_wr_format(buf + length, PAGE_SIZE - length,
+		"last_apply", &tb132fu_vdec_pred_wr_last_apply);
+	length += tb132fu_vdec_pred_wr_format(buf + length, PAGE_SIZE - length,
+		"last_restore", &tb132fu_vdec_pred_wr_last_restore);
+	length += tb132fu_vdec_pred_wr_format(buf + length, PAGE_SIZE - length,
+		"first_failure", &tb132fu_vdec_pred_wr_first_failure);
 	mutex_unlock(&tb132fu_vdec_runtime_lock);
 	return length;
 }
@@ -488,14 +512,14 @@ static int tb132fu_vdec_physical(struct mtk_smi_tb132fu_vdec_lease *h, bool idle
 			h->nonsec[i] = value;
 		expected = h->larb->larb_gen->bwl[r->id * SMI_LARB_PORT_NR_MAX + i];
 		value = readl(h->larb->base + SMI_LARB_OSTDL_PORTx(i));
-		/* The selected provider programs a u8 limit, not a full register
-		 * image. Fitted MT6893 readbacks carry upper bits as well. Validate
-		 * the provider byte here and retain every raw bit for drift below;
-		 * this does not assign semantics to the upper register fields.
+		/* The selected setter writes a numeric six-bit OSTD limit. Opaque
+		 * upper readback bits are not part of that command. Authenticate
+		 * the owned field, then retain the full observed word for drift.
 		 */
-		if (!expected || (value & GENMASK(7, 0)) != expected)
+		if (!expected || expected > GENMASK(5, 0) ||
+		    (value & GENMASK(5, 0)) != expected)
 			return tb132fu_vdec_smi_mismatch(h, "ostd-table", i,
-				value, GENMASK(7, 0), expected);
+				value, GENMASK(5, 0), expected);
 		if (h->captured && value != h->ostd[i])
 			return tb132fu_vdec_smi_mismatch(h, "ostd-drift", i,
 				value, U32_MAX, h->ostd[i]);
@@ -527,11 +551,19 @@ static int tb132fu_vdec_physical(struct mtk_smi_tb132fu_vdec_lease *h, bool idle
 	return 0;
 }
 
-static int tb132fu_vdec_pred_wr_error(struct mtk_smi_tb132fu_vdec_lease *h, int ret)
+static int tb132fu_vdec_pred_wr_error(struct mtk_smi_tb132fu_vdec_lease *h,
+		int ret, struct tb132fu_vdec_pred_wr_trace *trace)
 {
 	h->poisoned = true;
-	if (!tb132fu_vdec_pred_wr_first_error)
+	trace->error = ret;
+	if (!tb132fu_vdec_pred_wr_first_error) {
 		tb132fu_vdec_pred_wr_first_error = ret;
+		tb132fu_vdec_pred_wr_first_failure = *trace;
+	}
+	dev_err(h->dev[0],
+		"VDEC PRED_WR failed op=%u seen=%#x expected=%#x before=%#x command=%#x after=%#x mask=%#x cache=%#x error=%d; lease retained\n",
+		trace->operation, trace->seen, trace->expected, trace->before,
+		trace->command, trace->after, trace->mask, trace->cache_before, ret);
 	return ret;
 }
 
@@ -541,28 +573,39 @@ static int tb132fu_vdec_pred_wr_error(struct mtk_smi_tb132fu_vdec_lease *h, int 
 static int tb132fu_vdec_pred_wr_apply(struct mtk_smi_tb132fu_vdec_lease *h)
 {
 	u8 *cache;
-	u32 value, next;
+	u32 value, observed;
+	struct tb132fu_vdec_pred_wr_trace *trace = &tb132fu_vdec_pred_wr_last_apply;
 
 	lockdep_assert_held(&tb132fu_vdec_runtime_lock);
 	if (h->pred_wr_limit == 1)
 		return 0; /* Exact existing HEVC/H264/LAT path, no extra MMIO. */
+	*trace = (struct tb132fu_vdec_pred_wr_trace) {
+		.operation = 1, .seen = h->captured ? BIT(0) : 0,
+		.expected = h->ostd[4], .command = h->pred_wr_limit, .mask = 0x3f,
+	};
 	if (h->pred_wr_limit != 18 || !h->larb || h->larb->larbid != 4 ||
 	    !h->admitted || !h->captured || !h->larb_held ||
 	    h->poisoned || h->pred_wr_owned || !h->larb->larb_gen->bwl)
-		return tb132fu_vdec_pred_wr_error(h, -ESTALE);
+		return tb132fu_vdec_pred_wr_error(h, -ESTALE, trace);
 	cache = &h->larb->larb_gen->bwl[4 * SMI_LARB_PORT_NR_MAX + 4];
+	trace->cache_before = *cache; trace->seen |= BIT(1);
 	value = readl(h->larb->base + SMI_LARB_OSTDL_PORTx(4));
+	trace->before = value; trace->seen |= BIT(2);
 	if (*cache != 1 || value != h->ostd[4] || (value & 0x3fU) != 1)
-		return tb132fu_vdec_pred_wr_error(h, -EUCLEAN);
+		return tb132fu_vdec_pred_wr_error(h, -EUCLEAN, trace);
 	h->pred_wr_saved = value;
 	h->pred_wr_saved_cache = *cache;
 	h->pred_wr_owned = true; /* Retain ownership from first possible write. */
-	next = (value & ~0x3fU) | h->pred_wr_limit;
-	writel(next, h->larb->base + SMI_LARB_OSTDL_PORTx(4));
-	if (readl(h->larb->base + SMI_LARB_OSTDL_PORTx(4)) != next)
-		return tb132fu_vdec_pred_wr_error(h, -EIO);
+	/* K52 and the selected L4 setter write the numeric limit itself. A full
+	 * readback is evidence, not a template for writable opaque high fields. */
+	trace->seen |= BIT(3);
+	writel(h->pred_wr_limit, h->larb->base + SMI_LARB_OSTDL_PORTx(4));
+	observed = readl(h->larb->base + SMI_LARB_OSTDL_PORTx(4));
+	trace->after = observed; trace->seen |= BIT(4);
+	if ((observed & 0x3fU) != h->pred_wr_limit)
+		return tb132fu_vdec_pred_wr_error(h, -EIO, trace);
 	*cache = h->pred_wr_limit;
-	h->ostd[4] = next;
+	h->ostd[4] = observed;
 	tb132fu_vdec_pred_wr_applies++;
 	return 0;
 }
@@ -570,24 +613,34 @@ static int tb132fu_vdec_pred_wr_apply(struct mtk_smi_tb132fu_vdec_lease *h)
 static int tb132fu_vdec_pred_wr_restore(struct mtk_smi_tb132fu_vdec_lease *h)
 {
 	u8 *cache;
-	u32 value;
+	u32 value, observed;
+	struct tb132fu_vdec_pred_wr_trace *trace = &tb132fu_vdec_pred_wr_last_restore;
 
 	lockdep_assert_held(&tb132fu_vdec_runtime_lock);
 	if (!h->pred_wr_owned)
 		return 0;
+	*trace = (struct tb132fu_vdec_pred_wr_trace) {
+		.operation = 2, .seen = h->captured ? BIT(0) : 0,
+		.expected = h->ostd[4], .command = h->pred_wr_saved_cache, .mask = 0x3f,
+	};
 	if (!h->larb || h->larb->larbid != 4 || !h->admitted ||
 	    !h->captured || !h->larb_held || h->poisoned ||
 	    !h->larb->larb_gen->bwl)
-		return tb132fu_vdec_pred_wr_error(h, -ESTALE);
+		return tb132fu_vdec_pred_wr_error(h, -ESTALE, trace);
 	cache = &h->larb->larb_gen->bwl[4 * SMI_LARB_PORT_NR_MAX + 4];
+	trace->cache_before = *cache; trace->seen |= BIT(1);
 	value = readl(h->larb->base + SMI_LARB_OSTDL_PORTx(4));
+	trace->before = value; trace->seen |= BIT(2);
 	if (value != h->ostd[4] || *cache != h->pred_wr_limit)
-		return tb132fu_vdec_pred_wr_error(h, -EUCLEAN);
-	writel(h->pred_wr_saved, h->larb->base + SMI_LARB_OSTDL_PORTx(4));
-	if (readl(h->larb->base + SMI_LARB_OSTDL_PORTx(4)) != h->pred_wr_saved)
-		return tb132fu_vdec_pred_wr_error(h, -EIO);
+		return tb132fu_vdec_pred_wr_error(h, -EUCLEAN, trace);
+	trace->seen |= BIT(3);
+	writel(h->pred_wr_saved_cache, h->larb->base + SMI_LARB_OSTDL_PORTx(4));
+	observed = readl(h->larb->base + SMI_LARB_OSTDL_PORTx(4));
+	trace->after = observed; trace->seen |= BIT(4);
+	if ((observed & 0x3fU) != h->pred_wr_saved_cache)
+		return tb132fu_vdec_pred_wr_error(h, -EIO, trace);
 	*cache = h->pred_wr_saved_cache;
-	h->ostd[4] = h->pred_wr_saved;
+	h->ostd[4] = observed;
 	h->pred_wr_owned = false;
 	tb132fu_vdec_pred_wr_restores++;
 	return 0;
@@ -783,19 +836,19 @@ again:
 	stage = "physical-power";
 	ret = tb132fu_vdec_power_get(h);
 	if (ret) goto quarantine;
-	admission_step = "floors";
+	stage = admission_step = "floors";
 	ret = tb132fu_vdec_floors(h, false);
 	if (ret) goto quarantine;
-	admission_step = "physical";
+	stage = admission_step = "physical";
 	ret = tb132fu_vdec_physical(h, true);
 	if (ret) goto quarantine;
-	admission_step = "pred-wr-profile";
+	stage = admission_step = "pred-wr-profile";
 	ret = tb132fu_vdec_pred_wr_apply(h);
 	if (ret) goto quarantine;
-	admission_step = "memory";
+	stage = admission_step = "memory";
 	ret = mtk_iommu_tb132fu_vdec_memory_ready(&h->memory);
 	if (!ret) {
-		admission_step = "owner";
+		stage = admission_step = "owner";
 		ret = h->ops.ready(cookie);
 	}
 	if (ret) goto quarantine;
