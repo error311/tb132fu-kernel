@@ -1126,6 +1126,7 @@ eos_failed:
 		((src_chg & VDEC_NEED_MORE_OUTPUT_BUF) != 0U) ? true : false;
 	mtk_vcodec_unsupport = ((src_chg & VDEC_HW_NOT_SUPPORT) != 0) ?
 						   true : false;
+
 	if ((src_chg & VDEC_CROP_CHANGED) &&
 		(!ctx->input_driven) && dst_buf_info != NULL)
 		dst_buf_info->flags |= CROP_CHANGED;
@@ -1176,6 +1177,31 @@ eos_failed:
 		clean_free_bs_buffer(ctx, NULL);
 	} else {    /* res_chg == true || need_more_output == true*/
 		clean_free_bs_buffer(ctx, &src_owner->bitstream);
+		if (!ret && fourcc == V4L2_PIX_FMT_AV1 &&
+		    src_chg == VDEC_NEED_MORE_OUTPUT_BUF &&
+		    src_buf_info->lastframe == NON_EOS) {
+			int continuation = tb132fu_vdec_driver_display_status(ctx);
+
+			if (!continuation)
+				continuation = tb132fu_vdec_buffer_allow_av1_continuation(
+					src_owner, src_owner->generation);
+
+			/* The previous START has cleared its AP record and drained its
+			 * borrowers before publishing completed_serial. Async CORE packets
+			 * retain the immutable QBUF generation/maps and their own job keys.
+			 * K52 continues this packet without waiting for unrelated CORE work.
+			 * Keep all FREE, SOURCE return, CAPTURE rearm and terminal fences.
+			 */
+			/* Existing backend/IO/VCU health distinguishes positive clean
+			 * deferral from a real negative error, including EAGAIN/EBUSY. */
+			if (continuation < 0) {
+				mtk_v4l2_err("[%d] retained AV1 continuation refused error=%d",
+					ctx->id, continuation);
+				tb132fu_vdec_buffers_stop(ctx);
+				mtk_vdec_queue_error_event(ctx);
+				goto owner_error;
+			}
+		}
 		mtk_v4l2_debug(1, "Need more capture buffer  r:%d n:%d\n",
 			res_chg, need_more_output);
 	}

@@ -609,7 +609,8 @@ static bool tb_vdec_replay_locked(struct tb132fu_vdec_buffer_owner *o)
   !o->start_status && o->completed_serial &&
   o->completed_serial == o->start_serial &&
   o->replay_serial == o->completed_serial &&
-  o->replay_generation == o->generation;
+  o->replay_generation == o->generation &&
+  (!o->replay_retained_av1 || (!o->free_seen && !o->first_error));
 }
 bool tb132fu_vdec_buffer_replay_ready(struct tb132fu_vdec_buffer_owner *o)
 {
@@ -636,8 +637,8 @@ static bool tb_vdec_completion_cancel_locked(struct mtk_vcodec_ctx *ctx,
   !READ_ONCE(ctx->native_closing) && !READ_ONCE(ctx->native_ipi_draining) &&
   !READ_ONCE(ctx->native_queue_mutating) && !o->first_error;
 }
-int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *o,
- u64 generation)
+static int tb_vdec_allow_replay(struct tb132fu_vdec_buffer_owner *o,
+ u64 generation, bool retained_av1)
 {
  struct mtk_vcodec_ctx *ctx;
  int ret = 0;
@@ -646,13 +647,25 @@ int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *o,
  mutex_lock(&ctx->native_buffer_owner_lock);
  if (!tb_vdec_member_locked(ctx, o) || o->generation != generation ||
      o->context_generation != ctx->native_context_generation) ret = -ESTALE;
- else if (ctx->native_qbuf_inflight) ret = -EBUSY;
+ else if (!retained_av1 && ctx->native_qbuf_inflight) ret = -EBUSY;
+ else if (retained_av1 && o->first_error)
+  ret = o->first_error < 0 ? o->first_error : -EPROTO;
+ else if (retained_av1 &&
+          (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing) ||
+           READ_ONCE(ctx->native_ipi_draining))) ret = TB_VDEC_REPLAY_DEFER;
  else if (ctx->native_buffer_stopping || ctx->native_closing ||
           ctx->native_ipi_draining) {
   /* This exact refusal precedes replay metadata mutation. The caller still
    * owes stopped RESET/retirement; defer it rather than fabricate ABORT. */
   ret = tb_vdec_completion_cancel_locked(ctx, o) ? -EAGAIN : -ESHUTDOWN;
  }
+ else if (retained_av1 &&
+          (ctx->state != MTK_STATE_HEADER ||
+           READ_ONCE(ctx->native_queue_mutating) ||
+           READ_ONCE(ctx->native_decoder_cpu_retiring) || o->free_seen ||
+           !ctx->q_data[MTK_Q_DATA_SRC].fmt ||
+           ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc != V4L2_PIX_FMT_AV1))
+  ret = ctx->state == MTK_STATE_ABORT ? -EIO : TB_VDEC_REPLAY_DEFER;
  else if (!V4L2_TYPE_IS_OUTPUT(o->type) ||
           o->state != TB_VDEC_BUFFER_SUBMITTED || o->start_pending ||
           o->start_status || !o->start_epoch || !o->completed_serial ||
@@ -665,9 +678,28 @@ int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *o,
   o->replay_serial = o->completed_serial;
   o->replay_generation = o->generation;
   o->replay_issued_serial = o->completed_serial;
+  o->replay_retained_av1 = retained_av1;
  }
  mutex_unlock(&ctx->native_buffer_owner_lock);
  return ret;
+}
+int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *o,
+ u64 generation)
+{
+ return tb_vdec_allow_replay(o, generation, false);
+}
+int tb132fu_vdec_buffer_allow_av1_continuation(
+ struct tb132fu_vdec_buffer_owner *o, u64 generation)
+{
+ if (!o) return -EINVAL;
+ lockdep_assert_held(&o->ctx->worker_lock);
+ /* Caller has the successful matched START and NEED_MORE_OUTPUT result.
+  * This ACTIVE SOURCE cannot receive a user QBUF. Its descriptor, FD, maps
+  * and QBUF generation remain retained and read-only; another QBUF's CPU
+  * bookkeeping does not prevent granting this one continuation ticket.
+  * A subsequent START still performs the complete native admission.
+  */
+ return tb_vdec_allow_replay(o, generation, true);
 }
 int tb132fu_vdec_buffers_submit(struct mtk_vcodec_ctx *ctx,
  struct mtk_vcodec_mem *bs, struct vdec_fb *fb)
@@ -726,6 +758,7 @@ int tb132fu_vdec_buffers_submit(struct mtk_vcodec_ctx *ctx,
    * before either descriptor becomes visible. A failed next START cannot
    * reuse the previous success to authorize another replay or completion. */
   src->replay_serial = 0;
+  src->replay_retained_av1 = false;
   src->completed_serial = 0;
   src->start_serial = 0;
   src->start_epoch = 0;
@@ -983,6 +1016,7 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
   o->display_sequence = 0;
   o->start_serial = 0; o->start_epoch = 0; o->completed_serial = 0;
   o->replay_serial = 0; o->replay_generation = 0; o->replay_issued_serial = 0;
+  o->replay_retained_av1 = false;
   o->start_status = 0;
   o->frame.status = 0; o->frame.timestamp = 0; o->frame.general_buf_fd = -1;
   for (i = 0; i < o->planes; i++) o->frame.fb_base[i].buf_fd = -1;

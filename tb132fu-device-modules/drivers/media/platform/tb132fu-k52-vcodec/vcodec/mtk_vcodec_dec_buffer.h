@@ -48,7 +48,9 @@ struct tb132fu_vdec_buffer_owner {
  bool native_picture_valid;
  /* Exact START ticket and matched operation result. An ACK is not DMA
   * retirement. Recorded AV1 DISPLAY separately proves its completed writer;
-  * every reuse/retirement/replay additionally needs the parked fence.
+  * every reuse/retirement additionally needs the parked fence. Ordinary
+  * replay also uses that fence; retained AV1 NEED_MORE_OUTPUT continuation
+  * only grants another read of the same still-owned SOURCE packet.
   * Header replay keeps this same QBUF generation and installed FD. */
  u64 start_serial, start_epoch, completed_serial;
  u64 replay_serial, replay_generation, replay_issued_serial;
@@ -63,6 +65,9 @@ struct tb132fu_vdec_buffer_owner {
  /* Import/map/VB2 or final inverse only; ordinary retained backing is passive.
   * A failed inverse keeps this counted operation demand with the owner. */
  struct mtk_tb132fu_mm_peak *operation_peak;
+ /* Provenance of the single-use early continuation. Recheck unexpected FREE
+  * or owner failure at consumption; ordinary parked replay keeps its ABI. */
+ bool replay_retained_av1;
 };
 void tb132fu_vdec_buffers_init(struct mtk_vcodec_ctx *ctx);
 /* After structural checks, BEFORE any mutable driver or vb2 QBUF operation.
@@ -94,6 +99,13 @@ int tb132fu_vdec_buffers_complete_start(struct mtk_vcodec_ctx *,
  * Ring events are already drained; this grants one same-packet replay only.
  * No READY transition, FREE fabrication, FD install or mapping inverse. */
 int tb132fu_vdec_buffer_allow_replay(struct tb132fu_vdec_buffer_owner *, u64 generation);
+/* worker_lock, exact successful AV1 START/NEED_MORE_OUTPUT, no resolution or
+ * terminal transition. Same SOURCE remains ACTIVE, mapped and FD-owned.
+ * This is a single-use continuation, never FREE or backing reuse. Positive
+ * DEFER is a clean refusal; every negative value is an actual owner error. */
+enum { TB_VDEC_REPLAY_DEFER = 1 };
+int tb132fu_vdec_buffer_allow_av1_continuation(struct tb132fu_vdec_buffer_owner *,
+ u64 generation);
 int tb132fu_vdec_queue_empty(struct mtk_vcodec_ctx *, unsigned int type);
 /* STREAMOFF target queue only; all other identity/poison checks retained. */
 int tb132fu_vdec_queue_empty_stopped(struct mtk_vcodec_ctx *, unsigned int type);
