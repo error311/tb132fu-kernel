@@ -39,6 +39,7 @@ int tb132fu_vdec_inst_init(struct vdec_inst *inst, struct mtk_vcodec_ctx *ctx,
 {
  struct tb132fu_venc_native_session *daemon;
  int ret;
+ unsigned int i;
  if (!inst || !ctx || !ctx->dev || ctx->id <= 0 || ctx->id > INT_MAX ||
      !ctx->native_context_generation) return -EINVAL;
  ret = tb132fu_vdec_ctx_bind_daemon(ctx);
@@ -57,6 +58,10 @@ int tb132fu_vdec_inst_init(struct vdec_inst *inst, struct mtk_vcodec_ctx *ctx,
  inst->vcu.native_context_generation = ctx->native_context_generation;
  mutex_init(&inst->vcu.native_ipc_lock);
  mutex_init(&inst->vcu.native_callback_lock);
+ BUILD_BUG_ON(ARRAY_SIZE(inst->vcu.native_engine_callback_lock) != MTK_VDEC_HW_NUM);
+ for (i = 0; i < MTK_VDEC_HW_NUM; i++)
+  mutex_init(&inst->vcu.native_engine_callback_lock[i]);
+ init_waitqueue_head(&inst->vcu.native_callback_waitq);
  spin_lock_init(&inst->vcu.native_state_lock);
  kref_init(&inst->native_refs);
  INIT_WORK(&inst->native_destroy_work, vdec_inst_destroy_work);

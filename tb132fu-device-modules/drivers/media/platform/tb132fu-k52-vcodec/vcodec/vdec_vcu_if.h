@@ -54,6 +54,14 @@ struct vdec_vcu_inst {
  bool native_init_ack, native_deinit_ack, native_query_complete;
  /* Appended certificate; never an ACK or permission for hardware work. */
  bool native_temporary_query, native_query_never_published;
+ /* Engine callbacks keep their admitted job key while queued. IRQ waits
+  * may release the shared CPU-callback mutex, never this engine's mutex.
+  * The counted tail joins before an AP message or DEINIT ACK can retire.
+  */
+ struct mutex native_engine_callback_lock[2];
+ wait_queue_head_t native_callback_waitq;
+ u32 native_wait_callbacks;
+ int native_callback_join_error;
 };
 
 /* Caller owns native_ipc_lock and seals callback lookup before final use. */

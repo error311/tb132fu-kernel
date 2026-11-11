@@ -5,6 +5,8 @@
 
 #include <linux/fdtable.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
+#include <linux/limits.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <media/v4l2-mem2mem.h>
@@ -82,6 +84,82 @@ static void vdec_ipc_error(struct vdec_vcu_inst *vcu, int error)
  if (vcu->native_pending && !vcu->native_pending_error) vcu->native_pending_error = error;
  spin_unlock_irqrestore(&vcu->native_state_lock, flags);
 }
+
+/* The deadline joins admitted CPU callbacks; it is not a renewed hardware
+ * deadline. An uncertain join keeps the publication, sender and backing.
+ */
+#define VDEC_CALLBACK_DRAIN_MS 1000
+static int vdec_callback_join_fail_locked(struct vdec_vcu_inst *vcu, int error)
+{
+ unsigned long flags;
+ lockdep_assert_held(&vcu->native_callback_lock);
+ if (error >= 0) error = -EUCLEAN;
+ if (!vcu->native_callback_join_error)
+  WRITE_ONCE(vcu->native_callback_join_error, error);
+ spin_lock_irqsave(&vcu->native_state_lock, flags);
+ vcu->native_send_unknown = true;
+ spin_unlock_irqrestore(&vcu->native_state_lock, flags);
+ vdec_ipc_error(vcu, error);
+ wake_up_all(&vcu->native_callback_waitq);
+ return vcu->native_callback_join_error;
+}
+static int vdec_callback_wait_begin_locked(struct vdec_vcu_inst *vcu)
+{
+ lockdep_assert_held(&vcu->native_callback_lock);
+ if (vcu->native_callback_join_error)
+  return vcu->native_callback_join_error;
+ if (vcu->native_wait_callbacks == UINT_MAX)
+  return vdec_callback_join_fail_locked(vcu, -EOVERFLOW);
+ WRITE_ONCE(vcu->native_wait_callbacks, vcu->native_wait_callbacks + 1);
+ return 0;
+}
+static int vdec_callback_wait_end_locked(struct vdec_vcu_inst *vcu)
+{
+ lockdep_assert_held(&vcu->native_callback_lock);
+ if (!vcu->native_wait_callbacks)
+  return vdec_callback_join_fail_locked(vcu, -EUCLEAN);
+ WRITE_ONCE(vcu->native_wait_callbacks, vcu->native_wait_callbacks - 1);
+ wake_up_all(&vcu->native_callback_waitq);
+ return 0;
+}
+/* Enter and return with the callback mutex held. Every sleep drops it so
+ * sibling engine progress and the counted callback's final inverse can run.
+ * One fixed deadline covers all wakeups; no stale count is fabricated away.
+ */
+static int vdec_callbacks_join_locked(struct vdec_vcu_inst *vcu, int first_error)
+{
+ unsigned long deadline = jiffies + msecs_to_jiffies(VDEC_CALLBACK_DRAIN_MS);
+ unsigned long left;
+ lockdep_assert_held(&vcu->native_callback_lock);
+ for (;;) {
+  if (vcu->native_callback_join_error)
+   return vcu->native_callback_join_error;
+  if (!vcu->native_wait_callbacks)
+   return 0;
+  if (time_after_eq(jiffies, deadline)) {
+   if (first_error) vdec_ipc_error(vcu, first_error);
+   return vdec_callback_join_fail_locked(vcu, -ETIMEDOUT);
+  }
+  left = deadline - jiffies;
+  mutex_unlock(&vcu->native_callback_lock);
+  wait_event_timeout(vcu->native_callback_waitq,
+   !READ_ONCE(vcu->native_wait_callbacks) ||
+   READ_ONCE(vcu->native_callback_join_error), left);
+  mutex_lock(&vcu->native_callback_lock);
+ }
+}
+static int vdec_forward_error(struct vdec_vcu_inst *vcu, u32 opcode)
+{
+ unsigned long flags;
+ int ret;
+ /* Actual inverse commands remain available after a failed forward job. */
+ if (opcode == AP_IPIMSG_DEC_END || opcode == AP_IPIMSG_DEC_RESET ||
+     opcode == AP_IPIMSG_DEC_DEINIT) return 0;
+ spin_lock_irqsave(&vcu->native_state_lock, flags);
+ ret = vcu->native_first_error;
+ spin_unlock_irqrestore(&vcu->native_state_lock, flags);
+ return ret;
+}
 static u32 vdec_expected_ack(u32 opcode)
 {
  switch (opcode) {
@@ -148,6 +226,20 @@ static int vdec_pending_message(struct vdec_vcu_inst *vcu, u32 message)
      (message == VCU_IPIMSG_DEC_UNLOCK_CORE || message == VCU_IPIMSG_DEC_UNLOCK_LAT ||
       message == VCU_IPIMSG_DEC_PUT_FRAME_BUFFER)) return 0;
  return -EACCES;
+}
+static int vdec_callback_admission_locked(struct vdec_inst *inst,
+ struct vdec_vcu_ipi_ack *msg, bool *authenticated)
+{
+ struct vdec_vcu_inst *vcu = &inst->vcu;
+ int ret;
+ lockdep_assert_held(&vcu->native_callback_lock);
+ if (READ_ONCE(inst->native_sealed) ||
+     vcu->native_context_generation != inst->ctx->native_context_generation)
+  return -ESTALE;
+ ret = tb132fu_venc_session_control(vcu->native_daemon);
+ if (ret) return ret;
+ *authenticated = true;
+ return vdec_pending_message(vcu, msg->msg_id);
 }
 
 int tb132fu_vdec_buffer_fds_prepare(struct vdec_vcu_inst *vcu,
@@ -263,9 +355,10 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
  int ret = 0, i;
  bool rpc, authenticated = false, callback_locked = false, ipi = false;
  bool engine_callback;
+ bool engine_locked = false, wait_counted = false;
  unsigned int engine = 0;
  struct tb132fu_vdec_callback_ticket callback = {0};
- int inverse;
+ int inverse, callback_tail_error = 0;
  if (!dev || !data || len < sizeof(*msg) || len > SHARE_BUF_SIZE) return -EMSGSIZE;
  if (!msg->ap_inst_addr || msg->ap_inst_addr > INT_MAX) return -EOVERFLOW;
  if ((msg->msg_id == VCU_IPIMSG_DEC_INIT_ACK && len != sizeof(struct vdec_vcu_ipi_init_ack)) ||
@@ -308,6 +401,11 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
    engine, &callback);
   if (ret) goto out;
   ipi = true; /* enter published the real IPI reader with its epoch ticket */
+  /* Capture WAIT/UNLOCK's original job key BEFORE waiting for this mutex.
+   * Otherwise an old queued request could silently bind to a successor IRQ.
+   */
+  mutex_lock(&vcu->native_engine_callback_lock[engine]);
+  engine_locked = true;
  } else {
   if (!tb132fu_vdec_ipi_get(inst->ctx,
       msg->msg_id == VCU_IPIMSG_DEC_DEINIT_ACK ||
@@ -319,15 +417,17 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
   ipi = true;
  }
  mutex_lock(&vcu->native_callback_lock); callback_locked = true;
- if (READ_ONCE(inst->native_sealed) || vcu->native_context_generation != inst->ctx->native_context_generation) {
-  ret = -ESTALE; goto out;
+ ret = vdec_callback_admission_locked(inst, msg, &authenticated);
+ if (ret) goto out;
+ if (msg->msg_id == VCU_IPIMSG_DEC_DEINIT_ACK) {
+  /* ACK seals lookups before release_all. Its old mutex exclusion must
+   * include waits whose IRQ sleep now permits sibling callback progress.
+   */
+  ret = vdec_callbacks_join_locked(vcu, 0);
+  if (!ret)
+   ret = vdec_callback_admission_locked(inst, msg, &authenticated);
+  if (ret) goto out;
  }
- /* Reauthenticate the actual callback actor after both possible waits. */
- ret = tb132fu_venc_session_control(vcu->native_daemon);
- if (ret) goto out;
- authenticated = true;
- ret = vdec_pending_message(vcu, msg->msg_id);
- if (ret) goto out;
  if (callback.active) {
   if (msg->msg_id != callback.message ||
       (msg->msg_id == VCU_IPIMSG_DEC_WAITISR && msg->status != callback.key.engine)) {
@@ -356,16 +456,40 @@ int vcu_dec_ipi_handler(void *data, unsigned int len, void *priv)
 	if (vcu->abort) { ret = -ESHUTDOWN; goto out; }
 
 	if (msg->msg_id == VCU_IPIMSG_DEC_WAITISR) {
-		/* wait decoder done interrupt */
+  int completion_error;
+  if (!callback.active || !engine_locked || callback.message != msg->msg_id ||
+      callback.key.engine != engine || engine != msg->status) {
+   ret = -ESTALE; goto out;
+  }
+  ret = vdec_callback_wait_begin_locked(vcu);
+  if (ret) goto out;
+  wait_counted = true;
+  /* The engine mutex, exact job ticket, IPI/frontend and instance refs
+   * survive this sleep. Only the shared CPU-callback mutex is released.
+   * K52 permits the sibling engine and START_ACK to progress meanwhile.
+   */
+  mutex_unlock(&vcu->native_callback_lock);
 		t_s = ktime_get_ns();
 		ret = mtk_vcodec_wait_for_done_ctx(vcu->ctx,
-			msg->status,
+			engine,
 			MTK_INST_IRQ_RECEIVED,
 			WAIT_INTR_TIMEOUT_MS);
 		t_e = ktime_get_ns();
+  mutex_lock(&vcu->native_callback_lock);
+  /* This is completion of an admitted old job, not new forward admission.
+   * Closing or a newer AP opcode alone cannot invalidate its real drain.
+   */
+  completion_error = READ_ONCE(inst->native_sealed) ||
+   vcu->native_context_generation != inst->ctx->native_context_generation ?
+   -ESTALE : tb132fu_venc_session_control(vcu->native_daemon);
+  if (!completion_error)
+   completion_error = tb132fu_vdec_driver_callback_check(&callback);
+  if (!completion_error && vcu->native_vsi_pin)
+   completion_error = tb132fu_vcu_control_pin_live(vcu->native_vsi_pin);
+  if (!ret && completion_error) ret = completion_error;
 		mtk_vcodec_perf_log("irq:%llu",
 			div_u64(t_e - t_s, NSEC_PER_USEC));
-		if (ret == -1 && msg->status == MTK_VDEC_CORE) {
+		if (ret == -1 && engine == MTK_VDEC_CORE) {
 			/* Legacy SMI dump provider is absent on this native route.
 			 * Keep the real timeout; optional diagnostics cannot replace it.
 			 */
@@ -533,15 +657,31 @@ complete:
 out:
  if (ret < 0 && authenticated) vdec_ipc_error(vcu, ret);
  if (callback_locked) mutex_unlock(&vcu->native_callback_lock);
+ if (engine_locked) mutex_unlock(&vcu->native_engine_callback_lock[engine]);
  if (ipi) tb132fu_vdec_ipi_put(inst->ctx);
  if (callback.active) {
   inverse = tb132fu_vdec_driver_callback_leave(&callback);
   if (inverse) {
+   callback_tail_error = inverse;
    if (authenticated) vdec_ipc_error(vcu, inverse);
    if (ret >= 0) {
     if (!msg->status) msg->status = inverse;
     ret = 1; /* Real engine RPC failure, never fake retirement. */
    }
+  }
+ }
+ if (wait_counted) {
+  /* Publish any real callback-leave error before waking the sender/DEINIT
+   * join. The instance reference remains alive until this final count put.
+   */
+  mutex_lock(&vcu->native_callback_lock);
+  if (callback_tail_error)
+   vdec_callback_join_fail_locked(vcu, callback_tail_error);
+  inverse = vdec_callback_wait_end_locked(vcu);
+  mutex_unlock(&vcu->native_callback_lock);
+  if (inverse && ret >= 0) {
+   if (!msg->status) msg->status = inverse;
+   ret = 1;
   }
  }
  tb132fu_vdec_inst_put(inst);
@@ -569,6 +709,11 @@ static int vdec_epoch_leave(struct vdec_vcu_inst *vcu,u32 opcode,int first,
    opcode==AP_IPIMSG_DEC_RESET);
  int park,end;
  if(opcode==AP_IPIMSG_DEC_QUERY_CAP) return first;
+ /* A failed CPU join is not an idle/retired epoch. Its real sender and
+  * publication retain the instance and backing; no speculative park/free.
+  */
+ if (READ_ONCE(vcu->native_callback_join_error))
+  return first ?: READ_ONCE(vcu->native_callback_join_error);
  end=tb132fu_vdec_io_sender_end(ticket);
  if(end) return first?first:end; /* unknown ticket retains epoch; never park through it */
  park=retiring ? tb132fu_vdec_driver_retirement_end(vcu->ctx,owner,opcode) :
@@ -620,6 +765,8 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
   published=true;
  }
  mutex_lock(&vcu->native_ipc_lock);
+ err = vdec_forward_error(vcu, opcode);
+ if (err) goto out;
  if (READ_ONCE(vcu->ctx->native_closing) && opcode != AP_IPIMSG_DEC_DEINIT &&
      opcode != AP_IPIMSG_DEC_END && opcode != AP_IPIMSG_DEC_RESET) { err = -ESHUTDOWN; goto out; }
  if (vcu->abort || vcu->native_send_unknown || vcu->native_deinit_ack) { err = -ESHUTDOWN; goto out; }
@@ -667,6 +814,14 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
   * executes. This mutex is never held across the transport call itself.
   */
  mutex_lock(&vcu->native_callback_lock);
+ inverse = vdec_callbacks_join_locked(vcu, err);
+ if (inverse) {
+  if (start_result && !start_result->tail_error)
+   start_result->tail_error = inverse;
+  if (!err) err = inverse;
+  mutex_unlock(&vcu->native_callback_lock);
+  goto out; /* pending/publication/sender stay retained, not completed */
+ }
  spin_lock_irqsave(&vcu->native_state_lock, flags);
  first = vcu->native_pending_error;
  if (!first && err) first = err;
@@ -708,7 +863,11 @@ out:
  mutex_unlock(&vcu->native_ipc_lock);
 outer_out:
  if(hardware) {
-  if(published) {inverse=tb132fu_vdec_vcu_clear(vcu->dev,vcu->ctx);if(!err) err=inverse;}
+  if(published) {
+   inverse=READ_ONCE(vcu->native_callback_join_error);
+   if(!inverse) inverse=tb132fu_vdec_vcu_clear(vcu->dev,vcu->ctx);
+   if(!err) err=inverse;
+  }
   if(bound) mutex_unlock(vcu->ctx_ipi_binding);
   tb132fu_vdec_vcu_record_put(record);
  }
@@ -858,7 +1017,10 @@ int vcu_dec_start(struct vdec_vcu_inst *vcu,
  err=tb132fu_vdec_vcu_publish(vcu->dev,record);
  published=!err;
  if(!err) err=vcodec_vcu_send_msg(vcu,(void *)&msg,sizeof(msg),false,&ticket,result);
- if(published) inverse=tb132fu_vdec_vcu_clear(vcu->dev,vcu->ctx);
+ if(published) {
+  inverse=READ_ONCE(vcu->native_callback_join_error);
+  if(!inverse) inverse=tb132fu_vdec_vcu_clear(vcu->dev,vcu->ctx);
+ }
  else inverse=0; /* failed publish never removes another retained record */
  if (inverse && !result->tail_error) result->tail_error = inverse;
  if(!err && inverse) err=inverse;
@@ -900,7 +1062,11 @@ int vcu_dec_deinit(struct vdec_vcu_inst *vcu)
  mutex_lock(vcu->ctx_ipi_binding);
  err=tb132fu_vdec_vcu_publish(vcu->dev,record);published=!err;
  if(!err) err=vcodec_send_ap_ipi(vcu,AP_IPIMSG_DEC_DEINIT,false,&ticket);
- if(published) {inverse=tb132fu_vdec_vcu_clear(vcu->dev,vcu->ctx);if(!err) err=inverse;}
+ if(published) {
+  inverse=READ_ONCE(vcu->native_callback_join_error);
+  if(!inverse) inverse=tb132fu_vdec_vcu_clear(vcu->dev,vcu->ctx);
+  if(!err) err=inverse;
+ }
  mutex_unlock(vcu->ctx_ipi_binding);
  tb132fu_vdec_vcu_record_put(record);
  return vdec_epoch_leave(vcu,AP_IPIMSG_DEC_DEINIT,err,&ticket);

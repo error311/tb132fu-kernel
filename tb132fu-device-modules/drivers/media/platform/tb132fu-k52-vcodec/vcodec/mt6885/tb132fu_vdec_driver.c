@@ -577,6 +577,11 @@ int tb132fu_vdec_driver_callback_check(const struct tb132fu_vdec_callback_ticket
  ret=b->ctx!=t->ctx || !b->frontends || b->destroying ||
   b->generation!=t->key.context || b->epoch!=t->key.epoch ||
   !b->manager_active ? -ESTALE : 0;
+ /* A completed wait cannot report IRQ success over an actual backend
+  * failure. Inverse-only UNLOCK must still be able to drain its old job.
+  */
+ if (!ret && t->message == VCU_IPIMSG_DEC_WAITISR && b->poison)
+  ret = b->first_error ?: -EUCLEAN;
  if(!ret && t->key.sequence &&
     (!same_key(&j->key,&t->key) || !j->reserved || j->finished || !j->hw_held))
   ret=-ESTALE;
