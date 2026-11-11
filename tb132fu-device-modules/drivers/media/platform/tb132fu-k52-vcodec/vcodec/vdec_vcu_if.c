@@ -744,7 +744,7 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
  unsigned long flags;
  u32 opcode, expected;
  int err, first;
- bool hardware,bound=false,published=false;
+ bool hardware,bound=false,published=false,overlap_start=false;
  bool pristine_query = false;
  enum tb132fu_vcu_send_outcome outcome = TB132FU_VCU_SEND_UNKNOWN;
  int inverse;struct tb132fu_vdec_vcu_record *record=NULL;
@@ -782,6 +782,17 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
   if(err) goto out;
  }
  spin_lock_irqsave(&vcu->native_state_lock, flags);
+ /* A late engine error may arrive after the earlier admission check.
+  * Never erase it while publishing a new pending CPU transaction.
+  * Actual inverse commands can drain a failed, otherwise known context.
+  */
+ if (vcu->native_send_unknown || vcu->native_deinit_ack || READ_ONCE(vcu->abort) ||
+     (vcu->native_first_error && opcode != AP_IPIMSG_DEC_END &&
+      opcode != AP_IPIMSG_DEC_RESET && opcode != AP_IPIMSG_DEC_DEINIT)) {
+  err = vcu->native_first_error ?: -ESHUTDOWN;
+  spin_unlock_irqrestore(&vcu->native_state_lock, flags);
+  goto out;
+ }
  if (vcu->native_pending) {
   spin_unlock_irqrestore(&vcu->native_state_lock, flags); err = -EBUSY;
   printk_deferred_once(KERN_ERR "TB132FU_VDEC_DECODE_FIRST stage=IPC_pending ret=%d ctx=%d op=0x%x\n",err,vcu->ctx->id,opcode);
@@ -810,11 +821,25 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
  err = tb132fu_vcu_ipi_send(vcu->dev, vcu->id, msg, len,
   vcu->ctx->dev, &outcome);
  if (start_result) start_result->transport_error = err;
- /* Do not clear/reuse the pending epoch while a borrowed callback still
-  * executes. This mutex is never held across the transport call itself.
+ /* The CPU START_ACK and an admitted CORE IRQ wait have different owners.
+  * Exact AV1 success may publish CPU completion while the immutable job and
+  * backing references continue. AP-record borrowers still drain in clear;
+  * no FREE, rearm, FD or DMA retirement follows from this ACK alone.
+  * Failed/header-retry and all non-START operations retain the joined path.
   */
  mutex_lock(&vcu->native_callback_lock);
- inverse = vdec_callbacks_join_locked(vcu, err);
+ spin_lock_irqsave(&vcu->native_state_lock, flags);
+ overlap_start = opcode == AP_IPIMSG_DEC_START && start_result && !err &&
+  vcu->ctx->q_data[MTK_Q_DATA_SRC].fmt &&
+  vcu->ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc == V4L2_PIX_FMT_AV1 &&
+  vcu->native_pending && vcu->native_pending_opcode == AP_IPIMSG_DEC_START &&
+  vcu->native_expected_ack == VCU_IPIMSG_DEC_START_ACK &&
+  vcu->native_ack_received && vcu->native_operation_reached &&
+  !vcu->failure && !vcu->native_pending_error && !vcu->native_first_error &&
+  !vcu->native_callback_join_error && !vcu->native_send_unknown &&
+  !vcu->native_deinit_ack && !READ_ONCE(vcu->abort);
+ spin_unlock_irqrestore(&vcu->native_state_lock, flags);
+ inverse = overlap_start ? 0 : vdec_callbacks_join_locked(vcu, err);
  if (inverse) {
   if (start_result && !start_result->tail_error)
    start_result->tail_error = inverse;
@@ -824,6 +849,7 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
  }
  spin_lock_irqsave(&vcu->native_state_lock, flags);
  first = vcu->native_pending_error;
+ if (!first && opcode == AP_IPIMSG_DEC_START) first = vcu->native_first_error;
  if (!first && err) first = err;
  if (!first && !vcu->native_ack_received) first = -EPROTO;
  if (!first && vcu->failure) first = vcu->failure;
@@ -844,7 +870,8 @@ static int vcodec_vcu_send_msg(struct vdec_vcu_inst *vcu, void *msg, int len,
   start_result->matched_ack = opcode == AP_IPIMSG_DEC_START &&
    vcu->native_expected_ack == VCU_IPIMSG_DEC_START_ACK &&
    vcu->native_ack_received && vcu->native_operation_reached &&
-   !vcu->native_pending_error && !vcu->native_send_unknown && !err;
+   !vcu->native_pending_error && !vcu->native_first_error &&
+   !vcu->native_send_unknown && !err;
   start_result->known_need_sequence = start_result->matched_ack &&
    vdec_need_sequence_result(vcu, vcu->failure);
  }

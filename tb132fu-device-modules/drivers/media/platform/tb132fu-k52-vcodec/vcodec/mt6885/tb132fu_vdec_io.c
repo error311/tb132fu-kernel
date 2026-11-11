@@ -622,7 +622,7 @@ static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 context, bool stopped
  unsigned long flags;
  unsigned int h;
  bool pending, unknown;
- int ret = -EBUSY;
+ int ret = -EBUSY, first;
  if (!io || !mutex_trylock(&io->final_mutex)) return -EBUSY;
  ret = acquire_barriers(io,NULL);
  if (ret) goto out;
@@ -637,7 +637,16 @@ static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 context, bool stopped
  spin_lock_irqsave(&inst->vcu.native_state_lock, flags);
  pending = inst->vcu.native_pending;
  unknown = inst->vcu.native_send_unknown;
+ first = inst->vcu.native_first_error ?: inst->vcu.native_pending_error;
  spin_unlock_irqrestore(&inst->vcu.native_state_lock, flags);
+ /* A successful cleanup RESET must not turn an earlier asynchronous
+  * engine failure into a successful picture or EOS publication. The
+  * stopped inverse still requires its real FREE/drain proofs below.
+  */
+ if (!stopped && first) {
+  ret = first < 0 ? first : -EPROTO;
+  goto out;
+ }
  ret = -EBUSY;
  if (pending || unknown || inst->vcu.abort || ctx->native_closing ||
      ctx->native_ipi_draining || ctx->native_queue_mutating ||
