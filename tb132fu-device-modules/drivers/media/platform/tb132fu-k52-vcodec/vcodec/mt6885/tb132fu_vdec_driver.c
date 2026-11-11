@@ -950,6 +950,30 @@ int tb132fu_vdec_driver_park(struct mtk_vcodec_ctx *ctx)
 {
  return park_epoch(ctx,0,NULL);
 }
+int tb132fu_vdec_driver_display_status(struct mtk_vcodec_ctx *ctx)
+{
+ struct tb132fu_vdec_driver *b;
+ unsigned long flags;
+ u64 context;
+ int ret = 0;
+
+ if (!ctx) return -EINVAL;
+ lockdep_assert_held(&ctx->worker_lock);
+ b = READ_ONCE(ctx->native_backend);
+ if (!b) return -ENODEV;
+ /* The worker/file lifetime pins b. This is a health observation, not an
+  * epoch/job retirement check and not a new hardware admission. */
+ spin_lock_irqsave(&b->gate, flags);
+ context = b->generation;
+ if (b->ctx != ctx || !context || context != ctx->native_context_generation)
+  ret = -ESTALE;
+ else if (b->poison) ret = b->first_error ?: -EUCLEAN;
+ else if (b->destroying || b->retiring || b->retire_inst ||
+          b->completion_stopping) ret = TB_VDEC_DISPLAY_DEFER;
+ spin_unlock_irqrestore(&b->gate, flags);
+ return ret ?: tb132fu_vdec_io_display_status(ctx, context);
+}
+
 static int completion_lock(struct mtk_vcodec_ctx *ctx, bool stopped)
 {
  struct tb132fu_vdec_driver *b;

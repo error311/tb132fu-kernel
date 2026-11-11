@@ -47,7 +47,8 @@ struct tb132fu_vdec_buffer_owner {
  struct vdec_pic_info native_picture;
  bool native_picture_valid;
  /* Exact START ticket and matched operation result. An ACK is not DMA
-  * retirement; every completion/replay additionally needs the parked fence.
+  * retirement. Recorded AV1 DISPLAY separately proves its completed writer;
+  * every reuse/retirement/replay additionally needs the parked fence.
   * Header replay keeps this same QBUF generation and installed FD. */
  u64 start_serial, start_epoch, completed_serial;
  u64 replay_serial, replay_generation, replay_issued_serial;

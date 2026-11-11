@@ -553,6 +553,68 @@ void tb132fu_vdec_io_epoch_unlock(struct mtk_vcodec_ctx *ctx,bool committed)
  /* Nothing here drops final ctx/inst/buffer/file refs. Reap work owns those.
   * native_fw_used and VSI/DPB/FD/memory refs remain separate. */
 }
+int tb132fu_vdec_io_display_status(struct mtk_vcodec_ctx *ctx, u64 context)
+{
+ struct tb132fu_vdec_io *io;
+ struct vdec_inst *inst;
+ unsigned long flags;
+ int ret = 0;
+
+ if (!ctx || !context) return -EINVAL;
+ lockdep_assert_held(&ctx->worker_lock);
+ io = READ_ONCE(ctx->native_io);
+ if (!io) return -ENODEV;
+ /* The IO binding owns an instance reference under state. Take an independent
+  * reference, not a barrier/freeze that would interfere with live job drain. */
+ spin_lock_irqsave(&io->state, flags);
+ inst = io->inst;
+ if (io->ctx != ctx || io->context != context ||
+     context != ctx->native_context_generation || !inst ||
+     io->instance_id != ctx->id) ret = -ESTALE;
+ else if (io->unknown) ret = io->first_error ?: -EUCLEAN;
+ else if (io->destroying) ret = TB_VDEC_DISPLAY_DEFER;
+ if (!ret && !kref_get_unless_zero(&inst->native_refs)) ret = -ESTALE;
+ spin_unlock_irqrestore(&io->state, flags);
+ if (ret) return ret;
+ /* Publication/seal/retirement use ctx_mutex. No lock is nested, and no
+  * callback/IPI/HW/epoch counts are mistaken for this frame's writer status. */
+ if (!mutex_trylock(&ctx->dev->ctx_mutex)) {
+  ret = TB_VDEC_DISPLAY_RETRY;
+  goto out;
+ }
+ if (ctx->drv_handle != (unsigned long)inst || inst->ctx != ctx ||
+     !inst->native_initialized || !inst->native_published ||
+     inst->native_temporary ||
+     inst->vcu.native_context_generation != context) ret = -ESTALE;
+ else if (inst->native_sealed || inst->native_retired)
+  ret = TB_VDEC_DISPLAY_DEFER;
+ mutex_unlock(&ctx->dev->ctx_mutex);
+ if (ret) goto out;
+ spin_lock_irqsave(&inst->vcu.native_state_lock, flags);
+ ret = inst->vcu.native_first_error ?: inst->vcu.native_pending_error;
+ if (!ret && inst->vcu.native_send_unknown) ret = -EUCLEAN;
+ spin_unlock_irqrestore(&inst->vcu.native_state_lock, flags);
+ if (ret > 0) ret = -EPROTO;
+ if (!ret && READ_ONCE(inst->vcu.abort)) ret = -EUCLEAN;
+ if (!ret && READ_ONCE(inst->vcu.native_deinit_ack)) ret = TB_VDEC_DISPLAY_DEFER;
+ if (!ret) {
+  if (!mutex_trylock(&ctx->native_pm_lock)) {
+   ret = TB_VDEC_DISPLAY_RETRY;
+   goto out;
+  }
+  if (ctx->native_closing || ctx->native_ipi_draining ||
+      ctx->native_decoder_cpu_retiring) ret = TB_VDEC_DISPLAY_DEFER;
+  mutex_unlock(&ctx->native_pm_lock);
+ }
+ if (!ret && (READ_ONCE(ctx->native_queue_mutating) ||
+     READ_ONCE(ctx->native_buffer_stopping) ||
+     !READ_ONCE(ctx->native_decoder_fds) ||
+     READ_ONCE(ctx->state) != MTK_STATE_HEADER)) ret = TB_VDEC_DISPLAY_DEFER;
+out:
+ tb132fu_vdec_inst_put(inst); /* Outside every lock, including final-capable put. */
+ return ret;
+}
+
 static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 context, bool stopped)
 {
  struct tb132fu_vdec_io *io = ctx->native_io;

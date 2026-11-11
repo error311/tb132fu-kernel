@@ -73,6 +73,14 @@ int tb132fu_vdec_driver_park(struct mtk_vcodec_ctx *);
  * Caller pins every selected buffer through unlock, then delivers/puts it.
  */
 int tb132fu_vdec_driver_completion_lock(struct mtk_vcodec_ctx *);
+/* Positive results are clean publication cancellation/defer or software-lock
+ * retry. Negative results preserve actual errors, including EAGAIN/EBUSY. */
+enum tb132fu_vdec_display_status {
+ TB_VDEC_DISPLAY_DEFER = 1, TB_VDEC_DISPLAY_RETRY = 2,
+};
+/* Worker-owned, read-only health snapshot for an already recorded AV1 DISPLAY.
+ * Not a DMA grant, writer fence, FREE/reuse proof or arbitrary ctx-only API. */
+int tb132fu_vdec_driver_display_status(struct mtk_vcodec_ctx *);
 /* STREAMOFF only: requires the stopped queue; retains every real idle gate. */
 int tb132fu_vdec_driver_completion_lock_stopped(struct mtk_vcodec_ctx *);
 void tb132fu_vdec_driver_completion_unlock(struct mtk_vcodec_ctx *);

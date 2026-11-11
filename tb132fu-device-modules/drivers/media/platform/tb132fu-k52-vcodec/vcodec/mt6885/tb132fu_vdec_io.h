@@ -54,6 +54,9 @@ struct tb132fu_vdec_io *tb132fu_vdec_io_create(struct mtk_vcodec_ctx *,
 int tb132fu_vdec_io_destroy(struct mtk_vcodec_ctx *);
 int tb132fu_vdec_io_bind_instance(struct mtk_vcodec_ctx *,struct vdec_inst *);
 int tb132fu_vdec_io_unbind_instance(struct mtk_vcodec_ctx *,struct vdec_inst *);
+/* Worker-owned health only; permits live sibling engine jobs. No hardware,
+ * ring access, epoch mutation, io->frozen or final-capable reference put. */
+int tb132fu_vdec_io_display_status(struct mtk_vcodec_ctx *, u64 context);
 /* Short leaf-state calls under driver gate. Never calls back into driver. */
 int tb132fu_vdec_io_reserve_epoch(struct mtk_vcodec_ctx *,u64 context,u64 epoch);
 int tb132fu_vdec_io_reserve_job(struct mtk_vcodec_ctx *,const struct tb132fu_vdec_job_key *,

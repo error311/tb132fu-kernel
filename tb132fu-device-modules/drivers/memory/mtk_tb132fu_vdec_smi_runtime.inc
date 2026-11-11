@@ -593,10 +593,18 @@ again:
 	ret = mtk_iommu_tb132fu_vdec_memory_owner(memory, &actual_owner);
 	if (ret) goto fail;
 	if (actual_owner != owner) { ret = -EXDEV; goto fail; }
+	stage = "memory-state";
 	ret = mtk_iommu_tb132fu_vdec_smi_state(memory, id, &dev, &state);
 	if (ret) goto fail;
-	ret = mtk_smi_tb132fu_vdec_stage(dev, state);
-	if (ret) goto fail;
+	/* The held IOMMU memory cohort already pins its staged clients/providers.
+	 * smi_state above revalidates live domain/IRQ/power, the canonical larb,
+	 * exact MMU mask and every bank entry. Probe-time software staging here
+	 * would only rewrite those same pinned values and take device/PD trylocks
+	 * outside the runtime retry protocol. Normal display/PM contention then
+	 * looked like EPROBE_DEFER and killed an otherwise healthy decoder.
+	 * Keep the checked runtime device/binding/power transaction below; only
+	 * the actual initial component owner may stage/unstage this vector.
+	 */
 	h->dev[0] = get_device(dev);
 	h->dev[5] = get_device(owner);
 	h->state = state;

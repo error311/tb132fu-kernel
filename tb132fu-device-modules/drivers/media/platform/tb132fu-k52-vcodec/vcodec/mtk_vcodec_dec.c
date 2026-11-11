@@ -296,6 +296,118 @@ static void mtk_vdec_order_display_completions(
  }
 }
 
+/* The AV1 CORE writer has waited and successfully unlocked before the
+ * authenticated PUT_FRAME_BUFFER/after-START path records DISPLAY. Other
+ * LAT/CORE jobs can still own the epoch. DISPLAY grants a read of this exact
+ * frame, never reuse of its retained DPB, maps, descriptors or installed FDs.
+ *
+ * worker_lock excludes rearm/retirement. Before DONE this ACTIVE buffer cannot
+ * enter QBUF; after DONE a retained requeue stages metadata separately without
+ * changing the old maps. No owner/provider/callback lock spans cache sync or
+ * VB2 completion. Do not read the shared firmware ring in this path.
+ */
+static int mtk_vdec_display_owner_ready(struct mtk_vcodec_ctx *ctx,
+ struct tb132fu_vdec_buffer_owner *o, u64 generation, u64 sequence)
+{
+ unsigned int plane;
+
+ lockdep_assert_held(&ctx->native_buffer_owner_lock);
+ if (READ_ONCE(ctx->native_closing) || ctx->native_buffer_stopping ||
+     READ_ONCE(ctx->native_ipi_draining) ||
+     READ_ONCE(ctx->native_queue_mutating) ||
+     READ_ONCE(ctx->native_decoder_cpu_retiring)) return TB_VDEC_DISPLAY_DEFER;
+ if (READ_ONCE(ctx->state) == MTK_STATE_ABORT) return -EIO;
+ if (READ_ONCE(ctx->state) != MTK_STATE_HEADER) return TB_VDEC_DISPLAY_DEFER;
+ if (o->first_error) return o->first_error < 0 ? o->first_error : -EPROTO;
+ if (o->ctx != ctx || !generation || o->generation != generation ||
+     o->context_generation != ctx->native_context_generation ||
+     o->state != TB_VDEC_BUFFER_SUBMITTED ||
+     V4L2_TYPE_IS_OUTPUT(o->type) || !o->displayed ||
+     !sequence || o->display_sequence != sequence || !o->vb ||
+     o->vb->index != o->index) return -ESTALE;
+ if (o->display_delivered || o->start_pending || !o->start_epoch ||
+     !o->start_serial || o->completed_serial != o->start_serial)
+  return TB_VDEC_DISPLAY_DEFER;
+ if (o->start_status) return o->start_status < 0 ? o->start_status : -EPROTO;
+ if (!o->native_picture_valid || !o->shape.fmt || !o->planes ||
+     o->planes > ARRAY_SIZE(o->plane) ||
+     o->planes != o->shape.fmt->num_planes ||
+     o->vb->state != VB2_BUF_STATE_ACTIVE) return -ESTALE;
+ for (plane = 0; plane < o->planes; plane++)
+  if (!o->native_picture.fb_sz[plane] ||
+      o->native_picture.fb_sz[plane] > o->plane[plane].length ||
+      o->native_picture.fb_sz[plane] > vb2_plane_size(o->vb, plane))
+   return -EMSGSIZE;
+ return 0;
+}
+
+static int mtk_vdec_publish_recorded_av1_display(struct mtk_vcodec_ctx *ctx)
+{
+ struct tb132fu_vdec_buffer_owner *owners[DEC_MAX_FB_NUM], *o;
+ unsigned int count = 0, n, plane;
+ int ret = 0;
+
+ lockdep_assert_held(&ctx->worker_lock);
+ /* Other codecs retain their qualified completion route. The writer-before-
+  * DISPLAY ordering was checked against the fitted AV1 implementation. */
+ if (!ctx->q_data[MTK_Q_DATA_SRC].fmt ||
+     ctx->q_data[MTK_Q_DATA_SRC].fmt->fourcc != V4L2_PIX_FMT_AV1 ||
+     READ_ONCE(ctx->state) != MTK_STATE_HEADER) return 0;
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ list_for_each_entry(o, &ctx->native_buffer_owners, node) {
+  if (V4L2_TYPE_IS_OUTPUT(o->type) || !o->displayed || o->display_delivered)
+   continue;
+  if (count == ARRAY_SIZE(owners)) { ret = -EOVERFLOW; break; }
+  kref_get(&o->refs);
+  owners[count++] = o;
+ }
+ mtk_vdec_order_display_completions(owners, count);
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ if (ret) goto out;
+
+ for (n = 0; n < count; n++) {
+  u64 generation, sequence;
+
+  o = owners[n];
+  mutex_lock(&ctx->native_buffer_owner_lock);
+  generation = o->generation;
+  sequence = o->display_sequence;
+  ret = mtk_vdec_display_owner_ready(ctx, o, generation, sequence);
+  mutex_unlock(&ctx->native_buffer_owner_lock);
+  if (ret) break; /* An unready FIFO head also holds all later DISPLAYs. */
+  ret = tb132fu_vdec_driver_display_status(ctx);
+  if (ret) break;
+  for (plane = 0; plane < o->planes; plane++) {
+   ret = tb132fu_vdec_dma_map_for_cpu(&o->plane[plane]);
+   if (ret) break;
+  }
+  if (!ret && o->general.buffer)
+   ret = tb132fu_vdec_dma_map_for_cpu(&o->general);
+  if (ret) break;
+  /* A matched START is not enough: late async WAITISR/transport failures
+   * must still refuse publication. This does not stop other healthy jobs. */
+  ret = tb132fu_vdec_driver_display_status(ctx);
+  if (ret) break;
+  mutex_lock(&ctx->native_buffer_owner_lock);
+  ret = mtk_vdec_display_owner_ready(ctx, o, generation, sequence);
+  if (!ret) o->display_delivered = true;
+  mutex_unlock(&ctx->native_buffer_owner_lock);
+  if (ret) break;
+
+  for (plane = 0; plane < o->planes; plane++)
+   vb2_set_plane_payload(o->vb, plane, o->native_picture.fb_sz[plane]);
+  o->vb->timestamp = o->frame.timestamp;
+  ctx->decoded_frame_cnt++;
+  v4l2_m2m_buf_done(to_vb2_v4l2_buffer(o->vb), VB2_BUF_STATE_DONE);
+  tb132fu_vdec_completion_progress(ctx);
+ }
+out:
+ /* Every list baseline and DPB pin remains. No general reaping, FREE inverse,
+  * SOURCE replay, FD close, hardware park or mapping put belongs here. */
+ for (n = 0; n < count; n++) tb132fu_vdec_buffer_put(owners[n]);
+ return ret;
+}
+
 /* Caller serializes completion with worker_lock, never by blocking ordinary
  * QBUF under dev_mutex. Every owner reference survives the publication fence:
  * final puts may unmap and enter the native memory provider. */
@@ -306,19 +418,39 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
  struct tb132fu_vdec_buffer_owner *o;
  bool deliver[ARRAY_SIZE(owners)] = { };
  bool deferred_completion = false, display_blocked = false;
+ bool display_cpu_retry = false;
+ bool pending_eos;
  LIST_HEAD(deferred);
  struct vb2_buffer *queued_source;
  unsigned int count = 0, n, plane;
  int ret, first = 0;
  lockdep_assert_held(&ctx->worker_lock);
  if (cpu_retry) *cpu_retry = false;
+ /* QBUF/STREAMON can request a sweep between EOS_WITH_DATA and its queued
+  * RESET worker. Preserve LAST even when that caller passed false, and keep
+  * every pending EOS on the strict terminal route. */
+ pending_eos = ctx->dec_flush_buf &&
+  READ_ONCE(ctx->dec_flush_buf->lastframe) == EOS;
+ if (pending_eos &&
+     READ_ONCE(ctx->dec_flush_buf->vb.vb2_buf.planes[0].bytesused) != 0U)
+  early_eos = true;
+ if (!early_eos && !pending_eos) {
+  ret = mtk_vdec_publish_recorded_av1_display(ctx);
+  display_cpu_retry = ret == TB_VDEC_DISPLAY_RETRY;
+  if (ret < 0) {
+   mtk_v4l2_err("[%d] recorded DISPLAY refused error=%d", ctx->id, ret);
+   tb132fu_vdec_buffers_stop(ctx);
+   WRITE_ONCE(ctx->state, MTK_STATE_ABORT);
+   return ret;
+  }
+ }
  ret = tb132fu_vdec_driver_completion_lock(ctx);
  if (ret) {
   /* EAGAIN means a real active epoch/job still owns completion; its park
    * event will notify us. EBUSY here is a software barrier refusal after
    * the backend has proved the epoch retired. Retry outside these locks.
    */
-  if (cpu_retry && ret == -EBUSY) *cpu_retry = true;
+  if (cpu_retry && (ret == -EBUSY || display_cpu_retry)) *cpu_retry = true;
   return ret;
  }
  if (cpu_retry) *cpu_retry = true;
