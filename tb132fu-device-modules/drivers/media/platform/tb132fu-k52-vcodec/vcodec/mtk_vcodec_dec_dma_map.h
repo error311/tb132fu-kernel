@@ -33,6 +33,10 @@ int tb132fu_vdec_dma_map_get_cache(struct tb132fu_vdec_dma_map *map,
  struct dma_buf *buffer, struct device *device, size_t length);
 int tb132fu_vdec_dma_map_for_device(struct tb132fu_vdec_dma_map *map);
 int tb132fu_vdec_dma_map_for_cpu(struct tb132fu_vdec_dma_map *map);
+/* Same retained-map preconditions, without a cache operation. A cache hint
+ * must not bypass mapping/direction validation. This grants no DMA or FREE. */
+int tb132fu_vdec_dma_map_validate_cache(struct tb132fu_vdec_dma_map *map,
+ bool for_cpu);
 /* Only after NEVER_SUBMITTED or caller-authenticated hardware retirement.
  * Unknown hardware completion retains map/context; do NOT call this on DQBUF,
  * display-list arrival, daemon death or streamoff flag alone.

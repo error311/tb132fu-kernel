@@ -68,6 +68,13 @@ struct tb132fu_vdec_buffer_owner {
  /* Provenance of the single-use early continuation. Recheck unexpected FREE
   * or owner failure at consumption; ordinary parked replay keeps its ABI. */
  bool replay_retained_av1;
+ /* Image cache hints belong to this accepted use, not the mutable VB2 slot.
+  * A retained requeue stages the next use; zero flags explicitly clears old
+  * hints. No policy here grants DMA, retires backing, or covers metadata.
+  */
+ u32 image_cache_flags, next_image_cache_flags;
+ u64 next_image_cache_generation; /* Zero: no retained QBUF transaction. */
+ bool next_image_cache_committed;
 };
 void tb132fu_vdec_buffers_init(struct mtk_vcodec_ctx *ctx);
 /* After structural checks, BEFORE any mutable driver or vb2 QBUF operation.
@@ -85,6 +92,10 @@ void tb132fu_vdec_buffer_put(struct tb132fu_vdec_buffer_owner *owner);
 /* Caller holds a counted owner ref, outside the completion/provider fence. */
 int tb132fu_vdec_buffer_reap_general(struct tb132fu_vdec_buffer_owner *owner);
 int tb132fu_vdec_buffer_prepare(struct tb132fu_vdec_buffer_owner *owner);
+/* Counted owner + worker_lock; caller already proved this frame's DISPLAY
+ * writer completion. Validates maps even if the current image hint skips
+ * CPU invalidation. Never changes the general metadata cache contract. */
+int tb132fu_vdec_buffer_image_for_cpu(struct tb132fu_vdec_buffer_owner *owner);
 /* Before firmware-visible VSI/index publication, after complete FD/admission
  * preparation. Returns descriptor pinned by owner's reference. No DMA grant.
  */

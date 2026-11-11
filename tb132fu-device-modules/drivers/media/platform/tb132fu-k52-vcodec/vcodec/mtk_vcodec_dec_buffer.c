@@ -20,6 +20,83 @@ struct tb132fu_vdec_general_update {
  struct tb132fu_vdec_dma_map map;
  u64 generation;
 };
+#define TB_VDEC_IMAGE_CACHE_FLAGS \
+ (V4L2_BUF_FLAG_NO_CACHE_CLEAN | V4L2_BUF_FLAG_NO_CACHE_INVALIDATE)
+
+static int tb_vdec_image_cache_stage(struct tb132fu_vdec_buffer_owner *o,
+ u64 generation, u32 flags)
+{
+ lockdep_assert_held(&o->ctx->native_buffer_owner_lock);
+ if (o->first_error) return o->first_error;
+ if (V4L2_TYPE_IS_OUTPUT(o->type) ||
+     o->state != TB_VDEC_BUFFER_SUBMITTED || o->generation != generation)
+  return -ESTALE;
+ if (o->next_image_cache_generation) return -EBUSY;
+ o->next_image_cache_flags = flags & TB_VDEC_IMAGE_CACHE_FLAGS;
+ o->next_image_cache_generation = generation;
+ o->next_image_cache_committed = false;
+ return 0;
+}
+static int tb_vdec_image_cache_qbuf_end(struct tb132fu_vdec_buffer_owner *o,
+ int result)
+{
+ lockdep_assert_held(&o->ctx->native_buffer_owner_lock);
+ /* Fresh CAPTURE can synchronously become SUBMITTED inside generic QBUF.
+  * Only the explicit staged generation identifies a retained transaction.
+  */
+ if (V4L2_TYPE_IS_OUTPUT(o->type) || !o->next_image_cache_generation)
+  return result;
+ if (o->next_image_cache_generation != o->generation ||
+     o->next_image_cache_committed) return result ?: -ESTALE;
+ if (!result) o->next_image_cache_committed = true;
+ else {
+  o->next_image_cache_flags = 0;
+  o->next_image_cache_generation = 0;
+  o->next_image_cache_committed = false;
+ }
+ return result;
+}
+static int tb_vdec_image_cache_rearm_flags(struct tb132fu_vdec_buffer_owner *o,
+ u32 *flags)
+{
+ lockdep_assert_held(&o->ctx->native_buffer_owner_lock);
+ if (V4L2_TYPE_IS_OUTPUT(o->type) || !flags) return -EINVAL;
+ if (o->next_image_cache_generation) {
+  if (o->next_image_cache_generation != o->generation) return -ESTALE;
+  if (!o->next_image_cache_committed) return -EBUSY;
+  *flags = o->next_image_cache_flags;
+ } else {
+  /* Firmware may FREE an unused, never-DISPLAYed queued CAPTURE. No new
+   * user use occurred, so its current policy remains authoritative.
+   */
+  if (o->display_delivered) return -EBUSY;
+  *flags = o->image_cache_flags;
+ }
+ return 0;
+}
+static void tb_vdec_image_cache_promote(struct tb132fu_vdec_buffer_owner *o,
+ u32 flags)
+{
+ lockdep_assert_held(&o->ctx->native_buffer_owner_lock);
+ o->image_cache_flags = flags & TB_VDEC_IMAGE_CACHE_FLAGS;
+ o->next_image_cache_flags = 0;
+ o->next_image_cache_generation = 0;
+ o->next_image_cache_committed = false;
+}
+static int tb_vdec_image_for_device(struct tb132fu_vdec_buffer_owner *o,
+ u32 flags)
+{
+ unsigned int i;
+ int ret;
+ lockdep_assert_held(&o->ctx->native_buffer_owner_lock);
+ for (i = 0; i < o->planes; i++) {
+  ret = flags & V4L2_BUF_FLAG_NO_CACHE_CLEAN ?
+   tb132fu_vdec_dma_map_validate_cache(&o->plane[i], false) :
+   tb132fu_vdec_dma_map_for_device(&o->plane[i]);
+  if (ret) return ret;
+ }
+ return 0;
+}
 static void tb_vdec_import_put(struct tb_vdec_import *in)
 {
  unsigned int i;
@@ -379,6 +456,7 @@ retry_reservation:
   /* Identical CAPTURE requeue is bookkeeping even when FREE preceded the
    * checked inverse. used keeps it off the ready queue until fenced rearm. */
   if (output || o->state != TB_VDEC_BUFFER_SUBMITTED || o->pending_general ||
+      o->next_image_cache_generation ||
       o->context_generation != ctx->native_context_generation ||
       !tb_vdec_import_equal(o, vb, &in, shape) ||
       !o->native_picture_valid ||
@@ -392,6 +470,16 @@ retry_reservation:
   ret = tb_vdec_operation_get(o);
   if (!ret && different_general)
    ret = tb_vdec_stage_general(o, vb, &in, shape, generation);
+  if (!ret) {
+   mutex_lock(&ctx->native_buffer_owner_lock);
+   if (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing) ||
+       READ_ONCE(ctx->native_queue_mutating) || READ_ONCE(ctx->native_ipi_draining) ||
+       !tb_vdec_member_locked(ctx, o) ||
+       o->context_generation != ctx->native_context_generation)
+    ret = -ESHUTDOWN;
+   else ret = tb_vdec_image_cache_stage(o, generation, b->flags);
+   mutex_unlock(&ctx->native_buffer_owner_lock);
+  }
   if (ret) {
     mutex_lock(&ctx->native_buffer_owner_lock);
     if (!ctx->native_qbuf_inflight)
@@ -417,7 +505,13 @@ retry_reservation:
  o->generation = ++ctx->native_buffer_next_generation;
  o->state = TB_VDEC_BUFFER_BUILDING;
  o->planes = in.planes; o->shape = *shape; o->fourcc = shape->fmt->fourcc;
- if (!output) { o->native_picture = ctx->picinfo; o->native_picture_valid = true; }
+ if (!output) {
+  o->native_picture = ctx->picinfo; o->native_picture_valid = true;
+  /* Available before prepare and any synchronous CAPTURE handoff. Initial
+   * cached dma_buf mapping still owns its original full handoff below.
+   */
+  o->image_cache_flags = b->flags & TB_VDEC_IMAGE_CACHE_FLAGS;
+ }
  list_add_tail(&o->node, &ctx->native_buffer_owners);
  ctx->native_buffer_owner_count++;
  ctx->native_qbuf_inflight++;
@@ -518,16 +612,18 @@ int tb132fu_vdec_qbuf_end(struct tb132fu_vdec_buffer_owner *o, int result)
  if (!ctx->native_qbuf_inflight || !tb_vdec_member_locked(ctx, o)) {
   result = tb_vdec_poison_locked(ctx, o, -ESTALE);
  } else {
-  ctx->native_qbuf_inflight--;
   /* Core error can follow synchronous header/firmware processing. Never
    * infer NEVER_SUBMITTED from ioctl rc; keep this listed owner until an
    * explicit caller-proven cancellation or authenticated retirement.
    */
   if (!result && (o->state == TB_VDEC_BUFFER_QUARANTINED || ctx->state == MTK_STATE_ABORT))
    result = o->first_error ? o->first_error : -EIO;
+  result = tb_vdec_image_cache_qbuf_end(o, result);
   if (result && o->state == TB_VDEC_BUFFER_SUBMITTED)
    tb_vdec_poison_locked(ctx, o, result);
   if (!result) ctx->native_completion_progress++;
+  /* Rearm cannot observe the new use until scalar policy is committed. */
+  ctx->native_qbuf_inflight--;
  }
  mutex_unlock(&ctx->native_buffer_owner_lock);
  if (o->state != TB_VDEC_BUFFER_QUARANTINED)
@@ -594,12 +690,43 @@ int tb132fu_vdec_buffer_prepare(struct tb132fu_vdec_buffer_owner *o)
   /* DMA sync of THIS mapping only; no exporter attach/release or RPC here.
    * Actual producer fences/CPU-access exclusion remain backend admission.
    */
-  for (i = 0; i < o->planes && !ret; i++)
-   ret = tb132fu_vdec_dma_map_for_device(&o->plane[i]);
+  if (V4L2_TYPE_IS_OUTPUT(o->type)) {
+   for (i = 0; i < o->planes && !ret; i++)
+    ret = tb132fu_vdec_dma_map_for_device(&o->plane[i]);
+  } else ret = tb_vdec_image_for_device(o, o->image_cache_flags);
   if (!ret && o->general.buffer)
    ret = tb132fu_vdec_dma_map_for_device(&o->general);
  }
  mutex_unlock(&ctx->native_buffer_owner_lock);
+ return ret;
+}
+int tb132fu_vdec_buffer_image_for_cpu(struct tb132fu_vdec_buffer_owner *o)
+{
+ struct mtk_vcodec_ctx *ctx;
+ unsigned int i, planes;
+ u32 flags;
+ int ret = 0;
+ if (!o || V4L2_TYPE_IS_OUTPUT(o->type)) return -EINVAL;
+ ctx = o->ctx;
+ lockdep_assert_held(&ctx->worker_lock);
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ if (!tb_vdec_member_locked(ctx, o) ||
+     o->context_generation != ctx->native_context_generation ||
+     o->state != TB_VDEC_BUFFER_SUBMITTED || !o->planes ||
+     o->planes > ARRAY_SIZE(o->plane)) ret = -ESTALE;
+ flags = o->image_cache_flags;
+ planes = o->planes;
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ if (ret) return ret;
+ /* worker_lock and the counted writer/owner exclude rearm. A retained
+  * QBUF only stages next policy; no owner lock spans this cache operation.
+  */
+ for (i = 0; i < planes; i++) {
+  ret = flags & V4L2_BUF_FLAG_NO_CACHE_INVALIDATE ?
+   tb132fu_vdec_dma_map_validate_cache(&o->plane[i], true) :
+   tb132fu_vdec_dma_map_for_cpu(&o->plane[i]);
+  if (ret) break;
+ }
  return ret;
 }
 static bool tb_vdec_replay_locked(struct tb132fu_vdec_buffer_owner *o)
@@ -909,6 +1036,7 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
  struct mtk_vcodec_ctx *ctx = o->ctx;
  unsigned int i;
  int first = 0, ret;
+ u32 image_cache_flags = 0;
  mutex_lock(&ctx->native_buffer_owner_lock);
  if (!tb_vdec_member_locked(ctx, o) || o->generation != generation ||
      o->context_generation != ctx->native_context_generation) { ret = -ESTALE; goto out; }
@@ -938,6 +1066,10 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
  if (rearm && (V4L2_TYPE_IS_OUTPUT(o->type) ||
                ctx->native_buffer_next_generation == U64_MAX)) {
   ret = -EOVERFLOW; goto out;
+ }
+ if (rearm) {
+  ret = tb_vdec_image_cache_rearm_flags(o, &image_cache_flags);
+  if (ret) goto out; /* Before any GCE/FD/map/RETIRING mutation. */
  }
  if (!never_submitted && !epoch_ended && !deferred) { ret = -EINVAL; goto out; }
  o->state = TB_VDEC_BUFFER_RETIRING;
@@ -1001,14 +1133,13 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
   /* A queued SUBMITTED buffer skipped VB2 prepare. Only now, after the
    * actual old backend/GCE/FD retirement, transfer its maps to next DMA use.
    * These are cache syncs, with no attachment, allocation or provider put. */
-  for (i = 0; i < o->planes; i++) {
-   ret = tb132fu_vdec_dma_map_for_device(&o->plane[i]);
-   if (ret) { ret = tb_vdec_poison_locked(ctx, o, ret); goto out; }
-  }
+  ret = tb_vdec_image_for_device(o, image_cache_flags);
+  if (ret) { ret = tb_vdec_poison_locked(ctx, o, ret); goto out; }
   if (o->general.buffer) {
    ret = tb132fu_vdec_dma_map_for_device(&o->general);
    if (ret) { ret = tb_vdec_poison_locked(ctx, o, ret); goto out; }
   }
+  tb_vdec_image_cache_promote(o, image_cache_flags);
   o->generation = ++ctx->native_buffer_next_generation;
   o->state = TB_VDEC_BUFFER_READY;
   o->displayed = false; o->free_seen = false; o->fd_attempted = false;

@@ -377,10 +377,7 @@ static int mtk_vdec_publish_recorded_av1_display(struct mtk_vcodec_ctx *ctx)
   if (ret) break; /* An unready FIFO head also holds all later DISPLAYs. */
   ret = tb132fu_vdec_driver_display_status(ctx);
   if (ret) break;
-  for (plane = 0; plane < o->planes; plane++) {
-   ret = tb132fu_vdec_dma_map_for_cpu(&o->plane[plane]);
-   if (ret) break;
-  }
+  ret = tb132fu_vdec_buffer_image_for_cpu(o);
   if (!ret && o->general.buffer)
    ret = tb132fu_vdec_dma_map_for_cpu(&o->general);
   if (ret) break;
@@ -529,10 +526,10 @@ static int mtk_vdec_complete_buffers_observed(struct mtk_vcodec_ctx *ctx,
          o->native_picture.fb_sz[plane] > vb2_plane_size(o->vb, plane)) {
       first = -EMSGSIZE; break;
      }
-     ret = tb132fu_vdec_dma_map_for_cpu(&o->plane[plane]);
-     if (ret) { first = ret; break; }
     }
     if (first) break;
+    ret = tb132fu_vdec_buffer_image_for_cpu(o);
+    if (ret) { first = ret; break; }
     if (o->general.buffer) {
      ret = tb132fu_vdec_dma_map_for_cpu(&o->general);
      if (ret) { first = ret; break; }

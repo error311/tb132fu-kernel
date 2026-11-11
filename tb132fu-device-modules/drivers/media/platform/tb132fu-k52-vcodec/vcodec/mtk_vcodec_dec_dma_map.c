@@ -111,6 +111,17 @@ int tb132fu_vdec_dma_map_get_cache(struct tb132fu_vdec_dma_map *map,
                 DMA_ATTR_SKIP_CPU_SYNC);
 }
 
+int tb132fu_vdec_dma_map_validate_cache(struct tb132fu_vdec_dma_map *map,
+ bool for_cpu)
+{
+ if (!map || !map->buffer || !map->attachment || !map->sgt || !map->device ||
+     (map->direction != DMA_TO_DEVICE && map->direction != DMA_FROM_DEVICE &&
+      map->direction != DMA_BIDIRECTIONAL) ||
+     (for_cpu && map->direction == DMA_TO_DEVICE))
+  return -EINVAL;
+ return 0;
+}
+
 int tb132fu_vdec_dma_map_for_device(struct tb132fu_vdec_dma_map *map)
 {
 	if (!map || !map->buffer || !map->attachment || !map->sgt || !map->device)
