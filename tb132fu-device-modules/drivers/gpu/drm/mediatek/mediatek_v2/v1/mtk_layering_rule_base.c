@@ -940,12 +940,103 @@ static int _rollback_to_GPU_top_down(struct drm_mtk_layering_info *disp_info,
 	return available_ovl_num;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static bool tb132fu_keep_mdp_layer(struct drm_mtk_layering_info *info,
+				 int idx, int available,
+				 int forced_head, int forced_tail)
+{
+	const unsigned int mdp_caps = MTK_MDP_RSZ_LAYER | MTK_MDP_HDR_LAYER;
+	struct drm_mtk_layer_config *layers;
+	int count, head, tail = -1, last_head, min_span, i;
+	int mdp = 0, stock_mdp = 0, best_mdp, best_head, best_tail;
+	bool forced = forced_head >= 0;
+
+	/* Only the fitted, copied K52 primary packet has this physical mapping.
+	 * Extended planes, display resizing, MML and GPU cache keep their own
+	 * selection rules. This is a plane-count choice, not a bandwidth bypass.
+	 */
+	if (!tb132fu_layering_owned_active || info != &layering_info ||
+	    idx != HRT_PRIMARY || get_layering_opt(LYE_OPT_EXT_LAYER) ||
+	    get_layering_opt(LYE_OPT_RPO) || get_layering_opt(LYE_OPT_SPHRT) ||
+	    get_layering_opt(LYE_OPT_GPU_CACHE))
+		return false;
+	for (i = 1; i < LYE_CRTC; i++)
+		if (info->layer_num[i])
+			return false;
+
+	count = info->layer_num[idx];
+	layers = info->input_config[idx];
+	if (!layers || count <= 1 || count >= DISP_LAYER_RULE_MAX_NUM ||
+	    available <= 1 || available >= count ||
+	    info->gles_head[idx] < 0 ||
+	    info->gles_tail[idx] < info->gles_head[idx] ||
+	    info->gles_tail[idx] >= count ||
+	    (forced && (forced_tail < forced_head || forced_tail >= count)) ||
+	    (!forced && (forced_head != -1 || forced_tail != -1)))
+		return false;
+
+	for (i = 0; i < count; i++) {
+		if (is_extended_layer(&layers[i]) || layers[i].secure ||
+		    mtk_has_layer_cap(&layers[i], MTK_LAYERING_OVL_ONLY |
+				     MTK_DISP_CLIENT_CLEAR_LAYER |
+				     MTK_DISP_RSZ_LAYER | DISP_MML_CAPS_MASK))
+			return false;
+		if (mtk_is_gles_layer(info, idx, i) &&
+		    mtk_has_layer_cap(&layers[i], mdp_caps))
+			stock_mdp++;
+	}
+	if (!stock_mdp)
+		return false;
+
+	best_mdp = stock_mdp;
+	best_head = info->gles_head[idx];
+	best_tail = info->gles_tail[idx];
+	min_span = count - available + 1;
+	last_head = forced ? forced_head : count - min_span;
+
+	/* A contiguous CLIENT span consumes one physical plane. Find a span
+	 * with the same budget that contains every mandatory CLIENT layer but
+	 * absorbs fewer hardware-capable MDP layers. Advancing both ends makes
+	 * this linear and needs no allocation or per-frame prefix arrays.
+	 */
+	for (head = 0; head <= last_head; head++) {
+		int end = max(forced ? forced_tail : -1,
+			      head + min_span - 1);
+
+		if (end >= count)
+			break;
+		if (head && mtk_has_layer_cap(&layers[head - 1], mdp_caps))
+			mdp--;
+		while (tail < end)
+			if (mtk_has_layer_cap(&layers[++tail], mdp_caps))
+				mdp++;
+		if (mdp < best_mdp ||
+		    (mdp == best_mdp && best_mdp < stock_mdp &&
+		     end - head < best_tail - best_head)) {
+			best_mdp = mdp;
+			best_head = head;
+			best_tail = end;
+		}
+	}
+	if (best_mdp == stock_mdp)
+		return false;
+
+	info->gles_head[idx] = best_head;
+	info->gles_tail[idx] = best_tail;
+	return true;
+}
+#endif
+
 static int rollback_to_GPU(struct drm_mtk_layering_info *info, int idx,
-			   int available)
+			   int available, bool prefer_mdp)
 {
 	int available_ovl_num, i;
 	bool has_gles_layer = false;
 	struct drm_mtk_layer_config *l_info;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	int forced_head = info->gles_head[idx];
+	int forced_tail = info->gles_tail[idx];
+#endif
 
 	available_ovl_num = available;
 
@@ -974,6 +1065,12 @@ static int rollback_to_GPU(struct drm_mtk_layering_info *info, int idx,
 			  info->gles_tail[idx], available);
 		goto out;
 	}
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (prefer_mdp && tb132fu_keep_mdp_layer(info, idx, available,
+					      forced_head, forced_tail))
+		available_ovl_num = available - get_phy_ovl_layer_cnt(info, idx);
+#endif
 
 	/* Clear extended layer for all GLES layer */
 	for (i = info->gles_head[idx]; i <= info->gles_tail[idx]; i++) {
@@ -1079,7 +1176,7 @@ retry:
 	if (unset_disp_rsz_attr(disp_info, idx))
 		goto retry;
 
-	rollback_to_GPU(disp_info, idx, ovl_num_limit);
+	rollback_to_GPU(disp_info, idx, ovl_num_limit, true);
 	return 0;
 }
 
@@ -3670,7 +3767,7 @@ static int dispatch_gles_range(struct drm_mtk_layering_info *disp_info,
 				continue;
 			valid_ovl_cnt =
 				rollback_to_GPU(disp_info, disp_idx,
-					valid_ovl_cnt - hrt_disp_num);
+					valid_ovl_cnt - hrt_disp_num, false);
 			valid_ovl_cnt += hrt_disp_num;
 			hrt_disp_num--;
 		}
