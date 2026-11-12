@@ -7,6 +7,7 @@
 #include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
 #include <media/v4l2-event.h>
 #include <media/v4l2-mem2mem.h>
+#include <media/videobuf2-dma-contig.h>
 #include "mtk_vcodec_dec_buffer.h"
 #include "vdec_drv_base.h"
 #include "mt6885/tb132fu_vdec_gce_semantic.h"
@@ -410,7 +411,7 @@ int tb132fu_vdec_qbuf_begin(struct mtk_vcodec_ctx *ctx, struct vb2_buffer *vb,
  struct tb132fu_vdec_buffer_owner *o, *fresh;
  struct mtk_q_data *shape;
  unsigned int i;
- bool output, different_general;
+ bool output, different_general, source_vb2;
  u64 generation;
  int ret;
  if (!ctx || !vb || !b || !out || *out || b->index != vb->index ||
@@ -425,6 +426,9 @@ int tb132fu_vdec_qbuf_begin(struct mtk_vcodec_ctx *ctx, struct vb2_buffer *vb,
      vb->num_planes > VIDEO_MAX_PLANES || b->index >= VB2_MAX_FRAME ||
      b->index >= (output ? DEC_MAX_BS_NUM : DEC_MAX_FB_NUM))
   return -EINVAL;
+ source_vb2 = output && shape->fmt->fourcc == V4L2_PIX_FMT_AV1 &&
+  vb->memory == VB2_MEMORY_DMABUF &&
+  vb->vb2_queue->mem_ops == &vb2_dma_contig_memops;
  ret = tb_vdec_import_get(vb, b, &in);
  if (ret) return ret;
  /* VPUD imports original GET_IOVA base; its ordinary mmap offset is zero. */
@@ -524,9 +528,12 @@ retry_reservation:
  if (ret) goto fail_build;
  for (i = 0; i < in.planes; i++) {
   if (in.length[i] - in.offset[i] < shape->sizeimage[i]) { ret = -EINVAL; goto fail_build; }
-  ret = tb132fu_vdec_dma_map_get(&o->plane[i], in.plane[i],
-   &ctx->dev->plat_dev->dev, output ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL,
-   in.offset[i], in.length[i] - in.offset[i]);
+  if (source_vb2)
+   ret = tb132fu_vdec_dma_source_hold(&o->plane[i], in.plane[i],
+    &ctx->dev->plat_dev->dev, in.offset[i], in.length[i] - in.offset[i]);
+  else ret = tb132fu_vdec_dma_map_get(&o->plane[i], in.plane[i],
+    &ctx->dev->plat_dev->dev, output ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL,
+    in.offset[i], in.length[i] - in.offset[i]);
   if (ret) goto fail_build;
  }
  if (in.general) {
@@ -678,6 +685,8 @@ struct tb132fu_vdec_buffer_owner *tb132fu_vdec_buffer_by_descriptor(
 int tb132fu_vdec_buffer_prepare(struct tb132fu_vdec_buffer_owner *o)
 {
  struct mtk_vcodec_ctx *ctx;
+ struct tb132fu_vdec_dma_map source = { };
+ bool source_vb2 = false;
  unsigned int i;
  int ret = 0;
  if (!o) return -EINVAL;
@@ -693,11 +702,30 @@ int tb132fu_vdec_buffer_prepare(struct tb132fu_vdec_buffer_owner *o)
    * Actual producer fences/CPU-access exclusion remain backend admission.
    */
   if (V4L2_TYPE_IS_OUTPUT(o->type)) {
-   for (i = 0; i < o->planes && !ret; i++)
-    ret = tb132fu_vdec_dma_map_for_device(&o->plane[i]);
+   source_vb2 = o->planes == 1 && o->plane[0].source_binding;
+   if (source_vb2) {
+    lockdep_assert_held(&ctx->native_ioctl_lock);
+    source = o->plane[0];
+    ret = tb132fu_vdec_dma_source_bind(&source, o->vb, 0);
+   } else for (i = 0; i < o->planes && !ret; i++)
+     ret = tb132fu_vdec_dma_map_for_device(&o->plane[i]);
   } else ret = tb_vdec_image_for_device(o, o->image_cache_flags);
   if (!ret && o->general.buffer)
    ret = tb132fu_vdec_dma_map_for_device(&o->general);
+  if (source_vb2) {
+   /* VB2 unmaps immediately on any buf_prepare error. Commit no borrowed
+    * authority until every check/cache operation above succeeds. Old READY
+    * preparation also loses its address certificate on a failed reprepare.
+    */
+   if (!ret) {
+    o->plane[0] = source;
+    o->bitstream.dma_addr = source.address;
+   } else {
+    o->plane[0].source_binding = TB_VDEC_SOURCE_MAP_PENDING;
+    o->plane[0].address = 0;
+    o->bitstream.dma_addr = 0;
+   }
+  }
  }
  mutex_unlock(&ctx->native_buffer_owner_lock);
  return ret;
@@ -851,6 +879,11 @@ int tb132fu_vdec_buffers_submit(struct mtk_vcodec_ctx *ctx,
      !src->native_bs_fd || src->bitstream.buf_fd < 0 ||
      src->context_generation != ctx->native_context_generation ||
      src->index >= DEC_MAX_BS_NUM || src->index >= VB2_MAX_FRAME)) {
+  ret = -EACCES; goto out;
+ }
+ if (src && src->plane[0].source_binding &&
+     (src->plane[0].source_binding != TB_VDEC_SOURCE_MAP_BOUND ||
+      src->bitstream.dma_addr != src->plane[0].address)) {
   ret = -EACCES; goto out;
  }
  if (dst) {
@@ -1154,6 +1187,11 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
    ret = tb_vdec_poison_locked(ctx, o, -ESTALE); goto out;
   }
   ctx->bs_list[o->index + 1] = 0;
+  /* Owner-local revocation only: do not take ioctl_lock or query mutable
+   * VB2 planes from completion. STOP already holds ioctl_lock waiting here.
+   */
+  ret = tb132fu_vdec_dma_source_retire(&o->plane[0]);
+  if (ret) { ret = tb_vdec_poison_locked(ctx, o, ret); goto out; }
  } else {
   if (ctx->fb_list[o->index + 1] && ctx->fb_list[o->index + 1] != (uintptr_t)&o->frame) {
    ret = tb_vdec_poison_locked(ctx, o, -ESTALE); goto out;
@@ -1288,6 +1326,9 @@ int tb132fu_vdec_buffer_fd_attempt(struct tb132fu_vdec_buffer_owner *o)
  if (!tb_vdec_member_locked(ctx, o) || o->state != TB_VDEC_BUFFER_READY ||
      o->context_generation != ctx->native_context_generation ||
      ctx->native_buffer_stopping) ret = -ESHUTDOWN;
+ else if (V4L2_TYPE_IS_OUTPUT(o->type) && o->plane[0].source_binding &&
+          o->plane[0].source_binding != TB_VDEC_SOURCE_MAP_BOUND)
+  ret = -EACCES;
  else o->fd_attempted = true; /* Before ANY install, including hidden errors. */
  mutex_unlock(&ctx->native_buffer_owner_lock);
  return ret;

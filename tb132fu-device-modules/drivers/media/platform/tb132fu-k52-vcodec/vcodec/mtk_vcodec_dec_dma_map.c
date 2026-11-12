@@ -8,6 +8,7 @@
 #include <linux/scatterlist.h>
 #include <linux/string.h>
 #include <linux/soc/mediatek/mtk_tb132fu_vdec_ion.h>
+#include <media/videobuf2-dma-contig.h>
 #include "mtk_vcodec_dec_dma_map.h"
 
 static int map_get(struct tb132fu_vdec_dma_map *map,
@@ -111,6 +112,84 @@ int tb132fu_vdec_dma_map_get_cache(struct tb132fu_vdec_dma_map *map,
                 DMA_ATTR_SKIP_CPU_SYNC);
 }
 
+int tb132fu_vdec_dma_source_hold(struct tb132fu_vdec_dma_map *map,
+ struct dma_buf *buffer, struct device *device, size_t offset, size_t length)
+{
+ struct tb132fu_vdec_dma_map next = { };
+ size_t required;
+ if (!map || IS_ERR_OR_NULL(buffer) || IS_ERR_OR_NULL(device) || !length ||
+     check_add_overflow(offset, length, &required) || required > buffer->size)
+  return -EINVAL;
+ if (map->buffer || map->device || map->attachment || map->sgt)
+  return -EBUSY;
+ get_dma_buf(buffer);
+ next.device = get_device(device);
+ if (!next.device) { dma_buf_put(buffer); return -ENODEV; }
+ next.buffer = buffer;
+ next.direction = DMA_TO_DEVICE;
+ next.offset = offset; next.length = length;
+ next.detached = true; /* VB2, not this owner, will own the DMA mapping. */
+ next.source_binding = TB_VDEC_SOURCE_MAP_PENDING;
+ *map = next;
+ return 0;
+}
+int tb132fu_vdec_dma_source_bind(struct tb132fu_vdec_dma_map *map,
+ struct vb2_buffer *vb, unsigned int plane)
+{
+ struct tb132fu_vdec_dma_map view;
+ struct scatterlist *sg;
+ dma_addr_t expected, end;
+ size_t contiguous = 0, required;
+ int i, ret;
+ if (!map || !map->buffer || !map->device || !map->detached ||
+     map->sgt || map->attachment || map->direction != DMA_TO_DEVICE ||
+     (map->source_binding != TB_VDEC_SOURCE_MAP_PENDING &&
+      map->source_binding != TB_VDEC_SOURCE_MAP_BOUND) || !map->length ||
+     check_add_overflow(map->offset, map->length, &required) ||
+     required > map->buffer->size) return -EINVAL;
+ if (map->release_error) return map->release_error;
+ view = *map; /* Independent owned refs stay with map, never duplicated. */
+ ret = vb2_dma_contig_dmabuf_view(vb, plane, map->buffer, map->device,
+  DMA_TO_DEVICE, &view.attachment, &view.sgt);
+ if (ret) return ret;
+ if (required > vb2_plane_size(vb, plane) ||
+     map->offset != vb->planes[plane].data_offset) return -ESTALE;
+ expected = sg_dma_address(view.sgt->sgl);
+ for_each_sgtable_dma_sg(view.sgt, sg, i) {
+  if (sg_dma_address(sg) != expected) break;
+  if (check_add_overflow(expected, (dma_addr_t)sg_dma_len(sg), &end) ||
+      check_add_overflow(contiguous, (size_t)sg_dma_len(sg), &contiguous))
+   return -EOVERFLOW;
+  expected = end;
+  if (contiguous >= required) break;
+ }
+ if (contiguous < required) return -EFAULT;
+ if (check_add_overflow(sg_dma_address(view.sgt->sgl),
+     (dma_addr_t)map->offset, &view.address)) return -EOVERFLOW;
+ /* Reused VB2 backing does not call the exporter's attach/map health gates
+  * again. Preserve that same recorded-failure check for each accepted use. */
+ ret = tb132fu_ion_vdec_release_error(map->buffer);
+ if (ret && ret != -EXDEV) return ret;
+ /* Generic VB2 deliberately skips DMABUF prepare cleaning. Preserve the
+  * explicit per-QBUF SOURCE handoff on its actual, already-mapped SG. */
+ ret = tb132fu_vdec_dma_map_for_device(&view);
+ if (ret) return ret;
+ view.attachment = NULL; view.sgt = NULL;
+ view.source_binding = TB_VDEC_SOURCE_MAP_BOUND;
+ *map = view; /* Only address/identity persist, never borrowed SG pointers. */
+ return 0;
+}
+int tb132fu_vdec_dma_source_retire(struct tb132fu_vdec_dma_map *map)
+{
+ if (!map) return -EINVAL;
+ if (!map->source_binding) return 0;
+ if (!map->buffer || !map->device || !map->detached || map->sgt ||
+     map->attachment || map->direction != DMA_TO_DEVICE ||
+     map->source_binding > TB_VDEC_SOURCE_MAP_RETIRED) return -EUCLEAN;
+ map->source_binding = TB_VDEC_SOURCE_MAP_RETIRED;
+ return 0; /* Actual VB2 unmap/detach remains exclusively allocator-owned. */
+}
+
 int tb132fu_vdec_dma_map_validate_cache(struct tb132fu_vdec_dma_map *map,
  bool for_cpu)
 {
@@ -150,6 +229,13 @@ int tb132fu_vdec_dma_map_put_after_retire(struct tb132fu_vdec_dma_map *map)
 
 	if (!map || !map->buffer)
 		return 0;
+ if (map->source_binding) {
+  /* PENDING was never exposed; BOUND must pass the owner's actual inverse
+   * first. Late passive puts must not query or unmap a successor VB2 slot. */
+  if (map->source_binding == TB_VDEC_SOURCE_MAP_BOUND) return -EBUSY;
+  if (map->source_binding > TB_VDEC_SOURCE_MAP_RETIRED || !map->detached ||
+      map->attachment || map->sgt) return -EUCLEAN;
+ }
 	/* Real hardware retirement is the caller prerequisite. Void DMA APIs
 	 * are the ordinary mechanical inverse; only a recorded owned-state or
 	 * typed provider-release error retains this CPU owner.

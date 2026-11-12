@@ -823,6 +823,34 @@ const struct vb2_mem_ops vb2_dma_contig_memops = {
 };
 EXPORT_SYMBOL_GPL(vb2_dma_contig_memops);
 
+int vb2_dma_contig_dmabuf_view(struct vb2_buffer *vb, unsigned int plane,
+ struct dma_buf *buffer, struct device *device, enum dma_data_direction direction,
+ struct dma_buf_attachment **attachment, struct sg_table **sgt)
+{
+ struct vb2_dc_buf *buf;
+ if (!attachment || !sgt) return -EINVAL;
+ *attachment = NULL; *sgt = NULL;
+ if (!vb || !vb->vb2_queue || plane >= vb->num_planes ||
+     vb->memory != VB2_MEMORY_DMABUF || !buffer || !device ||
+     vb->vb2_queue->mem_ops != &vb2_dma_contig_memops ||
+     !vb->vb2_queue->lock || vb->state != VB2_BUF_STATE_PREPARING)
+  return -EINVAL;
+ lockdep_assert_held(vb->vb2_queue->lock);
+ buf = vb->planes[plane].mem_priv;
+ if (!buf || buf->vb != vb || buf->dev != device ||
+     buf->dma_dir != direction || !buf->db_attach ||
+     buf->db_attach->dev != device || buf->db_attach->dmabuf != buffer ||
+     vb->planes[plane].dbuf != buffer || !vb->planes[plane].dbuf_mapped ||
+     buf->size < vb->planes[plane].length || !buf->dma_sgt ||
+     !buf->dma_sgt->sgl || !buf->dma_sgt->nents || !buf->dma_sgt->orig_nents ||
+     sg_dma_address(buf->dma_sgt->sgl) != buf->dma_addr)
+  return -ESTALE;
+ *attachment = buf->db_attach;
+ *sgt = buf->dma_sgt;
+ return 0; /* A real mapped DMA address may be zero. */
+}
+EXPORT_SYMBOL_GPL(vb2_dma_contig_dmabuf_view);
+
 /**
  * vb2_dma_contig_set_max_seg_size() - configure DMA max segment size
  * @dev:	device for configuring DMA parameters

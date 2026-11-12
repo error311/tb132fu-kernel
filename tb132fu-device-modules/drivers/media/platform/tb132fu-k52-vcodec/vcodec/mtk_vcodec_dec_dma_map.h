@@ -21,9 +21,24 @@ struct tb132fu_vdec_dma_map {
 	dma_addr_t address;
 	size_t offset;
 	size_t length;
-	bool detached; /* Core attachment already consumed: never detach twice. */
+	bool detached; /* No native attachment remains; never detach twice. */
+	u8 source_binding; /* Address-only VB2 SOURCE certificate, enum below. */
 	int release_error; /* Retained observed CPU inverse error. */
 };
+enum {
+ TB_VDEC_SOURCE_MAP_NONE, TB_VDEC_SOURCE_MAP_PENDING,
+ TB_VDEC_SOURCE_MAP_BOUND, TB_VDEC_SOURCE_MAP_RETIRED,
+};
+struct vb2_buffer;
+/* Independently owned object/device refs; no native attachment is created. */
+int tb132fu_vdec_dma_source_hold(struct tb132fu_vdec_dma_map *,
+ struct dma_buf *, struct device *, size_t offset, size_t length);
+/* Caller holds queue lock, from buf_prepare. The temporary allocator SG is
+ * cleaned explicitly, then discarded; only the real address is published. */
+int tb132fu_vdec_dma_source_bind(struct tb132fu_vdec_dma_map *,
+ struct vb2_buffer *, unsigned int plane);
+/* Actual SOURCE retirement/never-submitted proof, before publishing DONE. */
+int tb132fu_vdec_dma_source_retire(struct tb132fu_vdec_dma_map *);
 int tb132fu_vdec_dma_map_get(struct tb132fu_vdec_dma_map *map,
 	struct dma_buf *buffer, struct device *device,
 	enum dma_data_direction direction, size_t offset, size_t length);
