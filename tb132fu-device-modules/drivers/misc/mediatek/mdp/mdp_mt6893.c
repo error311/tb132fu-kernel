@@ -3573,6 +3573,12 @@ static void mdp_readback_aal_by_engine(struct cmdqRecStruct *handle,
 	cmdq_mdp_get_func()->mdpReadbackAal(handle, engine, base, pa, param, pipe);
 }
 
+static s32 mdp_get_hdr_hist_data(void)
+{
+	/* MT6893 HDR0/1 use the legacy register layout consumed by libdpframework. */
+	return MDP_HDR_HIST_DATA_LEGACY;
+}
+
 static void mdp_readback_hdr_by_engine(struct cmdqRecStruct *handle,
 	u16 engine, dma_addr_t pa, u32 param)
 {
@@ -3706,6 +3712,7 @@ void cmdq_mdp_platform_function_setting(void)
 	pFunc->getEngineBaseCount = mdp_engine_base_count;
 	pFunc->getEngineGroupName = mdp_get_engine_group_name;
 	pFunc->mdpComposeReadback = cmdq_mdp_compose_readback;
+	pFunc->getHdrHistData = mdp_get_hdr_hist_data;
 	pFunc->getRDMAIndex = mdp_get_rdma_idx;
 	pFunc->mdpSvpSupportMetaData = mdp_svp_support_meta_data;
 }

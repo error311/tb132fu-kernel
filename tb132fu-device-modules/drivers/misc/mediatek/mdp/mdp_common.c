@@ -4065,6 +4065,7 @@ static void mdp_readback_hdr_virtual(struct cmdqRecStruct *handle,
 	dma_addr_t begin_pa;
 	u32 condi_offset;
 	u32 *condi_inst;
+	u32 hist_offset = cmdq_mdp_get_func()->getHdrHistData();
 
 #if defined(CMDQ_SECURE_PATH_SUPPORT)
 	u16 rb_event_lock = mdp_ctx.pq_readback.rb_event_lock;
@@ -4117,7 +4118,7 @@ static void mdp_readback_hdr_virtual(struct cmdqRecStruct *handle,
 	begin_pa = cmdq_pkt_get_curr_buf_pa(pkt);
 
 	/* read to value gpr */
-	cmdq_pkt_read_addr(pkt, base + cmdq_mdp_get_func()->getHdrHistData(), idx_val);
+	cmdq_pkt_read_addr(pkt, base + hist_offset, idx_val);
 	/* write value src spr to dst gpr */
 	cmdq_pkt_write_reg_indriect(pkt, idx_out64, idx_val, U32_MAX);
 
@@ -4164,7 +4165,9 @@ static void mdp_readback_hdr_virtual(struct cmdqRecStruct *handle,
 	*condi_inst = (u32)CMDQ_REG_SHIFT_ADDR(cmdq_pkt_get_curr_buf_pa(pkt));
 
 	pa = pa + MDP_HDR_HIST_CNT * 4;
-	cmdq_pkt_mem_move(pkt, NULL, base + MDP_HDR_LBOX_DET_4, pa,
+	/* Generic HDR uses E0/104; legacy MT6893 uses D8/FC (same 0x24 gap). */
+	cmdq_pkt_mem_move(pkt, NULL,
+		base + hist_offset + (MDP_HDR_LBOX_DET_4 - MDP_HDR_HIST_DATA), pa,
 		CMDQ_THR_SPR_IDX3);
 
 #if defined(CMDQ_SECURE_PATH_SUPPORT)
