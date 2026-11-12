@@ -2015,6 +2015,27 @@ ssize_t tb132fu_primary_charge_show(struct tb132fu_flash_supply *p, char *buf)
  mutex_unlock(&p->lock); return n;
 }
 
+/* Publish loss of the shared IRQ service without doing observer I/O or
+ * taking the policy lock. POST_SUSPEND drains this same first-error path
+ * before fresh AUTO admission; a real failure never becomes a retry success.
+ */
+void tb132fu_primary_charge_irq_fault(struct tb132fu_flash_supply *p, int error)
+{
+ unsigned long flags;
+ if (!p || !error) return;
+ spin_lock_irqsave(&p->charge.attachment_lock, flags);
+ WRITE_ONCE(p->charge_presence_valid, false);
+ WRITE_ONCE(p->charge_detached_quiet, false);
+ atomic_cmpxchg(&p->charge.irq_error, 0, error);
+ spin_unlock_irqrestore(&p->charge.attachment_lock, flags);
+ if (READ_ONCE(p->charge.owned)) tb132fu_charge_bus_fault(error);
+ __pm_stay_awake(p->charge.wake);
+ /* The earlier primary IRQ work may already have run before a later shared
+  * FLED/ADC fault. Every new fault publication owns its policy notification. */
+ if (!READ_ONCE(p->charge.stopping))
+  mod_delayed_work(system_wq, &p->charge.work, 0);
+}
+
 /* IRQ callback never takes the PMU policy lock: ADC inverse synchronizes this
  * same physical handler while holding it. Read/ACK only our selected cohort. */
 int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
@@ -2078,15 +2099,7 @@ int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
   ret = regmap_write(p->map, regs[i], pending);
   if (ret && !error) error = ret;
  }
- if (error) {
-  unsigned long flags;
-  spin_lock_irqsave(&p->charge.attachment_lock, flags);
-  WRITE_ONCE(p->charge_presence_valid, false);
-  WRITE_ONCE(p->charge_detached_quiet, false);
-  atomic_cmpxchg(&p->charge.irq_error, 0, error);
-  spin_unlock_irqrestore(&p->charge.attachment_lock, flags);
-  if (READ_ONCE(p->charge.owned)) tb132fu_charge_bus_fault(error);
- }
+ if (error) tb132fu_primary_charge_irq_fault(p, error);
  atomic_set(&p->charge.irq_running, 0);
  /* A genuine boundary/error must still abort/wake PM even while its policy
   * worker is parked. Retain software events for the ordinary POST inverse. */

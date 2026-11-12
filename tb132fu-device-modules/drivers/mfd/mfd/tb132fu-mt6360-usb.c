@@ -428,9 +428,20 @@ static void tb132fu_mt6360_usb_pm_complete(struct device *dev)
  struct tb132fu_mt6360_usb *state = dev_get_drvdata(dev);
  if (!READ_ONCE(state->stopping)) mod_delayed_work(system_wq, &state->poll, 0);
 }
+static int __maybe_unused tb132fu_mt6360_usb_suspend(struct device *dev)
+{
+ struct tb132fu_mt6360_usb *state = dev_get_drvdata(dev);
+ return tb132fu_mt6360_fled_suspend(state->fled);
+}
+static int __maybe_unused tb132fu_mt6360_usb_resume(struct device *dev)
+{
+ struct tb132fu_mt6360_usb *state = dev_get_drvdata(dev);
+ return tb132fu_mt6360_fled_resume(state->fled);
+}
 static const struct dev_pm_ops tb132fu_mt6360_usb_pm_ops = {
  .prepare = tb132fu_mt6360_usb_pm_prepare,
  .complete = tb132fu_mt6360_usb_pm_complete,
+ SYSTEM_SLEEP_PM_OPS(tb132fu_mt6360_usb_suspend, tb132fu_mt6360_usb_resume)
 };
 
 static const struct of_device_id tb132fu_mt6360_usb_of_match[] = {

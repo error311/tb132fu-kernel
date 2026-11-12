@@ -89,6 +89,7 @@ int tb132fu_primary_charge_control(struct tb132fu_flash_supply *, unsigned int s
 int tb132fu_primary_charge_limit(struct tb132fu_flash_supply *, unsigned int limit);
 ssize_t tb132fu_primary_charge_show(struct tb132fu_flash_supply *, char *buf);
 int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *);
+void tb132fu_primary_charge_irq_fault(struct tb132fu_flash_supply *, int);
 void tb132fu_primary_charge_shutdown(struct tb132fu_flash_supply *);
 #endif
 
