@@ -24,6 +24,7 @@ struct tb_mmio_grant {
  struct mtk_vcodec_ctx *ctx; /* driver + activity own references */
  struct tb132fu_vdec_job_key key;
  struct tb132fu_vdec_io_activity *activity;
+ unsigned int page_refs; /* registered slots; p->lock, not successful PTEs */
  bool shared;
 };
 struct tb_mmio_builder {
@@ -160,6 +161,72 @@ static bool tb_mmio_mmap_write_trylock(struct mm_struct *mm)
  __mmap_lock_trace_acquire_returned(mm,true,got);
  return got;
 }
+/* One authenticated producer can publish the same permission class throughout
+ * this fault-locked VMA. No sibling/private/common class is borrowed. The
+ * original producer/activity reference belongs to the whole registered bundle,
+ * including slots whose optional PTE allocation has not succeeded yet.
+ */
+static int tb_mmio_publish_batch(struct tb_mmio_map *m,
+ struct tb_mmio_grant *g,unsigned int demand,int engine,
+ const struct vm_area_struct *vma,u64 *pages)
+{
+ u64 start=(u64)vma->vm_pgoff<<PAGE_SHIFT;
+ u64 len=vma->vm_end-vma->vm_start,pa;
+ unsigned int i;
+ lockdep_assert_held(&m->p->lock);
+ if(!g || !pages || *pages || g->page_refs || demand>=TB_MMIO_PAGES ||
+    engine<0 || engine>MTK_VDEC_HW_NUM || m->grant[demand] ||
+    g->key.engine>=MTK_VDEC_HW_NUM ||
+    g->shared!=(engine==MTK_VDEC_HW_NUM) ||
+    (!g->shared && g->key.engine!=(unsigned int)engine))return -ESTALE;
+ if(vma->vm_end<=vma->vm_start || start<TB_MMIO_BASE ||
+    start>=TB_MMIO_BASE+TB_MMIO_SIZE ||
+    len>TB_MMIO_BASE+TB_MMIO_SIZE-start)return -ESTALE;
+ pa=TB_MMIO_BASE+((u64)demand<<PAGE_SHIFT);
+ if(pa<start || pa-start>=len || tb_mmio_engine(pa)!=engine)return -ESTALE;
+ for(i=0;i<TB_MMIO_PAGES;i++) {
+  pa=TB_MMIO_BASE+((u64)i<<PAGE_SHIFT);
+  if(pa<start || pa-start>=len || tb_mmio_engine(pa)!=engine || m->grant[i])continue;
+  m->grant[i]=g;g->page_refs++;*pages|=BIT_ULL(i);
+ }
+ return 0;
+}
+/* The demand PTE has already succeeded. Expected optional allocation pressure
+ * stops speculation; a real unexpected fault is still returned to the caller.
+ * All slots/pins remain registered until checked PTE/TLB retirement, even if
+ * this loop only installed part of the bundle. No raw VMA outlives this call.
+ */
+static vm_fault_t tb_mmio_prefault_batch(struct vm_area_struct *vma,
+ u64 pages,unsigned int demand)
+{
+ u64 start=(u64)vma->vm_pgoff<<PAGE_SHIFT,pa;
+ unsigned int i;
+ vm_fault_t fault;
+ for(i=0;i<TB_MMIO_PAGES;i++) {
+  if(i==demand || !(pages&BIT_ULL(i)))continue;
+  pa=TB_MMIO_BASE+((u64)i<<PAGE_SHIFT);
+  fault=vmf_insert_pfn_prot(vma,vma->vm_start+(pa-start),pa>>PAGE_SHIFT,
+   pgprot_device(vma->vm_page_prot));
+  if(fault==VM_FAULT_OOM)return 0;
+  if(fault&VM_FAULT_ERROR)return fault;
+ }
+ return 0;
+}
+/* Called only after this slot's PTE/TLB/access barrier. The final slot stays
+ * visible with count1 across the fallible activity inverse; failure retains
+ * that exact producer/activity backing rather than publishing false retirement.
+ */
+static int tb_mmio_retire_page_locked(struct tb_mmio_map *m,unsigned int index,
+ struct tb_mmio_grant *g,bool *last)
+{
+ lockdep_assert_held(&m->p->lock);
+ *last=false;
+ if(index>=TB_MMIO_PAGES || m->grant[index]!=g || !g || !g->page_refs)
+  return -EUCLEAN;
+ if(g->page_refs==1)*last=true;
+ else {m->grant[index]=NULL;g->page_refs--;}
+ return 0;
+}
 static int tb_mmio_write_lock(struct mm_struct *mm,u64 end)
 {
  /* Always attempt once, including an expired job's cleanup. Never extend its
@@ -200,6 +267,7 @@ static int tb_mmio_revoke_map(struct tb_mmio_map *m,
  struct tb_mmio_provider *p=m->p;
  struct tb_mmio_grant *g;
  unsigned long f;unsigned int i;int ret;
+ bool last;
  if(key) {
   bool present=false;
   spin_lock_irqsave(&p->lock,f);
@@ -219,12 +287,13 @@ static int tb_mmio_revoke_map(struct tb_mmio_map *m,
    * its hardware pin. Callback has no lock/provider dependencies. */
   on_each_cpu(tb_mmio_access_barrier,NULL,1);
   spin_lock_irqsave(&p->lock,f);
-  if(m->grant[i]!=g)ret=-EUCLEAN;else ret=0;
+  ret=tb_mmio_retire_page_locked(m,i,g,&last);
   spin_unlock_irqrestore(&p->lock,f);
   if(ret)break;
+  if(!last)continue;
   ret=tb132fu_vdec_io_activity_put(&g->activity);
   if(ret)break; /* exact grant/driver pin retained on failed inverse */
-  spin_lock_irqsave(&p->lock,f);m->grant[i]=NULL;spin_unlock_irqrestore(&p->lock,f);
+  spin_lock_irqsave(&p->lock,f);m->grant[i]=NULL;g->page_refs=0;spin_unlock_irqrestore(&p->lock,f);
   tb132fu_vdec_driver_producer_put(g->ctx,&g->key);
   kfree(g);
  }
@@ -305,7 +374,7 @@ static vm_fault_t tb_mmio_fault(struct vm_fault *vmf)
  struct tb_mmio_grant *g=NULL,*existing;
  struct tb_mmio_builder builder;
  struct mtk_vcodec_ctx *ctx=NULL;
- u64 context=0,epoch=0,end=0,pa=(u64)vmf->pgoff<<PAGE_SHIFT;
+ u64 context=0,epoch=0,end=0,pa=(u64)vmf->pgoff<<PAGE_SHIFT,batch_pages=0;
  unsigned long f;unsigned int index,mask=0;int engine=-1,selected=-1,id=-1,ret=0;bool listed=false,pinned=false,retry_clean=true;
  vm_fault_t fault=VM_FAULT_SIGBUS;
  /* Diagnostics own only scalar copies. No diagnostic access survives a
@@ -416,13 +485,20 @@ static vm_fault_t tb_mmio_fault(struct vm_fault *vmf)
  if(!ret) {
   if(existing && !tb_mmio_same(&existing->key,&g->key))
    ret=tb_mmio_common_existing(p,existing,g);
-  else if(!existing){m->grant[index]=g;g=NULL;pinned=false;}
+  else if(!existing) {
+   ret=tb_mmio_publish_batch(m,g,index,engine,vma,&batch_pages);
+   if(!ret){g=NULL;pinned=false;}
+  }
  }
  spin_unlock_irqrestore(&p->lock,f);if(ret)goto out;
  /* No provider lock spans potentially allocating PTE insertion. Registered
   * builder stays live until it returns; revoke seals then waits builders. */
  diag_stage="pte_insert";diag_errno_valid=false;
  fault=vmf_insert_pfn_prot(vma,vmf->address,pa>>PAGE_SHIFT,pgprot_device(vma->vm_page_prot));
+ if(batch_pages && !(fault&VM_FAULT_ERROR)) {
+  vm_fault_t extra=tb_mmio_prefault_batch(vma,batch_pages,index);
+  if(extra){diag_stage="pte_prefault";fault=extra;}
+ }
 out:
  /* Freeze the first result before any fallible inverse can replace it. */
  diag_first_stage=diag_stage;diag_first_ret=ret;
