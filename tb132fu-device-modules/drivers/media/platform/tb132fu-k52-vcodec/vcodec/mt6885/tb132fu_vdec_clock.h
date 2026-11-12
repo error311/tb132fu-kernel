@@ -21,6 +21,9 @@ struct tb132fu_vdec_clock_ops {
  int (*idle)(struct device *dev, bool *observation_busy);
  int (*retired)(struct device *dev, unsigned int engine, u64 generation,
   bool *observation_busy);
+ /* Optional narrower normal-floor identity admission for a producer that
+  * already pins an admitted job. Live electrical/policy checks stay real. */
+ int (*floor_check_held)(void *cookie);
 };
 struct tb132fu_vdec_clock *tb132fu_vdec_clock_create(struct device *dev,
  const struct tb132fu_vdec_clock_ops *ops);
@@ -34,6 +37,8 @@ int tb132fu_vdec_clock_get_observed(struct tb132fu_vdec_clock *clock,
 /* Sleepable pre-submission readback, outside CCF/SMI callbacks. Authenticates
  * retained engine generations, real floor and selector/topology/rate. */
 int tb132fu_vdec_clock_ready(struct tb132fu_vdec_clock *clock,
+ u32 engines, u64 generation);
+int tb132fu_vdec_clock_ready_held(struct tb132fu_vdec_clock *clock,
  u32 engines, u64 generation);
 int tb132fu_vdec_clock_put(struct tb132fu_vdec_clock *clock,
  unsigned int engine, u64 generation);

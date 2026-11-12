@@ -79,7 +79,10 @@ int tb132fu_vdec_native_begin_job(struct tb132fu_vdec_native *native,
 int tb132fu_vdec_native_check_job(struct tb132fu_vdec_native *native,
  unsigned int engine, u64 sequence);
 /* A published producer pin must never wait for the manager mutex: abort owns
- * it while draining such pins. Same exact live checks, -EAGAIN on contention.
+ * it while draining such pins. The exact already-powered job, clock and SMI
+ * references permit retained immutable floor admission; all live electrical,
+ * policy, clock, guard/deadline and IOMMU checks remain. New job/lifecycle
+ * admission uses the full check. -EAGAIN only on manager-lock contention.
  * Caller drops its unsubmitted pin before any bounded retry; it holds CPU
  * context/publication lifetime across this check and revalidates the IO seal.
  */

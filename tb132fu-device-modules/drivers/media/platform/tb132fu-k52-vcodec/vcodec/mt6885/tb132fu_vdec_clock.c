@@ -318,8 +318,8 @@ int tb132fu_vdec_clock_get(struct tb132fu_vdec_clock *c,
  return tb132fu_vdec_clock_get_observed(c, engine, generation, NULL);
 }
 
-int tb132fu_vdec_clock_ready(struct tb132fu_vdec_clock *c,
- u32 engines, u64 generation)
+static int clock_ready(struct tb132fu_vdec_clock *c,
+ u32 engines, u64 generation, bool held)
 {
  unsigned int engine;
  int ret = 0;
@@ -331,12 +331,28 @@ int tb132fu_vdec_clock_ready(struct tb132fu_vdec_clock *c,
   if ((engines & BIT(engine)) && c->generation[engine] != generation) {
    ret = -ESTALE; goto out;
   }
- ret = c->ops.floor_check(c->floor);
+ if (held && (!c->prepared || !c->sel_exclusive || !c->saved_exclusive ||
+     !c->floor || !c->saved_parent || !c->expected_parent ||
+     (c->changed && !c->target_exclusive))) {
+  ret = -EUCLEAN; poison(c, ret); goto out;
+ }
+ ret = held && c->ops.floor_check_held ?
+  c->ops.floor_check_held(c->floor) : c->ops.floor_check(c->floor);
  if (!ret) ret = matching(c, c->expected_parent, c->expected_index, c->expected_rate);
  if (ret) poison(c, ret);
 out:
  mutex_unlock(&c->lock);
  return ret;
+}
+int tb132fu_vdec_clock_ready(struct tb132fu_vdec_clock *c,
+ u32 engines, u64 generation)
+{
+ return clock_ready(c, engines, generation, false);
+}
+int tb132fu_vdec_clock_ready_held(struct tb132fu_vdec_clock *c,
+ u32 engines, u64 generation)
+{
+ return clock_ready(c, engines, generation, true);
 }
 
 int tb132fu_vdec_clock_put_observed(struct tb132fu_vdec_clock *c,

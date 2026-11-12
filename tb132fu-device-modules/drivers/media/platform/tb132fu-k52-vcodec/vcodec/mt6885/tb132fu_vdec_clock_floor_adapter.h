@@ -21,6 +21,10 @@ static inline int tb132fu_vdec_clock_floor_check(void *cookie)
 {
  return mtk_tb132fu_vdec_floor_check(cookie);
 }
+static inline int tb132fu_vdec_clock_floor_check_held(void *cookie)
+{
+ return mtk_tb132fu_vdec_floor_check_held(cookie);
+}
 static inline int tb132fu_vdec_clock_floor_put(void **cookie)
 {
  struct mtk_tb132fu_vdec_floor *h;

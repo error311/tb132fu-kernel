@@ -40,5 +40,9 @@ int mtk_tb132fu_venc_floor_get(struct device *encoder,
 int mtk_tb132fu_vdec_floor_get(struct device *decoder,
  struct mtk_tb132fu_vdec_floor **out);
 int mtk_tb132fu_vdec_floor_check(struct mtk_tb132fu_vdec_floor *handle);
+/* Already-owned producer only. Retains all live electrical/policy readbacks;
+ * exact normal floor/peak membership reuses full job admission's immutable
+ * firmware/DRAM identity. Bootstrap and incomplete normal setup stay full. */
+int mtk_tb132fu_vdec_floor_check_held(struct mtk_tb132fu_vdec_floor *handle);
 int mtk_tb132fu_vdec_floor_put(struct mtk_tb132fu_vdec_floor **handle);
 #endif

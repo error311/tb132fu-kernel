@@ -191,25 +191,15 @@ static int bootstrap_live(struct tb_ddr *d);
 static bool bootstrap_wake_owned(struct tb_ddr *d);
 static int camera_lease_admit(struct tb_ddr *d,
 		struct mtk_tb132fu_ddr_lease *l);
-static int authenticate(struct tb_ddr *d)
+/* Mutable controller policy still needs a live observation while a codec
+ * owns a floor. Firmware type and fitted DRAM identity are established by
+ * the full admission below, not by every register-page producer. */
+static int authenticate_policy(struct tb_ddr *d)
 {
-	struct arm_smccc_res a;
 	u32 v;
 	int i, ret;
 	if (d->sleep_vote.active)
 		return -EBUSY;
-	/* K52 read-only firmware queries. CMD6 is firmware type, not DRAM. */
-	arm_smccc_smc(LEGACY_VCOREFS_SMC, FW_STATUS_CMD, 0,0,0,0,0,0, &a);
-	d->fw_status = a.a0;
-	if ((long)a.a0 <= 0 || a.a0 > INT_MAX)
-		return -EOPNOTSUPP;
-	arm_smccc_smc(LEGACY_VCOREFS_SMC, FW_TYPE_CMD, 0,0,0,0,0,0, &a);
-	d->fw_type = a.a0;
-	if (a.a0 != 0)
-		return -EOPNOTSUPP; /* K52 MT6893 spmfw_idx=0 policy only */
-	ret = dram_identity();
-	if (ret)
-		return ret;
 	v = readl(d->regs + BASIC);
 	if ((v & ENABLE) != ENABLE || (v & FORCED) ||
 	    readl(d->regs + CURRENT_FORCE) || readl(d->regs + TARGET_FORCE))
@@ -231,6 +221,24 @@ static int authenticate(struct tb_ddr *d)
 		return ret;
 	ret = current_ddr(d) < 0 ? -EIO : 0;
 	return ret ? ret : bootstrap_live(d);
+}
+static int authenticate(struct tb_ddr *d)
+{
+	struct arm_smccc_res a;
+	int ret;
+	if (d->sleep_vote.active)
+		return -EBUSY;
+	/* K52 read-only firmware queries. CMD6 is firmware type, not DRAM. */
+	arm_smccc_smc(LEGACY_VCOREFS_SMC, FW_STATUS_CMD, 0,0,0,0,0,0, &a);
+	d->fw_status = a.a0;
+	if ((long)a.a0 <= 0 || a.a0 > INT_MAX)
+		return -EOPNOTSUPP;
+	arm_smccc_smc(LEGACY_VCOREFS_SMC, FW_TYPE_CMD, 0,0,0,0,0,0, &a);
+	d->fw_type = a.a0;
+	if (a.a0 != 0)
+		return -EOPNOTSUPP;
+	ret = dram_identity();
+	return ret ? ret : authenticate_policy(d);
 }
 static void poison(struct tb_ddr *d, struct mtk_tb132fu_ddr_lease *l,
 	int ret, const char *step)
@@ -1711,7 +1719,38 @@ static int vdec_floor_poison(struct tb_ddr *d,
 	return ret;
 }
 
-static int vdec_floor_fresh(struct tb_ddr *d, struct mtk_tb132fu_vdec_floor *h)
+static int vdec_floor_held_demand(struct tb_ddr *d,
+				struct mtk_tb132fu_vdec_floor *h)
+{
+	struct mtk_tb132fu_mm_peak *p;
+	bool found = false;
+
+	lockdep_assert_held(&owner_lock);
+	if (!h->floor_uv || d->fw_status <= 0 || d->fw_status > INT_MAX ||
+	    d->fw_type || !h->peak)
+		return -ESTALE;
+	list_for_each_entry(p, &d->peak_refs, node)
+		if (p == h->peak) {
+			found = true;
+			break;
+		}
+	/* Authenticate the opaque peak before reading its backing. Its real
+	 * runtime/PG hold and this floor exclude HIGH->LOW and SYSTEM lowering. */
+	if (!found || p->provider != d || p->client != TB132FU_MM_VDEC ||
+	    !p->pg_activity)
+		return -ESTALE;
+	if (d->sleep_vote.active ||
+	    (d->mm && d->mm->clock_transaction))
+		return -EBUSY;
+	if (d->mm && (d->mm->low || d->mm->inverse_error))
+		return -EIO;
+	/* mm->first_error can describe a completely restored HIGH refusal;
+	 * that historical diagnostic is not an unresolved physical inverse. */
+	return 0;
+}
+
+static int vdec_floor_verify(struct tb_ddr *d,
+			     struct mtk_tb132fu_vdec_floor *h, bool held)
 {
 	unsigned int floor_uv = 0, physical_uv = 0;
 	struct tb_bootstrap *b;
@@ -1728,6 +1767,20 @@ static int vdec_floor_fresh(struct tb_ddr *d, struct mtk_tb132fu_vdec_floor *h)
 		vdec_floor_decoder_identity(h->decoder);
 	if (ret)
 		return ret;
+	held = held && h->mode == TB_VDEC_NORMAL_FLOOR && !h->encoder;
+	if (held) {
+		ret = vdec_floor_held_demand(d, h);
+		if (ret)
+			return ret;
+		/* Early normal setup without the complete runtime profile uses the
+		 * original full admission. No missing proof grants a shortcut. */
+		/* SYSTEM prepare adds a PM hold before late suspend decides that
+		 * this live codec prevents lowering. That healthy HIGH state uses
+		 * full validation, not a fabricated permanent floor failure. */
+		if (tb_mm_system_held || !d->mm || !d->mm->profile.ready ||
+		    d->mm->initializing)
+			held = false;
+	}
 	if (h->mode == TB_VDEC_NORMAL_FLOOR) {
 		if (!h->normal || d->normal != h->normal || d->bootstrap ||
 		    h->bootstrap != &h->normal->suppliers)
@@ -1754,10 +1807,14 @@ static int vdec_floor_fresh(struct tb_ddr *d, struct mtk_tb132fu_vdec_floor *h)
 	/* Existing authenticated controller/firmware policy, not an unstarted
 	 * read-only arm. The mode-specific physical predicate above is mandatory.
 	 */
-	ret = authenticate(d);
+	ret = held ? authenticate_policy(d) : authenticate(d);
 	if (!ret)
 		h->floor_uv = floor_uv;
 	return ret;
+}
+static int vdec_floor_fresh(struct tb_ddr *d, struct mtk_tb132fu_vdec_floor *h)
+{
+	return vdec_floor_verify(d, h, false);
 }
 
 static int vcodec_floor_get(struct device *decoder,
@@ -1850,6 +1907,25 @@ int mtk_tb132fu_vdec_floor_check(struct mtk_tb132fu_vdec_floor *candidate)
 	h = vdec_floor_member(owner, candidate);
 	if (!h) { ret = -ESTALE; goto out; }
 	ret = vdec_floor_fresh(owner, h);
+	if (ret)
+		vdec_floor_poison(owner, h, ret);
+out:
+	mutex_unlock(&owner_lock);
+	return ret;
+}
+
+int mtk_tb132fu_vdec_floor_check_held(struct mtk_tb132fu_vdec_floor *candidate)
+{
+	struct mtk_tb132fu_vdec_floor *h;
+	int ret;
+
+	mutex_lock(&owner_lock);
+	h = vdec_floor_member(owner, candidate);
+	if (!h) { ret = -ESTALE; goto out; }
+	/* Only an already-pinned decoder producer uses this entry. Keep every
+	 * live AP/SCP PMIC, slot, foreign-state and controller-policy readback.
+	 * Reuse just the full job admission's firmware/immutable DRAM identity. */
+	ret = vdec_floor_verify(owner, h, true);
 	if (ret)
 		vdec_floor_poison(owner, h, ret);
 out:

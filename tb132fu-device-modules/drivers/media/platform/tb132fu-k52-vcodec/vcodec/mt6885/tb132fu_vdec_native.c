@@ -223,6 +223,7 @@ static int native_clock_retired(struct device *dev, unsigned int engine, u64 epo
 static const struct tb132fu_vdec_clock_ops native_clock_ops = {
  .floor_get = tb132fu_vdec_clock_floor_get,
  .floor_check = tb132fu_vdec_clock_floor_check,
+ .floor_check_held = tb132fu_vdec_clock_floor_check_held,
  .floor_put = tb132fu_vdec_clock_floor_put,
  .idle = native_clock_idle, .retired = native_clock_retired,
 };
@@ -779,15 +780,25 @@ out:
  mutex_unlock(&n->lock); return ret;
 }
 static int native_check_job_locked(struct tb132fu_vdec_native *n,
- unsigned int engine, u64 sequence)
+ unsigned int engine, u64 sequence, bool producer)
 {
  int ret;
  lockdep_assert_held(&n->lock);
+ /* The caller's driver producer pin precedes this try-check. Only a fully
+  * powered, admitted job may reuse immutable floor admission; no new job,
+  * clock or supplier authority is created by this path. */
+ if (producer && (!n->context || !n->epoch || !n->rate_committed ||
+     n->clock_mask != 3 || n->physical_ready != 3 ||
+     !n->physical[0].lease || !n->physical[1].lease ||
+     !n->job[engine].guard || !n->job[engine].powered ||
+     n->job[engine].retired))
+  return -ESTALE;
  ret = n->phase != N_ACTIVE || !n->job[engine].reserved ||
   n->job[engine].sequence != sequence ? -ESTALE :
   tb132fu_vdec_guard_check(n->guard, engine, sequence);
  if (!ret) {
-  ret = tb132fu_vdec_clock_ready(n->clock, 3, n->epoch);
+  ret = producer ? tb132fu_vdec_clock_ready_held(n->clock, 3, n->epoch) :
+   tb132fu_vdec_clock_ready(n->clock, 3, n->epoch);
   if (!ret) ret = mtk_iommu_tb132fu_vdec_memory_ready(&n->memory);
   if (ret) native_poison(n, ret);
  }
@@ -799,7 +810,7 @@ int tb132fu_vdec_native_check_job(struct tb132fu_vdec_native *n,
  int ret;
  if (!n || engine >= 2) return -EINVAL;
  mutex_lock(&n->lock);
- ret = native_check_job_locked(n, engine, sequence);
+ ret = native_check_job_locked(n, engine, sequence, false);
  mutex_unlock(&n->lock);
  return ret;
 }
@@ -809,7 +820,7 @@ int tb132fu_vdec_native_check_job_try(struct tb132fu_vdec_native *n,
  int ret;
  if (!n || engine >= 2) return -EINVAL;
  if (!mutex_trylock(&n->lock)) return -EAGAIN;
- ret = native_check_job_locked(n, engine, sequence);
+ ret = native_check_job_locked(n, engine, sequence, true);
  mutex_unlock(&n->lock);
  return ret;
 }
