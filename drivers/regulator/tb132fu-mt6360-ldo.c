@@ -37,7 +37,7 @@ static int tb132fu_ldo_read(void *context, const void *reg, size_t reg_size,
 		return -EINVAL;
 	frame[0] = (ldo->client->addr << 1) | 1;
 	frame[1] = address | ((count - 1) << 6);
-	ret = tb132fu_charge_bus_begin(false);
+	ret = tb132fu_charge_bus_begin_ldo();
 	if (ret)
 		return ret;
 	ret = i2c_smbus_read_i2c_block_data(ldo->client, frame[1], count + 1,
@@ -73,7 +73,7 @@ static int tb132fu_ldo_write(void *context, const void *data, size_t size)
 	frame[1] = bytes[0] | ((count - 1) << 6);
 	memcpy(frame + 2, bytes + 1, count);
 	frame[2 + count] = crc8(ldo->crc, frame, 2 + count, 0);
-	ret = tb132fu_charge_bus_begin(false);
+	ret = tb132fu_charge_bus_begin_ldo();
 	if (ret)
 		return ret;
 	/* K52 transfers data + CRC + the mandatory zero dummy byte. */

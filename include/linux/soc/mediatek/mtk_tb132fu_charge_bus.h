@@ -3,6 +3,8 @@
 #define MTK_TB132FU_CHARGE_BUS_H
 #include <linux/types.h>
 int tb132fu_charge_bus_begin(bool tcpc);
+/* Normal regulator traffic may cancel qualification, never bypass its OFF. */
+int tb132fu_charge_bus_begin_ldo(void);
 void tb132fu_charge_bus_end(int result);
 int tb132fu_charge_bus_arm(u64 deadline_ns);
 int tb132fu_charge_bus_arm_session(u64 deadline_ns, u64 session);

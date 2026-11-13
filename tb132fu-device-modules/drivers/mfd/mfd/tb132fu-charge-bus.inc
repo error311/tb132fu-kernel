@@ -13,6 +13,7 @@ static struct task_struct *charge_bus_recovery_owner;
 static struct task_struct *charge_bus_test_owner;
 static u64 charge_bus_test_deadline;
 static bool charge_bus_test_cleanup;
+static unsigned int charge_bus_ldo_waiters;
 
 static void charge_bus_poison_locked(int error)
 {
@@ -64,6 +65,65 @@ void tb132fu_charge_bus_end(int result)
  if (result < 0 && charge_bus_armed) charge_bus_poison_locked(result);
  mutex_unlock(&charge_bus_lock);
 }
+
+/*
+ * A normal panel/MMC rail operation must not inherit a transient watchdog
+ * experiment's admission refusal as an uncertain regulator vote. Request
+ * cancellation and wait for the existing sole owner to check both chargers
+ * OFF and release its gate. Never read/write hardware during that inverse.
+ *
+ * Callers hold their LDO regmap/regulator locks, which the charger inverse
+ * does not acquire. Its qualification wait observes cancellation within
+ * 100ms; 4500ms is the existing bounded inverse-completion budget. A failed
+ * or missing inverse still refuses the LDO transaction and retains the real
+ * first fault. The waiter prevents a replacement experiment stealing the
+ * gate before this transaction is admitted.
+ *
+ * Success retains charge_bus_lock, exactly as begin(); caller must end().
+ */
+int tb132fu_charge_bus_begin_ldo(void)
+{
+ int ret = tb132fu_charge_bus_begin(false);
+
+ if (ret != -EAGAIN)
+  return ret;
+ mutex_lock(&charge_bus_lock);
+ if (charge_bus_error) {
+  ret = charge_bus_error;
+  goto unlock;
+ }
+ /* A qualifier cannot wait for its own completion through a nested LDO. */
+ if (charge_bus_testing && current == charge_bus_test_owner) {
+  ret = -EDEADLK;
+  goto unlock;
+ }
+ if (charge_bus_ldo_waiters == UINT_MAX) {
+  ret = -EOVERFLOW;
+  goto unlock;
+ }
+ charge_bus_ldo_waiters++;
+ if (charge_bus_testing)
+  charge_bus_test_aborted = true;
+ mutex_unlock(&charge_bus_lock);
+ wake_up_all(&charge_bus_wait);
+
+ if (!wait_event_timeout(charge_bus_wait, !READ_ONCE(charge_bus_testing),
+                         msecs_to_jiffies(4500))) {
+  ret = -ETIMEDOUT;
+ } else {
+  ret = tb132fu_charge_bus_begin(false);
+  if (!ret) {
+   /* begin() holds the gate; no replacement test can race this decrement. */
+   charge_bus_ldo_waiters--;
+   return 0;
+  }
+ }
+ mutex_lock(&charge_bus_lock);
+ charge_bus_ldo_waiters--;
+unlock:
+ mutex_unlock(&charge_bus_lock);
+ return ret;
+}
 int tb132fu_charge_bus_arm_session(u64 deadline_ns, u64 session)
 {
  int ret = 0;
@@ -97,7 +157,8 @@ int tb132fu_charge_bus_test_begin_deadline(u64 deadline_ns)
 {
  int ret = 0;
  mutex_lock(&charge_bus_lock);
- if (charge_bus_armed || charge_bus_testing || charge_bus_quiet || charge_bus_error) ret = -EBUSY;
+ if (charge_bus_armed || charge_bus_testing || charge_bus_quiet || charge_bus_error ||
+     charge_bus_ldo_waiters) ret = -EBUSY;
  else if (deadline_ns <= ktime_get_boottime_ns()) ret = -ETIME;
  else {
   charge_bus_testing = true; charge_bus_test_aborted = false;

@@ -475,7 +475,13 @@ int tb132fu_charge_pump_watchdog_finish(u64 session, u64 epoch, u64 generation,
  ret=pump_read(p,0x0c,&control); if (ret) goto out;
  ret=pump_read(p,0x0a,&status); if (ret) goto out;
  if (!(watchdog & WD_FLAG) || (control & CHG_EN) ||
-     (status & SWITCHING)) { ret=-EOPNOTSUPP; goto out; }
+     (status & SWITCHING)) {
+  dev_warn(&p->client->dev,
+           "WD expiry proof absent session=%llu wd=%02x control=%02x status=%02x quiet_ns=%llu\n",
+           session, watchdog, control, status, ktime_get_boottime_ns()-quiet);
+  ret=-EOPNOTSUPP;
+  goto out;
+ }
  ret=pump_sample_locked(p,&s); if (ret) goto out;
  if (s.enabled || s.switching || (s.faults & ~BIT(24)) || s.vbus_error_low || s.vbus_error_high ||
      s.vbat_mv < 3500 || s.vbat_mv >= 4450 || s.vbus_mv < 4500 || s.vbus_mv > 11000 ||

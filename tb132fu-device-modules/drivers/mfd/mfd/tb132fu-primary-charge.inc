@@ -456,11 +456,18 @@ static int charge_qualification_wait(struct tb132fu_flash_supply *p, u64 until)
    return -ECANCELED;
   if (now >= READ_ONCE(c->qualification_deadline_ns)) return -ETIME;
   ret = tb132fu_camera_thermal_sample(&thermal);
-  if (ret) return ret;
+  if (ret) {
+   dev_warn(&p->client->dev, "qualification thermal sample failed: %d\n", ret);
+   return ret;
+  }
   now = ktime_get_boottime_ns();
   if (thermal.completed != TB132FU_CAMERA_THERMAL_COUNT || now < thermal.finished_ns ||
       thermal.finished_ns < thermal.started_ns || now - thermal.started_ns > 100 * NSEC_PER_MSEC) return -ESTALE;
-  if (thermal.max_mC >= 65000) return -ERANGE;
+  if (thermal.max_mC >= 65000) {
+   dev_warn(&p->client->dev, "qualification thermal bound: max_mC=%d sample_ns=%llu\n",
+            thermal.max_mC, thermal.finished_ns);
+   return -ERANGE;
+  }
   if (now >= until) return 0;
   wait_event_timeout(c->qualification_wait, atomic_read(&c->qualification_cancel), msecs_to_jiffies(100));
  }
@@ -2375,9 +2382,63 @@ static int charge_cp_settled(struct tb132fu_pps_snapshot *source)
  int ret;
  do {
   ret=tb132fu_fitted_pps_snapshot(source);
-  if (ret != -EAGAIN && ret != -EBUSY) return ret;
+  /* CC detach/publication can precede the PMU's VBUS deassertion. Keep the
+   * existing bounded settle window for those transitional observations;
+   * its final error still refuses cleanup if no source is authenticated. */
+  if (ret != -EAGAIN && ret != -EBUSY && ret != -ENOLINK && ret != -ESTALE)
+   return ret;
   msleep(20);
  } while (ktime_get_boottime_ns() < until);
+ return ret;
+}
+
+/* Only after both chargers are checked OFF and the quiet gate has retired.
+ * This authenticates the source exit; charge_hz_restore() still requires a
+ * fresh paired fixed-5V ADC observation before withdrawing the owned PMU HZ.
+ * A replacement attachment cannot qualify the old pump session. */
+static int charge_cp_qualification_return5(struct tb132fu_flash_supply *p,
+ const struct tb132fu_pps_snapshot *initial,
+ const struct tb132fu_pps_snapshot *expected, bool *returned, bool *changed)
+{
+ struct tb132fu_pps_snapshot before, after;
+ int ret;
+
+ *returned = false;
+ *changed = false;
+ ret = charge_cp_settled(&before);
+ if (ret == -ENOLINK && supply_usb(p) == 0) {
+  mutex_lock(&p->lock);
+  memset(&p->charge.pps, 0, sizeof(p->charge.pps));
+  mutex_unlock(&p->lock);
+  return 0;
+ }
+ if (ret)
+  return ret;
+ if (before.source.owner_epoch != initial->source.owner_epoch ||
+     before.boundary != initial->boundary ||
+     before.caps_generation != initial->caps_generation) {
+  /* Do not negotiate through a retired attachment or claim that this new
+   * source proves the old session's watchdog. The existing HZ inverse
+   * independently checks current CC/VBUS, voltage and source stability. */
+  if (before.pps_active || before.voltage_mV != 5000)
+   return -ESTALE;
+  mutex_lock(&p->lock);
+  p->charge.pps = before;
+  mutex_unlock(&p->lock);
+  *returned = true;
+  *changed = true;
+  return 0;
+ }
+ *changed = before.source.generation != expected->source.generation;
+ ret = tb132fu_fitted_pps_request(&before, false, 5000, 3000, &after);
+ mutex_lock(&p->lock);
+ if (!ret)
+  ret = charge_pps_accept(p, &before, &after);
+ mutex_unlock(&p->lock);
+ if (!ret && (after.pps_active || after.voltage_mV != 5000))
+  ret = -EUCLEAN;
+ if (!ret)
+  *returned = true;
  return ret;
 }
 /* Separate from main's OFF-only inverse. A real PPS source supplies the
@@ -2387,11 +2448,11 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
                              const struct tb132fu_pps_snapshot *initial)
 {
  struct tb132fu_charge_policy *c=&p->charge;
- struct tb132fu_pps_snapshot before=*initial, after;
+ struct tb132fu_pps_snapshot before=*initial;
  struct tb132fu_charge_pump_sample s={};
  u64 armed_ns=0, session, epoch, generation, quiet_since, first_ns=0, cleanup_start;
  int ret=0, inverse=0, observed=0;
- bool irq_quiet=false, gated=false, returned=false, watchdog_unsupported=false;
+ bool irq_quiet=false, gated=false, returned=false, source_changed=false, watchdog_unsupported=false;
  const char *stage="OFF";
  mutex_lock(&p->lock);
  if (p->dead || p->poisoned || c->stopping || c->pm_preparing || c->error || c->qualifying || c->pc_limited ||
@@ -2464,26 +2525,13 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
  if (!inverse) inverse=charge_off(p);
  if (gated) tb132fu_charge_bus_release(!inverse);
  mutex_unlock(&p->lock);
- /* Bus traffic resumes only after both chargers are checked OFF. Source
-  * generation may change for our PPS transaction; boundary/caps may not. */
+ /* Bus traffic resumes only after both chargers are checked OFF. A new
+  * fixed source can retire old HZ, but cannot qualify the old pump session. */
  if (!inverse) {
-  observed=charge_cp_settled(&after);
-  if (!observed && (after.source.owner_epoch != initial->source.owner_epoch ||
-      after.boundary != initial->boundary || after.caps_generation != initial->caps_generation)) observed=-ESTALE;
-  if (!observed && after.source.generation != before.source.generation && !ret) ret=-ESTALE;
-  if (!observed) {
-   before=after;
-   observed=tb132fu_fitted_pps_request(&before,false,5000,3000,&after);
-   mutex_lock(&p->lock);
-   if (!observed) observed=charge_pps_accept(p,&before,&after);
-   mutex_unlock(&p->lock);
-   if (!observed && (after.pps_active || after.voltage_mV != 5000)) observed=-EUCLEAN;
-   if (!observed) returned=true;
-  }
-  if (observed == -ENOLINK && supply_usb(p) == 0) {
-   mutex_lock(&p->lock); memset(&c->pps,0,sizeof(c->pps)); mutex_unlock(&p->lock);
-   if (!ret) ret=-ENOLINK;
-  } else if (observed) {
+  observed=charge_cp_qualification_return5(p,initial,&before,&returned,&source_changed);
+  if (!observed && (source_changed || !returned) && !ret)
+   ret=source_changed ? -ESTALE : -ENOLINK;
+  if (observed) {
    inverse=observed;
    if (!ret) ret=observed;
   }
