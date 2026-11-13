@@ -67,6 +67,7 @@ static int charge_detect_callback(void *context, u64 deadline, bool *detector_of
  int ret = 0, inverse;
  *detector_off = false;
  mutex_lock(&p->lock);
+ p->charge.bc12_completion_timeout = false;
  if (!p->charge.owned || !p->charge.requested || p->dead ||
      p->charge.stopping || atomic_read(&p->charge.expired)) ret = -ECANCELED;
  if (!ret) ret = charge_off(p);
@@ -99,7 +100,10 @@ static int charge_detect_callback(void *context, u64 deadline, bool *detector_of
   type = 0;
   msleep(20);
  }
- if (!ret && (type <= 1 || ktime_get_boottime_ns() >= deadline)) ret = -ETIMEDOUT;
+ if (!ret && (type <= 1 || ktime_get_boottime_ns() >= deadline)) {
+  ret = -ETIMEDOUT;
+  WRITE_ONCE(p->charge.bc12_completion_timeout,true);
+ }
  /* Detector is always disabled and read back before USB may return to data.
   * Retain the first operational failure independently of inverse failure. */
  mutex_lock(&p->lock);
@@ -119,6 +123,7 @@ static int charge_detect_callback(void *context, u64 deadline, bool *detector_of
 static int charge_classify(struct tb132fu_flash_supply *p)
 {
  struct tb132fu_sink_snapshot before, after;
+ struct tb132fu_bc12_result detection = {};
  u64 deadline;
  bool configured = false, pd_source = false;
  struct tb132fu_pps_snapshot pd;
@@ -138,18 +143,27 @@ static int charge_classify(struct tb132fu_flash_supply *p)
   mutex_unlock(&p->lock); return -ECANCELED;
  }
  deadline = min(p->charge.deadline_ns, ktime_get_boottime_ns() + 2500 * NSEC_PER_MSEC);
+ p->charge.bc12_completion_timeout = p->charge.bc12_clean_timeout = false;
  p->charge.bc12_running = true;
  p->charge.source = before;
  ret = charge_off(p);
  if (!ret) ret = supply_route(p, false);
  if (!ret) ret = charge_adc(p);
  mutex_unlock(&p->lock);
- if (!ret && !configured && !pd_source) ret = tb132fu_usb_bc12_run(charge_detect_callback, p, deadline);
+ if (!ret && !configured && !pd_source)
+  ret = tb132fu_usb_bc12_run_report(charge_detect_callback,p,deadline,&detection);
  if (!ret && configured) ret = tb132fu_usb_configured_sink(&before);
  if (!ret) ret = tb132fu_fitted_sink_snapshot(&after);
  if (!ret && !charge_source_equal(&before, &after)) ret = -ESTALE;
  mutex_lock(&p->lock);
  p->charge.bc12_running = false;
+ if (ret == -ETIMEDOUT && p->charge.bc12_completion_timeout &&
+     detection.operation_error == -ETIMEDOUT && !detection.inverse_error &&
+     detection.detector_off && detection.inverse_complete &&
+     !p->charge.error && !p->charge.off_error) {
+  p->charge.bc12_clean_timeout = true;
+  if (!p->charge.bc12_first_error) p->charge.bc12_first_error = ret;
+ }
  if (!ret && p->charge.requested && !atomic_read(&p->charge.expired) &&
      !(atomic_read(&p->charge.bc12_events) & BIT(1))) {
   p->charge.classified = true;
@@ -169,10 +183,14 @@ ssize_t tb132fu_primary_source_show(struct tb132fu_flash_supply *p, char *buf)
  ssize_t n;
  if (!p) return -ENODEV;
  mutex_lock(&p->lock);
- n = sysfs_emit(buf, "version=1 dcp_requested=%u classified=%u detecting=%u type=%u events=%u epoch=%llu generation=%llu advertised_mA=%u cap_mA=%u\n",
+ n = sysfs_emit(buf, "version=1 dcp_requested=%u classified=%u detecting=%u type=%u events=%u epoch=%llu generation=%llu advertised_mA=%u cap_mA=%u retirement=%u retirement_reason=%d retirement_until_ns=%llu bc12_first_error=%d physical_suppressed=%u suppressed_epoch=%llu suppressed_detach=%llu source_notify=%u\n",
  p->charge.classified_mode, p->charge.classified, p->charge.bc12_running,
  p->charge.bc12_type, atomic_read(&p->charge.bc12_events), p->charge.source.owner_epoch,
  p->charge.source.generation, p->charge.source.current_mA,
- charge_fixed_input_budget(&p->charge) / 1000);
+ charge_fixed_input_budget(&p->charge) / 1000, p->charge.retirement,
+ p->charge.retirement_reason, p->charge.retirement_until_ns,
+ p->charge.bc12_first_error, p->charge.auto_suppress_physical,
+ p->charge.auto_suppress_epoch, p->charge.auto_suppress_detach,
+ p->charge.source_registered);
  mutex_unlock(&p->lock); return n;
 }

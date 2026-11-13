@@ -14,6 +14,14 @@ static struct task_struct *charge_bus_test_owner;
 static u64 charge_bus_test_deadline;
 static bool charge_bus_test_cleanup;
 static unsigned int charge_bus_ldo_waiters;
+static int charge_bus_test_stop_reason;
+
+static void charge_bus_test_stop_locked(int reason)
+{
+ if (!charge_bus_test_stop_reason)
+  charge_bus_test_stop_reason = reason;
+ charge_bus_test_aborted = true;
+}
 
 static void charge_bus_poison_locked(int error)
 {
@@ -43,10 +51,11 @@ retry:
  }
  mutex_lock(&charge_bus_lock);
  if (charge_bus_testing && ktime_get_boottime_ns() >= charge_bus_test_deadline)
-  charge_bus_test_aborted = true;
+  charge_bus_test_stop_locked(-ETIME);
  if (current == charge_bus_recovery_owner) {
   if (charge_bus_testing && charge_bus_test_aborted && !charge_bus_test_cleanup) {
-   mutex_unlock(&charge_bus_lock); return -ECANCELED;
+   ret = charge_bus_test_stop_reason ?: -ECANCELED;
+   mutex_unlock(&charge_bus_lock); return ret;
   }
   return 0;
  }
@@ -103,7 +112,8 @@ int tb132fu_charge_bus_begin_ldo(void)
  }
  charge_bus_ldo_waiters++;
  if (charge_bus_testing)
-  charge_bus_test_aborted = true;
+  charge_bus_test_stop_locked(ktime_get_boottime_ns() >= charge_bus_test_deadline ?
+                              -ETIME : -ECANCELED);
  mutex_unlock(&charge_bus_lock);
  wake_up_all(&charge_bus_wait);
 
@@ -162,6 +172,7 @@ int tb132fu_charge_bus_test_begin_deadline(u64 deadline_ns)
  else if (deadline_ns <= ktime_get_boottime_ns()) ret = -ETIME;
  else {
   charge_bus_testing = true; charge_bus_test_aborted = false;
+  charge_bus_test_stop_reason = 0;
   charge_bus_test_cleanup = false; charge_bus_test_deadline = deadline_ns;
   charge_bus_test_owner = charge_bus_recovery_owner = current;
  }
@@ -172,7 +183,9 @@ int tb132fu_charge_bus_test_begin(void)
 void tb132fu_charge_bus_test_cancel(void)
 {
  mutex_lock(&charge_bus_lock);
- if (charge_bus_testing) charge_bus_test_aborted = true;
+ if (charge_bus_testing)
+  charge_bus_test_stop_locked(ktime_get_boottime_ns() >= charge_bus_test_deadline ?
+                              -ETIME : -ECANCELED);
  mutex_unlock(&charge_bus_lock); wake_up_all(&charge_bus_wait);
 }
 /* Cancellation invalidates silence immediately; only the original qualifier
@@ -204,21 +217,63 @@ int tb132fu_charge_bus_recovery(void)
 {
  int ret = 0;
  mutex_lock(&charge_bus_lock);
- if (charge_bus_testing && (charge_bus_test_aborted || ktime_get_boottime_ns() >= charge_bus_test_deadline)) ret = -ECANCELED;
+ if (charge_bus_testing && ktime_get_boottime_ns() >= charge_bus_test_deadline)
+  charge_bus_test_stop_locked(-ETIME);
+ if (charge_bus_testing && charge_bus_test_aborted)
+  ret = charge_bus_test_stop_reason ?: -ECANCELED;
  else if (charge_bus_testing && charge_bus_test_owner != current) ret = -EPERM;
  else if (!charge_bus_quiet || ktime_get_boottime_ns() - charge_bus_silent_since < 9 * NSEC_PER_SEC || charge_bus_recovery_owner) ret = -EAGAIN;
  else { charge_bus_recovery_owner = current; charge_bus_test_cleanup = true; }
  mutex_unlock(&charge_bus_lock); return ret;
 }
-void tb132fu_charge_bus_release(bool clean)
+static void charge_bus_release_locked(bool clean)
 {
- mutex_lock(&charge_bus_lock);
  if (clean) { charge_bus_armed = false; charge_bus_quiet = false; charge_bus_error = 0; charge_bus_silent_since = 0; }
  else charge_bus_poison_locked(-EIO);
  charge_bus_session = 0;
  charge_bus_recovery_owner = NULL; charge_bus_testing = false;
  charge_bus_test_owner = NULL; charge_bus_test_deadline = 0; charge_bus_test_cleanup = false;
+}
+void tb132fu_charge_bus_release(bool clean)
+{
+ mutex_lock(&charge_bus_lock);
+ charge_bus_release_locked(clean);
  mutex_unlock(&charge_bus_lock); wake_up_all(&charge_bus_wait);
+}
+int tb132fu_charge_bus_test_result(void)
+{
+ int ret = 0;
+
+ mutex_lock(&charge_bus_lock);
+ if (charge_bus_testing) {
+  if (ktime_get_boottime_ns() >= charge_bus_test_deadline)
+   charge_bus_test_stop_locked(-ETIME);
+  ret = charge_bus_test_stop_reason;
+  if (!ret && charge_bus_test_aborted)
+   ret = -ECANCELED;
+ }
+ mutex_unlock(&charge_bus_lock);
+ return ret;
+}
+int tb132fu_charge_bus_test_finish(bool clean)
+{
+ int ret;
+
+ mutex_lock(&charge_bus_lock);
+ if (!charge_bus_testing || current != charge_bus_test_owner) {
+  mutex_unlock(&charge_bus_lock);
+  return -EPERM;
+ }
+ if (ktime_get_boottime_ns() >= charge_bus_test_deadline)
+  charge_bus_test_stop_locked(-ETIME);
+ /* An abort used only to obtain the failed operation's OFF grant does not
+  * manufacture an external cancellation. Its first operation error is held
+  * by that caller. Real explicit cancellation/expiry is captured here. */
+ ret = charge_bus_test_stop_reason;
+ charge_bus_release_locked(clean);
+ mutex_unlock(&charge_bus_lock);
+ wake_up_all(&charge_bus_wait);
+ return ret;
 }
 void tb132fu_charge_bus_fault(int error)
 {
@@ -234,7 +289,7 @@ u64 tb132fu_charge_bus_quarantine_since(void)
 
 bool tb132fu_charge_bus_test_aborted(void)
 {
- return READ_ONCE(charge_bus_test_aborted);
+ return READ_ONCE(charge_bus_testing) && READ_ONCE(charge_bus_test_aborted);
 }
 
 bool tb132fu_charge_bus_auto_active(void)

@@ -20,6 +20,8 @@ struct tb132fu_charge_pump_fingerprint {
  * reservation blocks every charge start until end completes the inverse. */
 int tb132fu_primary_pump_auth_begin(void);
 void tb132fu_primary_pump_auth_end(int result);
+/* Built-in endpoint shutdown joins the primary before final checked OFF. */
+int tb132fu_primary_pump_shutdown(void);
 /* Cached probe reads: observer does not perform I2C or alter health. */
 int tb132fu_charge_pump_fingerprint(struct tb132fu_charge_pump_fingerprint *out);
 /* The primary admits new PREPARE only at authenticated ordinary 5V with

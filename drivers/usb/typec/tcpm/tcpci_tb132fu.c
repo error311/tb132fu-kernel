@@ -981,7 +981,7 @@ static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
  struct i2c_client *client;
  struct fitted_tcpc *m;
  u64 irq;
- int ret = -ENODEV, level;
+ int ret = -ENODEV, level, transport_error = 0;
  if (!out || (request && !expected)) return -EINVAL;
  memset(out, 0, sizeof(*out));
  node = of_find_node_by_path(FITTED_NODE);
@@ -1000,16 +1000,27 @@ static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
  if (ret) goto unlock;
  irq = atomic64_read(&m->irq_count);
  level = gpiod_get_value_cansleep(m->alert_gpio);
- if (level <= 0) { ret = level ?: -EAGAIN; goto unlock; }
+ if (level <= 0) {
+  ret = level ?: -EAGAIN;
+  if (level < 0) transport_error = level;
+  goto unlock;
+ }
  if (request)
   ret = tcpm_tb132fu_pps_request(tcpci_get_tcpm_port(m->port), expected, enable, mv, ma, out);
  else ret = tcpm_tb132fu_pps_snapshot(tcpci_get_tcpm_port(m->port), out);
+ transport_error = out->transport_error;
  level = gpiod_get_value_cansleep(m->alert_gpio);
+ if (level < 0 && !transport_error) transport_error = level;
  if (!ret && (level <= 0 || (!request && irq != atomic64_read(&m->irq_count)))) ret = level < 0 ? level : -ESTALE;
  if (!ret && atomic_read(&m->first_error)) ret = atomic_read(&m->first_error);
  if (!ret && out->source.owner_epoch != m->owner_epoch) ret = -ESTALE;
- if (ret) memset(out, 0, sizeof(*out));
 unlock:
+ if (ret) {
+  int first = atomic_read(&m->first_error);
+  if (first) transport_error = first;
+  memset(out, 0, sizeof(*out));
+  out->transport_error = transport_error;
+ }
  mutex_unlock(&m->lifetime);
 done:
  device_unlock(&client->dev); put_device(&client->dev); return ret;

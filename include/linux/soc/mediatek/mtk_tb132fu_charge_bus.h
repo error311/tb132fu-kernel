@@ -19,5 +19,9 @@ void tb132fu_charge_bus_release(bool clean);
 void tb132fu_charge_bus_fault(int error);
 u64 tb132fu_charge_bus_quarantine_since(void);
 bool tb132fu_charge_bus_test_aborted(void);
+/* Active-test stop reason; expiry and explicit cancellation are distinct. */
+int tb132fu_charge_bus_test_result(void);
+/* Atomically capture the stop cause and retire this task's quiet test. */
+int tb132fu_charge_bus_test_finish(bool clean);
 bool tb132fu_charge_bus_auto_active(void);
 #endif

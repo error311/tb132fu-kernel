@@ -60,22 +60,29 @@ struct tb132fu_flash_supply_lease {
 	bool published, prepared, usb_source;
 };
 enum tb132fu_charge_owner { TB132FU_CHARGE_NONE, TB132FU_CHARGE_FINITE, TB132FU_CHARGE_AUTO };
+enum tb132fu_charge_retirement { TB132FU_RETIRE_NONE, TB132FU_RETIRE_SOURCE,
+                                TB132FU_RETIRE_DETECTOR };
 struct tb132fu_charge_policy {
  enum tb132fu_charge_owner owner;
  bool auto_enabled, auto_pending, auto_suppressed;
  u64 auto_session, auto_expires_ns, health_deadline_ns, health_cycles, auto_suppress_generation;
  int auto_wait_error;
  bool auto_persistent, startup_qualifying, complete, recharge, thermal_hold, jeita_initialized;
- bool pm_preparing, pm_servicing, pm_registered;
+ bool pm_preparing, pm_servicing, pm_registered, source_registered;
  unsigned int jeita, policy_cv_uV, policy_aicr_uA, policy_ichg_uA, ieoc_uA;
  int thermal_max_mC, battery_uV, battery_current_mA, completion_cv_uV;
  u64 completions, recharges;
  struct alarm alarm;
  struct notifier_block pm_notifier;
+ struct notifier_block source_notifier;
+ struct device_node *source_node;
  struct tb132fu_sink_snapshot source;
  struct tb132fu_pps_snapshot pps;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
  bool cp_hz_owned;
+ enum tb132fu_charge_retirement retirement;
+ u64 retirement_until_ns;
+ int retirement_reason;
  struct task_struct *hz_adc_owner;
  u8 cp_hz_before;
  unsigned int cp_phase, cp_limit_mA;
@@ -89,6 +96,9 @@ struct tb132fu_charge_policy {
  wait_queue_head_t qualification_wait;
  atomic_t bc12_events;
  bool classified_mode, classified, bc12_running, bc12_irq_owned, configured_pc;
+ bool bc12_completion_timeout, bc12_clean_timeout, auto_suppress_physical;
+ int bc12_first_error;
+ u64 auto_suppress_epoch, auto_suppress_detach;
  unsigned int bc12_type;
 
  struct delayed_work work;
@@ -104,6 +114,7 @@ struct tb132fu_charge_policy {
  int error, off_error, temperature, capacity, vbus_uV;
  unsigned int user_limit, aicr_before, cv_before, wdt_before, timer_before, cfo_before;
  bool watchdog_qualified, watchdog_owned, watchdog_off_verified, watchdog_inverse_verified, cfo_restore_attempted;
+ bool watchdog_recovering;
  bool requested, owned, active, held, stopping, adc_sampling, adc_retiring, irq_owned;
  u64 vbus_reject_session;
  bool vbus_reject_logged;
@@ -894,6 +905,8 @@ void tb132fu_flash_supply_remove(struct tb132fu_flash_supply *p)
 	mutex_lock(&p->lock); p->dead = true;
 	if (p->lease.published) supply_poison(p, -ENODEV);
  if (p->charge.owned || p->charge.error || p->charge.off_error || p->charge.attachment_owned ||
+     p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.pps.pps_active ||
+     p->charge.retirement != TB132FU_RETIRE_NONE ||
      p->source.owned || p->source.off_error) {
   /* Unverified OFF is terminal quarantine, never clean hardware retirement.
    * IRQ callback has been withdrawn/drained by caller. No dead-regmap I/O. */

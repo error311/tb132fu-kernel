@@ -295,7 +295,8 @@ static int bc12_idle_locked(struct mtu3 *m)
  return 0;
 }
 
-int tb132fu_usb_bc12_run(int (*detect)(void *, u64, bool *), void *context, u64 deadline)
+int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
+ void *context, u64 deadline, struct tb132fu_bc12_result *result)
 {
  struct device_node *node, *phy_node;
  struct platform_device *pdev;
@@ -308,6 +309,8 @@ int tb132fu_usb_bc12_run(int (*detect)(void *, u64, bool *), void *context, u64 
  bool owned = false, irq_off = false, phy_dirty = false, detector_off = true;
  struct attachment_state lease = {};
  u64 now = ktime_get_boottime_ns();
+ if (!result) return -EINVAL;
+ memset(result, 0, sizeof(*result));
  if (!detect || deadline <= now || deadline - now > 3 * NSEC_PER_SEC)
   return -EINVAL;
  node = of_find_node_by_path("/usb0@11201000");
@@ -355,6 +358,7 @@ int tb132fu_usb_bc12_run(int (*detect)(void *, u64, bool *), void *context, u64 
  if (!ret) { detector_off = false; ret = detect(context, deadline, &detector_off); }
  if (!ret && ktime_get_boottime_ns() >= deadline) ret = -ETIME;
 restore:
+ result->operation_error = ret;
  if (!detector_off) inverse = -EUCLEAN;
  else if (phy_dirty) inverse = phy_set_mode_ext(phy, PHY_MODE_USB_DEVICE, 2);
  if (owned && !inverse) {
@@ -382,6 +386,9 @@ restore:
   * Normal removal stops USB before PHY exit. Never claim clean restoration. */
  if (inverse) dev_err(&pdev->dev, "BC12 inverse=%d first=%d; USB quarantined\n", inverse, ret);
  if (irq_off) enable_irq(m->irq);
+ result->inverse_error = inverse;
+ result->detector_off = detector_off;
+ result->inverse_complete = owned && !inverse && detector_off;
  ret = ret ?: inverse;
 held_out:
  device_unlock(phy->dev.parent);
@@ -396,6 +403,13 @@ pm_out:
  pm_runtime_put(&pdev->dev);
 device_out:
  device_unlock(&pdev->dev); put_device(&pdev->dev); return ret;
+}
+/* Retain the exported legacy ABI; the fitted primary consumes the richer
+ * result so an operational detector timeout cannot hide a failed inverse. */
+int tb132fu_usb_bc12_run(int (*detect)(void *, u64, bool *), void *context, u64 deadline)
+{
+ struct tb132fu_bc12_result result;
+ return tb132fu_usb_bc12_run_report(detect, context, deadline, &result);
 }
 EXPORT_SYMBOL_GPL(tb132fu_usb_bc12_run);
 

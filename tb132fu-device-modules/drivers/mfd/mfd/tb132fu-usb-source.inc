@@ -77,6 +77,7 @@ static int tb_source_enable(struct regulator_dev *rdev)
 		 p->lease.owner || p->lease.prepared || p->lease.published ||
 		 p->charge.qualifying || p->charge.cp_qualifying ||
 		 p->charge.cp_auth_reserved ||
+		 p->charge.retirement != TB132FU_RETIRE_NONE ||
 		 (p->charge.owned && p->charge.owner != TB132FU_CHARGE_AUTO))
 		ret = -EBUSY;
 	if (!ret)
@@ -161,7 +162,8 @@ out:
 	mutex_unlock(&p->lock);
 	if (ret && !READ_ONCE(s->owned) && !READ_ONCE(s->reserved) &&
 	    !READ_ONCE(s->stopping) && !READ_ONCE(p->charge.stopping) &&
-	    (READ_ONCE(p->charge.owned) || READ_ONCE(p->charge.auto_enabled)))
+	    (READ_ONCE(p->charge.owned) || READ_ONCE(p->charge.auto_enabled) ||
+	     READ_ONCE(p->charge.retirement) != TB132FU_RETIRE_NONE))
 		mod_delayed_work(system_wq, &p->charge.work, 0);
 	return ret;
 }

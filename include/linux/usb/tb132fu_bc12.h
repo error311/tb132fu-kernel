@@ -7,6 +7,12 @@
  * PMU lock must not be held by caller or across waits. No USB transport survives
  * this lease; no data connection or outstanding DMA is forcibly retired. */
 int tb132fu_usb_bc12_run(int (*detect)(void *, u64, bool *), void *context, u64 deadline);
+struct tb132fu_bc12_result {
+ int operation_error, inverse_error;
+ bool detector_off, inverse_complete;
+};
+int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
+ void *context, u64 deadline, struct tb132fu_bc12_result *result);
 struct tcpm_port;
 struct tb132fu_sink_snapshot { u64 owner_epoch, generation; u32 current_mA; };
 int tcpm_tb132fu_sink_snapshot(struct tcpm_port *, struct tb132fu_sink_snapshot *);

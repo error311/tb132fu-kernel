@@ -11,6 +11,50 @@ static int charge_hz_check(struct tb132fu_flash_supply *p);
 static int charge_pump_entry_sample(struct tb132fu_flash_supply *p,
                                     struct tb132fu_charge_pump_sample *s);
 static int charge_cp_qualification_admit(struct tb132fu_flash_supply *p);
+static int charge_buck_restore(struct tb132fu_flash_supply *p);
+
+/* This is an unfinished inverse owned by the existing primary policy, not
+ * a charging grant or a generic retryable errno. The producer sets the stage
+ * only after actual local OFF; every caller must keep its backing reachable. */
+static bool charge_inverse_pending(struct tb132fu_flash_supply *p, int result)
+{
+ return result == -EINPROGRESS && p->charge.retirement != TB132FU_RETIRE_NONE;
+}
+
+static int charge_retirement_wait(struct tb132fu_flash_supply *p,
+ enum tb132fu_charge_retirement stage, int reason)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+
+ if (c->cp_owned || c->cp_active || c->active || p->lease.published ||
+     p->source.owned || p->source.active)
+  return -EUCLEAN;
+ if (stage == TB132FU_RETIRE_SOURCE &&
+     (c->owned || c->watchdog_owned || c->irq_owned || c->bc12_irq_owned ||
+      tb132fu_charge_bus_quarantine_since()))
+  return -EUCLEAN;
+ c->retirement = stage;
+ if (!c->retirement_until_ns)
+  c->retirement_until_ns = ktime_get_boottime_ns() + 4 * NSEC_PER_SEC;
+ if (!c->retirement_reason)
+  c->retirement_reason = reason;
+ __pm_stay_awake(c->wake);
+ return -EINPROGRESS;
+}
+
+static void charge_retirement_complete(struct tb132fu_charge_policy *c)
+{
+ c->retirement = TB132FU_RETIRE_NONE;
+ c->retirement_until_ns = 0;
+ c->retirement_reason = 0;
+}
+
+static bool charge_source_transition(const struct tb132fu_pps_snapshot *s,
+ int result)
+{
+ return !s->transport_error && (result == -ENOLINK || result == -ESTALE ||
+        result == -EAGAIN || result == -EBUSY);
+}
 
 static bool charge_manual_boot;
 static int __init charge_boot_policy(char *value)
@@ -325,6 +369,11 @@ static void charge_pc_policy(struct tb132fu_charge_policy *c,
  if (c->pc_epoch != source->source.owner_epoch ||
      c->pc_physical_detach != source->physical_detach) {
   c->pc_limited = false;
+  c->cp_taper = false;
+  c->cp_taper_since_ns = 0;
+  if (c->auto_suppress_physical) {
+   c->auto_suppressed = c->auto_suppress_physical = false;
+  }
   c->pc_epoch = source->source.owner_epoch;
   c->pc_physical_detach = source->physical_detach;
  }
@@ -450,7 +499,9 @@ static int charge_qualification_wait(struct tb132fu_flash_supply *p, u64 until)
  int ret;
  for (;;) {
   now = ktime_get_boottime_ns();
-  if (atomic_read(&c->qualification_cancel) || tb132fu_charge_bus_test_aborted() ||
+  ret = tb132fu_charge_bus_test_result();
+  if (ret) return ret;
+  if (atomic_read(&c->qualification_cancel) ||
       READ_ONCE(p->dead) || READ_ONCE(c->stopping) || READ_ONCE(c->pm_preparing) ||
       (READ_ONCE(c->startup_qualifying) && (!READ_ONCE(c->auto_enabled) || now >= charge_auto_until(c))))
    return -ECANCELED;
@@ -553,27 +604,43 @@ static int charge_hz_check(struct tb132fu_flash_supply *p)
  if (!ret && (v & BIT(7))) ret = -EBUSY;
  return ret;
 }
-static int charge_hz_restore(struct tb132fu_flash_supply *p)
+static bool charge_pps_origin_equal(const struct tb132fu_pps_snapshot *a,
+ const struct tb132fu_pps_snapshot *b)
+{
+ return a->source.owner_epoch == b->source.owner_epoch &&
+        a->boundary == b->boundary && a->caps_generation == b->caps_generation &&
+        a->physical_detach == b->physical_detach;
+}
+
+/* A transition result is explicitly separate from an ADC/I2C/inverse error.
+ * Only the former may retain OFF/HZ ownership for a fresh source observation. */
+static int charge_hz_restore(struct tb132fu_flash_supply *p, bool *pending,
+ bool *changed, bool *present)
 {
  struct tb132fu_charge_policy *c = &p->charge;
- struct tb132fu_pps_snapshot source, after;
+ struct tb132fu_pps_snapshot source = {}, after = {};
  unsigned int v;
  int ret, online, i;
+
+ *pending = false;
  if (!c->cp_hz_owned) return 0;
  if (c->cp_owned || c->cp_active || p->lease.published) return -EBUSY;
  ret = tb132fu_charge_pump_check_off();
- if (ret) return ret;
- ret = charge_off(p);
+ if (!ret) ret = charge_off(p);
  if (ret) return ret;
  online = supply_usb(p);
  if (online < 0) return online;
+ *present = online;
  if (online) {
   if (tb132fu_charge_bus_quarantine_since()) return -EHOSTDOWN;
   ret = tb132fu_fitted_pps_snapshot(&source);
-  if (ret) return ret;
-  /* Retire PMU HZ against the current fixed source. A retired PPS session
-   * must not prevent OFF cleanup after a healthy replacement/publication. */
+  if (ret) {
+   *pending = charge_source_transition(&source, ret);
+   return source.transport_error ?: ret;
+  }
   if (source.pps_active || source.voltage_mV != 5000) return -ESTALE;
+  if (!charge_pps_origin_equal(&source, &c->pps) ||
+      source.source.generation != c->pps.source.generation) *changed = true;
   if (c->hz_adc_owner || c->adc_sampling || p->irq_owned || p->lease.prepared ||
       p->lease.owner || p->lease.counted_ticket || p->lease.caller_ticket) return -EBUSY;
   for (i = S_ADC; i < S_COUNT; i++)
@@ -581,13 +648,20 @@ static int charge_hz_restore(struct tb132fu_flash_supply *p)
   c->hz_adc_owner = current;
   ret = charge_adc(p);
   c->hz_adc_owner = NULL;
-  if (ret) return ret;
+  if (ret) return ret; /* A real measurement/owner/inverse refusal stays hard. */
   ret = tb132fu_fitted_pps_snapshot(&after);
-  if (ret) return ret;
-  if (after.pps_active || after.voltage_mV != 5000 ||
-      after.source.owner_epoch != source.source.owner_epoch ||
-      after.source.generation != source.source.generation ||
-      after.boundary != source.boundary || after.caps_generation != source.caps_generation) return -ESTALE;
+  if (ret) {
+   *pending = charge_source_transition(&after, ret);
+   return after.transport_error ?: ret;
+  }
+  if (after.pps_active || after.voltage_mV != 5000) return -ESTALE;
+  if (!charge_pps_origin_equal(&after, &source) ||
+      after.source.generation != source.source.generation) {
+   *changed = true; *pending = true;
+   return -ESTALE;
+  }
+ } else {
+  *changed = true;
  }
  ret = regmap_read(p->map,0x11,&v);
  if (!ret && (v & (BIT(3) | BIT(0)))) ret = -EUCLEAN;
@@ -595,54 +669,145 @@ static int charge_hz_restore(struct tb132fu_flash_supply *p)
  if (!ret) c->cp_hz_owned = false;
  return ret;
 }
-static int charge_joint_stop(struct tb132fu_flash_supply *p)
+
+/* No source-publication sleep: a transitional observation hands the checked
+ * OFF inverse to the existing worker. This keeps qualifier cancellation inside
+ * its4.5s completion contract. The retained HZ is never reported as retired. */
+static int charge_source_exit(struct tb132fu_flash_supply *p,
+ const struct tb132fu_pps_snapshot *initial,
+ const struct tb132fu_pps_snapshot *expected, bool *pending,
+ bool *returned, bool *changed)
+{
+ struct tb132fu_pps_snapshot before = {}, after = {};
+ bool present = true;
+ int ret, online;
+
+ *pending = false; *returned = false; *changed = false;
+ ret = tb132fu_fitted_pps_snapshot(&before);
+ online = 1;
+ if (ret == -ENOLINK && !before.transport_error) {
+  online = supply_usb(p);
+  if (online < 0) return online;
+ }
+ if (ret == -ENOLINK && !before.transport_error && !online) {
+  memset(&p->charge.pps,0,sizeof(p->charge.pps));
+  present = false; *changed = true;
+ } else {
+  if (ret) {
+   *pending = charge_source_transition(&before,ret);
+   return before.transport_error ?: ret;
+  }
+  *changed = !charge_pps_origin_equal(&before,initial) ||
+             before.source.generation != expected->source.generation;
+  if (!charge_pps_origin_equal(&before,initial) &&
+      (before.pps_active || before.voltage_mV != 5000)) return -ESTALE;
+  if (before.pps_active) {
+   ret = tb132fu_fitted_pps_request(&before,false,5000,3000,&after);
+   if (ret) {
+    *pending = charge_source_transition(&after,ret) ||
+               (!after.transport_error && ret == -ETIMEDOUT);
+    return after.transport_error ?: ret;
+   }
+   ret = charge_pps_accept(p,&before,&after);
+   if (ret) { *pending = ret == -ESTALE; return ret; }
+   if (after.pps_active || after.voltage_mV != 5000) return -EUCLEAN;
+   before = after;
+  } else if (before.voltage_mV != 5000) return -ESTALE;
+  p->charge.pps = before;
+ }
+ ret = charge_hz_restore(p,pending,changed,&present);
+ if (!ret) {
+  *returned = present;
+  if (!present) memset(&p->charge.pps,0,sizeof(p->charge.pps));
+ }
+ return ret;
+}
+static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
+ bool retire_bank, const struct tb132fu_pps_snapshot *initial,
+ const struct tb132fu_pps_snapshot *expected, bool *returned_out, bool *changed_out)
 {
  struct tb132fu_charge_policy *c = &p->charge;
- struct tb132fu_pps_snapshot before, after;
- bool resume = c->requested && c->auto_enabled && c->owned && c->owner == TB132FU_CHARGE_AUTO;
- int ret = 0, online;
- if (!c->cp_owned && !c->cp_hz_owned && !c->pps.pps_active) return 0;
+ struct tb132fu_pps_snapshot old = c->pps;
+ bool pending = false, returned = false, changed = false;
+ bool resume = c->requested && c->auto_enabled && c->owned &&
+               c->owner == TB132FU_CHARGE_AUTO;
+ u64 now, until;
+ int ret = 0;
+
+ if (returned_out) *returned_out = false;
+ if (changed_out) *changed_out = false;
+ if (!c->cp_owned && !c->cp_hz_owned && !c->pps.pps_active) {
+  ret = retire_bank ? charge_buck_restore(p) : 0;
+  if (!ret) charge_retirement_complete(c);
+  return ret;
+ }
+ c->retirement = TB132FU_RETIRE_NONE;
  c->cp_taper_since_ns = 0;
  c->cp_phase = CHARGE_PUMP_RETURN5;
  if (c->cp_owned) {
   ret = tb132fu_charge_bus_quarantine_since() ? tb132fu_charge_pump_emergency_off() :
-        tb132fu_charge_pump_stop(c->auto_session, c->cp_epoch, c->cp_generation);
+        tb132fu_charge_pump_stop(c->auto_session,c->cp_epoch,c->cp_generation);
   if (!ret) ret = tb132fu_charge_pump_check_off();
-  if (ret) { c->cp_error = c->cp_error ?: ret; c->cp_phase = CHARGE_PUMP_FAULT; return ret; }
+  if (ret) goto fault;
   c->cp_owned = c->cp_active = c->cp_switching = false;
  }
- /* A terminal bus fault cannot negotiate while in its inverse grant. Retain
-  * HZ and ownership on high voltage; only true detach can retire HZ here. */
- if (tb132fu_charge_bus_quarantine_since())
-  return c->cp_hz_owned ? charge_hz_restore(p) : 0;
- if (c->pps.pps_active) {
-  ret = tb132fu_fitted_pps_snapshot(&before);
-  if (ret) {
-   online = supply_usb(p);
-   if (!online) { memset(&c->pps, 0, sizeof(c->pps)); ret = 0; }
-  } else if (before.source.owner_epoch != c->pps.source.owner_epoch || before.boundary != c->pps.boundary) {
-   ret = before.pps_active || before.voltage_mV != 5000 ? -ESTALE : 0;
-   if (!ret) c->pps = before;
-  } else {
-   ret = tb132fu_fitted_pps_request(&before, false, 5000, 3000, &after);
-   if (!ret) ret = charge_pps_accept(p, &before, &after);
-   if (!ret && (after.pps_active || after.voltage_mV != 5000)) ret = -EUCLEAN;
+ ret = charge_off(p);
+ if (ret) goto fault;
+ if (tb132fu_charge_bus_quarantine_since()) {
+  /* Only charge_watchdog_off's task-owned recovery may finish this local
+   * physical inverse. Keep logical quarantine and the ledger until its CFO
+   * and attachment-IRQ inverse are proven. Never negotiate on a fault grant. */
+  if (!c->watchdog_recovering) { ret = -EHOSTDOWN; goto fault; }
+  ret = charge_buck_restore(p);
+  if (ret) goto fault;
+  if (c->cp_hz_owned || c->pps.pps_active) {
+   ret = supply_usb(p);
+   if (ret) { ret = ret < 0 ? ret : -EHOSTDOWN; goto fault; }
+   ret = charge_hz_restore(p,&pending,&changed,&returned);
+   if (ret) goto fault;
+   memset(&c->pps,0,sizeof(c->pps));
   }
-  /* The owned HZ inverse admits and verifies its own cleanup ADC. */
-  if (!ret && !c->cp_hz_owned && supply_usb(p) == 1) {
-   /* This checked fixed-5V observation retires an already OFF pump after
-    * STOP; it never authorizes another charging enable or health renewal.
-    */
-   c->adc_retiring = true;
-   ret = charge_adc(p);
-   c->adc_retiring = false;
-  }
-  if (!ret && resume && c->auto_enabled && !atomic_read(&c->irq_error)) c->requested = true;
+  charge_retirement_complete(c);
+  return 0;
  }
- if (!ret) ret = charge_hz_restore(p);
- if (!ret) c->cp_phase = c->cp_taper ? CHARGE_PUMP_TAPER : CHARGE_PUMP_IDLE;
- else { c->cp_error = c->cp_error ?: ret; c->cp_phase = CHARGE_PUMP_FAULT; }
+ /* Keep the known ordinary-buck continuation only if its actual health
+  * permission reserves the full2s return plus paired ADC/IRQ/renewal work.
+  * Otherwise retire its real ledger/watchdog before any source wait. */
+ now = ktime_get_boottime_ns();
+ until = c->owner == TB132FU_CHARGE_AUTO ? c->health_deadline_ns : c->deadline_ns;
+ if (retire_bank || (c->owned && (until <= now || until-now < 4*NSEC_PER_SEC))) {
+  ret = charge_buck_restore(p);
+  if (ret) return ret;
+ }
+ ret = charge_source_exit(p,initial ?: &old,expected ?: &old,
+                          &pending,&returned,&changed);
+ if (ret && pending) {
+  /* Never leave a live production6/8s lease to expire while TCPM publishes
+   * its new attachment. Actual OFF/field/IRQ/watchdog inverse comes first. */
+  int local = charge_buck_restore(p);
+  if (local) return local;
+  ret = charge_retirement_wait(p,TB132FU_RETIRE_SOURCE,ret);
+  if (returned_out) *returned_out = false;
+  if (changed_out) *changed_out = true; /* This trial cannot prove continuity. */
+  return ret;
+ }
+ if (ret) goto fault;
+ charge_retirement_complete(c);
+ c->cp_phase = c->cp_taper ? CHARGE_PUMP_TAPER : CHARGE_PUMP_IDLE;
+ if (resume && c->owned && c->auto_enabled && !atomic_read(&c->irq_error))
+  c->requested = true;
+ if (returned_out) *returned_out = returned;
+ if (changed_out) *changed_out = changed;
+ return 0;
+fault:
+ c->cp_error = c->cp_error ?: ret;
+ c->cp_phase = CHARGE_PUMP_FAULT;
  return ret;
+}
+
+static int charge_joint_stop(struct tb132fu_flash_supply *p)
+{
+ return charge_joint_stop_mode(p,false,NULL,NULL,NULL,NULL);
 }
 static int charge_restore(struct tb132fu_flash_supply *p);
 /* Terminal fault recovery begins only after last transfer plus9s. Prove both
@@ -666,7 +831,11 @@ static int charge_watchdog_off(struct tb132fu_flash_supply *p)
   if (!ret && (v & BIT(3))) ret = regmap_write(p->map, 0xd4, BIT(3));
   if (!ret) ret = regmap_read(p->map, 0xd4, &v);
   if (!ret && (v & BIT(3))) ret = -EIO;
-  if (!ret) ret = charge_restore(p);
+  if (!ret) {
+   p->charge.watchdog_recovering = true;
+   ret = charge_restore(p);
+   p->charge.watchdog_recovering = false;
+  }
   if (!ret) {
    p->charge.cfo_restore_attempted = true;
    ret = charge_checked(p, 0x12, BIT(1), p->charge.cfo_before);
@@ -694,37 +863,89 @@ static int charge_watchdog_off(struct tb132fu_flash_supply *p)
  return ret;
 }
 
-static int charge_restore(struct tb132fu_flash_supply *p)
+static int charge_buck_restore(struct tb132fu_flash_supply *p)
 {
- int i, ret = charge_joint_stop(p);
- if (!ret) ret = charge_off(p);
+ struct tb132fu_charge_policy *c = &p->charge;
+ int i, ret = charge_off(p);
+
  if (ret) return ret;
- if (p->charge.bc12_running) return -EINPROGRESS;
- if (p->charge.bc12_irq_owned) {
-  ret = p->ops.bc12_irqs(p->context, false);
+ if (!c->owned)
+  return c->watchdog_owned || c->irq_owned || c->bc12_irq_owned ? -EUCLEAN : 0;
+ if (c->bc12_running)
+  return charge_retirement_wait(p,TB132FU_RETIRE_DETECTOR,-EINPROGRESS);
+ if (c->bc12_irq_owned) {
+  ret = p->ops.bc12_irqs(p->context,false);
   if (ret) return ret;
-  p->charge.bc12_irq_owned = false;
+  c->bc12_irq_owned = false;
  }
- /* Limits restore while OFF; prior enable is deliberately never replayed. */
- for (i = ARRAY_SIZE(charge_fields) - 1; i >= 0; i--) {
-  unsigned int target = p->charge.fields[i].before;
+ /* Same checked ledger inverse; never replay an earlier CHG_EN. */
+ for (i = ARRAY_SIZE(charge_fields)-1; i >= 0; i--) {
+  unsigned int target = c->fields[i].before;
   if (!i) target &= ~BIT(0);
-  ret = charge_update(p, i, target);
+  ret = charge_update(p,i,target);
   if (ret) return ret;
  }
- if (p->charge.irq_owned) {
-  ret = p->ops.charge_irqs(p->context, false);
+ if (c->irq_owned) {
+  ret = p->ops.charge_irqs(p->context,false);
   if (ret) return ret;
-  p->charge.irq_owned = false;
+  c->irq_owned = false;
  }
  ret = charge_watchdog_restore(p);
  if (ret) return ret;
- if (tb132fu_charge_bus_quarantine_since()) return 0;
- p->charge.owned = false;
- p->charge.owner = TB132FU_CHARGE_NONE;
- p->charge.health_deadline_ns = 0;
- if ((!p->charge.auto_enabled || p->charge.auto_persistent) && !p->charge.auto_pending) __pm_relax(p->charge.wake);
+ if (tb132fu_charge_bus_quarantine_since())
+  return c->watchdog_recovering ? 0 : -EHOSTDOWN;
+ c->owned = false; c->owner = TB132FU_CHARGE_NONE;
+ c->requested = false; c->health_deadline_ns = 0;
+ if (!c->cp_hz_owned && !c->pps.pps_active &&
+     (!c->auto_enabled || c->auto_persistent) && !c->auto_pending)
+  __pm_relax(c->wake);
  return 0;
+}
+
+static int charge_restore(struct tb132fu_flash_supply *p)
+{
+ return charge_joint_stop_mode(p,true,NULL,NULL,NULL,NULL);
+}
+
+static void charge_retirement_rearm(struct tb132fu_flash_supply *p)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+
+ if (c->retirement == TB132FU_RETIRE_NONE) return;
+ __pm_stay_awake(c->wake);
+ /* Only this bounded burst polls. After it, a real source notification or
+  * explicit continued inverse resumes the retained transaction. */
+ if (!c->stopping && !c->pm_preparing && !p->dead && !p->poisoned &&
+     ktime_get_boottime_ns() < c->retirement_until_ns)
+  mod_delayed_work(system_wq,&c->work,msecs_to_jiffies(100));
+}
+
+/* Called under the existing supplier lock, before environment refresh or a
+ * successor AUTO owner. Returning true means this work item handled only the
+ * old inverse; a new admission is a separate, fresh work item. */
+static bool charge_retirement_service(struct tb132fu_flash_supply *p)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+ int ret;
+
+ if (c->retirement == TB132FU_RETIRE_NONE) return false;
+ if (p->dead || p->poisoned || c->stopping ||
+     (c->pm_preparing && !c->pm_servicing)) return true;
+ ret = charge_restore(p);
+ if (charge_inverse_pending(p,ret)) {
+  charge_retirement_rearm(p);
+ } else if (ret) {
+  c->off_error = ret;
+  charge_error(p,ret);
+  supply_poison(p,ret);
+ } else {
+  c->requested = false; c->classified = false;
+  if (c->auto_enabled && !c->error && !c->pm_preparing)
+   mod_delayed_work(system_wq,&c->work,0);
+  else if (!c->auto_pending && !c->cp_hz_owned && !c->owned)
+   __pm_relax(c->wake);
+ }
+ return true;
 }
 
 #include "tb132fu-primary-bc12.inc"
@@ -797,6 +1018,7 @@ static bool charge_detached_idle(struct tb132fu_flash_supply *p)
  bool quiet;
 
  lockdep_assert_held(&p->lock);
+ if (c->retirement != TB132FU_RETIRE_NONE) return false;
  quiet = c->auto_enabled && c->auto_persistent &&
   c->attachment_owned && !c->attachment_blocked && !c->attachment_starting &&
   !p->dead && !p->poisoned && !c->stopping && !c->testing &&
@@ -852,17 +1074,31 @@ static bool charge_auto_wait(int error)
 }
 static int charge_auto_retire(struct tb132fu_flash_supply *p, int reason)
 {
+ bool clean_timeout = reason == -ETIMEDOUT && p->charge.bc12_clean_timeout;
  int ret;
+ /* This flag identifies only the detector's own completion timeout. An
+  * identically numbered I2C/PHY/inverse error below must remain fatal. */
+ p->charge.bc12_clean_timeout = false;
  p->charge.requested = false;
  ret = charge_restore(p);
- if (ret) { charge_error(p, ret); return ret; }
+ if (ret) {
+  if (charge_inverse_pending(p,ret)) charge_retirement_rearm(p);
+  else charge_error(p, ret);
+  return ret;
+ }
  p->charge.classified = false;
  p->charge.auto_wait_error = reason;
  if (p->charge.auto_enabled && !p->charge.auto_persistent)
   hrtimer_start(&p->charge.timer, ns_to_ktime(p->charge.auto_expires_ns), HRTIMER_MODE_ABS);
  if (reason == -EOPNOTSUPP) {
   p->charge.auto_suppressed = true;
+  p->charge.auto_suppress_physical = false;
   p->charge.auto_suppress_generation = atomic64_read(&p->charge.attachment_generation);
+ }
+ if (clean_timeout) {
+  p->charge.auto_suppressed = p->charge.auto_suppress_physical = true;
+  p->charge.auto_suppress_epoch = p->charge.pps.source.owner_epoch;
+  p->charge.auto_suppress_detach = p->charge.pps.physical_detach;
  }
  return 0;
 }
@@ -887,11 +1123,12 @@ static int charge_flash_pause(struct tb132fu_flash_supply *p)
  if (!ret && (c->owned || c->watchdog_owned || c->irq_owned ||
               c->bc12_irq_owned || c->health_deadline_ns ||
               tb132fu_charge_bus_quarantine_since())) ret = -EUCLEAN;
- if (ret) {
+ if (ret && !charge_inverse_pending(p,ret)) {
   charge_error(p, ret);
   supply_poison(p, ret);
   return ret;
  }
+ if (ret) return ret;
  hrtimer_cancel(&c->timer);
  return 0;
 }
@@ -1376,6 +1613,10 @@ static void charge_work(struct work_struct *work)
      READ_ONCE(p->source.stopping)) return;
  if (READ_ONCE(c->pm_preparing) && !READ_ONCE(c->pm_servicing)) return;
  mutex_lock(&p->lock);
+ if (charge_retirement_service(p)) {
+  mutex_unlock(&p->lock);
+  return;
+ }
  if (charge_detached_idle(p)) {
   mutex_unlock(&p->lock);
   return;
@@ -1408,11 +1649,13 @@ static void charge_work(struct work_struct *work)
    environment = ret;
    mutex_lock(&p->lock);
    if ((c->owner != TB132FU_CHARGE_AUTO && c->requested) ||
-       (c->owner == TB132FU_CHARGE_AUTO && !charge_auto_wait(ret))) charge_error(p, ret);
+       (c->owner == TB132FU_CHARGE_AUTO && !charge_auto_wait(ret) &&
+        !(ret == -ETIMEDOUT && c->bc12_clean_timeout))) charge_error(p, ret);
    mutex_unlock(&p->lock);
   }
  }
  mutex_lock(&p->lock);
+ if (charge_retirement_service(p)) goto out;
  if (c->stopping || p->dead || c->attachment_starting || c->testing || (c->pm_preparing && !c->pm_servicing)) goto out;
  now = ktime_get_boottime_ns();
  automatic = c->owner == TB132FU_CHARGE_AUTO;
@@ -1432,7 +1675,8 @@ static void charge_work(struct work_struct *work)
  }
  if (!c->owned && p->poisoned) { retire_attachment = true; goto out; }
  events = charge_attachment_take(c, &generation);
- if (c->auto_suppressed && generation != c->auto_suppress_generation) c->auto_suppressed = false;
+ if (c->auto_suppressed && !c->auto_suppress_physical &&
+     generation != c->auto_suppress_generation) c->auto_suppressed = false;
  if (events || generation != c->attachment_seen ||
      (!p->charge_presence_valid && c->owner == TB132FU_CHARGE_NONE &&
       !c->owned && !c->auto_pending && !c->cp_owned &&
@@ -1505,14 +1749,18 @@ static void charge_work(struct work_struct *work)
   }
  }
  if (!c->requested || (automatic && (environment || c->held || c->complete))) {
-  if (automatic && environment && !charge_auto_wait(environment))
+  if (automatic && environment && !charge_auto_wait(environment) &&
+      !(environment == -ETIMEDOUT && c->bc12_clean_timeout))
    charge_error(p, environment);
   if (automatic && environment)
    dev_info_ratelimited(&p->client->dev,
     "AUTO wait stage=ENVIRONMENT result=%d session=%llu active=%u cp=%u\n",
     environment, c->auto_session, c->active, c->cp_active);
   ret = automatic ? charge_auto_retire(p, environment ?: (c->held ? -ERANGE : -ENOLINK)) : charge_restore(p);
-  if (ret) { charge_error(p, ret); goto rearm; }
+  if (ret) {
+   if (!charge_inverse_pending(p,ret)) charge_error(p, ret);
+   goto rearm;
+  }
   if (!c->auto_enabled) hrtimer_cancel(&c->timer);
   goto rearm;
  }
@@ -1525,6 +1773,7 @@ static void charge_work(struct work_struct *work)
   ret = charge_pump_cycle(p);
   if (ret > 0) { ret = 0; goto rearm; }
   if (ret < 0) goto cycle_error;
+  if (!c->owned || c->owner != TB132FU_CHARGE_AUTO) goto rearm;
  }
  cycle_stage = "SAME_SOURCE";
  ret = c->classified_mode ? charge_same_source(p) : 0;
@@ -1566,6 +1815,7 @@ cycle_error:
    cycle_stage, ret, c->auto_session, c->active, c->cp_active);
  /* A provider refresh can overlap STOP and a new finite/FLED owner.
   * The retired AUTO worker must never touch that successor ledger. */
+ if (charge_inverse_pending(p,ret)) goto rearm;
  if (automatic && (!c->owned || c->owner != TB132FU_CHARGE_AUTO)) { ret = 0; goto out; }
  /* A published STOP is cancellation, including a finite caller. Its checked
   * inverse must still succeed; an IRQ/bus or earlier policy error stays fatal.
@@ -1573,7 +1823,7 @@ cycle_error:
  if (ret == -ECANCELED && !READ_ONCE(c->requested) && !c->error &&
      !atomic_read(&c->irq_error) && !tb132fu_charge_bus_quarantine_since()) {
   ret = automatic ? charge_auto_retire(p, ret) : charge_restore(p);
-  if (ret) charge_error(p, ret);
+  if (ret && !charge_inverse_pending(p,ret)) charge_error(p, ret);
   goto rearm;
  }
  if (ret) {
@@ -1583,20 +1833,29 @@ cycle_error:
    charge_error(p, ret);
    if (c->cp_owned || c->cp_hz_owned || c->pps.pps_active) {
     int inverse = charge_joint_stop(p);
-    if (inverse) { c->off_error = inverse; supply_poison(p, inverse); }
+    if (inverse && !charge_inverse_pending(p,inverse)) {
+     c->off_error = inverse; supply_poison(p, inverse);
+    }
    }
    charge_off(p);
   }
  }
 rearm:
+ if (c->retirement != TB132FU_RETIRE_NONE) {
+  charge_retirement_rearm(p);
+  goto out;
+ }
  if (charge_detached_idle(p)) goto out;
  if (c->auto_persistent && c->auto_enabled && !c->stopping && !c->pm_preparing) {
   if (c->active || c->cp_active) alarm_start_relative(&c->alarm, ns_to_ktime(4 * NSEC_PER_SEC));
-  else if (c->auto_wait_error != -ENOLINK) alarm_start_relative(&c->alarm, ns_to_ktime(30 * NSEC_PER_SEC));
+  else alarm_start_relative(&c->alarm, ns_to_ktime(30 * NSEC_PER_SEC));
  }
  if ((c->owned || c->auto_enabled) && !c->stopping && !c->pm_preparing) mod_delayed_work(system_wq, &c->work, msecs_to_jiffies(c->cp_active ? 300 : 1000));
 out:
- if ((!c->owned && !c->auto_enabled && !c->auto_pending) || (c->auto_persistent && !c->auto_pending && (!c->owned || ((c->active || c->cp_active) && !c->error)))) {
+ if (c->retirement == TB132FU_RETIRE_NONE && !c->cp_hz_owned &&
+     ((!c->owned && !c->auto_enabled && !c->auto_pending) ||
+      (c->auto_persistent && !c->auto_pending &&
+       (!c->owned || ((c->active || c->cp_active) && !c->error))))) {
   unsigned long flags;
   spin_lock_irqsave(&c->attachment_lock, flags);
   if (!atomic_read(&c->attachment_events) && !atomic_read(&c->irq_running) &&
@@ -1614,7 +1873,8 @@ out:
   mutex_lock(&p->lock);
   if (acquired) {
    c->auto_wait_error = acquired;
-   if (!charge_auto_wait(acquired)) charge_error(p, acquired);
+   if (charge_inverse_pending(p,acquired)) charge_retirement_rearm(p);
+   else if (!charge_auto_wait(acquired)) charge_error(p, acquired);
   }
   mutex_unlock(&p->lock);
  }
@@ -1657,11 +1917,12 @@ static int charge_pm_event(struct notifier_block *notifier, unsigned long event,
  int ret = NOTIFY_OK;
  if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE || event == PM_RESTORE_PREPARE) {
   WRITE_ONCE(c->pm_preparing, true);
-  charge_qualification_cancel(p);
+  if (charge_qualification_cancel(p)) ret = NOTIFY_BAD;
   cancel_delayed_work_sync(&c->work);
   mutex_lock(&p->lock);
   service = !c->stopping && c->owned && c->owner == TB132FU_CHARGE_AUTO && c->auto_persistent;
-  if ((c->owned || c->cp_owned || c->cp_hz_owned || c->cp_auth_reserved) && !service) ret = NOTIFY_BAD;
+  if (((c->owned || c->cp_owned || c->cp_hz_owned || c->cp_auth_reserved) && !service) ||
+      c->retirement != TB132FU_RETIRE_NONE) ret = NOTIFY_BAD;
   if (atomic_read(&c->attachment_events) || atomic_read(&c->irq_running) ||
       atomic_read(&c->irq_error) ||
       atomic64_read(&c->attachment_generation) != c->attachment_seen)
@@ -1672,18 +1933,22 @@ static int charge_pm_event(struct notifier_block *notifier, unsigned long event,
    c->cp_suspend_pause = true;
    if (c->cp_owned || c->cp_hz_owned || c->pps.pps_active) {
     int inverse = charge_joint_stop(p);
-    if (inverse) charge_error(p, inverse);
+    if (inverse && !charge_inverse_pending(p,inverse)) charge_error(p, inverse);
+    if (inverse || !c->owned) ret = NOTIFY_BAD;
    }
    mutex_unlock(&p->lock);
-   WRITE_ONCE(c->pm_servicing, true);
-   charge_work(&c->work.work);
-   WRITE_ONCE(c->pm_servicing, false);
+   if (ret != NOTIFY_BAD) {
+    WRITE_ONCE(c->pm_servicing, true);
+    charge_work(&c->work.work);
+    WRITE_ONCE(c->pm_servicing, false);
+   }
   }
   mutex_lock(&p->lock);
+  if (c->retirement != TB132FU_RETIRE_NONE || (service && !c->owned)) ret = NOTIFY_BAD;
   if (c->owned && ((!c->active && !c->cp_active) || !tb132fu_charge_bus_auto_active() || c->error)) ret = NOTIFY_BAD;
   if (!charge_detached_idle(p) && c->auto_persistent && c->auto_enabled && !c->error) {
    if (c->active || c->cp_active) alarm_start_relative(&c->alarm, ns_to_ktime(4 * NSEC_PER_SEC));
-   else if (c->auto_wait_error != -ENOLINK) alarm_start_relative(&c->alarm, ns_to_ktime(30 * NSEC_PER_SEC));
+   else alarm_start_relative(&c->alarm, ns_to_ktime(30 * NSEC_PER_SEC));
   }
   if (ret == NOTIFY_BAD) {
    c->pm_preparing = false;
@@ -1705,6 +1970,25 @@ static int charge_pm_event(struct notifier_block *notifier, unsigned long event,
   }
  }
  return ret;
+}
+
+/* TCPM emits a power-supply event when SNK_READY is finally published, even
+ * when the earlier attachment tuple did not change. The callback only queues
+ * the existing owner; no I2C, policy grant or source query runs on this chain. */
+static int charge_source_event(struct notifier_block *notifier,
+ unsigned long event, void *data)
+{
+ struct tb132fu_charge_policy *c = container_of(notifier,struct tb132fu_charge_policy,source_notifier);
+ struct tb132fu_flash_supply *p = container_of(c,struct tb132fu_flash_supply,charge);
+ struct power_supply *psy = data;
+
+ if (event != PSY_EVENT_PROP_CHANGED || !psy ||
+     psy->of_node != c->source_node || READ_ONCE(c->stopping) || READ_ONCE(p->dead) ||
+     (!READ_ONCE(c->auto_enabled) && READ_ONCE(c->retirement) == TB132FU_RETIRE_NONE))
+  return NOTIFY_DONE;
+ __pm_stay_awake(c->wake);
+ mod_delayed_work(system_wq,&c->work,0);
+ return NOTIFY_OK;
 }
 
 static int charge_irq_auth(struct tb132fu_flash_supply *p)
@@ -1839,6 +2123,18 @@ static int charge_init(struct tb132fu_flash_supply *p)
  ret = register_pm_notifier(&p->charge.pm_notifier);
  if (ret) { wakeup_source_unregister(p->charge.wake); p->charge.wake = NULL; return ret; }
  p->charge.pm_registered = true;
+ p->charge.source_node = of_find_node_by_path("/i2c5@11F00000/usb_type_c@4e");
+ ret = p->charge.source_node ? 0 : -ENODEV;
+ p->charge.source_notifier.notifier_call = charge_source_event;
+ if (!ret) ret = power_supply_reg_notifier(&p->charge.source_notifier);
+ if (ret) {
+  unregister_pm_notifier(&p->charge.pm_notifier);
+  p->charge.pm_registered = false;
+  of_node_put(p->charge.source_node); p->charge.source_node = NULL;
+  wakeup_source_unregister(p->charge.wake); p->charge.wake = NULL;
+  return ret;
+ }
+ p->charge.source_registered = true;
  return 0;
 }
 
@@ -1920,10 +2216,13 @@ retry_stop:
   alarm_cancel(&p->charge.alarm);
   p->charge.requested = false; atomic_set(&p->charge.expired, 1);
   if (p->lease.published) ret = cancel_auto && !p->charge.owned ? 0 : -EBUSY;
-  else if (p->charge.owned) ret = p->charge.bc12_running ? charge_off(p) : charge_restore(p);
+  else if (p->charge.owned) ret = charge_restore(p);
   else { ret = charge_joint_stop(p); if (!ret) ret = charge_off(p); }
-  if (ret) { charge_error(p, ret); if (!p->charge.owned) supply_poison(p, ret); }
-  if (p->charge.owned || ret) mod_delayed_work(system_wq, &p->charge.work, 0);
+  if (ret && !charge_inverse_pending(p,ret)) {
+   charge_error(p, ret); if (!p->charge.owned) supply_poison(p, ret);
+  }
+  if (charge_inverse_pending(p,ret)) charge_retirement_rearm(p);
+  else if (p->charge.owned || ret) mod_delayed_work(system_wq, &p->charge.work, 0);
   else { hrtimer_cancel(&p->charge.timer); if (!p->charge.auto_pending) __pm_relax(p->charge.wake); }
   goto out;
  }
@@ -1933,6 +2232,7 @@ retry_stop:
       ktime_get_boottime_ns() >= charge_auto_until(&p->charge)) { ret = -ECANCELED; goto out; }
  } else if (p->charge.auto_enabled || p->charge.auto_pending) { ret = -EBUSY; goto out; }
  if (!p->charge.watchdog_qualified || p->poisoned || p->charge.error || p->charge.owned ||
+     p->charge.retirement != TB132FU_RETIRE_NONE ||
      p->charge.cp_owned || p->charge.cp_hz_owned || p->lease.published) {
   ret = p->charge.error ?: -EBUSY; goto out;
  }
@@ -1952,7 +2252,8 @@ retry_stop:
  p->charge.owned = true; p->charge.owner = auto_session ? TB132FU_CHARGE_AUTO : TB132FU_CHARGE_FINITE;
  __pm_stay_awake(p->charge.wake);
  p->charge.requested = true; p->charge.held = false;
- p->charge.classified_mode = classify; p->charge.classified = false; p->charge.configured_pc = false; p->charge.pd_source = false; p->charge.cp_taper = false;
+ p->charge.classified_mode = classify; p->charge.classified = false; p->charge.configured_pc = false; p->charge.pd_source = false;
+ if (!auto_session) p->charge.cp_taper = false;
  p->charge.bc12_type = 0; atomic_set(&p->charge.bc12_events, 0);
  atomic_set(&p->charge.expired, 0);
  p->charge.deadline_ns = ktime_get_boottime_ns() + seconds * NSEC_PER_SEC;
@@ -2117,10 +2418,18 @@ int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
 
 static void charge_shutdown(struct tb132fu_flash_supply *p)
 {
- tb_source_shutdown(p);
+ u64 until;
+ int inverse;
+
  mutex_lock(&p->lock); p->charge.stopping = true; p->charge.requested = false; p->charge.auto_enabled = false;
  mutex_unlock(&p->lock);
+ tb_source_shutdown(p);
  charge_qualification_cancel(p);
+ if (p->charge.source_registered) {
+  power_supply_unreg_notifier(&p->charge.source_notifier);
+  p->charge.source_registered = false;
+ }
+ of_node_put(p->charge.source_node); p->charge.source_node = NULL;
  if (p->charge.pm_registered) {
   unregister_pm_notifier(&p->charge.pm_notifier);
   p->charge.pm_registered = false;
@@ -2133,6 +2442,9 @@ static void charge_shutdown(struct tb132fu_flash_supply *p)
  /* Drain the worker before it can share an unlocked mask/recovery interval
   * with shutdown. Never hold p->lock while waiting for that worker. */
  hrtimer_cancel(&p->charge.timer); cancel_delayed_work_sync(&p->charge.work);
+ /* The qualifier owns a kref and its hardware inverse. Shutdown must drain
+  * it rather than racing a failed bounded cancellation with supplier teardown. */
+ wait_for_completion(&p->charge.qualification_done);
  if (READ_ONCE(p->charge.owned) && tb132fu_charge_bus_quarantine_since()) {
   u64 since = tb132fu_charge_bus_quarantine_since(), now = ktime_get_boottime_ns();
   if (now - since < 9 * NSEC_PER_SEC) msleep(DIV_ROUND_UP_ULL(9 * NSEC_PER_SEC - (now - since), NSEC_PER_MSEC));
@@ -2148,18 +2460,21 @@ static void charge_shutdown(struct tb132fu_flash_supply *p)
   mutex_unlock(&p->lock);
  }
  mutex_lock(&p->lock);
- if (!p->charge.owned && (p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.pps.pps_active)) {
-  int inverse = charge_joint_stop(p);
-  if (inverse) { charge_error(p, inverse); p->charge.off_error = inverse; }
- }
- if (!p->charge.owned &&
-     !(p->charge.watchdog_inverse_verified && !p->charge.attachment_owned)) {
-  int ret = p->lease.published ? -EBUSY : charge_off(p);
-  if (ret) { charge_error(p, ret); supply_poison(p, ret); }
- }
- if (p->charge.owned) {
-  int ret = p->lease.published ? -EBUSY : charge_restore(p);
-  if (ret) charge_error(p, ret);
+ until = ktime_get_boottime_ns() + 4*NSEC_PER_SEC;
+ do {
+  if (p->lease.published) inverse = -EBUSY;
+  else if (p->charge.watchdog_inverse_verified && !p->charge.owned &&
+           !p->charge.cp_owned && !p->charge.cp_hz_owned &&
+           !p->charge.pps.pps_active) inverse = 0;
+  else inverse = charge_restore(p);
+  if (!charge_inverse_pending(p,inverse) || ktime_get_boottime_ns() >= until) break;
+  mutex_unlock(&p->lock);
+  msleep(100);
+  mutex_lock(&p->lock);
+ } while (true);
+ if (inverse && !charge_inverse_pending(p,inverse)) {
+  charge_error(p,inverse); p->charge.off_error = inverse;
+  supply_poison(p,inverse);
  }
  if (p->charge.owned && tb132fu_charge_bus_quarantine_since()) {
   u64 since = tb132fu_charge_bus_quarantine_since(), now = ktime_get_boottime_ns();
@@ -2173,7 +2488,9 @@ static void charge_shutdown(struct tb132fu_flash_supply *p)
   if (ret) charge_error(p, ret);
   else p->charge.irq_owned = false;
  }
- if (!p->charge.owned && !p->charge.auto_pending) {
+ if (!p->charge.owned && !p->charge.auto_pending && !p->charge.cp_owned &&
+     !p->charge.cp_hz_owned && !p->charge.pps.pps_active &&
+     p->charge.retirement == TB132FU_RETIRE_NONE) {
   p->charge.owner = TB132FU_CHARGE_NONE; p->charge.health_deadline_ns = 0;
   __pm_relax(p->charge.wake);
  }
@@ -2183,6 +2500,28 @@ static void charge_shutdown(struct tb132fu_flash_supply *p)
 void tb132fu_primary_charge_shutdown(struct tb132fu_flash_supply *p)
 {
  if (p) charge_shutdown(p);
+}
+
+/* The pump may be visited first by device_shutdown(). Retire the primary
+ * before the inverse endpoint is stopped; no pump mutex spans this join. */
+int tb132fu_primary_pump_shutdown(void)
+{
+ struct tb132fu_flash_supply *p;
+ int ret = 0;
+
+ mutex_lock(&charge_primary_lock);
+ p = charge_primary_provider;
+ if (p) kref_get(&p->refs);
+ mutex_unlock(&charge_primary_lock);
+ if (!p) return 0;
+ charge_shutdown(p);
+ mutex_lock(&p->lock);
+ ret = p->charge.off_error ?: p->charge.error;
+ if (!ret && (p->charge.owned || p->charge.cp_owned || p->charge.cp_hz_owned ||
+              p->charge.retirement != TB132FU_RETIRE_NONE)) ret = -EINPROGRESS;
+ mutex_unlock(&p->lock);
+ kref_put(&p->refs,supply_free);
+ return ret;
 }
 
 /* Required same-boot OFF-only watchdog qualification. CHG_EN stays zero;
@@ -2249,6 +2588,16 @@ restore:
  if (gated && ret) cleanup = tb132fu_charge_bus_test_abort();
  if (mutated && !cleanup) {
   cleanup = charge_off(p);
+  /* The pre-arm read proved bit3 clear. A canceled qualifier can own a
+   * real expiry event without reaching the ordinary proof/ACK path.
+   * Retire only that W1C bit while OFF, before restoring the old watchdog;
+   * a stale qualification event must not block every later clean trial. */
+  if (!cleanup) cleanup = regmap_read(p->map, 0xd4, &event);
+  if (!cleanup && (event & BIT(3))) {
+   cleanup = regmap_write(p->map, 0xd4, BIT(3));
+   if (!cleanup) cleanup = regmap_read(p->map, 0xd4, &event);
+   if (!cleanup && (event & BIT(3))) cleanup = -EIO;
+  }
   if (!cleanup) cleanup = charge_checked(p, 0x1d, 0xf0, before1d);
   if (!cleanup) cleanup = charge_checked(p, 0x1c, BIT(1), before1c);
   if (!cleanup) cleanup = charge_checked(p, 0x12, BIT(1), before12);
@@ -2258,11 +2607,14 @@ restore:
   if (!cleanup && (observed & BIT(0))) cleanup = -EUCLEAN;
   if (!cleanup) cleanup = charge_update(p, 4, p->charge.fields[4].before);
  }
- if (gated) tb132fu_charge_bus_release(!cleanup);
+ if (gated) {
+  int stopped = tb132fu_charge_bus_test_finish(!cleanup);
+  if (!ret) ret = stopped;
+ }
  if (!ret) ret = cleanup;
- if (!ret && tb132fu_charge_bus_test_aborted()) ret = -ETIME;
- if (!ret && (atomic_read(&p->charge.qualification_cancel) ||
-              ktime_get_boottime_ns() >= p->charge.qualification_deadline_ns)) ret = -ECANCELED;
+ if (!ret && ktime_get_boottime_ns() >= p->charge.qualification_deadline_ns)
+  ret = -ETIME;
+ if (!ret && atomic_read(&p->charge.qualification_cancel)) ret = -ECANCELED;
  if (!ret) p->charge.watchdog_qualified = true;
  WRITE_ONCE(p->charge.testing, false);
  if (quiet && !cleanup) { cleanup = p->ops.charge_quiet(p->context, false); if (!ret) ret = cleanup; }
@@ -2286,7 +2638,8 @@ bool tb132fu_primary_charge_busy(struct tb132fu_flash_supply *p)
  c = &p->charge;
  ordinary = READ_ONCE(c->auto_enabled) && READ_ONCE(c->auto_persistent) &&
             READ_ONCE(c->owner) == TB132FU_CHARGE_AUTO;
- return (!READ_ONCE(c->owned) && (READ_ONCE(c->watchdog_owned) ||
+ return READ_ONCE(c->retirement) != TB132FU_RETIRE_NONE ||
+        (!READ_ONCE(c->owned) && (READ_ONCE(c->watchdog_owned) ||
          READ_ONCE(c->irq_owned) || READ_ONCE(c->bc12_irq_owned))) ||
         (READ_ONCE(c->owned) && !ordinary) ||
         (READ_ONCE(c->auto_enabled) && !READ_ONCE(c->auto_persistent)) ||
@@ -2326,11 +2679,13 @@ int tb132fu_primary_auto_control(struct tb132fu_flash_supply *p, unsigned int se
  if (p->dead || p->charge.stopping) ret = -ENODEV;
  else if (!p->ops.auto_acquire || p->poisoned ||
           p->charge.error || p->charge.cp_auth_reserved || p->charge.owned || p->charge.auto_enabled ||
-          p->charge.auto_pending || p->charge.cp_auth_reserved || p->lease.published) ret = -EBUSY;
+          p->charge.auto_pending || p->charge.cp_auth_reserved || p->lease.published ||
+          p->charge.retirement != TB132FU_RETIRE_NONE) ret = -EBUSY;
  else {
   p->charge.auto_enabled = true;
   p->charge.auto_persistent = !seconds;
   p->charge.auto_suppressed = false;
+  p->charge.auto_suppress_physical = false;
   p->charge.auto_wait_error = 0;
   p->charge.auto_expires_ns = seconds ? ktime_get_boottime_ns() + seconds * NSEC_PER_SEC : 0;
   if (!p->charge.auto_persistent) {
@@ -2350,7 +2705,8 @@ int tb132fu_primary_auto_reserve(struct tb132fu_flash_supply *p, u64 session)
      session != p->charge.auto_session || ktime_get_boottime_ns() >= charge_auto_until(&p->charge)) ret = -ECANCELED;
  else if (p->source.reserved || p->source.owned || p->source.stopping ||
           p->poisoned || p->charge.error || p->charge.owned ||
-          p->charge.auto_pending || p->lease.published) ret = -EBUSY;
+          p->charge.auto_pending || p->lease.published ||
+          p->charge.retirement != TB132FU_RETIRE_NONE) ret = -EBUSY;
  else p->charge.auto_pending = true;
  mutex_unlock(&p->lock); return ret;
 }
@@ -2376,71 +2732,11 @@ static int charge_cp_qualification_admit(struct tb132fu_flash_supply *p)
  if (!ret && c->cp_owned) ret = charge_hz_check(p);
  mutex_unlock(&p->lock); return ret;
 }
-static int charge_cp_settled(struct tb132fu_pps_snapshot *source)
-{
- u64 until=ktime_get_boottime_ns()+2*NSEC_PER_SEC;
- int ret;
- do {
-  ret=tb132fu_fitted_pps_snapshot(source);
-  /* CC detach/publication can precede the PMU's VBUS deassertion. Keep the
-   * existing bounded settle window for those transitional observations;
-   * its final error still refuses cleanup if no source is authenticated. */
-  if (ret != -EAGAIN && ret != -EBUSY && ret != -ENOLINK && ret != -ESTALE)
-   return ret;
-  msleep(20);
- } while (ktime_get_boottime_ns() < until);
- return ret;
-}
 
 /* Only after both chargers are checked OFF and the quiet gate has retired.
  * This authenticates the source exit; charge_hz_restore() still requires a
  * fresh paired fixed-5V ADC observation before withdrawing the owned PMU HZ.
  * A replacement attachment cannot qualify the old pump session. */
-static int charge_cp_qualification_return5(struct tb132fu_flash_supply *p,
- const struct tb132fu_pps_snapshot *initial,
- const struct tb132fu_pps_snapshot *expected, bool *returned, bool *changed)
-{
- struct tb132fu_pps_snapshot before, after;
- int ret;
-
- *returned = false;
- *changed = false;
- ret = charge_cp_settled(&before);
- if (ret == -ENOLINK && supply_usb(p) == 0) {
-  mutex_lock(&p->lock);
-  memset(&p->charge.pps, 0, sizeof(p->charge.pps));
-  mutex_unlock(&p->lock);
-  return 0;
- }
- if (ret)
-  return ret;
- if (before.source.owner_epoch != initial->source.owner_epoch ||
-     before.boundary != initial->boundary ||
-     before.caps_generation != initial->caps_generation) {
-  /* Do not negotiate through a retired attachment or claim that this new
-   * source proves the old session's watchdog. The existing HZ inverse
-   * independently checks current CC/VBUS, voltage and source stability. */
-  if (before.pps_active || before.voltage_mV != 5000)
-   return -ESTALE;
-  mutex_lock(&p->lock);
-  p->charge.pps = before;
-  mutex_unlock(&p->lock);
-  *returned = true;
-  *changed = true;
-  return 0;
- }
- *changed = before.source.generation != expected->source.generation;
- ret = tb132fu_fitted_pps_request(&before, false, 5000, 3000, &after);
- mutex_lock(&p->lock);
- if (!ret)
-  ret = charge_pps_accept(p, &before, &after);
- mutex_unlock(&p->lock);
- if (!ret && (after.pps_active || after.voltage_mV != 5000))
-  ret = -EUCLEAN;
- if (!ret)
-  *returned = true;
- return ret;
-}
 /* Separate from main's OFF-only inverse. A real PPS source supplies the
  * complete K52 voltage-before-enable transaction, followed by active WD proof
  * and authenticated5V cleanup. No production lease is armed during quiet. */
@@ -2451,8 +2747,8 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
  struct tb132fu_pps_snapshot before=*initial;
  struct tb132fu_charge_pump_sample s={};
  u64 armed_ns=0, session, epoch, generation, quiet_since, first_ns=0, cleanup_start;
- int ret=0, inverse=0, observed=0;
- bool irq_quiet=false, gated=false, returned=false, source_changed=false, watchdog_unsupported=false;
+ int ret=0, inverse=0, test_stop=0;
+ bool irq_quiet=false, gated=false, returned=false, source_changed=false, watchdog_unsupported=false, pending=false;
  const char *stage="OFF";
  mutex_lock(&p->lock);
  if (p->dead || p->poisoned || c->stopping || c->pm_preparing || c->error || c->qualifying || c->pc_limited ||
@@ -2523,47 +2819,57 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
   if (!inverse) c->cp_owned=c->cp_active=c->cp_switching=false;
  }
  if (!inverse) inverse=charge_off(p);
- if (gated) tb132fu_charge_bus_release(!inverse);
- mutex_unlock(&p->lock);
- /* Bus traffic resumes only after both chargers are checked OFF. A new
-  * fixed source can retire old HZ, but cannot qualify the old pump session. */
- if (!inverse) {
-  observed=charge_cp_qualification_return5(p,initial,&before,&returned,&source_changed);
-  if (!observed && (source_changed || !returned) && !ret)
-   ret=source_changed ? -ESTALE : -ENOLINK;
-  if (observed) {
-   inverse=observed;
-   if (!ret) ret=observed;
-  }
+ if (gated) {
+  test_stop=tb132fu_charge_bus_test_finish(!inverse);
+  if (!ret) ret=test_stop;
  }
+ mutex_unlock(&p->lock);
  mutex_lock(&p->lock);
+ /* Retire the temporary IRQ exclusion before source/HZ retirement. A
+  * deferred inverse must leave no qualifier-private quiet owner behind. */
  if (irq_quiet) {
   int irq_inverse=p->ops.charge_quiet(p->context,false);
   if (!inverse) inverse=irq_inverse;
+  if (!irq_inverse) irq_quiet=false;
  }
- /* The actual ADC provider needs its physical IRQ restored first. */
- if (!inverse) inverse=charge_hz_restore(p);
+ if (!inverse)
+  inverse=charge_joint_stop_mode(p,true,initial,&before,&returned,&source_changed);
+ pending=charge_inverse_pending(p,inverse);
+ if (pending) {
+  if (ret) c->retirement_reason=ret;
+  source_changed=true; /* No old qualification decision crosses a handoff. */
+ } else if (!inverse && (source_changed || !returned) && !ret) {
+  ret=source_changed ? -ESTALE : -ENOLINK;
+ }
  if (!ret && (ktime_get_boottime_ns() >= c->qualification_deadline_ns ||
               ktime_get_boottime_ns() >= charge_auto_until(c))) ret=-ETIME;
  if (!ret && !inverse && returned && !atomic_read(&c->qualification_cancel)) {
   ret=tb132fu_charge_pump_watchdog_commit(session,epoch,generation,c->qualification_deadline_ns,&s);
   if (!ret) { charge_cp_record(c,&s); c->cp_qualified=true; }
  } else if (!ret && atomic_read(&c->qualification_cancel)) ret=-ECANCELED;
- if (inverse) {
+ if (inverse && !pending) {
   c->off_error=inverse; charge_error(p,ret ?: inverse); supply_poison(p,inverse);
   if (!ret) ret=inverse;
  }
  if (watchdog_unsupported && ret == -EOPNOTSUPP && !inverse && returned &&
+     !source_changed && !test_stop &&
      !atomic_read(&c->qualification_cancel) && ktime_get_boottime_ns() < c->qualification_deadline_ns &&
      ktime_get_boottime_ns() < charge_auto_until(c)) {
   c->cp_disabled=c->cp_unavailable=true; c->cp_error=ret; ret=0;
- } else if (ret && !charge_auto_wait(ret)) c->cp_error=c->cp_error ?: ret;
+ } else if (ret && !pending && !charge_auto_wait(ret)) c->cp_error=c->cp_error ?: ret;
+ if (pending) {
+  if (ret) c->retirement_reason=ret;
+  if (ret && !charge_auto_wait(ret)) charge_error(p,ret);
+  ret=-EINPROGRESS;
+ }
  if (ret) dev_err(&p->client->dev,"CP qualification result=%d inverse=%d returned5=%u session=%llu first_ns=%llu cleanup_ns=%llu\n",
                    ret,inverse,returned,session,first_ns ?: ktime_get_boottime_ns(),ktime_get_boottime_ns()-cleanup_start);
- c->cp_phase=inverse || c->cp_error ? CHARGE_PUMP_FAULT : CHARGE_PUMP_IDLE;
+ c->cp_phase=pending ? CHARGE_PUMP_RETURN5 :
+             inverse || c->cp_error ? CHARGE_PUMP_FAULT : CHARGE_PUMP_IDLE;
  c->testing=c->cp_qualifying=false; c->qualification_deadline_ns=0;
  smp_store_release(&c->qualifying,false);
  complete_all(&c->qualification_done);
+ if (pending) charge_retirement_rearm(p);
  mutex_unlock(&p->lock);
  kref_put(&p->refs,supply_free); return ret;
 }
@@ -2593,6 +2899,7 @@ int tb132fu_primary_auto_acquire(struct tb132fu_flash_supply *p, u64 session)
  mutex_lock(&p->lock);
  if (p->source.reserved || p->source.owned || p->source.stopping ||
      !p->charge.auto_enabled || !p->charge.auto_pending || session != p->charge.auto_session ||
+     p->charge.retirement != TB132FU_RETIRE_NONE ||
      p->charge.stopping || p->dead || p->charge.pm_preparing ||
      ktime_get_boottime_ns() >= charge_auto_until(&p->charge)) { mutex_unlock(&p->lock); return -ECANCELED; }
  charge_pc_policy(&p->charge, &sample);
@@ -2627,7 +2934,9 @@ void tb132fu_primary_auto_unreserve(struct tb132fu_flash_supply *p, u64 session)
  if (!p) return;
  mutex_lock(&p->lock);
  if (session == p->charge.auto_session) p->charge.auto_pending = false;
- if (!p->charge.auto_enabled && !p->charge.auto_pending && !p->charge.owned) __pm_relax(p->charge.wake);
+ if (!p->charge.auto_enabled && !p->charge.auto_pending && !p->charge.owned &&
+     !p->charge.cp_owned && !p->charge.cp_hz_owned && !p->charge.pps.pps_active &&
+     p->charge.retirement == TB132FU_RETIRE_NONE) __pm_relax(p->charge.wake);
  mutex_unlock(&p->lock);
 }
 ssize_t tb132fu_primary_auto_show(struct tb132fu_flash_supply *p, char *buf)

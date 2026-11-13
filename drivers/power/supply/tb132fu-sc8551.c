@@ -36,7 +36,7 @@ struct tb132fu_sc8551 {
  u32 activation_voltage_mV, activation_current_mA;
  u32 latched_faults;
  u8 device_id, initial_control;
- bool authenticated;
+ bool authenticated, stopping;
  bool prepared, watchdog_qualified, watchdog_testing, watchdog_proven, irq_pending;
 };
 /* Also protects singleton publication/removal. Never acquire from IRQ. */
@@ -327,6 +327,7 @@ int tb132fu_charge_pump_prepare(u64 session, u64 epoch, u64 generation)
  if (!session || !epoch || !generation) return -EINVAL;
  mutex_lock(&pump_lock); p = fitted_pump;
  if (!p) { ret = -ENODEV; goto out; }
+ if (p->stopping) { ret = -ESHUTDOWN; goto out; }
  if (!p->authenticated) { ret = -EACCES; goto out; }
  if (p->device_id != SC8551A_ID) { ret = -ENODEV; goto out; }
  if (p->prepared || p->watchdog_testing) { ret = -EBUSY; goto out; }
@@ -370,6 +371,7 @@ int tb132fu_charge_pump_enable(u64 session, u64 epoch, u64 generation,
  int ret;
  mutex_lock(&pump_lock); p=fitted_pump;
  if (!p) { ret=-ENODEV; goto out; }
+ if (p->stopping) { ret=-ESHUTDOWN; goto out; }
  ret=pump_identity(p,session,epoch,generation); if (ret) goto out;
  if (voltage_mV < 7000 || voltage_mV > 11000 || current_mA != 1000) { ret=-EINVAL; goto out; }
  if (!p->watchdog_qualified || p->watchdog_testing) { ret=-EACCES; goto out; }
@@ -438,6 +440,7 @@ int tb132fu_charge_pump_watchdog_arm(u64 session, u64 epoch,
  if (!armed_ns || !started) return -EINVAL;
  mutex_lock(&pump_lock); p=fitted_pump;
  if (!p) { ret=-ENODEV; goto out; }
+ if (p->stopping) { ret=-ESHUTDOWN; goto out; }
  ret=pump_identity(p,session,epoch,generation); if (ret) goto out;
  if (voltage_mV < 7000 || voltage_mV > 11000 || current_mA != 1000) { ret=-EINVAL; goto out; }
  if (p->watchdog_testing) { ret=-EBUSY; goto out; }
@@ -468,7 +471,9 @@ int tb132fu_charge_pump_watchdog_finish(u64 session, u64 epoch, u64 generation,
  if (!p) { ret=-ENODEV; goto out; }
  ret=pump_identity(p,session,epoch,generation); if (ret) goto out;
  quiet=tb132fu_charge_bus_quarantine_since();
- if (!p->watchdog_testing || tb132fu_charge_bus_test_aborted() || !quiet || quiet < p->watchdog_armed_ns ||
+ ret=tb132fu_charge_bus_test_result();
+ if (ret) goto out;
+ if (!p->watchdog_testing || !quiet || quiet < p->watchdog_armed_ns ||
      ktime_get_boottime_ns() - quiet < 9 * NSEC_PER_SEC) { ret=-ETIME; goto out; }
  /* Snapshot expiry evidence before writes/second reads can clear the flag. */
  ret=pump_read(p,0x0b,&watchdog); if (ret) goto out;
@@ -510,6 +515,7 @@ int tb132fu_charge_pump_watchdog_commit(u64 session, u64 epoch, u64 generation, 
  if (!returned) return -EINVAL;
  mutex_lock(&pump_lock); p=fitted_pump;
  if (!p) { ret=-ENODEV; goto out; }
+ if (p->stopping) { ret=-ESHUTDOWN; goto out; }
  if (!p->authenticated || !p->watchdog_proven || p->prepared || p->watchdog_testing ||
      !session || p->session != session || p->owner_epoch != epoch || p->generation != generation) {
   ret=-ESTALE; goto out;
@@ -572,7 +578,7 @@ static ssize_t authenticate_id_store(struct device *dev,
   * start may race this full OFF initialization. The reservation is not health. */
  ret=tb132fu_primary_pump_auth_begin(); if (ret) return ret;
  mutex_lock(&pump_lock); p=dev_get_drvdata(dev);
- if (p != fitted_pump || p->prepared || p->watchdog_testing) { ret=-EBUSY; goto out; }
+ if (p != fitted_pump || p->stopping || p->prepared || p->watchdog_testing) { ret=-EBUSY; goto out; }
  node=of_find_node_by_path(PUMP_PATH);
  ret=node && node == p->client->dev.of_node && p->client->addr == 0x66 ? 0 : -ENODEV;
  of_node_put(node); if (ret) goto out;
@@ -663,18 +669,25 @@ static int pump_probe(struct i2c_client *client)
  ret=devm_request_irq(&client->dev,client->irq,pump_irq,IRQF_TRIGGER_FALLING,
                       "tb132fu-sc8551",p);
  if (ret) goto unlock;
- i2c_set_clientdata(client,p); fitted_pump=p;
+ i2c_set_clientdata(client,p);
 unlock: mutex_unlock(&pump_lock);
  if (ret) return ret;
  /* Sysfs removal can wait for a reader taking pump_lock. Never perform
   * creation rollback or deactivation while holding that lock. */
  ret=device_create_file(&client->dev,&dev_attr_fingerprint);
- if (ret) goto unpublish;
+ if (ret) return ret;
  ret=device_create_file(&client->dev,&dev_attr_authenticate_id);
+ if (ret) goto remove_fingerprint;
+ /* Publish only a complete constructor. Every earlier fallible endpoint
+  * setup can unwind without any primary owner retaining this backend. */
+ mutex_lock(&pump_lock);
+ if (fitted_pump) ret=-EBUSY;
+ else fitted_pump=p;
+ mutex_unlock(&pump_lock);
  if (!ret) return 0;
+ device_remove_file(&client->dev,&dev_attr_authenticate_id);
+remove_fingerprint:
  device_remove_file(&client->dev,&dev_attr_fingerprint);
-unpublish:
- mutex_lock(&pump_lock); fitted_pump=NULL; mutex_unlock(&pump_lock);
  return ret;
 }
 static void pump_remove(struct i2c_client *client)
@@ -683,6 +696,9 @@ static void pump_remove(struct i2c_client *client)
  int ret;
  device_remove_file(&client->dev,&dev_attr_authenticate_id);
  device_remove_file(&client->dev,&dev_attr_fingerprint);
+ mutex_lock(&pump_lock); p->stopping=true; mutex_unlock(&pump_lock);
+ ret=tb132fu_primary_pump_shutdown();
+ if (ret) dev_err(&client->dev,"primary retirement before remove: %d\n",ret);
  disable_irq(client->irq);
  mutex_lock(&pump_lock);
  ret=p->authenticated ? pump_off(p) : 0;
@@ -694,6 +710,9 @@ static void pump_shutdown(struct i2c_client *client)
 {
  struct tb132fu_sc8551 *p=i2c_get_clientdata(client);
  int ret;
+ mutex_lock(&pump_lock); p->stopping=true; mutex_unlock(&pump_lock);
+ ret=tb132fu_primary_pump_shutdown();
+ if (ret) dev_err(&client->dev,"primary retirement before shutdown: %d\n",ret);
  mutex_lock(&pump_lock); ret=p->authenticated ? pump_off(p) : 0;
  if (ret) dev_err(&client->dev,"shutdown OFF unproved error=%d\n",ret);
  p->watchdog_qualified=false;
@@ -716,6 +735,7 @@ static const struct of_device_id pump_of_match[] = {
 MODULE_DEVICE_TABLE(of,pump_of_match);
 static struct i2c_driver pump_driver = {
  .driver = { .name="tb132fu-sc8551", .of_match_table=pump_of_match,
+             .suppress_bind_attrs=true,
              .pm=pm_sleep_ptr(&pump_pm_ops) },
  .probe=pump_probe, .remove=pump_remove, .shutdown=pump_shutdown,
 };

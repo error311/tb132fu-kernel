@@ -15,6 +15,9 @@ struct tb132fu_pps_snapshot {
   * Pair with source.owner_epoch; a PD reset/PM pause does not change it.
   */
  u64 physical_detach;
+ /* On a failed observation, distinguish a retained provider/transport fault
+  * from ordinary attachment publication. Never authorizes source use. */
+ int transport_error;
 };
 int tcpm_tb132fu_pps_snapshot(struct tcpm_port *, struct tb132fu_pps_snapshot *);
 int tcpm_tb132fu_pps_request(struct tcpm_port *,

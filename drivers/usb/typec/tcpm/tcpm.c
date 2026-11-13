@@ -8190,6 +8190,7 @@ static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot
  int ret, vbus;
  lockdep_assert_held(&port->lock);
  memset(out, 0, sizeof(*out));
+ out->transport_error = port->io_failed ? -EIO : 0;
  if (!port->registered || port->io_failed || !port->fitted_epoch || !port->fitted_enabled ||
      !tcpm_tb132fu_sink_role(port) || port->state != SNK_READY || !port->attached ||
      !port->vbus_present || !port->vbus_charge || port->vbus_source ||
@@ -8201,9 +8202,9 @@ static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot
  spin_unlock(&port->pd_event_lock);
  if (ret) return ret;
  ret = port->tcpc->get_cc(port->tcpc, &cc1, &cc2);
- if (ret) return ret;
+ if (ret) { out->transport_error = ret; return ret; }
  vbus = port->tcpc->get_vbus(port->tcpc);
- if (vbus < 0) return vbus;
+ if (vbus < 0) { out->transport_error = vbus; return vbus; }
  if (!vbus || cc1 != port->cc1 || cc2 != port->cc2) return -ESTALE;
  if (!port->current_limit && !tcpm_tb132fu_default_usb(port)) return -EOPNOTSUPP;
  spin_lock(&port->pd_event_lock);
@@ -8252,7 +8253,7 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
  mutex_lock(&port->swap_lock);
  mutex_lock(&port->lock);
  ret = fitted_pps_locked(port, &before);
- if (ret) goto unlock;
+ if (ret) { out->transport_error = before.transport_error; goto unlock; }
  if (before.source.owner_epoch != expected->source.owner_epoch ||
      before.source.generation != expected->source.generation ||
      before.physical_detach != expected->physical_detach ||
@@ -8291,8 +8292,13 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
      out->boundary != before.boundary || out->caps_generation != before.caps_generation)) ret = -ESTALE;
  if (!ret && ((enable && (!out->pps_active || out->voltage_mV != mv || out->current_mA != ma)) ||
               (!enable && (out->pps_active || out->voltage_mV != 5000)))) ret = -EIO;
- if (ret) memset(out, 0, sizeof(*out));
+ if (ret) {
+  int transport_error = out->transport_error;
+  memset(out, 0, sizeof(*out));
+  out->transport_error = transport_error;
+ }
 unlock:
+ if (ret && port->io_failed && !out->transport_error) out->transport_error = -EIO;
  mutex_unlock(&port->lock);
  mutex_unlock(&port->swap_lock);
  return ret;
