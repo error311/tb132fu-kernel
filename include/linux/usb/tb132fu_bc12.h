@@ -16,15 +16,18 @@ int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
 struct tcpm_port;
 struct device;
 struct ssusb_mtk;
-struct tb132fu_usb_host_bootstrap {
+struct tb132fu_usb_host_probe {
  struct ssusb_mtk *parent;
+ struct device *child;
 };
 /* Fitted xHCI borrows the real active MTU3 parent's supply ownership, never
  * a second boost vote or a dummy regulator standing in for physical VBUS. */
 int tb132fu_usb_host_parent_admit(struct device *child);
-int tb132fu_usb_host_bootstrap_begin(struct device *child,
- struct tb132fu_usb_host_bootstrap *transaction);
-void tb132fu_usb_host_bootstrap_end(struct tb132fu_usb_host_bootstrap *transaction);
+/* Admission precedes every fitted probe operation, including early defer.
+ * End reports the actual native result only after its complete unwind. */
+int tb132fu_usb_host_probe_begin(struct device *child,
+ struct tb132fu_usb_host_probe *transaction);
+void tb132fu_usb_host_probe_end(struct tb132fu_usb_host_probe *transaction, int result);
 int tb132fu_usb_host_shutdown_ingress(struct device *child);
 void tb132fu_usb_host_shutdown_complete(struct device *child);
 struct tb132fu_sink_snapshot { u64 owner_epoch, generation; u32 current_mA; };

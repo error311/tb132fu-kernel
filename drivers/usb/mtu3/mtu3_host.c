@@ -156,7 +156,7 @@ static void host_ports_num_get(struct ssusb_mtk *ssusb)
 }
 
 /* only configure ports will be used later */
-static int ssusb_host_enable(struct ssusb_mtk *ssusb)
+int ssusb_host_enable(struct ssusb_mtk *ssusb)
 {
 	void __iomem *ibase = ssusb->ippc_base;
 	int num_u3p = ssusb->u3_ports;
@@ -180,8 +180,6 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 		value = mtu3_readl(ibase, SSUSB_U3_CTRL(i));
 		value &= ~(SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS);
 		value |= SSUSB_U3_PORT_HOST_SEL;
-		if (ssusb->fitted_drd && !ssusb->is_host && !i)
-			value &= ~SSUSB_U3_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U3_CTRL(i), value);
 	}
 
@@ -193,8 +191,6 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 		value = mtu3_readl(ibase, SSUSB_U2_CTRL(i));
 		value &= ~(SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS);
 		value |= SSUSB_U2_PORT_HOST_SEL;
-		if (ssusb->fitted_drd && !ssusb->is_host && !i)
-			value &= ~SSUSB_U2_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U2_CTRL(i), value);
 	}
 
@@ -328,15 +324,7 @@ static int ssusb_host_setup(struct ssusb_mtk *ssusb)
 	ret = ssusb_host_enable(ssusb);
 	if (ret)
 		return ret;
-	if (ssusb->fitted_drd) {
-		/* Cold HCD construction must not select HOST or drive boost into
-		 * an attached PC. TCPM owns VBUS; port0 starts in checked DEVICE. */
-		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
-		if (mtu3_readl(ssusb->ippc_base, SSUSB_U2_CTRL(0)) &
-		    (SSUSB_U2_PORT_HOST_SEL | SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS))
-			return -EIO;
-		return 0;
-	}
+
 	ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
 
 	/* if port0 supports dual-role, works as host mode by default */
@@ -362,6 +350,12 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
 	struct device *parent_dev = ssusb->dev;
 	int ret;
 
+	if (ssusb->fitted_drd) {
+		/* K52 removes its transient boot HCD before DEVICE. Skip that
+		 * temporary construction here; real HOST requests create the child. */
+		host_ports_num_get(ssusb);
+		return 0;
+	}
 	ret = ssusb_host_setup(ssusb);
 	if (ret)
 		return ret;
@@ -382,6 +376,12 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
 
 void ssusb_host_exit(struct ssusb_mtk *ssusb)
 {
-	of_platform_depopulate(ssusb->dev);
-	ssusb_host_cleanup(ssusb);
+ int ret;
+ if (ssusb->fitted_drd) {
+  ret = ssusb_fitted_host_depopulate(ssusb);
+  if (ret) mtu3_attachment_inaccessible(ssusb->u3d, ret, "host_remove");
+  return;
+ }
+ of_platform_depopulate(ssusb->dev);
+ ssusb_host_cleanup(ssusb);
 }

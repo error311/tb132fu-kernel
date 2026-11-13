@@ -565,8 +565,8 @@ static void xhci_mtk_quirks(struct device *dev, struct xhci_hcd *xhci)
 	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
 
 	xhci->quirks |= XHCI_MTK_HOST;
-	/* Generic setup selects the DMA mask after this callback. Keep the
-	 * fitted K52 32-bit aperture even when HC capability advertises AC64. */
+	/* Generic setup selects the DMA mask after this callback. Preserve the
+	 * conservative fitted aperture while the host path is qualified. */
 	if (mtk->parent_supplies)
 		xhci->quirks |= XHCI_NO_64BIT_SUPPORT;
 	/*
@@ -647,7 +647,7 @@ static struct hc_driver __read_mostly xhci_mtk_hc_driver;
 static int xhci_mtk_probe(struct platform_device *pdev)
 {
 #if IS_BUILTIN(CONFIG_USB_MTU3)
-	struct tb132fu_usb_host_bootstrap bootstrap = {};
+	struct tb132fu_usb_host_probe transaction = {};
 #endif
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->of_node;
@@ -661,44 +661,65 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	int wakeup_irq;
 	int irq;
 
-	if (usb_disabled())
-		return -ENODEV;
+
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+ if (dev->parent && of_property_read_bool(dev->parent->of_node,
+                                         "lenovo,native-usb-host")) {
+  ret = tb132fu_usb_host_probe_begin(dev, &transaction);
+  if (ret) return ret;
+ }
+#endif
+
+	if (usb_disabled()) {
+		ret = -ENODEV;
+		goto report_result;
+	}
 
 	driver = &xhci_mtk_hc_driver;
 	mtk = devm_kzalloc(dev, sizeof(*mtk), GFP_KERNEL);
-	if (!mtk)
-		return -ENOMEM;
+	if (!mtk) {
+		ret = -ENOMEM;
+		goto report_result;
+	}
 
 	mtk->dev = dev;
 
 	ret = xhci_mtk_vregs_get(mtk);
-	if (ret)
-		return dev_err_probe(dev, ret, "Failed to get regulators\n");
+	if (ret) {
+		dev_err_probe(dev, ret, "Failed to get regulators\n");
+		goto report_result;
+	}
 	if (mtk->parent_supplies) {
-		/* Exact K52 MT6893 host DMA width, also used by the fitted gadget.
-		 * Do not let the generic HC capability select an unqualified aperture. */
+		/* Preserve the conservative aperture used by the fitted gadget;
+		 * K52's final AC64-selected mask is not established by source alone. */
 		ret = dma_set_mask_and_coherent(dev,DMA_BIT_MASK(32));
-		if (ret) return ret;
+		if (ret) goto report_result;
 	}
 
 	ret = xhci_mtk_clks_get(mtk);
 	if (ret)
-		return ret;
+		goto report_result;
 
 	irq = platform_get_irq_byname_optional(pdev, "host");
 	if (irq < 0) {
-		if (irq == -EPROBE_DEFER)
-			return irq;
+		if (irq == -EPROBE_DEFER) {
+			ret = irq;
+			goto report_result;
+		}
 
 		/* for backward compatibility */
 		irq = platform_get_irq(pdev, 0);
-		if (irq < 0)
-			return irq;
+		if (irq < 0) {
+			ret = irq;
+			goto report_result;
+		}
 	}
 
 	wakeup_irq = platform_get_irq_byname_optional(pdev, "wakeup");
-	if (wakeup_irq == -EPROBE_DEFER)
-		return wakeup_irq;
+	if (wakeup_irq == -EPROBE_DEFER) {
+		ret = wakeup_irq;
+		goto report_result;
+	}
 
 	mtk->lpm_support = of_property_read_bool(node, "usb3-lpm-capable");
 	mtk->u2_lpm_disable = of_property_read_bool(node, "usb2-lpm-disable");
@@ -713,7 +734,7 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	ret = usb_wakeup_of_property_parse(mtk, node);
 	if (ret) {
 		dev_err(dev, "failed to parse uwk property\n");
-		return ret;
+		goto report_result;
 	}
 
 	pm_runtime_set_active(dev);
@@ -782,12 +803,6 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	 */
 	xhci->imod_interval = 5000;
 	device_property_read_u32(dev, "imod-interval-ns", &xhci->imod_interval);
-	if (mtk->parent_supplies) {
-#if IS_BUILTIN(CONFIG_USB_MTU3)
-		ret = tb132fu_usb_host_bootstrap_begin(dev, &bootstrap);
-		if (ret) goto disable_device_wakeup;
-#endif
-	}
 
 	if (mtk->parent_supplies)
 		tb132fu_aee_usb_progress(TB_USB_ADD_PRIMARY, true, 0);
@@ -841,18 +856,14 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 		dev_info(dev, "wakeup irq %d\n", wakeup_irq);
 	}
 
-	/* Keep the actual cold HOST prerequisites through setup and both HCD
-	 * starts. Return DEVICE before binding/normal role ingress is published. */
-#if IS_BUILTIN(CONFIG_USB_MTU3)
-	if (bootstrap.parent) tb132fu_usb_host_bootstrap_end(&bootstrap);
-#endif
 	device_enable_async_suspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
 	/* Native controller policy. Normal SYSTEM suspend remains independent. */
 	pm_runtime_forbid(dev);
 
-	return 0;
+	ret = 0;
+	goto report_result;
 
 dealloc_usb3_hcd:
 	usb_remove_hcd(xhci->shared_hcd);
@@ -871,14 +882,6 @@ put_usb2_hcd:
 	usb_put_hcd(hcd);
 
 disable_clk:
-	/* Native HCD unwind above still ran with HOST prerequisites and clocks.
-	 * Only then restore the gadget; no populated-child success is assumed. */
-#if IS_BUILTIN(CONFIG_USB_MTU3)
-	if (bootstrap.parent) {
-		dev_err(dev, "cold HCD setup failed first_error=%d; native unwind completed before DEVICE inverse\n", ret);
-		tb132fu_usb_host_bootstrap_end(&bootstrap);
-	}
-#endif
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
 
 disable_ldos:
@@ -887,7 +890,15 @@ disable_ldos:
 disable_pm:
 	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);
-	return ret;
+
+report_result:
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+ if (transaction.parent) {
+  if (ret) dev_err(dev, "fitted native HOST probe completed first_error=%d\n", ret);
+  tb132fu_usb_host_probe_end(&transaction, ret);
+ }
+#endif
+ return ret;
 }
 
 static void xhci_mtk_remove(struct platform_device *pdev)
@@ -908,6 +919,8 @@ static void xhci_mtk_remove(struct platform_device *pdev)
 		pm_runtime_get_sync(dev);
 	}
 	xhci->xhc_state |= XHCI_STATE_REMOVING;
+	if (mtk->parent_supplies)
+		xhci_mtk_checked_halt(hcd, "remove_before_disconnect");
 	dev_pm_clear_wake_irq(dev);
 	device_init_wakeup(dev, false);
 

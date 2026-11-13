@@ -171,15 +171,29 @@ static int attachment_restore_context(struct ssusb_mtk *s, bool *irq_masked)
   disable_irq(m->irq); /* Outside m->lock: drain the old handler. */
  if (s->fitted_drd) s->fitted_role_irq_held = true;
  *irq_masked = true;
- ret = phy_set_mode(s->phys[0], PHY_MODE_USB_DEVICE);
- if (ret) return ret;
+ if (s->fitted_drd) {
+  int i;
+  if (!ssusb_fitted_host_empty(s)) return -EBUSY;
+  for (i = 0; i < s->num_phys; i++) {
+   ret = phy_set_mode(s->phys[i], PHY_MODE_USB_DEVICE);
+   if (ret) return ret;
+  }
+ } else {
+  ret = phy_set_mode(s->phys[0], PHY_MODE_USB_DEVICE);
+  if (ret) return ret;
+ }
  dev_info(s->dev, "USB context before u2=%#x pdn=%#x sts1=%#x sts2=%#x\n",
           mtu3_readl(s->ippc_base, SSUSB_U2_CTRL(0)),
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2),
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_STS1),
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_STS2));
- if (!s->fitted_drd)
+ if (s->fitted_drd) {
+  ret = ssusb_fitted_ip_reset(s);
+  if (ret) return ret;
+  ssusb_set_force_mode(s, MTU3_DR_FORCE_DEVICE);
+ } else {
   ssusb_ip_sw_reset(s);
+ }
  ret = mtu3_attachment_restore_hw(m);
  if (ret) return ret;
  dev_info(s->dev, "USB context restored u2=%#x pdn=%#x sts1=%#x sts2=%#x\n",

@@ -140,6 +140,9 @@ void tb132fu_aee_usb_progress(enum tb132fu_aee_usb_stage stage, bool begin,
 		"usb-bound", "usb-hc-suspend", "usb-hc-resume", "usb-hc-runtime",
 		"usb-hc-stop", "usb-hc-remove", "usb-hc-shut", "usb-p-suspend",
 		"usb-p-resume", "usb-hc-start",
+		"usb-role-req", "usb-host-prep", "usb-host-new", "usb-host-probe",
+		"usb-host-retire", "usb-role-device", "usb-host-ready",
+		"usb-dev-ready", "usb-role-fail",
 	};
 
 	if ((unsigned int)stage == 0 || (unsigned int)stage >= ARRAY_SIZE(names))

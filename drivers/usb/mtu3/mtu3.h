@@ -284,6 +284,14 @@ struct ssusb_mtk {
 	struct wakeup_source *attachment_quarantine_ws;
 	/* Hardware context belongs to this retired attachment, under attachment_lock. */
 	u64 attachment_initialized;
+	/* The role worker owns population and the continuous parent PM vote.
+	 * Probe/bind callbacks update the other fields under fitted_role_request.
+	 * child is borrowed only until synchronous depopulation has completed. */
+	bool fitted_host_populated, fitted_host_probe_allowed;
+	bool fitted_host_probe_active, fitted_host_probe_done;
+	bool fitted_role_pm_owned;
+	int fitted_host_probe_result;
+	struct device *fitted_host_child;
 };
 
 /**

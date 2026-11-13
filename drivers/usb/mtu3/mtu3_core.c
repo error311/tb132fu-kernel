@@ -809,37 +809,19 @@ static void mtu3_regs_init(struct mtu3 *mtu)
  */
 int mtu3_attachment_restore_hw(struct mtu3 *mtu)
 {
-	u32 reset;
-	int ret;
-
-	lockdep_assert_held(&mtu->ssusb->bc12_gate);
-	lockdep_assert_held(&mtu->g.dev.mutex);
-	if (!mtu->ssusb->attachment_managed ||
-	    !mtu3_device_mode(mtu->ssusb) || mtu->attachment_quarantined ||
-	    mtu->is_active || mtu->active_ep)
-		return -EBUSY;
-
-	ret = mtu3_device_enable(mtu);
-	if (ret)
-		return ret;
-	/* Only U3D is reset. xHCI retains its live ring/backing ownership across
-	 * native dual-role port switches; a later global IP reset would destroy
-	 * that context. The caller already drained gadget DMA and masked its IRQ. */
-	if (!mtu->ssusb->fitted_drd)
-		goto registers;
-	reset = mtu3_readl(mtu->ippc_base, U3D_SSUSB_DEV_RST_CTRL);
-	if (reset & SSUSB_DEV_SW_RST)
-		return -EBUSY;
-	mtu3_setbits(mtu->ippc_base, U3D_SSUSB_DEV_RST_CTRL, SSUSB_DEV_SW_RST);
-	if (!(mtu3_readl(mtu->ippc_base, U3D_SSUSB_DEV_RST_CTRL) & SSUSB_DEV_SW_RST))
-		return -EIO;
-	udelay(1);
-	mtu3_clrbits(mtu->ippc_base, U3D_SSUSB_DEV_RST_CTRL, SSUSB_DEV_SW_RST);
-	if (mtu3_readl(mtu->ippc_base, U3D_SSUSB_DEV_RST_CTRL) & SSUSB_DEV_SW_RST)
-		return -EIO;
-registers:
-	mtu3_regs_init(mtu);
-	return 0;
+ int ret;
+ lockdep_assert_held(&mtu->ssusb->bc12_gate);
+ lockdep_assert_held(&mtu->g.dev.mutex);
+ if (!mtu->ssusb->attachment_managed || !mtu3_device_mode(mtu->ssusb) ||
+     mtu->attachment_quarantined || mtu->is_active || mtu->active_ep ||
+     (mtu->ssusb->fitted_drd && !ssusb_fitted_host_empty(mtu->ssusb)))
+  return -EBUSY;
+ /* The attachment owner already reset the whole idle IP, with no HCD.
+  * Preserve the qualified reset -> ports/clocks -> registers ordering. */
+ ret = mtu3_device_enable(mtu);
+ if (ret) return ret;
+ mtu3_regs_init(mtu);
+ return 0;
 }
 
 static irqreturn_t mtu3_link_isr(struct mtu3 *mtu)
