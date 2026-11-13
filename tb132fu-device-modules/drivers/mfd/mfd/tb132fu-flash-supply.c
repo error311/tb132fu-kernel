@@ -76,12 +76,14 @@ struct tb132fu_charge_policy {
  struct notifier_block pm_notifier;
  struct notifier_block source_notifier;
  struct device_node *source_node;
+ atomic64_t source_events;
  struct tb132fu_sink_snapshot source;
  struct tb132fu_pps_snapshot pps;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
  bool cp_hz_owned;
  enum tb132fu_charge_retirement retirement;
  u64 retirement_until_ns;
+ u64 retirement_source_seen;
  int retirement_reason;
  struct task_struct *hz_adc_owner;
  u8 cp_hz_before;

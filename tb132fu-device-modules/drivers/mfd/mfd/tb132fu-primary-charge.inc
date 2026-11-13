@@ -910,13 +910,24 @@ static int charge_restore(struct tb132fu_flash_supply *p)
 static void charge_retirement_rearm(struct tb132fu_flash_supply *p)
 {
  struct tb132fu_charge_policy *c = &p->charge;
+ u64 events, now;
 
  if (c->retirement == TB132FU_RETIRE_NONE) return;
+ events = atomic64_read(&c->source_events);
+ now = ktime_get_boottime_ns();
+ /* A late readiness event may race a normal USB report holding the TCPC
+  * device lock. Consume each canonical event once and allow a short inverse
+  * followup after that transient read. This extends only cleanup scheduling,
+  * never charge health, qualification permission or source authentication. */
+ if (events != c->retirement_source_seen) {
+  c->retirement_source_seen = events;
+  c->retirement_until_ns = max(c->retirement_until_ns,now + NSEC_PER_SEC);
+ }
  __pm_stay_awake(c->wake);
  /* Only this bounded burst polls. After it, a real source notification or
   * explicit continued inverse resumes the retained transaction. */
  if (!c->stopping && !c->pm_preparing && !p->dead && !p->poisoned &&
-     ktime_get_boottime_ns() < c->retirement_until_ns)
+     now < c->retirement_until_ns)
   mod_delayed_work(system_wq,&c->work,msecs_to_jiffies(100));
 }
 
@@ -1983,8 +1994,10 @@ static int charge_source_event(struct notifier_block *notifier,
  struct power_supply *psy = data;
 
  if (event != PSY_EVENT_PROP_CHANGED || !psy ||
-     psy->of_node != c->source_node || READ_ONCE(c->stopping) || READ_ONCE(p->dead) ||
-     (!READ_ONCE(c->auto_enabled) && READ_ONCE(c->retirement) == TB132FU_RETIRE_NONE))
+     psy->of_node != c->source_node || READ_ONCE(c->stopping) || READ_ONCE(p->dead))
+  return NOTIFY_DONE;
+ atomic64_inc(&c->source_events);
+ if (!READ_ONCE(c->auto_enabled) && READ_ONCE(c->retirement) == TB132FU_RETIRE_NONE)
   return NOTIFY_DONE;
  __pm_stay_awake(c->wake);
  mod_delayed_work(system_wq,&c->work,0);
@@ -2112,6 +2125,7 @@ static int charge_init(struct tb132fu_flash_supply *p)
  spin_lock_init(&p->charge.attachment_lock);
  atomic_set(&p->charge.attachment_events, 0); atomic64_set(&p->charge.attachment_generation, 0);
  atomic_set(&p->charge.irq_error, 0); atomic_set(&p->charge.expired, 0); atomic_set(&p->charge.watchdog_event, 0);
+ atomic64_set(&p->charge.source_events,0);
  p->charge.wake = wakeup_source_register(&p->client->dev, "tb132fu-primary5v");
  if (!p->charge.wake) return -ENOMEM;
  init_completion(&p->charge.cp_auth_done); complete_all(&p->charge.cp_auth_done);
