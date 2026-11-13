@@ -180,6 +180,8 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 		value = mtu3_readl(ibase, SSUSB_U3_CTRL(i));
 		value &= ~(SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS);
 		value |= SSUSB_U3_PORT_HOST_SEL;
+		if (ssusb->fitted_drd && !ssusb->is_host && !i)
+			value &= ~SSUSB_U3_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U3_CTRL(i), value);
 	}
 
@@ -191,6 +193,8 @@ static int ssusb_host_enable(struct ssusb_mtk *ssusb)
 		value = mtu3_readl(ibase, SSUSB_U2_CTRL(i));
 		value &= ~(SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS);
 		value |= SSUSB_U2_PORT_HOST_SEL;
+		if (ssusb->fitted_drd && !ssusb->is_host && !i)
+			value &= ~SSUSB_U2_PORT_HOST_SEL;
 		mtu3_writel(ibase, SSUSB_U2_CTRL(i), value);
 	}
 
@@ -312,24 +316,36 @@ int ssusb_host_suspend(struct ssusb_mtk *ssusb)
 	return 0;
 }
 
-static void ssusb_host_setup(struct ssusb_mtk *ssusb)
+static int ssusb_host_setup(struct ssusb_mtk *ssusb)
 {
+	int ret;
 	host_ports_num_get(ssusb);
 
 	/*
 	 * power on host and power on/enable all ports
 	 * if support OTG, gadget driver will switch port0 to device mode
 	 */
-	ssusb_host_enable(ssusb);
+	ret = ssusb_host_enable(ssusb);
+	if (ret)
+		return ret;
+	if (ssusb->fitted_drd) {
+		/* Cold HCD construction must not select HOST or drive boost into
+		 * an attached PC. TCPM owns VBUS; port0 starts in checked DEVICE. */
+		ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_DEVICE);
+		if (mtu3_readl(ssusb->ippc_base, SSUSB_U2_CTRL(0)) &
+		    (SSUSB_U2_PORT_HOST_SEL | SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS))
+			return -EIO;
+		return 0;
+	}
 	ssusb_set_force_mode(ssusb, MTU3_DR_FORCE_HOST);
 
 	/* if port0 supports dual-role, works as host mode by default */
-	ssusb_set_vbus(&ssusb->otg_switch, 1);
+	return ssusb_set_vbus(&ssusb->otg_switch, 1);
 }
 
 static void ssusb_host_cleanup(struct ssusb_mtk *ssusb)
 {
-	if (ssusb->is_host)
+	if (ssusb->is_host && !ssusb->fitted_drd)
 		ssusb_set_vbus(&ssusb->otg_switch, 0);
 
 	ssusb_host_disable(ssusb);
@@ -346,12 +362,16 @@ int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn)
 	struct device *parent_dev = ssusb->dev;
 	int ret;
 
-	ssusb_host_setup(ssusb);
+	ret = ssusb_host_setup(ssusb);
+	if (ret)
+		return ret;
 
 	ret = of_platform_populate(parent_dn, NULL, NULL, parent_dev);
 	if (ret) {
 		dev_dbg(parent_dev, "failed to create child devices at %pOF\n",
 				parent_dn);
+		of_platform_depopulate(parent_dev);
+		ssusb_host_cleanup(ssusb);
 		return ret;
 	}
 

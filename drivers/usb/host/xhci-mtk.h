@@ -163,6 +163,8 @@ struct xhci_hcd_mtk {
 	int u3p_dis_msk;
 	struct clk_bulk_data clks[BULK_CLKS_NUM];
 	struct regulator_bulk_data supplies[BULK_VREGS_NUM];
+	unsigned int num_supplies;
+	bool parent_supplies;
 	unsigned int has_ippc:1;
 	unsigned int lpm_support:1;
 	unsigned int u2_lpm_disable:1;

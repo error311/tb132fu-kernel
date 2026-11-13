@@ -14,6 +14,13 @@ struct tb132fu_bc12_result {
 int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
  void *context, u64 deadline, struct tb132fu_bc12_result *result);
 struct tcpm_port;
+struct device;
+/* Fitted xHCI borrows the real active MTU3 parent's supply ownership, never
+ * a second boost vote or a dummy regulator standing in for physical VBUS. */
+int tb132fu_usb_host_parent_admit(struct device *child);
+int tb132fu_usb_host_engine_power(struct device *child, bool enabled);
+int tb132fu_usb_host_shutdown_ingress(struct device *child);
+void tb132fu_usb_host_shutdown_complete(struct device *child);
 struct tb132fu_sink_snapshot { u64 owner_epoch, generation; u32 current_mA; };
 int tcpm_tb132fu_sink_snapshot(struct tcpm_port *, struct tb132fu_sink_snapshot *);
 int tb132fu_fitted_sink_snapshot(struct tb132fu_sink_snapshot *);

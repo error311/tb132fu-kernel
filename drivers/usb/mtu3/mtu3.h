@@ -16,6 +16,7 @@
 #include <linux/extcon.h>
 #include <linux/interrupt.h>
 #include <linux/list.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/regulator/consumer.h>
@@ -243,6 +244,17 @@ struct otg_switch_mtk {
 struct ssusb_mtk {
 	struct work_struct attachment_work;
 	bool attachment_managed, attachment_paused, attachment_stopping;
+	bool fitted_drd, fitted_role_switching, fitted_role_closing;
+	bool fitted_role_work_ready, fitted_role_irq_held, fitted_host_bound;
+	int fitted_role_error;
+	u64 fitted_role_changes;
+	struct notifier_block fitted_host_notifier;
+	spinlock_t fitted_role_request;
+	struct wakeup_source *fitted_role_ws;
+	struct device *fitted_host_pm_dev;
+	int fitted_host_pm_error;
+	bool fitted_host_supply_proven;
+	bool fitted_role_initialized, fitted_host_shutdown_done;
 	u64 attachment_retired;
 	struct mutex bc12_gate; /* serializes finite detector transaction with PM */
 	struct device *dev;
@@ -484,6 +496,19 @@ bool mtu3_attachment_link_ready(struct ssusb_mtk *ssusb);
 void mtu3_set_force_vbus(struct mtu3 *mtu, bool on);
 int mtu3_attachment_reset_retire(struct mtu3 *mtu);
 int mtu3_attachment_restore_hw(struct mtu3 *mtu);
+/* Role work owns parent PM, bc12_gate and the gadget device mutex. */
+int mtu3_attachment_role_retire(struct ssusb_mtk *ssusb);
+int mtu3_attachment_role_device(struct ssusb_mtk *ssusb);
+void mtu3_attachment_role_failed(struct ssusb_mtk *ssusb, int error,
+				const char *phase);
+void mtu3_attachment_role_publish(struct ssusb_mtk *ssusb);
+
+static inline bool mtu3_device_mode(struct ssusb_mtk *ssusb)
+{
+	return !READ_ONCE(ssusb->is_host) &&
+		(ssusb->dr_mode == USB_DR_MODE_PERIPHERAL ||
+		 (ssusb->fitted_drd && ssusb->dr_mode == USB_DR_MODE_OTG));
+}
 
 irqreturn_t mtu3_ep0_isr(struct mtu3 *mtu);
 extern const struct usb_ep_ops mtu3_ep0_ops;

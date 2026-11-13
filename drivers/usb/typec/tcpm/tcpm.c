@@ -8194,7 +8194,7 @@ static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot
  if (!port->registered || port->io_failed || !port->fitted_epoch || !port->fitted_enabled ||
      !tcpm_tb132fu_sink_role(port) || port->state != SNK_READY || !port->attached ||
      !port->vbus_present || !port->vbus_charge || port->vbus_source ||
-     port->pwr_role != TYPEC_SINK || port->data_role != TYPEC_DEVICE)
+     port->pwr_role != TYPEC_SINK)
   return -ENOLINK;
  spin_lock(&port->pd_event_lock);
  gen = port->source_generation; boundary = port->fitted_boundary;

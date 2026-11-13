@@ -10,6 +10,9 @@
 #ifndef _MTU3_DR_H_
 #define _MTU3_DR_H_
 
+int ssusb_fitted_host_get(struct ssusb_mtk *ssusb);
+void ssusb_fitted_host_put(struct ssusb_mtk *ssusb);
+
 #if IS_ENABLED(CONFIG_USB_MTU3_HOST) || IS_ENABLED(CONFIG_USB_MTU3_DUAL_ROLE)
 
 int ssusb_host_init(struct ssusb_mtk *ssusb, struct device_node *parent_dn);
@@ -93,12 +96,22 @@ static inline bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 #if IS_ENABLED(CONFIG_USB_MTU3_DUAL_ROLE)
 int ssusb_otg_switch_init(struct ssusb_mtk *ssusb);
 void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb);
+void ssusb_fitted_host_changed(struct ssusb_mtk *ssusb, bool bound);
+void ssusb_fitted_role_stop(struct ssusb_mtk *ssusb);
+int ssusb_fitted_restore_default(struct ssusb_mtk *ssusb);
 void ssusb_mode_switch(struct ssusb_mtk *ssusb, int to_host);
 int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on);
 void ssusb_set_force_mode(struct ssusb_mtk *ssusb,
 			  enum mtu3_dr_force_mode mode);
 
 #else
+
+static inline void ssusb_fitted_host_changed(struct ssusb_mtk *ssusb, bool bound)
+{}
+static inline void ssusb_fitted_role_stop(struct ssusb_mtk *ssusb)
+{}
+static inline int ssusb_fitted_restore_default(struct ssusb_mtk *ssusb)
+{ return -EOPNOTSUPP; }
 
 static inline int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 {

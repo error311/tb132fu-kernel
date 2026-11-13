@@ -698,6 +698,31 @@ static ssize_t owner_status_show(struct device *dev, struct device_attribute *a,
 }
 static DEVICE_ATTR_RO(owner_status);
 
+static int fitted_usb_role_supplier(struct fitted_tcpc *m)
+{
+ struct device_node *usb, *requested;
+ struct platform_device *supplier;
+ struct device_link *link;
+ int ret;
+
+ usb = of_find_node_by_path("/usb0@11201000");
+ if (!usb || !of_property_read_bool(usb,"lenovo,native-usb-host")) {
+  of_node_put(usb); return 0;
+ }
+ requested = of_parse_phandle(m->client->dev.of_node,"usb-role-switch",0);
+ ret = requested == usb ? 0 : -EXDEV;
+ of_node_put(requested);
+ if (ret) { of_node_put(usb); return ret; }
+ supplier = of_find_device_by_node(usb);
+ of_node_put(usb);
+ if (!supplier) return -EPROBE_DEFER;
+ /* TCPC withdraws its source/role callbacks before the actual USB supplier
+  * is shut down. No graph surgery of the existing DP connector is needed. */
+ link = device_link_add(&m->client->dev,&supplier->dev,DL_FLAG_AUTOREMOVE_CONSUMER);
+ put_device(&supplier->dev);
+ return link ? 0 : -EINVAL;
+}
+
 static int fitted_probe(struct i2c_client *client)
 {
  struct device_node *canonical;
@@ -748,6 +773,8 @@ static int fitted_probe(struct i2c_client *client)
  if (IS_ERR(m->data.regmap))
   return PTR_ERR(m->data.regmap);
  m->dp_port = of_property_read_bool(client->dev.of_node, "lenovo,native-dp-port");
+ ret = fitted_usb_role_supplier(m);
+ if (ret) return dev_err_probe(&client->dev,ret,"USB role supplier\n");
  if (m->dp_port) {
   m->native_connector = device_get_named_child_node(&client->dev, "connector");
   if (!m->native_connector) return -ENODEV;

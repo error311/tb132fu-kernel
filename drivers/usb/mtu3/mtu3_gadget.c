@@ -732,8 +732,10 @@ static int mtu3_gadget_start(struct usb_gadget *gadget,
 	mtu->data_wake_stopping = false;
 	mtu->gadget_driver = driver;
 
-	if (mtu->ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
+	if (mtu3_device_mode(mtu->ssusb) && !mtu->ssusb->fitted_role_irq_held)
 		mtu3_start(mtu);
+	if (mtu->ssusb->attachment_managed)
+		schedule_work(&mtu->ssusb->attachment_work);
 
 	spin_unlock_irqrestore(&mtu->lock, flags);
 	pm_runtime_put(mtu->dev);
@@ -751,6 +753,12 @@ static void stop_activity(struct mtu3 *mtu)
 		driver = NULL;
 	else
 		mtu->g.speed = USB_SPEED_UNKNOWN;
+	if (mtu->ssusb->fitted_drd && mtu->ssusb->fitted_role_irq_held) {
+		/* quiesce() validated the role owner's carried empty-queue proof.
+		 * The gadget bank is parked while xHCI owns the port. */
+		mtu->softconnect = 0;
+		return;
+	}
 
 	/* deactivate the hardware */
 	if (mtu->softconnect) {
@@ -809,7 +817,7 @@ static int mtu3_gadget_stop(struct usb_gadget *g)
 	}
 	mtu->gadget_driver = NULL;
 
-	if (mtu->ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
+	if (mtu3_device_mode(mtu->ssusb) && !mtu->ssusb->fitted_role_irq_held)
 		mtu3_stop(mtu);
 
 	spin_unlock_irqrestore(&mtu->lock, flags);
@@ -872,6 +880,19 @@ int mtu3_attachment_quiesce(struct mtu3 *mtu, bool udc)
  int i;
  if (udc) WRITE_ONCE(mtu->attachment_udc_stopping, true);
  if (mtu->attachment_quarantined && !mtu->attachment_dma_retired) return -EIO;
+ if (mtu->ssusb->fitted_drd && mtu->ssusb->fitted_role_irq_held) {
+  /* The role owner carries actual stopped-DMA/IRQ proof throughout HOST.
+   * Queue/start ingress stays closed, so UDC intent teardown can use that
+   * proof without touching the powered-down gadget register bank. */
+  if (mtu->is_active || mtu->active_ep || mtu->connected ||
+      mtu->g.speed != USB_SPEED_UNKNOWN || !list_empty(&mtu->ep0->req_list))
+   return -EUCLEAN;
+  for (i = 1; i < mtu->num_eps; i++)
+   if (!list_empty(&mtu->in_eps[i].req_list) || !list_empty(&mtu->out_eps[i].req_list))
+    return -EUCLEAN;
+  mtu3_data_wake_set_locked(mtu,false);
+  return 0;
+ }
  mtu3_dev_on_off(mtu, 0);
  for (i = 1; i < mtu->num_eps; i++) {
   mtu3_qmu_stop(&mtu->in_eps[i]);

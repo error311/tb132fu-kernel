@@ -10,6 +10,7 @@
 #include "mtu3.h"
 #include "mtu3_dr.h"
 #include "mtu3_debug.h"
+#include <linux/pm_wakeup.h>
 
 #define USB2_PORT 2
 #define USB3_PORT 3
@@ -60,43 +61,60 @@ static int ssusb_port0_switch(struct ssusb_mtk *ssusb,
 			(value & (~SSUSB_U3_PORT_HOST_SEL));
 		mtu3_writel(ibase, SSUSB_U3_CTRL(0), value);
 	}
+	if (ssusb->fitted_drd) {
+		u32 selected = version == USB2_PORT ?
+			mtu3_readl(ibase, SSUSB_U2_CTRL(0)) :
+			mtu3_readl(ibase, SSUSB_U3_CTRL(0));
+		u32 host = version == USB2_PORT ? SSUSB_U2_PORT_HOST_SEL : SSUSB_U3_PORT_HOST_SEL;
+		u32 stopped = version == USB2_PORT ? SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS :
+			SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS;
+		if (!!(selected & host) != tohost || (selected & stopped)) return -EIO;
+	}
 
 	return 0;
 }
 
-static void switch_port_to_host(struct ssusb_mtk *ssusb)
+static int switch_port_to_host(struct ssusb_mtk *ssusb)
 {
 	u32 check_clk = 0;
+	int ret;
 
 	dev_dbg(ssusb->dev, "%s\n", __func__);
 
-	ssusb_port0_switch(ssusb, USB2_PORT, true);
+	ret = ssusb_port0_switch(ssusb, USB2_PORT, true);
+	if (ret) return ret;
 
 	if (ssusb->otg_switch.is_u3_drd) {
-		ssusb_port0_switch(ssusb, USB3_PORT, true);
+		ret = ssusb_port0_switch(ssusb, USB3_PORT, true);
+		if (ret) return ret;
 		check_clk = SSUSB_U3_MAC_RST_B_STS;
 	}
 
-	ssusb_check_clocks(ssusb, check_clk);
+	ret = ssusb_check_clocks(ssusb, check_clk);
+	if (ret) return ret;
 
 	/* after all clocks are stable */
 	toggle_opstate(ssusb);
+	return 0;
 }
 
-static void switch_port_to_device(struct ssusb_mtk *ssusb)
+static int switch_port_to_device(struct ssusb_mtk *ssusb)
 {
 	u32 check_clk = 0;
+	int ret;
 
 	dev_dbg(ssusb->dev, "%s\n", __func__);
 
-	ssusb_port0_switch(ssusb, USB2_PORT, false);
+	ret = ssusb_port0_switch(ssusb, USB2_PORT, false);
+	if (ret) return ret;
 
 	if (ssusb->otg_switch.is_u3_drd) {
-		ssusb_port0_switch(ssusb, USB3_PORT, false);
+		ret = ssusb_port0_switch(ssusb, USB3_PORT, false);
+		if (ret) return ret;
 		check_clk = SSUSB_U3_MAC_RST_B_STS;
 	}
 
-	ssusb_check_clocks(ssusb, check_clk);
+	return ssusb_check_clocks(ssusb, check_clk);
 }
 
 int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
@@ -105,6 +123,8 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
 	struct regulator *vbus = otg_sx->vbus;
 	int ret;
 
+	if (ssusb->fitted_drd)
+		return -EOPNOTSUPP; /* TCPM is the sole fitted boost owner. */
 	/* vbus is optional */
 	if (!vbus)
 		return 0;
@@ -124,6 +144,182 @@ int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on)
 	return 0;
 }
 
+static enum usb_role fitted_target(enum usb_role role)
+{
+	return role == USB_ROLE_NONE ? USB_ROLE_DEVICE : role;
+}
+
+static int fitted_role_request(struct ssusb_mtk *s, enum usb_role role)
+{
+	unsigned long flags;
+	enum usb_role target = fitted_target(role);
+	int ret = 0;
+
+	if (target != USB_ROLE_HOST && target != USB_ROLE_DEVICE) return -EINVAL;
+	spin_lock_irqsave(&s->fitted_role_request,flags);
+	if (s->fitted_role_closing || !s->fitted_role_work_ready) ret = -ESHUTDOWN;
+	else if (!s->fitted_role_switching && !s->fitted_role_error &&
+		 (s->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE) == target) {
+		WRITE_ONCE(s->otg_switch.desired_role,target);
+	} else {
+		WRITE_ONCE(s->otg_switch.desired_role,target);
+		WRITE_ONCE(s->fitted_role_switching,true);
+		__pm_stay_awake(s->fitted_role_ws);
+		/* Queue before releasing ingress exclusion so exit cannot miss it. */
+		queue_work(system_freezable_wq,&s->otg_switch.dr_work);
+	}
+	spin_unlock_irqrestore(&s->fitted_role_request,flags);
+	return ret; /* Accepted target, not a claim of completed hardware state. */
+}
+
+void ssusb_fitted_host_changed(struct ssusb_mtk *s, bool bound)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->fitted_role_request,flags);
+	WRITE_ONCE(s->fitted_host_bound,bound);
+	if (s->fitted_role_work_ready && !s->fitted_role_closing &&
+	    s->otg_switch.desired_role == USB_ROLE_HOST) {
+		WRITE_ONCE(s->fitted_role_switching,true);
+		__pm_stay_awake(s->fitted_role_ws);
+		queue_work(system_freezable_wq,&s->otg_switch.dr_work);
+	}
+	spin_unlock_irqrestore(&s->fitted_role_request,flags);
+}
+
+void ssusb_fitted_role_stop(struct ssusb_mtk *s)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&s->fitted_role_request,flags);
+	s->fitted_role_closing = true;
+	s->fitted_role_work_ready = false;
+	WRITE_ONCE(s->fitted_role_switching,true);
+	spin_unlock_irqrestore(&s->fitted_role_request,flags);
+	if (s->fitted_role_initialized) cancel_work_sync(&s->otg_switch.dr_work);
+}
+
+int ssusb_fitted_restore_default(struct ssusb_mtk *s)
+{
+	int ret;
+
+	lockdep_assert_held(&s->bc12_gate);
+	lockdep_assert_held(&s->u3d->g.dev.mutex);
+	if (!s->fitted_role_closing ||
+	    (s->fitted_host_bound && !s->fitted_host_shutdown_done)) return -EBUSY;
+	ret = phy_set_mode(s->phys[0],PHY_MODE_USB_DEVICE);
+	if (ret) return ret;
+	ssusb_set_force_mode(s,MTU3_DR_FORCE_DEVICE);
+	ret = switch_port_to_device(s);
+	if (!ret) WRITE_ONCE(s->is_host,false);
+	return ret;
+}
+
+static void fitted_mode_work(struct ssusb_mtk *s)
+{
+	struct mtu3 *m = s->u3d;
+	enum usb_role target;
+	unsigned long flags;
+	bool again;
+	const char *phase = "runtime_pm";
+	int ret;
+
+	if (READ_ONCE(s->fitted_role_closing) || !READ_ONCE(s->fitted_role_switching)) return;
+	ret = pm_runtime_resume_and_get(s->dev);
+	if (ret < 0) goto power_error;
+	if (READ_ONCE(s->otg_switch.desired_role) == USB_ROLE_HOST &&
+	    READ_ONCE(s->fitted_host_bound)) {
+		ret = ssusb_fitted_host_get(s);
+		if (ret) {
+			WRITE_ONCE(s->fitted_role_error,ret);
+			if (ret == -EPROBE_DEFER) { pm_runtime_put(s->dev); return; }
+			/* No parent gate is held during the child's delegated resume. */
+			phase = "host_runtime_pm";
+			goto parent_power_error;
+		}
+	}
+	mutex_lock(&s->bc12_gate);
+	device_lock(&m->g.dev);
+	for (;;) {
+		if (s->fitted_role_closing) break;
+		target = READ_ONCE(s->otg_switch.desired_role);
+		if (target == USB_ROLE_HOST && READ_ONCE(s->fitted_host_bound) &&
+		    !s->fitted_host_pm_dev) goto retry_host_pm;
+		if (m->attachment_quarantined) { ret = -EIO; phase = "prior_quarantine"; goto fault; }
+		if (!s->is_host) {
+			phase = "gadget_dma_retire";
+			ret = mtu3_attachment_role_retire(s);
+			if (ret) goto fault;
+		}
+		if (target == USB_ROLE_HOST && !READ_ONCE(s->fitted_host_bound)) {
+			/* The real child binding notification, not a polling timeout,
+			 * resumes this quiescent target when its supplier becomes ready. */
+			WRITE_ONCE(s->fitted_role_error,-EPROBE_DEFER);
+			break;
+		}
+		phase = "phy_mode";
+		ret = phy_set_mode(s->phys[0],target == USB_ROLE_HOST ?
+				   PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE);
+		if (ret) goto fault;
+		phase = "port0_clocks";
+		ssusb_set_force_mode(s,target == USB_ROLE_HOST ?
+				     MTU3_DR_FORCE_HOST : MTU3_DR_FORCE_DEVICE);
+		ret = target == USB_ROLE_HOST ? switch_port_to_host(s) : switch_port_to_device(s);
+		if (ret) goto fault;
+		WRITE_ONCE(s->is_host,target == USB_ROLE_HOST);
+		if (target == USB_ROLE_DEVICE) {
+			phase = "device_context";
+			ret = mtu3_attachment_role_device(s);
+			if (ret) goto fault;
+		}
+		spin_lock_irqsave(&s->fitted_role_request,flags);
+		again = !s->fitted_role_closing && s->otg_switch.desired_role != target;
+		if (!s->fitted_role_closing && !again) {
+			s->fitted_role_error = 0;
+			s->fitted_role_changes++;
+			smp_store_release(&s->fitted_role_switching,false);
+			__pm_relax(s->fitted_role_ws);
+		}
+		spin_unlock_irqrestore(&s->fitted_role_request,flags);
+		if (again) continue;
+		if (target == USB_ROLE_DEVICE && !s->fitted_role_closing)
+			mtu3_attachment_role_publish(s);
+		dev_info(s->dev,"fitted USB role=%s host_bound=%u changes=%llu\n",
+			 usb_role_string(target),s->fitted_host_bound,s->fitted_role_changes);
+		break;
+	}
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	if (!s->is_host && !s->fitted_role_closing) ssusb_fitted_host_put(s);
+	pm_runtime_put(s->dev);
+	return;
+fault:
+	WRITE_ONCE(s->fitted_role_error,ret);
+	mtu3_attachment_role_failed(s,ret,phase);
+	/* Hardware/backing and the acquired parent/host PM votes remain reachable. */
+	__pm_relax(s->fitted_role_ws); /* The actual quarantine hold now owns wake. */
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	return;
+retry_host_pm:
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	pm_runtime_put(s->dev);
+	spin_lock_irqsave(&s->fitted_role_request,flags);
+	if (!s->fitted_role_closing)
+		queue_work(system_freezable_wq,&s->otg_switch.dr_work);
+	spin_unlock_irqrestore(&s->fitted_role_request,flags);
+	return;
+parent_power_error:
+	mtu3_attachment_role_failed(s,ret,phase);
+	__pm_relax(s->fitted_role_ws);
+	return; /* The actual uncertain parent PM ownership is retained. */
+power_error:
+	WRITE_ONCE(s->fitted_role_error,ret);
+	mtu3_attachment_role_failed(s,ret,phase);
+	__pm_relax(s->fitted_role_ws);
+}
+
 static void ssusb_mode_sw_work(struct work_struct *work)
 {
 	struct otg_switch_mtk *otg_sx =
@@ -133,6 +329,10 @@ static void ssusb_mode_sw_work(struct work_struct *work)
 	enum usb_role desired_role = otg_sx->desired_role;
 	enum usb_role current_role;
 
+	if (ssusb->fitted_drd) {
+		fitted_mode_work(ssusb);
+		return;
+	}
 	current_role = ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 
 	if (desired_role == USB_ROLE_NONE) {
@@ -177,6 +377,10 @@ static void ssusb_set_mode(struct otg_switch_mtk *otg_sx, enum usb_role role)
 
 	if (ssusb->dr_mode != USB_DR_MODE_OTG)
 		return;
+	if (ssusb->fitted_drd) {
+		(void)fitted_role_request(ssusb,role);
+		return;
+	}
 
 	otg_sx->desired_role = role;
 	queue_work(system_freezable_wq, &otg_sx->dr_work);
@@ -262,6 +466,7 @@ static int ssusb_role_sw_set(struct usb_role_switch *sw, enum usb_role role)
 	struct ssusb_mtk *ssusb = usb_role_switch_get_drvdata(sw);
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 
+	if (ssusb->fitted_drd) return fitted_role_request(ssusb,role);
 	ssusb_set_mode(otg_sx, role);
 
 	return 0;
@@ -270,7 +475,17 @@ static int ssusb_role_sw_set(struct usb_role_switch *sw, enum usb_role role)
 static enum usb_role ssusb_role_sw_get(struct usb_role_switch *sw)
 {
 	struct ssusb_mtk *ssusb = usb_role_switch_get_drvdata(sw);
+	unsigned long flags;
+	enum usb_role role;
 
+	if (ssusb->fitted_drd) {
+		spin_lock_irqsave(&ssusb->fitted_role_request,flags);
+		role = ssusb->fitted_role_switching || ssusb->fitted_role_closing ||
+			ssusb->fitted_role_error ? USB_ROLE_NONE :
+			ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
+		spin_unlock_irqrestore(&ssusb->fitted_role_request,flags);
+		return role;
+	}
 	return ssusb->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
 }
 
@@ -294,12 +509,13 @@ static int ssusb_role_sw_register(struct otg_switch_mtk *otg_sx)
 	role_sx_desc.get = ssusb_role_sw_get;
 	role_sx_desc.fwnode = dev_fwnode(dev);
 	role_sx_desc.driver_data = ssusb;
-	role_sx_desc.allow_userspace_control = true;
+	role_sx_desc.allow_userspace_control = !ssusb->fitted_drd;
 	otg_sx->role_sw = usb_role_switch_register(dev, &role_sx_desc);
 	if (IS_ERR(otg_sx->role_sw))
 		return PTR_ERR(otg_sx->role_sw);
 
-	ssusb_set_mode(otg_sx, otg_sx->default_role);
+	if (!ssusb->fitted_drd)
+		ssusb_set_mode(otg_sx, otg_sx->default_role);
 
 	return 0;
 }
@@ -310,6 +526,8 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 	int ret = 0;
 
 	INIT_WORK(&otg_sx->dr_work, ssusb_mode_sw_work);
+	if (ssusb->fitted_drd) ssusb->fitted_role_initialized = true;
+	if (ssusb->fitted_drd) WRITE_ONCE(ssusb->fitted_role_work_ready,true);
 
 	if (otg_sx->manual_drd_enabled)
 		ssusb_dr_debugfs_init(ssusb);
@@ -318,6 +536,14 @@ int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 	else
 		ret = ssusb_extcon_register(otg_sx);
 
+	if (ret && ssusb->fitted_drd) {
+		unsigned long flags;
+		spin_lock_irqsave(&ssusb->fitted_role_request,flags);
+		ssusb->fitted_role_work_ready = false;
+		ssusb->fitted_role_closing = true;
+		spin_unlock_irqrestore(&ssusb->fitted_role_request,flags);
+		cancel_work_sync(&otg_sx->dr_work);
+	}
 	return ret;
 }
 
@@ -325,6 +551,8 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb)
 {
 	struct otg_switch_mtk *otg_sx = &ssusb->otg_switch;
 
+	if (ssusb->fitted_drd) ssusb_fitted_role_stop(ssusb);
 	cancel_work_sync(&otg_sx->dr_work);
 	usb_role_switch_unregister(otg_sx->role_sw);
+	otg_sx->role_sw = NULL;
 }

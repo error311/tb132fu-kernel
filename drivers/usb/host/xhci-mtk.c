@@ -20,9 +20,11 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
+#include <linux/sched.h>
 
 #include "xhci.h"
 #include "xhci-mtk.h"
+#include <linux/usb/tb132fu_bc12.h>
 
 /* ip_pw_ctrl0 register */
 #define CTRL0_IP_SW_RST	BIT(0)
@@ -441,11 +443,40 @@ static int xhci_mtk_clks_get(struct xhci_hcd_mtk *mtk)
 static int xhci_mtk_vregs_get(struct xhci_hcd_mtk *mtk)
 {
 	struct regulator_bulk_data *supplies = mtk->supplies;
+	struct device *parent = mtk->dev->parent;
 
+	if (parent && of_property_read_bool(parent->of_node, "lenovo,native-usb-host")) {
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+		int ret = tb132fu_usb_host_parent_admit(mtk->dev);
+		if (ret != 1) return ret ?: -EHOSTDOWN;
+		if (of_property_match_string(mtk->dev->of_node, "reg-names", "ippc") >= 0)
+			return -EXDEV;
+		/* Parent PM/topology owns real VUSB33, and TCPM alone owns boost.
+		 * This child acquires no substitute/dummy or independent VBUS vote. */
+		mtk->parent_supplies = true;
+		mtk->num_supplies = 0;
+		return 0;
+#else
+		return -EOPNOTSUPP;
+#endif
+	}
+
+	mtk->num_supplies = BULK_VREGS_NUM;
 	supplies[0].supply = "vbus";
 	supplies[1].supply = "vusb33";
 
 	return devm_regulator_bulk_get(mtk->dev, BULK_VREGS_NUM, supplies);
+}
+
+static int xhci_mtk_engine_power(struct xhci_hcd_mtk *mtk, bool enabled)
+{
+	if (!mtk->parent_supplies)
+		return enabled ? xhci_mtk_host_enable(mtk) : xhci_mtk_host_disable(mtk);
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+	return tb132fu_usb_host_engine_power(mtk->dev,enabled);
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 static void xhci_mtk_quirks(struct device *dev, struct xhci_hcd *xhci)
@@ -533,6 +564,12 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	ret = xhci_mtk_vregs_get(mtk);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
+	if (mtk->parent_supplies) {
+		/* Exact K52 MT6893 host DMA width, also used by the fitted gadget.
+		 * Do not let the generic HC capability select an unqualified aperture. */
+		ret = dma_set_mask_and_coherent(dev,DMA_BIT_MASK(32));
+		if (ret) return ret;
+	}
 
 	ret = xhci_mtk_clks_get(mtk);
 	if (ret)
@@ -575,7 +612,7 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	pm_runtime_enable(dev);
 	pm_runtime_get_sync(dev);
 
-	ret = regulator_bulk_enable(BULK_VREGS_NUM, mtk->supplies);
+	ret = mtk->num_supplies ? regulator_bulk_enable(mtk->num_supplies, mtk->supplies) : 0;
 	if (ret)
 		goto disable_pm;
 
@@ -672,7 +709,8 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	device_enable_async_suspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
-	pm_runtime_forbid(dev);
+	if (mtk->parent_supplies) pm_runtime_allow(dev);
+	else pm_runtime_forbid(dev);
 
 	return 0;
 
@@ -696,7 +734,7 @@ disable_clk:
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
 
 disable_ldos:
-	regulator_bulk_disable(BULK_VREGS_NUM, mtk->supplies);
+	if (mtk->num_supplies) regulator_bulk_disable(mtk->num_supplies, mtk->supplies);
 
 disable_pm:
 	pm_runtime_put_noidle(dev);
@@ -729,7 +767,7 @@ static void xhci_mtk_remove(struct platform_device *pdev)
 	usb_put_hcd(hcd);
 	xhci_mtk_sch_exit(mtk);
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
-	regulator_bulk_disable(BULK_VREGS_NUM, mtk->supplies);
+	if (mtk->num_supplies) regulator_bulk_disable(mtk->num_supplies, mtk->supplies);
 
 	pm_runtime_disable(dev);
 	pm_runtime_put_noidle(dev);
@@ -752,7 +790,7 @@ static int __maybe_unused xhci_mtk_suspend(struct device *dev)
 		del_timer_sync(&shared_hcd->rh_timer);
 	}
 
-	ret = xhci_mtk_host_disable(mtk);
+	ret = xhci_mtk_engine_power(mtk,false);
 	if (ret)
 		goto restart_poll_rh;
 
@@ -784,7 +822,7 @@ static int __maybe_unused xhci_mtk_resume(struct device *dev)
 	if (ret)
 		goto enable_wakeup;
 
-	ret = xhci_mtk_host_enable(mtk);
+	ret = xhci_mtk_engine_power(mtk,true);
 	if (ret)
 		goto disable_clks;
 
@@ -813,7 +851,7 @@ static int __maybe_unused xhci_mtk_runtime_suspend(struct device *dev)
 	if (xhci->xhc_state)
 		return -ESHUTDOWN;
 
-	if (device_may_wakeup(dev))
+	if (device_may_wakeup(dev) || mtk->parent_supplies)
 		ret = xhci_mtk_suspend(dev);
 
 	/* -EBUSY: let PM automatically reschedule another autosuspend */
@@ -829,7 +867,7 @@ static int __maybe_unused xhci_mtk_runtime_resume(struct device *dev)
 	if (xhci->xhc_state)
 		return -ESHUTDOWN;
 
-	if (device_may_wakeup(dev))
+	if (device_may_wakeup(dev) || mtk->parent_supplies)
 		ret = xhci_mtk_resume(dev);
 
 	return ret;
@@ -840,6 +878,42 @@ static const struct dev_pm_ops xhci_mtk_pm_ops = {
 	SET_RUNTIME_PM_OPS(xhci_mtk_runtime_suspend,
 			   xhci_mtk_runtime_resume, NULL)
 };
+
+static void xhci_mtk_shutdown(struct platform_device *pdev)
+{
+	struct xhci_hcd_mtk *mtk = platform_get_drvdata(pdev);
+	struct xhci_hcd *xhci = hcd_to_xhci(mtk->hcd);
+	u32 status;
+	int ret = pm_runtime_resume_and_get(&pdev->dev);
+
+	if (ret < 0) goto retained;
+	if (mtk->parent_supplies) {
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+		ret = tb132fu_usb_host_shutdown_ingress(&pdev->dev);
+		if (ret) goto retained;
+#endif
+	}
+	xhci_shutdown(mtk->hcd);
+	if (!mtk->parent_supplies) return;
+	status = readl(&xhci->op_regs->status);
+	if (status == U32_MAX || !(status & STS_HALT)) {
+		ret = -EIO;
+		goto retained;
+	}
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+	tb132fu_usb_host_shutdown_complete(&pdev->dev);
+#endif
+	return; /* Keep backing/PM valid until the parent's checked LK handoff. */
+retained:
+	dev_err(&pdev->dev,"shutdown host DMA halt unproved error=%d; caller/backing retained\n",ret);
+	if (!mtk->parent_supplies) return;
+	/* A normal reboot must not hand active DMA into LK's reused memory.
+	 * Keep this failed transaction and its actual suppliers; no panic/reset. */
+	for (;;) {
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		schedule();
+	}
+}
 
 #define DEV_PM_OPS (IS_ENABLED(CONFIG_PM) ? &xhci_mtk_pm_ops : NULL)
 
@@ -854,8 +928,10 @@ MODULE_DEVICE_TABLE(of, mtk_xhci_of_match);
 static struct platform_driver mtk_xhci_driver = {
 	.probe	= xhci_mtk_probe,
 	.remove_new = xhci_mtk_remove,
+	.shutdown = xhci_mtk_shutdown,
 	.driver	= {
 		.name = "xhci-mtk",
+		.suppress_bind_attrs = IS_ENABLED(CONFIG_MTK_TB132FU_MT6360_TORCH),
 		.pm = DEV_PM_OPS,
 		.of_match_table = mtk_xhci_of_match,
 	},

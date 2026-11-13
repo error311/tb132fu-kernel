@@ -271,10 +271,33 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 		return ssusb->wakeup_irq;
 
 	ssusb->dr_mode = usb_get_dr_mode(dev);
+	if (ssusb->attachment_managed && IS_ENABLED(CONFIG_USB_MTU3_HOST))
+		return -EOPNOTSUPP;
 	if (ssusb->dr_mode == USB_DR_MODE_UNKNOWN)
 		ssusb->dr_mode = USB_DR_MODE_OTG;
+	ssusb->fitted_drd = ssusb->attachment_managed &&
+		of_property_read_bool(node, "lenovo,native-usb-host");
+	if (ssusb->fitted_drd) {
+		if (!IS_BUILTIN(CONFIG_USB_MTU3_DUAL_ROLE) ||
+		    ssusb->dr_mode != USB_DR_MODE_OTG ||
+		    !of_property_read_bool(node, "usb-role-switch") ||
+		    usb_get_role_switch_default_mode(dev) != USB_DR_MODE_PERIPHERAL ||
+		    of_property_read_bool(node, "enable-manual-drd"))
+			return -EXDEV;
+		otg_sx->default_role = USB_ROLE_DEVICE;
+		otg_sx->desired_role = USB_ROLE_DEVICE;
+		/* Preserve the fitted high-speed policy while host data is added;
+		 * SS lanes remain available to the existing DisplayPort owner. */
+		if (usb_get_maximum_speed(dev) != USB_SPEED_HIGH)
+			return -EOPNOTSUPP;
+		ssusb->u3p_dis_msk |= BIT(0);
+	}
 
-	of_property_read_u32(node, "mediatek,u3p-dis-msk", &ssusb->u3p_dis_msk);
+	{
+		u32 mask = 0;
+		of_property_read_u32(node, "mediatek,u3p-dis-msk", &mask);
+		ssusb->u3p_dis_msk |= mask;
+	}
 
 	if (ssusb->dr_mode == USB_DR_MODE_PERIPHERAL)
 		goto out;
@@ -290,10 +313,12 @@ static int get_ssusb_rscs(struct platform_device *pdev, struct ssusb_mtk *ssusb)
 	of_property_read_u32(node, "mediatek,u2p-dis-msk",
 			     &ssusb->u2p_dis_msk);
 
-	otg_sx->vbus = devm_regulator_get(dev, "vbus");
-	if (IS_ERR(otg_sx->vbus)) {
-		dev_err(dev, "failed to get vbus\n");
-		return PTR_ERR(otg_sx->vbus);
+	if (!ssusb->fitted_drd) {
+		otg_sx->vbus = devm_regulator_get(dev, "vbus");
+		if (IS_ERR(otg_sx->vbus)) {
+			dev_err(dev, "failed to get vbus\n");
+			return PTR_ERR(otg_sx->vbus);
+		}
 	}
 
 	if (ssusb->dr_mode == USB_DR_MODE_HOST)
@@ -329,6 +354,189 @@ out:
 
 #include "mtu3-tb132fu-bc12.inc"
 
+static struct ssusb_mtk *fitted_host_parent(struct device *child)
+{
+	struct device_node *node;
+	struct device *parent = child ? child->parent : NULL;
+	struct ssusb_mtk *s;
+	int ret;
+
+	if (!parent || !parent->driver ||
+	    strcmp(parent->driver->name, MTU3_DRIVER_NAME)) return ERR_PTR(-EXDEV);
+	node = of_find_node_by_path("/usb0@11201000/xhci0@11200000");
+	ret = node && node == child->of_node ? 0 : -EXDEV;
+	of_node_put(node);
+	if (ret) return ERR_PTR(ret);
+	s = dev_get_drvdata(parent);
+	if (!s || s->dev != parent || !s->attachment_managed || !s->fitted_drd ||
+	    IS_ERR_OR_NULL(s->vusb33)) return ERR_PTR(-EHOSTDOWN);
+	return s;
+}
+
+int tb132fu_usb_host_parent_admit(struct device *child)
+{
+	struct ssusb_mtk *s = fitted_host_parent(child);
+	int ret;
+
+	if (IS_ERR(s)) return PTR_ERR(s);
+	if (!pm_runtime_active(s->dev)) return -EHOSTDOWN;
+	/* The native parent owns and enabled this actual supply before it creates
+	 * the child; child PM/lifetime ordering keeps that backing reachable. */
+	ret = regulator_is_enabled(s->vusb33);
+	if (ret == 1) s->fitted_host_supply_proven = true;
+	return ret < 0 ? ret : ret == 1 ? 1 : -EHOSTDOWN;
+}
+
+int tb132fu_usb_host_engine_power(struct device *child, bool enabled)
+{
+	struct ssusb_mtk *s;
+	u32 value;
+	int ret;
+
+	s = fitted_host_parent(child);
+	if (IS_ERR(s)) return PTR_ERR(s);
+	/* Supply ownership is continuous through PM; parent SYS callbacks park
+	 * clocks/PHY, not this regulator vote. Do not demand a fresh PMIC read
+	 * while its supplier is being parked/restored in system PM. */
+	if (!s->fitted_host_supply_proven) return -EACCES;
+	if (READ_ONCE(s->fitted_host_pm_error)) return s->fitted_host_pm_error;
+	ret = pm_runtime_resume_and_get(s->dev);
+	if (ret < 0) return ret;
+	mutex_lock(&s->bc12_gate);
+	if (s->fitted_host_pm_error) {
+		ret = s->fitted_host_pm_error;
+		mutex_unlock(&s->bc12_gate);
+		pm_runtime_put(s->dev);
+		return ret;
+	}
+	value = mtu3_readl(s->ippc_base,U3D_SSUSB_IP_PW_CTRL1);
+	if (value == U32_MAX) { ret = -ENODEV; goto out; }
+	/* USB core has suspended the host buses before this native HCD PM
+	 * callback. Gate only the host engine; port0 may still serve the gadget.
+	 * This does not reset xHCI or change its retained ring/register state. */
+	if (enabled) value &= ~SSUSB_IP_HOST_PDN;
+	else value |= SSUSB_IP_HOST_PDN;
+	mtu3_writel(s->ippc_base,U3D_SSUSB_IP_PW_CTRL1,value);
+	value = mtu3_readl(s->ippc_base,U3D_SSUSB_IP_PW_CTRL1);
+	ret = value == U32_MAX || !!(value & SSUSB_IP_HOST_PDN) == enabled ? -EIO : 0;
+	if (!ret && enabled) ret = ssusb_check_clocks(s,SSUSB_XHCI_RST_B_STS);
+out:
+	if (ret) {
+		if (!s->fitted_host_pm_error) s->fitted_host_pm_error = ret;
+		__pm_stay_awake(s->attachment_quarantine_ws);
+		dev_err(s->dev,"fitted host engine power=%u first_error=%d; PM backing retained\n",enabled,ret);
+	}
+	mutex_unlock(&s->bc12_gate);
+	if (!ret) pm_runtime_put(s->dev);
+	return ret;
+}
+
+int ssusb_fitted_host_get(struct ssusb_mtk *s)
+{
+	struct device_node *node;
+	struct platform_device *child;
+	int ret;
+
+	if (s->fitted_host_pm_dev) return 0;
+	if (!READ_ONCE(s->fitted_host_bound)) return -EPROBE_DEFER;
+	node = of_find_node_by_path("/usb0@11201000/xhci0@11200000");
+	child = node ? of_find_device_by_node(node) : NULL;
+	of_node_put(node);
+	if (!child) return -EPROBE_DEFER;
+	if (child->dev.parent != s->dev || !child->dev.driver ||
+	    strcmp(child->dev.driver->name,"xhci-mtk")) {
+		put_device(&child->dev); return -EXDEV;
+	}
+	/* Acquire before bc12_gate: the child's native resume delegates engine
+	 * power to that same parent gate. Keep this vote for the actual HOST
+	 * session so attach cannot be missed while the source turns VBUS on. */
+	ret = pm_runtime_resume_and_get(&child->dev);
+	if (ret < 0) { put_device(&child->dev); return ret; }
+	s->fitted_host_pm_dev = &child->dev;
+	return 0;
+}
+
+void ssusb_fitted_host_put(struct ssusb_mtk *s)
+{
+	struct device *child = s->fitted_host_pm_dev;
+
+	if (!child) return;
+	s->fitted_host_pm_dev = NULL;
+	pm_runtime_mark_last_busy(child);
+	pm_runtime_put_autosuspend(child);
+	put_device(child);
+}
+
+int tb132fu_usb_host_shutdown_ingress(struct device *child)
+{
+	struct ssusb_mtk *s = fitted_host_parent(child);
+
+	if (IS_ERR(s)) return PTR_ERR(s);
+	ssusb_fitted_role_stop(s);
+	return 0;
+}
+
+void tb132fu_usb_host_shutdown_complete(struct device *child)
+{
+	struct ssusb_mtk *s = fitted_host_parent(child);
+
+	if (!IS_ERR(s)) WRITE_ONCE(s->fitted_host_shutdown_done,true);
+}
+
+static int fitted_host_notify(struct notifier_block *notifier,
+			      unsigned long event, void *data)
+{
+	struct ssusb_mtk *s = container_of(notifier, struct ssusb_mtk,
+					 fitted_host_notifier);
+	struct device *child = data;
+	struct device_node *node;
+	bool match;
+
+	if ((event != BUS_NOTIFY_BOUND_DRIVER && event != BUS_NOTIFY_UNBOUND_DRIVER) ||
+	    !child || child->parent != s->dev) return NOTIFY_DONE;
+	node = of_find_node_by_path("/usb0@11201000/xhci0@11200000");
+	match = node && node == child->of_node;
+	of_node_put(node);
+	if (!match) return NOTIFY_DONE;
+	if (event == BUS_NOTIFY_BOUND_DRIVER &&
+	    (!child->driver || strcmp(child->driver->name, "xhci-mtk")))
+		return NOTIFY_DONE;
+	ssusb_fitted_host_changed(s, event == BUS_NOTIFY_BOUND_DRIVER);
+	return NOTIFY_OK;
+}
+
+static void fitted_host_notifier_remove(void *data)
+{
+	struct ssusb_mtk *s = data;
+	bus_unregister_notifier(&platform_bus_type, &s->fitted_host_notifier);
+}
+
+static ssize_t fitted_role_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct ssusb_mtk *s = dev_get_drvdata(dev);
+	unsigned long flags;
+	ssize_t n;
+	unsigned int actual;
+
+	if (!s || !s->fitted_drd) return -ENODEV;
+	spin_lock_irqsave(&s->fitted_role_request,flags);
+	actual = s->fitted_role_switching || s->fitted_role_closing || s->fitted_role_error ?
+		 USB_ROLE_NONE : s->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE;
+	n = sysfs_emit(buf,"version=1 requested=%u actual=%u pending=%u closing=%u host_bound=%u host_pm_owned=%u role_error=%d host_power_error=%d irq_held=%u changes=%llu supply_proven=%u\n",
+		s->otg_switch.desired_role,actual,s->fitted_role_switching,s->fitted_role_closing,
+		s->fitted_host_bound,!!READ_ONCE(s->fitted_host_pm_dev),s->fitted_role_error,
+		READ_ONCE(s->fitted_host_pm_error),s->fitted_role_irq_held,
+		s->fitted_role_changes,s->fitted_host_supply_proven);
+	spin_unlock_irqrestore(&s->fitted_role_request,flags);
+	return n;
+}
+static DEVICE_ATTR_RO(fitted_role);
+
+static void fitted_role_attr_remove(void *data)
+{
+	device_remove_file(data,&dev_attr_fitted_role);
+}
+
 static void attachment_wake_unregister(void *ws)
 {
 	wakeup_source_unregister(ws);
@@ -353,6 +561,7 @@ static int mtu3_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&ssusb->bc12_gate);
+	spin_lock_init(&ssusb->fitted_role_request);
 	INIT_WORK(&ssusb->attachment_work, attachment_worker);
 	{
 	 struct device_node *fitted = of_find_node_by_path("/usb0@11201000");
@@ -379,6 +588,18 @@ static int mtu3_probe(struct platform_device *pdev)
 	ret = get_ssusb_rscs(pdev, ssusb);
 	if (ret)
 		return ret;
+	if (ssusb->fitted_drd) {
+		ssusb->fitted_role_ws = wakeup_source_register(dev, "tb132fu-usb-role");
+		if (!ssusb->fitted_role_ws) return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, attachment_wake_unregister,
+					     ssusb->fitted_role_ws);
+		if (ret) return ret;
+		ssusb->fitted_host_notifier.notifier_call = fitted_host_notify;
+		ret = bus_register_notifier(&platform_bus_type, &ssusb->fitted_host_notifier);
+		if (ret) return ret;
+		ret = devm_add_action_or_reset(dev, fitted_host_notifier_remove, ssusb);
+		if (ret) return ret;
+	}
 
 	ssusb_debugfs_create_root(ssusb);
 
@@ -421,7 +642,8 @@ static int mtu3_probe(struct platform_device *pdev)
 		ssusb->dr_mode = USB_DR_MODE_PERIPHERAL;
 
 	/* default as host */
-	ssusb->is_host = !(ssusb->dr_mode == USB_DR_MODE_PERIPHERAL);
+	ssusb->is_host = !ssusb->fitted_drd &&
+		!(ssusb->dr_mode == USB_DR_MODE_PERIPHERAL);
 
 	switch (ssusb->dr_mode) {
 	case USB_DR_MODE_PERIPHERAL:
@@ -464,10 +686,15 @@ static int mtu3_probe(struct platform_device *pdev)
 	}
 
 	if (ssusb->attachment_managed &&
-	    (ssusb->dr_mode != USB_DR_MODE_PERIPHERAL || ssusb->is_host)) {
+	    !ssusb->fitted_drd && !mtu3_device_mode(ssusb)) {
 	 ret = -EXDEV; goto gadget_exit;
 	}
 	attachment_register(ssusb);
+	if (ssusb->fitted_drd) {
+		ret = device_create_file(dev,&dev_attr_fitted_role);
+		if (!ret) ret = devm_add_action_or_reset(dev,fitted_role_attr_remove,dev);
+		if (ret) dev_warn(dev,"optional fitted role status unavailable: %d\n",ret);
+	}
 	device_enable_async_suspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
@@ -495,7 +722,9 @@ static void mtu3_remove(struct platform_device *pdev)
 	struct ssusb_mtk *ssusb = platform_get_drvdata(pdev);
 	int pm_ret;
 
+	if (ssusb->fitted_drd) ssusb_otg_switch_exit(ssusb);
 	attachment_unregister(ssusb);
+	ssusb_fitted_host_put(ssusb);
 	pm_ret = pm_runtime_get_sync(&pdev->dev);
 	if (pm_ret < 0 && ssusb->attachment_managed)
 		mtu3_attachment_inaccessible(ssusb->u3d, pm_ret, "remove_pm");
@@ -548,26 +777,65 @@ static void mtu3_remove(struct platform_device *pdev)
 	pm_runtime_set_suspended(&pdev->dev);
 }
 
+static void mtu3_shutdown(struct platform_device *pdev)
+{
+	struct ssusb_mtk *s = platform_get_drvdata(pdev);
+	struct mtu3 *m;
+	int ret;
+
+	if (!s || !s->fitted_drd) return;
+	m = s->u3d;
+	ssusb_fitted_role_stop(s);
+	attachment_unregister(s);
+	ret = pm_runtime_resume_and_get(s->dev);
+	if (ret < 0) goto retained;
+	mutex_lock(&s->bc12_gate);
+	device_lock(&m->g.dev);
+	if (s->is_host) {
+		/* HOST entry already proved/masked the separate gadget engine. */
+		ret = s->fitted_role_irq_held && !m->is_active && !m->active_ep ? 0 : -EUCLEAN;
+	} else {
+		ret = mtu3_attachment_role_retire(s);
+	}
+	if (!ret) ret = ssusb_fitted_restore_default(s);
+	if (ret) goto retained;
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	ssusb_fitted_host_put(s);
+	__pm_relax(s->fitted_role_ws);
+	dev_info(s->dev,"fitted shutdown: host halted, gadget DMA retired, DEVICE handoff ready\n");
+	return; /* No uncertain memory or supplier is freed before LK takes over. */
+retained:
+	mtu3_attachment_inaccessible(m,ret,"shutdown_handoff");
+}
+
 static int resume_ip_and_ports(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
+	int ret = 0;
+
 	switch (ssusb->dr_mode) {
 	case USB_DR_MODE_PERIPHERAL:
-		ssusb_gadget_resume(ssusb, msg);
+		ret = ssusb_gadget_resume(ssusb, msg);
 		break;
 	case USB_DR_MODE_HOST:
-		ssusb_host_resume(ssusb, false);
+		ret = ssusb_host_resume(ssusb, false);
 		break;
 	case USB_DR_MODE_OTG:
-		ssusb_host_resume(ssusb, !ssusb->is_host);
+		/* A fitted idle HCD may remain runtime-suspended across SYSTEM.
+		 * Its own resume restores HOST power if needed; don't leave that
+		 * engine on just because the gadget port resumed. */
+		if (!ssusb->fitted_drd || ssusb->is_host)
+			ret = ssusb_host_resume(ssusb, !ssusb->is_host);
+		if (ret) break;
 		if (!ssusb->is_host)
-			ssusb_gadget_resume(ssusb, msg);
+			ret = ssusb_gadget_resume(ssusb, msg);
 
 		break;
 	default:
 		return -EINVAL;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int __mtu3_suspend_common(struct device *dev, pm_message_t msg)
@@ -732,6 +1000,7 @@ MODULE_DEVICE_TABLE(of, mtu3_of_match);
 
 static struct platform_driver mtu3_driver = {
 	.probe = mtu3_probe,
+	.shutdown = mtu3_shutdown,
 	.remove_new = mtu3_remove,
 	.driver = {
 		.name = MTU3_DRIVER_NAME,

@@ -43,6 +43,8 @@ bool mtu3_attachment_link_ready(struct ssusb_mtk *s)
 {
  unsigned long flags; bool ready;
  if (!s->attachment_managed) return true;
+ if (smp_load_acquire(&s->fitted_role_switching) || !mtu3_device_mode(s) ||
+     READ_ONCE(s->fitted_role_closing)) return false;
  spin_lock_irqsave(&attachment_lock, flags);
  ready = attachment_consumer == s && !s->attachment_paused && !s->attachment_stopping &&
          attachment.epoch && attachment.attached && !attachment.fault &&
@@ -149,9 +151,11 @@ static int attachment_restore_context(struct ssusb_mtk *s, bool *irq_masked)
  lockdep_assert_held(&s->bc12_gate);
  lockdep_assert_held(&m->g.dev.mutex);
  *irq_masked = false;
- if (!s->attachment_managed || s->dr_mode != USB_DR_MODE_PERIPHERAL ||
-     s->is_host || s->num_phys < 1 || !s->phys[0]) return -EINVAL;
- disable_irq(m->irq); /* Outside m->lock: drain the old handler. */
+ if (!s->attachment_managed || !mtu3_device_mode(s) ||
+     s->num_phys < 1 || !s->phys[0]) return -EINVAL;
+ if (!s->fitted_role_irq_held)
+  disable_irq(m->irq); /* Outside m->lock: drain the old handler. */
+ if (s->fitted_drd) s->fitted_role_irq_held = true;
  *irq_masked = true;
  ret = phy_set_mode(s->phys[0], PHY_MODE_USB_DEVICE);
  if (ret) return ret;
@@ -160,7 +164,8 @@ static int attachment_restore_context(struct ssusb_mtk *s, bool *irq_masked)
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2),
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_STS1),
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_STS2));
- ssusb_ip_sw_reset(s);
+ if (!s->fitted_drd)
+  ssusb_ip_sw_reset(s);
  ret = mtu3_attachment_restore_hw(m);
  if (ret) return ret;
  dev_info(s->dev, "USB context restored u2=%#x pdn=%#x sts1=%#x sts2=%#x\n",
@@ -169,8 +174,62 @@ static int attachment_restore_context(struct ssusb_mtk *s, bool *irq_masked)
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_STS1),
           mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_STS2));
  enable_irq(m->irq); /* Native init left all controller sources masked. */
+ s->fitted_role_irq_held = false;
  *irq_masked = false;
  return 0;
+}
+
+int mtu3_attachment_role_retire(struct ssusb_mtk *s)
+{
+ struct mtu3 *m = s->u3d;
+ unsigned long flags;
+ int ret;
+
+ lockdep_assert_held(&s->bc12_gate);
+ lockdep_assert_held(&m->g.dev.mutex);
+ if (!s->fitted_drd || m->attachment_quarantined) return -EIO;
+ if (s->fitted_role_irq_held)
+  return m->is_active || m->active_ep || m->connected ||
+         m->g.speed != USB_SPEED_UNKNOWN ? -EUCLEAN : 0;
+ spin_lock_irqsave(&m->lock,flags);
+ if (m->bc12_busy) { spin_unlock_irqrestore(&m->lock,flags); return -EBUSY; }
+ spin_lock(&attachment_lock);
+ s->attachment_initialized = 0;
+ spin_unlock(&attachment_lock);
+ ret = mtu3_attachment_detach(m);
+ if (!ret) ret = bc12_idle_locked(m);
+ spin_unlock_irqrestore(&m->lock,flags);
+ if (ret) return ret;
+ if (!s->fitted_role_irq_held) {
+  disable_irq(m->irq);
+  s->fitted_role_irq_held = true;
+ }
+ return 0;
+}
+
+int mtu3_attachment_role_device(struct ssusb_mtk *s)
+{
+ bool masked = s->fitted_role_irq_held;
+
+ return attachment_restore_context(s,&masked);
+}
+
+void mtu3_attachment_role_failed(struct ssusb_mtk *s, int error,
+ const char *phase)
+{
+ attachment_restore_failed(s,error,phase,s->fitted_role_irq_held,
+                            s->fitted_role_irq_held);
+}
+
+void mtu3_attachment_role_publish(struct ssusb_mtk *s)
+{
+ unsigned long flags;
+
+ spin_lock_irqsave(&attachment_lock,flags);
+ s->attachment_initialized = 0;
+ if (!s->attachment_paused && !s->attachment_stopping && !s->fitted_role_closing)
+  schedule_work(&s->attachment_work);
+ spin_unlock_irqrestore(&attachment_lock,flags);
 }
 
 static void attachment_worker(struct work_struct *work)
@@ -186,6 +245,8 @@ static void attachment_worker(struct work_struct *work)
 
  /* Runtime resume also owns bc12_gate; acquire PM before either owner lock. */
  if (READ_ONCE(m->attachment_quarantined)) return;
+ if (s->fitted_drd && (!mtu3_device_mode(s) ||
+     READ_ONCE(s->fitted_role_switching) || READ_ONCE(s->fitted_role_closing))) return;
  ret = pm_runtime_resume_and_get(s->dev);
  if (ret < 0) {
   attachment_restore_failed(s, ret, phase, false, false);
@@ -201,6 +262,11 @@ static void attachment_worker(struct work_struct *work)
   state = attachment;
   initialized = s->attachment_initialized == state.detach;
   if (s->attachment_stopping || s->attachment_paused) {
+   spin_unlock_irqrestore(&attachment_lock, flags);
+   break;
+  }
+  if (s->fitted_drd && (!mtu3_device_mode(s) ||
+      s->fitted_role_switching || s->fitted_role_closing)) {
    spin_unlock_irqrestore(&attachment_lock, flags);
    break;
   }
@@ -320,7 +386,7 @@ int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
  device_lock(&pdev->dev);
  s = platform_get_drvdata(pdev);
  if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, MTU3_DRIVER_NAME) ||
-     !s || s->dr_mode != USB_DR_MODE_PERIPHERAL || s->is_host ||
+     !s || !mtu3_device_mode(s) || s->fitted_role_switching || s->fitted_role_closing ||
      !s->u3d || s->num_phys < 1 || !s->phys[0]) goto device_out;
  m = s->u3d; phy = s->phys[0];
  phy_node = of_find_node_by_path("/usb-phy0@11e40000/usb2-phy0@11e40000");
@@ -429,8 +495,12 @@ int tb132fu_usb_configured_sink(const struct tb132fu_sink_snapshot *source)
  device_lock(&pdev->dev);
  s = platform_get_drvdata(pdev);
  if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, MTU3_DRIVER_NAME) ||
-     !s || s->dr_mode != USB_DR_MODE_PERIPHERAL || s->is_host || !s->u3d)
+     !s || !s->u3d)
   goto out;
+ if (!mtu3_device_mode(s) || s->fitted_role_switching || s->fitted_role_closing) {
+  ret = -ENOLINK; /* Valid controller, no configured PC gadget in this role. */
+  goto out;
+ }
  if (!mutex_trylock(&s->bc12_gate)) { ret = -EBUSY; goto out; }
  m = s->u3d;
  device_lock(&m->g.dev);
