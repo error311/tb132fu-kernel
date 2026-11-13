@@ -160,6 +160,100 @@ static int fitted_role_terminal_error(struct ssusb_mtk *s)
 	return error && error != -EPROBE_DEFER ? error : 0;
 }
 
+/* MT6893's cold xHCI CNR handshake needs HOST selection through HCD start,
+ * as in K52. This is internal bootstrap, without a physical VBUS vote.
+ * Keep PM/gadget/IRQ ownership until native HCD setup (or its inverse) ends.
+ */
+int ssusb_fitted_hcd_begin(struct ssusb_mtk *s)
+{
+	struct mtu3 *m = s->u3d;
+	unsigned long flags;
+	const char *phase = "hcd_retire";
+	int ret;
+
+	if (!s->fitted_drd || READ_ONCE(s->fitted_role_closing)) return -ESHUTDOWN;
+	ret = fitted_role_terminal_error(s);
+	if (ret) return ret;
+	ret = pm_runtime_resume_and_get(s->dev);
+	if (ret < 0) return ret;
+	mutex_lock(&s->bc12_gate);
+	device_lock(&m->g.dev);
+	ret = fitted_role_terminal_error(s);
+	if (ret || s->fitted_role_closing || s->fitted_host_bound || s->is_host) {
+		if (!ret) ret = -ESHUTDOWN;
+		device_unlock(&m->g.dev);
+		mutex_unlock(&s->bc12_gate);
+		pm_runtime_put(s->dev);
+		return ret;
+	}
+	spin_lock_irqsave(&s->fitted_role_request, flags);
+	if (s->fitted_role_closing) {
+		spin_unlock_irqrestore(&s->fitted_role_request, flags);
+		device_unlock(&m->g.dev);
+		mutex_unlock(&s->bc12_gate);
+		pm_runtime_put(s->dev);
+		return -ESHUTDOWN;
+	}
+	WRITE_ONCE(s->fitted_role_switching, true);
+	spin_unlock_irqrestore(&s->fitted_role_request, flags);
+	ret = mtu3_attachment_role_retire(s);
+	if (ret) goto fault;
+	phase = "hcd_engine";
+	ret = ssusb_fitted_host_engine_locked(s, true);
+	if (ret) goto fault;
+	phase = "hcd_phy";
+	ret = phy_set_mode(s->phys[0], PHY_MODE_USB_HOST);
+	if (ret) goto fault;
+	phase = "hcd_host_port";
+	ssusb_set_force_mode(s, MTU3_DR_FORCE_HOST);
+	ret = switch_port_to_host(s);
+	if (ret) goto fault;
+	return 0; /* Child probe owns the complete transaction until hcd_end. */
+fault:
+	mtu3_attachment_role_failed(s, ret, phase);
+	__pm_relax(s->fitted_role_ws);
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	return ret; /* Actual uncertain backing retains its acquired parent PM. */
+}
+
+void ssusb_fitted_hcd_end(struct ssusb_mtk *s)
+{
+	struct mtu3 *m = s->u3d;
+	unsigned long flags;
+	bool device;
+	int ret;
+
+	lockdep_assert_held(&s->bc12_gate);
+	lockdep_assert_held(&m->g.dev.mutex);
+	ret = phy_set_mode(s->phys[0], PHY_MODE_USB_DEVICE);
+	if (ret) goto retained;
+	ssusb_set_force_mode(s, MTU3_DR_FORCE_DEVICE);
+	ret = switch_port_to_device(s);
+	if (ret) goto retained;
+	ret = mtu3_attachment_role_device(s); /* Device-only reset, retained HCD. */
+	if (ret) goto retained;
+	spin_lock_irqsave(&s->fitted_role_request, flags);
+	device = fitted_target(s->otg_switch.desired_role) == USB_ROLE_DEVICE;
+	if (device && !s->fitted_role_closing) {
+		s->fitted_role_error = 0;
+		smp_store_release(&s->fitted_role_switching, false);
+		__pm_relax(s->fitted_role_ws);
+	}
+	spin_unlock_irqrestore(&s->fitted_role_request, flags);
+	if (device && !s->fitted_role_closing) mtu3_attachment_role_publish(s);
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	pm_runtime_put(s->dev);
+	dev_info(s->dev, "cold HCD bootstrap returned to checked DEVICE\n");
+	return;
+retained:
+	mtu3_attachment_role_failed(s, ret, "hcd_device_inverse");
+	/* HCD may already own live rings; never return into a free on an
+	 * unproved inverse, and never reset both engines behind those rings. */
+	mtu3_attachment_inaccessible(m, ret, "hcd_device_inverse");
+}
+
 static int fitted_role_request(struct ssusb_mtk *s, enum usb_role role)
 {
 	unsigned long flags;

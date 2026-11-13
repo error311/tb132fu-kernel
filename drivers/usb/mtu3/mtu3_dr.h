@@ -12,6 +12,7 @@
 
 int ssusb_fitted_host_get(struct ssusb_mtk *ssusb);
 void ssusb_fitted_host_put(struct ssusb_mtk *ssusb);
+int ssusb_fitted_host_engine_locked(struct ssusb_mtk *ssusb, bool enabled);
 
 #if IS_ENABLED(CONFIG_USB_MTU3_HOST) || IS_ENABLED(CONFIG_USB_MTU3_DUAL_ROLE)
 
@@ -99,6 +100,8 @@ void ssusb_otg_switch_exit(struct ssusb_mtk *ssusb);
 void ssusb_fitted_host_changed(struct ssusb_mtk *ssusb, bool bound);
 void ssusb_fitted_role_stop(struct ssusb_mtk *ssusb);
 int ssusb_fitted_restore_default(struct ssusb_mtk *ssusb);
+int ssusb_fitted_hcd_begin(struct ssusb_mtk *ssusb);
+void ssusb_fitted_hcd_end(struct ssusb_mtk *ssusb);
 void ssusb_mode_switch(struct ssusb_mtk *ssusb, int to_host);
 int ssusb_set_vbus(struct otg_switch_mtk *otg_sx, int is_on);
 void ssusb_set_force_mode(struct ssusb_mtk *ssusb,
@@ -112,6 +115,10 @@ static inline void ssusb_fitted_role_stop(struct ssusb_mtk *ssusb)
 {}
 static inline int ssusb_fitted_restore_default(struct ssusb_mtk *ssusb)
 { return -EOPNOTSUPP; }
+static inline int ssusb_fitted_hcd_begin(struct ssusb_mtk *ssusb)
+{ return -EOPNOTSUPP; }
+static inline void ssusb_fitted_hcd_end(struct ssusb_mtk *ssusb)
+{}
 
 static inline int ssusb_otg_switch_init(struct ssusb_mtk *ssusb)
 {

@@ -387,28 +387,13 @@ int tb132fu_usb_host_parent_admit(struct device *child)
 	return ret < 0 ? ret : ret == 1 ? 1 : -EHOSTDOWN;
 }
 
-int tb132fu_usb_host_engine_power(struct device *child, bool enabled)
+int ssusb_fitted_host_engine_locked(struct ssusb_mtk *s, bool enabled)
 {
-	struct ssusb_mtk *s;
 	u32 value;
 	int ret;
 
-	s = fitted_host_parent(child);
-	if (IS_ERR(s)) return PTR_ERR(s);
-	/* Supply ownership is continuous through PM; parent SYS callbacks park
-	 * clocks/PHY, not this regulator vote. Do not demand a fresh PMIC read
-	 * while its supplier is being parked/restored in system PM. */
-	if (!s->fitted_host_supply_proven) return -EACCES;
-	if (READ_ONCE(s->fitted_host_pm_error)) return s->fitted_host_pm_error;
-	ret = pm_runtime_resume_and_get(s->dev);
-	if (ret < 0) return ret;
-	mutex_lock(&s->bc12_gate);
-	if (s->fitted_host_pm_error) {
-		ret = s->fitted_host_pm_error;
-		mutex_unlock(&s->bc12_gate);
-		pm_runtime_put(s->dev);
-		return ret;
-	}
+	lockdep_assert_held(&s->bc12_gate);
+	if (s->fitted_host_pm_error) return s->fitted_host_pm_error;
 	value = mtu3_readl(s->ippc_base,U3D_SSUSB_IP_PW_CTRL1);
 	if (value == U32_MAX) { ret = -ENODEV; goto out; }
 	/* USB core has suspended the host buses before this native HCD PM
@@ -426,9 +411,52 @@ out:
 		__pm_stay_awake(s->attachment_quarantine_ws);
 		dev_err(s->dev,"fitted host engine power=%u first_error=%d; PM backing retained\n",enabled,ret);
 	}
+	return ret;
+}
+
+int tb132fu_usb_host_engine_power(struct device *child, bool enabled)
+{
+	struct ssusb_mtk *s = fitted_host_parent(child);
+	int ret;
+
+	if (IS_ERR(s)) return PTR_ERR(s);
+	/* Parent supply ownership remains continuous across SYSTEM sleep. */
+	if (!s->fitted_host_supply_proven) return -EACCES;
+	if (READ_ONCE(s->fitted_host_pm_error)) return s->fitted_host_pm_error;
+	ret = pm_runtime_resume_and_get(s->dev);
+	if (ret < 0) return ret;
+	mutex_lock(&s->bc12_gate);
+	if (s->fitted_host_pm_error) {
+		ret = s->fitted_host_pm_error;
+		mutex_unlock(&s->bc12_gate);
+		pm_runtime_put(s->dev);
+		return ret;
+	}
+	ret = ssusb_fitted_host_engine_locked(s, enabled);
 	mutex_unlock(&s->bc12_gate);
 	if (!ret) pm_runtime_put(s->dev);
 	return ret;
+}
+
+int tb132fu_usb_host_bootstrap_begin(struct device *child,
+				   struct tb132fu_usb_host_bootstrap *transaction)
+{
+	struct ssusb_mtk *s = fitted_host_parent(child);
+	int ret;
+
+	if (IS_ERR(s)) return PTR_ERR(s);
+	if (!transaction || transaction->parent) return -EINVAL;
+	if (!s->fitted_host_supply_proven) return -EACCES;
+	ret = ssusb_fitted_hcd_begin(s);
+	if (!ret) transaction->parent = s;
+	return ret;
+}
+
+void tb132fu_usb_host_bootstrap_end(struct tb132fu_usb_host_bootstrap *transaction)
+{
+	if (!transaction->parent) return;
+	ssusb_fitted_hcd_end(transaction->parent);
+	transaction->parent = NULL;
 }
 
 int ssusb_fitted_host_get(struct ssusb_mtk *s)

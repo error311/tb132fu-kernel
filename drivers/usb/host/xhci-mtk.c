@@ -547,6 +547,9 @@ static struct hc_driver __read_mostly xhci_mtk_hc_driver;
 
 static int xhci_mtk_probe(struct platform_device *pdev)
 {
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+	struct tb132fu_usb_host_bootstrap bootstrap = {};
+#endif
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->of_node;
 	struct xhci_hcd_mtk *mtk;
@@ -680,6 +683,12 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	 */
 	xhci->imod_interval = 5000;
 	device_property_read_u32(dev, "imod-interval-ns", &xhci->imod_interval);
+	if (mtk->parent_supplies) {
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+		ret = tb132fu_usb_host_bootstrap_begin(dev, &bootstrap);
+		if (ret) goto disable_device_wakeup;
+#endif
+	}
 
 	ret = usb_add_hcd(hcd, irq, IRQF_SHARED);
 	if (ret)
@@ -714,6 +723,11 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 		dev_info(dev, "wakeup irq %d\n", wakeup_irq);
 	}
 
+	/* Keep the actual cold HOST prerequisites through setup and both HCD
+	 * starts. Return DEVICE before binding/normal role ingress is published. */
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+	if (bootstrap.parent) tb132fu_usb_host_bootstrap_end(&bootstrap);
+#endif
 	device_enable_async_suspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
@@ -739,6 +753,11 @@ put_usb2_hcd:
 	usb_put_hcd(hcd);
 
 disable_clk:
+	/* Native HCD unwind above still ran with HOST prerequisites and clocks.
+	 * Only then restore the gadget; no populated-child success is assumed. */
+#if IS_BUILTIN(CONFIG_USB_MTU3)
+	if (bootstrap.parent) tb132fu_usb_host_bootstrap_end(&bootstrap);
+#endif
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
 
 disable_ldos:
