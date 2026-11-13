@@ -70,6 +70,7 @@ static size_t previous_report_bytes;
 static atomic_t fault_claimed = ATOMIC_INIT(0);
 static atomic64_t sequence = ATOMIC64_INIT(0);
 static DEFINE_RAW_SPINLOCK(trace_lock);
+static struct tb_aee_trace_event last_usb_progress;
 
 /* The WDT's verified CURRENT-stage handoff reuses this early initialized
  * Linux record instead of claiming/clearing an independently owned mapping.
@@ -124,9 +125,27 @@ static bool record_event(u32 event, u64 argument, s32 result, bool begin,
 	flush_record(slot, sizeof(*slot));
 	WRITE_ONCE(slot->sequence, seq);
 	flush_record(&slot->sequence, sizeof(slot->sequence));
+	if (event == TB_AEE_USB_PROGRESS)
+		last_usb_progress = value;
 	if (!fatal)
 		raw_spin_unlock_irqrestore(&trace_lock, flags);
 	return true;
+}
+
+void tb132fu_aee_usb_progress(enum tb132fu_aee_usb_stage stage, bool begin,
+			      int result)
+{
+	static const char * const names[] = {
+		NULL, "usb-cold", "usb-add-main", "usb-add-shared", "usb-device",
+		"usb-bound", "usb-hc-suspend", "usb-hc-resume", "usb-hc-runtime",
+		"usb-hc-stop", "usb-hc-remove", "usb-hc-shut", "usb-p-suspend",
+		"usb-p-resume", "usb-hc-start",
+	};
+
+	if ((unsigned int)stage == 0 || (unsigned int)stage >= ARRAY_SIZE(names))
+		return;
+	(void)record_event(TB_AEE_USB_PROGRESS, stage, result, begin,
+			   names[stage], false);
 }
 
 static void init_start(void *ignored, initcall_t fn)
@@ -888,6 +907,9 @@ core_initcall_sync(tb_aee_capture_init);
 
 static int __init tb_aee_kernel_init_finished(void)
 {
+	struct tb_aee_trace_event last = {};
+	unsigned long flags;
+
 	if (trace_init_registered) {
 		unregister_trace_initcall_start(init_start, NULL);
 		unregister_trace_initcall_finish(init_finish, NULL);
@@ -895,6 +917,16 @@ static int __init tb_aee_kernel_init_finished(void)
 		trace_init_registered = false;
 	}
 	record_event(TB_AEE_KERNEL_INIT_FINISHED, 0, 0, false, "kernel-init-done", false);
+	/* Initcall traffic may have overwritten early USB milestones. Re-emit
+	 * a separately labelled summary, with its original sequence as argument.
+	 * It is not a second execution or a genuine fault, and never blocks boot. */
+	if (raw_spin_trylock_irqsave(&trace_lock, flags)) {
+		last = last_usb_progress;
+		raw_spin_unlock_irqrestore(&trace_lock, flags);
+	}
+	if (last.sequence)
+		record_event(TB_AEE_USB_PROGRESS_SUMMARY, last.sequence, last.result,
+			     last.begin, last.name, false);
 	return 0;
 }
 late_initcall(tb_aee_kernel_init_finished);

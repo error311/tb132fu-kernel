@@ -22,6 +22,9 @@ enum tb_aee_event {
 	TB_AEE_REAL_OOPS,
 	TB_AEE_REAL_PANIC,
 	TB_AEE_MANUAL_SNAPSHOT,
+	/* 10 remains the existing boot-ack code. */
+	TB_AEE_USB_PROGRESS = 11,
+	TB_AEE_USB_PROGRESS_SUMMARY = 12,
 };
 
 struct tb_aee_trace_header {

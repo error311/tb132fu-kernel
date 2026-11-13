@@ -35,6 +35,8 @@
 
 #include <linux/phy/phy.h>
 #include <linux/usb.h>
+#include <linux/of.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb/otg.h>
 
@@ -2984,6 +2986,15 @@ int usb_add_hcd(struct usb_hcd *hcd,
 	return retval;
 
 err_register_root_hub:
+	/* A fitted checked stop can retain the caller if DMA halt fails.
+	 * Save this original registration errno before entering that inverse. */
+	if (hcd->self.controller->parent &&
+	    of_property_read_bool(hcd->self.controller->parent->of_node,
+				  "lenovo,native-usb-host") &&
+	    of_device_is_compatible(hcd->self.controller->of_node,
+				    "mediatek,mtk-xhci"))
+		tb132fu_aee_usb_progress(usb_hcd_is_primary_hcd(hcd) ?
+				TB_USB_ADD_PRIMARY : TB_USB_ADD_SHARED, false, retval);
 	usb_stop_hcd(hcd);
 err_hcd_driver_start:
 	if (usb_hcd_is_primary_hcd(hcd) && hcd->irq > 0)

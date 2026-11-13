@@ -165,6 +165,7 @@ struct xhci_hcd_mtk {
 	struct regulator_bulk_data supplies[BULK_VREGS_NUM];
 	unsigned int num_supplies;
 	bool parent_supplies;
+	bool fitted_mem_owned;
 	unsigned int has_ippc:1;
 	unsigned int lpm_support:1;
 	unsigned int u2_lpm_disable:1;

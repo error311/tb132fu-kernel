@@ -11,6 +11,7 @@
 #include "mtu3_dr.h"
 #include "mtu3_debug.h"
 #include <linux/pm_wakeup.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 
 #define USB2_PORT 2
 #define USB3_PORT 3
@@ -177,6 +178,7 @@ int ssusb_fitted_hcd_begin(struct ssusb_mtk *s)
 	unsigned long flags;
 	const char *phase = "hcd_retire";
 	int ret;
+	tb132fu_aee_usb_progress(TB_USB_COLD_BEGIN, true, 0);
 
 	if (!s->fitted_drd || READ_ONCE(s->fitted_role_closing)) return -ESHUTDOWN;
 	ret = fitted_role_terminal_error(s);
@@ -230,6 +232,7 @@ void ssusb_fitted_hcd_end(struct ssusb_mtk *s)
 	unsigned long flags;
 	bool device;
 	int ret;
+	tb132fu_aee_usb_progress(TB_USB_DEVICE_INVERSE, true, 0);
 
 	lockdep_assert_held(&s->bc12_gate);
 	lockdep_assert_held(&m->g.dev.mutex);
@@ -252,9 +255,11 @@ void ssusb_fitted_hcd_end(struct ssusb_mtk *s)
 	device_unlock(&m->g.dev);
 	mutex_unlock(&s->bc12_gate);
 	pm_runtime_put(s->dev);
+	tb132fu_aee_usb_progress(TB_USB_DEVICE_INVERSE, false, 0);
 	dev_info(s->dev, "cold HCD bootstrap returned to checked DEVICE\n");
 	return;
 retained:
+	tb132fu_aee_usb_progress(TB_USB_DEVICE_INVERSE, false, ret);
 	mtu3_attachment_role_failed(s, ret, "hcd_device_inverse");
 	/* HCD may already own live rings; never return into a free on an
 	 * unproved inverse, and never reset both engines behind those rings. */

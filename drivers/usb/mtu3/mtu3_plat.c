@@ -13,6 +13,7 @@
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/usb/tb132fu_bc12.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/platform_device.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
@@ -414,30 +415,6 @@ out:
 	return ret;
 }
 
-int tb132fu_usb_host_engine_power(struct device *child, bool enabled)
-{
-	struct ssusb_mtk *s = fitted_host_parent(child);
-	int ret;
-
-	if (IS_ERR(s)) return PTR_ERR(s);
-	/* Parent supply ownership remains continuous across SYSTEM sleep. */
-	if (!s->fitted_host_supply_proven) return -EACCES;
-	if (READ_ONCE(s->fitted_host_pm_error)) return s->fitted_host_pm_error;
-	ret = pm_runtime_resume_and_get(s->dev);
-	if (ret < 0) return ret;
-	mutex_lock(&s->bc12_gate);
-	if (s->fitted_host_pm_error) {
-		ret = s->fitted_host_pm_error;
-		mutex_unlock(&s->bc12_gate);
-		pm_runtime_put(s->dev);
-		return ret;
-	}
-	ret = ssusb_fitted_host_engine_locked(s, enabled);
-	mutex_unlock(&s->bc12_gate);
-	if (!ret) pm_runtime_put(s->dev);
-	return ret;
-}
-
 int tb132fu_usb_host_bootstrap_begin(struct device *child,
 				   struct tb132fu_usb_host_bootstrap *transaction)
 {
@@ -448,6 +425,7 @@ int tb132fu_usb_host_bootstrap_begin(struct device *child,
 	if (!transaction || transaction->parent) return -EINVAL;
 	if (!s->fitted_host_supply_proven) return -EACCES;
 	ret = ssusb_fitted_hcd_begin(s);
+	tb132fu_aee_usb_progress(TB_USB_COLD_BEGIN, false, ret);
 	if (!ret) transaction->parent = s;
 	return ret;
 }
@@ -530,6 +508,8 @@ static int fitted_host_notify(struct notifier_block *notifier,
 	    (!child->driver || strcmp(child->driver->name, "xhci-mtk")))
 		return NOTIFY_DONE;
 	ssusb_fitted_host_changed(s, event == BUS_NOTIFY_BOUND_DRIVER);
+	tb132fu_aee_usb_progress(TB_USB_BOUND, false,
+				 event == BUS_NOTIFY_BOUND_DRIVER ? 0 : -ENODEV);
 	return NOTIFY_OK;
 }
 
@@ -849,11 +829,9 @@ static int resume_ip_and_ports(struct ssusb_mtk *ssusb, pm_message_t msg)
 		ret = ssusb_host_resume(ssusb, false);
 		break;
 	case USB_DR_MODE_OTG:
-		/* A fitted idle HCD may remain runtime-suspended across SYSTEM.
-		 * Its own resume restores HOST power if needed; don't leave that
-		 * engine on just because the gadget port resumed. */
-		if (!ssusb->fitted_drd || ssusb->is_host)
-			ret = ssusb_host_resume(ssusb, !ssusb->is_host);
+		/* Native parent-owned restoration powers the shared block while
+		 * skipping port0 when it is owned by the gadget. */
+		ret = ssusb_host_resume(ssusb, !ssusb->is_host);
 		if (ret) break;
 		if (!ssusb->is_host)
 			ret = ssusb_gadget_resume(ssusb, msg);
@@ -987,12 +965,28 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
 
 static int __maybe_unused mtu3_suspend(struct device *dev)
 {
-	return mtu3_suspend_common(dev, PMSG_SUSPEND);
+	struct ssusb_mtk *s = dev_get_drvdata(dev);
+	int ret;
+
+	if (s->fitted_drd)
+		tb132fu_aee_usb_progress(TB_USB_PARENT_SUSPEND, true, 0);
+	ret = mtu3_suspend_common(dev, PMSG_SUSPEND);
+	if (s->fitted_drd)
+		tb132fu_aee_usb_progress(TB_USB_PARENT_SUSPEND, false, ret);
+	return ret;
 }
 
 static int __maybe_unused mtu3_resume(struct device *dev)
 {
-	return mtu3_resume_common(dev, PMSG_SUSPEND);
+	struct ssusb_mtk *s = dev_get_drvdata(dev);
+	int ret;
+
+	if (s->fitted_drd)
+		tb132fu_aee_usb_progress(TB_USB_PARENT_RESUME, true, 0);
+	ret = mtu3_resume_common(dev, PMSG_SUSPEND);
+	if (s->fitted_drd)
+		tb132fu_aee_usb_progress(TB_USB_PARENT_RESUME, false, ret);
+	return ret;
 }
 
 static int __maybe_unused mtu3_runtime_suspend(struct device *dev)

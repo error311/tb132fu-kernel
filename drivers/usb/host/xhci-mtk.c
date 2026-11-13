@@ -21,6 +21,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/sched.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 
 #include "xhci.h"
 #include "xhci-mtk.h"
@@ -470,13 +471,92 @@ static int xhci_mtk_vregs_get(struct xhci_hcd_mtk *mtk)
 
 static int xhci_mtk_engine_power(struct xhci_hcd_mtk *mtk, bool enabled)
 {
-	if (!mtk->parent_supplies)
-		return enabled ? xhci_mtk_host_enable(mtk) : xhci_mtk_host_disable(mtk);
-#if IS_BUILTIN(CONFIG_USB_MTU3)
-	return tb132fu_usb_host_engine_power(mtk->dev,enabled);
-#else
-	return -EOPNOTSUPP;
-#endif
+	/* Native MAC-only children do not own IPPC. In particular, an idle
+	 * host bus must not park the parent's shared block behind live gadget
+	 * traffic or leave its IRQ accessing an unproved power state. */
+	return enabled ? xhci_mtk_host_enable(mtk) : xhci_mtk_host_disable(mtk);
+}
+
+static void __noreturn xhci_mtk_retain(struct xhci_hcd_mtk *mtk, int error,
+				     const char *phase)
+{
+	dev_err(mtk->dev, "fitted HCD phase=%s first_error=%d; caller and DMA backing retained\n",
+		phase, error);
+	tb132fu_aee_usb_progress(TB_USB_HCD_STOP, false, error);
+	for (;;) {
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		schedule();
+	}
+}
+
+/* Callers hold an actual controller runtime-PM vote. */
+static void xhci_mtk_checked_halt(struct usb_hcd *hcd, const char *phase)
+{
+	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
+	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
+	unsigned long flags;
+	u32 status;
+	int ret;
+
+	mutex_lock(&xhci->mutex);
+	spin_lock_irqsave(&xhci->lock, flags);
+	ret = xhci_halt(xhci);
+	status = ret ? 0 : readl(&xhci->op_regs->status);
+	if (!ret && (status == U32_MAX || !(status & STS_HALT))) ret = -EIO;
+	spin_unlock_irqrestore(&xhci->lock, flags);
+	mutex_unlock(&xhci->mutex);
+	if (ret) xhci_mtk_retain(mtk, ret, phase);
+}
+
+static void xhci_mtk_stop(struct usb_hcd *hcd)
+{
+	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
+	struct device *dev = mtk->dev;
+	int ret;
+
+	/* The native shared-HCD stop does not free the controller's rings. */
+	if (!mtk->parent_supplies || !usb_hcd_is_primary_hcd(hcd)) {
+		xhci_stop(hcd);
+		return;
+	}
+	if (!mtk->fitted_mem_owned) return;
+	tb132fu_aee_usb_progress(TB_USB_HCD_STOP, true, 0);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) xhci_mtk_retain(mtk, ret, "stop_pm");
+	xhci_mtk_checked_halt(hcd, "stop_halt");
+	/* Keep software scheduler backing too until the hardware halt proof. */
+	if (mtk->sch_array) {
+		xhci_mtk_sch_exit(mtk);
+		mtk->sch_array = NULL;
+	}
+	/* Only an actual checked HALT admits native reset/memory cleanup. */
+	xhci_stop(hcd);
+	mtk->fitted_mem_owned = false;
+	tb132fu_aee_usb_progress(TB_USB_HCD_STOP, false, 0);
+	pm_runtime_put_noidle(dev);
+}
+
+static int xhci_mtk_start(struct usb_hcd *hcd)
+{
+	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
+	int ret;
+
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_START, true, 0);
+	ret = xhci_run(hcd);
+	if (!mtk->parent_supplies) return ret;
+	tb132fu_aee_usb_progress(TB_USB_HCD_START, false, ret);
+	if (ret < 0) {
+		dev_err(mtk->dev, "cold HCD native start failed first_error=%d; checking halt before unwind\n", ret);
+		/* usb_add_hcd does not call ->stop after a ->start failure.
+		 * Probe still owns the controller's runtime-PM vote here. */
+		if (usb_hcd_is_primary_hcd(hcd)) {
+			xhci_mtk_stop(hcd);
+		} else {
+			xhci_mtk_checked_halt(hcd, "start_halt");
+		}
+	}
+	return ret;
 }
 
 static void xhci_mtk_quirks(struct device *dev, struct xhci_hcd *xhci)
@@ -514,6 +594,12 @@ static int xhci_mtk_setup(struct usb_hcd *hcd)
 	int ret;
 
 	if (usb_hcd_is_primary_hcd(hcd)) {
+#ifdef CONFIG_DEBUG_FS
+		/* A checked pre-start inverse can call native stop before run()
+		 * creates debugfs. Its empty list must already be valid. */
+		if (mtk->parent_supplies)
+			INIT_LIST_HEAD(&hcd_to_xhci(hcd)->regset_list);
+#endif
 		ret = xhci_mtk_ssusb_config(mtk);
 		if (ret)
 			return ret;
@@ -524,13 +610,26 @@ static int xhci_mtk_setup(struct usb_hcd *hcd)
 	ret = xhci_gen_setup(hcd, xhci_mtk_quirks);
 	if (ret)
 		return ret;
+	if (mtk->parent_supplies && usb_hcd_is_primary_hcd(hcd))
+		mtk->fitted_mem_owned = true;
 	if (mtk->parent_supplies &&
 	    (!mtk->dev->dma_mask || *mtk->dev->dma_mask != DMA_BIT_MASK(32) ||
-	     mtk->dev->coherent_dma_mask != DMA_BIT_MASK(32)))
+	     mtk->dev->coherent_dma_mask != DMA_BIT_MASK(32))) {
+		dev_err(mtk->dev, "cold HCD DMA aperture failed first_error=%d; checking setup inverse\n", -ERANGE);
+		tb132fu_aee_usb_progress(TB_USB_ADD_PRIMARY, false, -ERANGE);
+		if (usb_hcd_is_primary_hcd(hcd)) xhci_mtk_stop(hcd);
+		else xhci_mtk_checked_halt(hcd, "setup_dma_halt");
 		return -ERANGE;
+	}
 
-	if (usb_hcd_is_primary_hcd(hcd))
+	if (usb_hcd_is_primary_hcd(hcd)) {
 		ret = xhci_mtk_sch_init(mtk);
+		if (ret && mtk->parent_supplies) {
+			dev_err(mtk->dev, "cold HCD scheduler failed first_error=%d; checking halt before setup inverse\n", ret);
+			tb132fu_aee_usb_progress(TB_USB_ADD_PRIMARY, false, ret);
+			xhci_mtk_stop(hcd);
+		}
+	}
 
 	return ret;
 }
@@ -690,15 +789,28 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 #endif
 	}
 
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_ADD_PRIMARY, true, 0);
 	ret = usb_add_hcd(hcd, irq, IRQF_SHARED);
-	if (ret)
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_ADD_PRIMARY, false, ret);
+	if (ret) {
+		/* Setup can own coherent rings even if IRQ allocation or native
+		 * start failed. usbcore does not always call ->stop on those exits. */
+		if (mtk->parent_supplies && mtk->fitted_mem_owned)
+			xhci_mtk_stop(hcd);
 		goto disable_device_wakeup;
+	}
 
 	if (!xhci_has_one_roothub(xhci)) {
 		xhci->shared_hcd = usb_create_shared_hcd(driver, dev,
 							 dev_name(dev), hcd);
 		if (!xhci->shared_hcd) {
 			ret = -ENOMEM;
+			if (mtk->parent_supplies) {
+				dev_err(dev, "cold HCD shared allocation failed first_error=%d\n", ret);
+				tb132fu_aee_usb_progress(TB_USB_ADD_SHARED, false, ret);
+			}
 			goto dealloc_usb2_hcd;
 		}
 	}
@@ -709,7 +821,11 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 		usb3_hcd->can_do_streams = 1;
 
 	if (xhci->shared_hcd) {
+		if (mtk->parent_supplies)
+			tb132fu_aee_usb_progress(TB_USB_ADD_SHARED, true, 0);
 		ret = usb_add_hcd(xhci->shared_hcd, irq, IRQF_SHARED);
+		if (mtk->parent_supplies)
+			tb132fu_aee_usb_progress(TB_USB_ADD_SHARED, false, ret);
 		if (ret)
 			goto put_usb3_hcd;
 	}
@@ -717,7 +833,9 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	if (wakeup_irq > 0) {
 		ret = dev_pm_set_dedicated_wake_irq_reverse(dev, wakeup_irq);
 		if (ret) {
-			dev_err(dev, "set wakeup irq %d failed\n", wakeup_irq);
+			dev_err(dev, "set wakeup irq %d failed first_error=%d\n", wakeup_irq, ret);
+			if (mtk->parent_supplies)
+				tb132fu_aee_usb_progress(TB_USB_ADD_SHARED, false, ret);
 			goto dealloc_usb3_hcd;
 		}
 		dev_info(dev, "wakeup irq %d\n", wakeup_irq);
@@ -731,8 +849,8 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	device_enable_async_suspend(dev);
 	pm_runtime_mark_last_busy(dev);
 	pm_runtime_put_autosuspend(dev);
-	if (mtk->parent_supplies) pm_runtime_allow(dev);
-	else pm_runtime_forbid(dev);
+	/* Native controller policy. Normal SYSTEM suspend remains independent. */
+	pm_runtime_forbid(dev);
 
 	return 0;
 
@@ -743,7 +861,7 @@ put_usb3_hcd:
 	usb_put_hcd(xhci->shared_hcd);
 
 dealloc_usb2_hcd:
-	xhci_mtk_sch_exit(mtk);
+	if (!mtk->parent_supplies) xhci_mtk_sch_exit(mtk);
 	usb_remove_hcd(hcd);
 
 disable_device_wakeup:
@@ -779,8 +897,16 @@ static void xhci_mtk_remove(struct platform_device *pdev)
 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
 	struct usb_hcd  *shared_hcd = xhci->shared_hcd;
 	struct device *dev = &pdev->dev;
+	int ret;
 
-	pm_runtime_get_sync(dev);
+	if (mtk->parent_supplies) {
+		tb132fu_aee_usb_progress(TB_USB_HCD_REMOVE, true, 0);
+		ret = pm_runtime_resume_and_get(dev);
+
+		if (ret < 0) xhci_mtk_retain(mtk, ret, "remove_pm");
+	} else {
+		pm_runtime_get_sync(dev);
+	}
 	xhci->xhc_state |= XHCI_STATE_REMOVING;
 	dev_pm_clear_wake_irq(dev);
 	device_init_wakeup(dev, false);
@@ -802,6 +928,8 @@ static void xhci_mtk_remove(struct platform_device *pdev)
 	pm_runtime_disable(dev);
 	pm_runtime_put_noidle(dev);
 	pm_runtime_set_suspended(dev);
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_REMOVE, false, 0);
 }
 
 static int __maybe_unused xhci_mtk_suspend(struct device *dev)
@@ -811,6 +939,8 @@ static int __maybe_unused xhci_mtk_suspend(struct device *dev)
 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
 	struct usb_hcd *shared_hcd = xhci->shared_hcd;
 	int ret;
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_SUSPEND, true, 0);
 
 	xhci_dbg(xhci, "%s: stop port polling\n", __func__);
 	clear_bit(HCD_FLAG_POLL_RH, &hcd->flags);
@@ -826,6 +956,8 @@ static int __maybe_unused xhci_mtk_suspend(struct device *dev)
 
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
 	usb_wakeup_set(mtk, true);
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_SUSPEND, false, 0);
 	return 0;
 
 restart_poll_rh:
@@ -836,6 +968,8 @@ restart_poll_rh:
 	}
 	set_bit(HCD_FLAG_POLL_RH, &hcd->flags);
 	usb_hcd_poll_rh_status(hcd);
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_SUSPEND, false, ret);
 	return ret;
 }
 
@@ -846,6 +980,8 @@ static int __maybe_unused xhci_mtk_resume(struct device *dev)
 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
 	struct usb_hcd *shared_hcd = xhci->shared_hcd;
 	int ret;
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_RESUME, true, 0);
 
 	usb_wakeup_set(mtk, false);
 	ret = clk_bulk_prepare_enable(BULK_CLKS_NUM, mtk->clks);
@@ -863,12 +999,16 @@ static int __maybe_unused xhci_mtk_resume(struct device *dev)
 	}
 	set_bit(HCD_FLAG_POLL_RH, &hcd->flags);
 	usb_hcd_poll_rh_status(hcd);
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_RESUME, false, 0);
 	return 0;
 
 disable_clks:
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
 enable_wakeup:
 	usb_wakeup_set(mtk, true);
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_RESUME, false, ret);
 	return ret;
 }
 
@@ -877,14 +1017,21 @@ static int __maybe_unused xhci_mtk_runtime_suspend(struct device *dev)
 	struct xhci_hcd_mtk  *mtk = dev_get_drvdata(dev);
 	struct xhci_hcd *xhci = hcd_to_xhci(mtk->hcd);
 	int ret = 0;
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_RUNTIME, true, 0);
 
-	if (xhci->xhc_state)
+	if (xhci->xhc_state) {
+		if (mtk->parent_supplies)
+			tb132fu_aee_usb_progress(TB_USB_HCD_RUNTIME, false, -ESHUTDOWN);
 		return -ESHUTDOWN;
+	}
 
 	if (device_may_wakeup(dev) || mtk->parent_supplies)
 		ret = xhci_mtk_suspend(dev);
 
 	/* -EBUSY: let PM automatically reschedule another autosuspend */
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_RUNTIME, false, ret ? -EBUSY : 0);
 	return ret ? -EBUSY : 0;
 }
 
@@ -914,7 +1061,11 @@ static void xhci_mtk_shutdown(struct platform_device *pdev)
 	struct xhci_hcd_mtk *mtk = platform_get_drvdata(pdev);
 	struct xhci_hcd *xhci = hcd_to_xhci(mtk->hcd);
 	u32 status;
-	int ret = pm_runtime_resume_and_get(&pdev->dev);
+	int ret;
+
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_SHUTDOWN, true, 0);
+	ret = pm_runtime_resume_and_get(&pdev->dev);
 
 	if (ret < 0) goto retained;
 	if (mtk->parent_supplies) {
@@ -933,8 +1084,11 @@ static void xhci_mtk_shutdown(struct platform_device *pdev)
 #if IS_BUILTIN(CONFIG_USB_MTU3)
 	tb132fu_usb_host_shutdown_complete(&pdev->dev);
 #endif
+	tb132fu_aee_usb_progress(TB_USB_HCD_SHUTDOWN, false, 0);
 	return; /* Keep backing/PM valid until the parent's checked LK handoff. */
 retained:
+	if (mtk->parent_supplies)
+		tb132fu_aee_usb_progress(TB_USB_HCD_SHUTDOWN, false, ret);
 	dev_err(&pdev->dev,"shutdown host DMA halt unproved error=%d; caller/backing retained\n",ret);
 	if (!mtk->parent_supplies) return;
 	/* A normal reboot must not hand active DMA into LK's reused memory.
@@ -970,6 +1124,8 @@ static struct platform_driver mtk_xhci_driver = {
 static int __init xhci_mtk_init(void)
 {
 	xhci_init_driver(&xhci_mtk_hc_driver, &xhci_mtk_overrides);
+	xhci_mtk_hc_driver.stop = xhci_mtk_stop;
+	xhci_mtk_hc_driver.start = xhci_mtk_start;
 	return platform_driver_register(&mtk_xhci_driver);
 }
 module_init(xhci_mtk_init);
