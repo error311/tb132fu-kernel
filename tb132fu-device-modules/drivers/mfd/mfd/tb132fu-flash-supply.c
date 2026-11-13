@@ -547,8 +547,10 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	if (!ret) {
 		enabled = ktime_get_boottime_ns();
 		if (enabled >= setup_deadline) ret = -ETIMEDOUT;
-		else if (charging) deadline = min(deadline, enabled + SUPPLY_ADC_NS);
 	}
+	/* Charging keeps its original total budget, clipped above to the actual
+	 * owner/qualification deadline. Setup must not replace that 400ms budget
+	 * with the shorter 200ms torch conversion interval. */
 	while (!ret) {
 		now = ktime_get_boottime_ns();
 		phase = "pre-wait-deadline";
