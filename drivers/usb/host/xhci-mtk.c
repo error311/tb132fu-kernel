@@ -756,7 +756,10 @@ disable_clk:
 	/* Native HCD unwind above still ran with HOST prerequisites and clocks.
 	 * Only then restore the gadget; no populated-child success is assumed. */
 #if IS_BUILTIN(CONFIG_USB_MTU3)
-	if (bootstrap.parent) tb132fu_usb_host_bootstrap_end(&bootstrap);
+	if (bootstrap.parent) {
+		dev_err(dev, "cold HCD setup failed first_error=%d; native unwind completed before DEVICE inverse\n", ret);
+		tb132fu_usb_host_bootstrap_end(&bootstrap);
+	}
 #endif
 	clk_bulk_disable_unprepare(BULK_CLKS_NUM, mtk->clks);
 

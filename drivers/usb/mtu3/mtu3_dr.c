@@ -68,7 +68,14 @@ static int ssusb_port0_switch(struct ssusb_mtk *ssusb,
 		u32 host = version == USB2_PORT ? SSUSB_U2_PORT_HOST_SEL : SSUSB_U3_PORT_HOST_SEL;
 		u32 stopped = version == USB2_PORT ? SSUSB_U2_PORT_PDN | SSUSB_U2_PORT_DIS :
 			SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS;
-		if (!!(selected & host) != tohost || (selected & stopped)) return -EIO;
+		if ((selected & host) != (tohost ? host : 0) ||
+		    (selected & stopped)) return -EIO;
+		if (version == USB2_PORT) {
+			u32 id = SSUSB_U2_PORT_FORCE_IDDIG |
+				 (tohost ? 0 : SSUSB_U2_PORT_RG_IDDIG);
+			if ((selected & (SSUSB_U2_PORT_FORCE_IDDIG |
+					 SSUSB_U2_PORT_RG_IDDIG)) != id) return -EIO;
+		}
 	}
 
 	return 0;
