@@ -149,6 +149,17 @@ static enum usb_role fitted_target(enum usb_role role)
 	return role == USB_ROLE_NONE ? USB_ROLE_DEVICE : role;
 }
 
+static int fitted_role_terminal_error(struct ssusb_mtk *s)
+{
+	int error = READ_ONCE(s->fitted_role_error);
+
+	if (READ_ONCE(s->u3d->attachment_quarantined))
+		return error && error != -EPROBE_DEFER ? error : -EIO;
+	if (READ_ONCE(s->fitted_host_pm_error))
+		return READ_ONCE(s->fitted_host_pm_error);
+	return error && error != -EPROBE_DEFER ? error : 0;
+}
+
 static int fitted_role_request(struct ssusb_mtk *s, enum usb_role role)
 {
 	unsigned long flags;
@@ -158,6 +169,7 @@ static int fitted_role_request(struct ssusb_mtk *s, enum usb_role role)
 	if (target != USB_ROLE_HOST && target != USB_ROLE_DEVICE) return -EINVAL;
 	spin_lock_irqsave(&s->fitted_role_request,flags);
 	if (s->fitted_role_closing || !s->fitted_role_work_ready) ret = -ESHUTDOWN;
+	else if ((ret = fitted_role_terminal_error(s))) { /* Retained first fault. */ }
 	else if (!s->fitted_role_switching && !s->fitted_role_error &&
 		 (s->is_host ? USB_ROLE_HOST : USB_ROLE_DEVICE) == target) {
 		WRITE_ONCE(s->otg_switch.desired_role,target);
@@ -179,6 +191,7 @@ void ssusb_fitted_host_changed(struct ssusb_mtk *s, bool bound)
 	spin_lock_irqsave(&s->fitted_role_request,flags);
 	WRITE_ONCE(s->fitted_host_bound,bound);
 	if (s->fitted_role_work_ready && !s->fitted_role_closing &&
+	    !fitted_role_terminal_error(s) &&
 	    s->otg_switch.desired_role == USB_ROLE_HOST) {
 		WRITE_ONCE(s->fitted_role_switching,true);
 		__pm_stay_awake(s->fitted_role_ws);
@@ -225,14 +238,19 @@ static void fitted_mode_work(struct ssusb_mtk *s)
 	int ret;
 
 	if (READ_ONCE(s->fitted_role_closing) || !READ_ONCE(s->fitted_role_switching)) return;
+	/* A terminal transaction owns its retained PM/IRQ resources. Further
+	 * requests must not acquire another vote or IRQ-disable depth. */
+	if (fitted_role_terminal_error(s)) return;
 	ret = pm_runtime_resume_and_get(s->dev);
 	if (ret < 0) goto power_error;
 	if (READ_ONCE(s->otg_switch.desired_role) == USB_ROLE_HOST &&
 	    READ_ONCE(s->fitted_host_bound)) {
 		ret = ssusb_fitted_host_get(s);
 		if (ret) {
-			WRITE_ONCE(s->fitted_role_error,ret);
-			if (ret == -EPROBE_DEFER) { pm_runtime_put(s->dev); return; }
+			if (ret == -EPROBE_DEFER) {
+				WRITE_ONCE(s->fitted_role_error,ret);
+				pm_runtime_put(s->dev); return;
+			}
 			/* No parent gate is held during the child's delegated resume. */
 			phase = "host_runtime_pm";
 			goto parent_power_error;
@@ -245,7 +263,7 @@ static void fitted_mode_work(struct ssusb_mtk *s)
 		target = READ_ONCE(s->otg_switch.desired_role);
 		if (target == USB_ROLE_HOST && READ_ONCE(s->fitted_host_bound) &&
 		    !s->fitted_host_pm_dev) goto retry_host_pm;
-		if (m->attachment_quarantined) { ret = -EIO; phase = "prior_quarantine"; goto fault; }
+		if (m->attachment_quarantined) goto prior_fault;
 		if (!s->is_host) {
 			phase = "gadget_dma_retire";
 			ret = mtu3_attachment_role_retire(s);
@@ -294,12 +312,18 @@ static void fitted_mode_work(struct ssusb_mtk *s)
 	pm_runtime_put(s->dev);
 	return;
 fault:
-	WRITE_ONCE(s->fitted_role_error,ret);
 	mtu3_attachment_role_failed(s,ret,phase);
 	/* Hardware/backing and the acquired parent/host PM votes remain reachable. */
 	__pm_relax(s->fitted_role_ws); /* The actual quarantine hold now owns wake. */
 	device_unlock(&m->g.dev);
 	mutex_unlock(&s->bc12_gate);
+	return;
+prior_fault:
+	/* Another attachment transaction won the first fault while PM resumed.
+	 * No new role MMIO/DMA operation has started; balance only our vote. */
+	device_unlock(&m->g.dev);
+	mutex_unlock(&s->bc12_gate);
+	pm_runtime_put(s->dev);
 	return;
 retry_host_pm:
 	device_unlock(&m->g.dev);
@@ -315,7 +339,6 @@ parent_power_error:
 	__pm_relax(s->fitted_role_ws);
 	return; /* The actual uncertain parent PM ownership is retained. */
 power_error:
-	WRITE_ONCE(s->fitted_role_error,ret);
 	mtu3_attachment_role_failed(s,ret,phase);
 	__pm_relax(s->fitted_role_ws);
 }

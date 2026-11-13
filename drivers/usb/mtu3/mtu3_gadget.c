@@ -735,7 +735,7 @@ static int mtu3_gadget_start(struct usb_gadget *gadget,
 	if (mtu3_device_mode(mtu->ssusb) && !mtu->ssusb->fitted_role_irq_held)
 		mtu3_start(mtu);
 	if (mtu->ssusb->attachment_managed)
-		schedule_work(&mtu->ssusb->attachment_work);
+		mtu3_attachment_kick(mtu->ssusb);
 
 	spin_unlock_irqrestore(&mtu->lock, flags);
 	pm_runtime_put(mtu->dev);

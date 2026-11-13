@@ -492,6 +492,7 @@ int mtu3_attachment_detach(struct mtu3 *mtu);
 int mtu3_attachment_quiesce(struct mtu3 *mtu, bool udc);
 void __noreturn mtu3_attachment_inaccessible(struct mtu3 *mtu, int error, const char *phase);
 bool mtu3_attachment_ready(struct ssusb_mtk *ssusb);
+void mtu3_attachment_kick(struct ssusb_mtk *ssusb);
 bool mtu3_attachment_link_ready(struct ssusb_mtk *ssusb);
 void mtu3_set_force_vbus(struct mtu3 *mtu, bool on);
 int mtu3_attachment_reset_retire(struct mtu3 *mtu);

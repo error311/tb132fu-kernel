@@ -6,6 +6,22 @@ struct attachment_state { u64 epoch, generation, detach; bool attached, fault; }
 static DEFINE_SPINLOCK(attachment_lock);
 static struct attachment_state attachment = { .detach = 1 };
 static struct ssusb_mtk *attachment_consumer;
+static void attachment_queue_locked(struct ssusb_mtk *s)
+{
+ lockdep_assert_held(&attachment_lock);
+ if (s && s->attachment_managed && attachment_consumer == s &&
+     !s->attachment_paused && !s->attachment_stopping &&
+     !s->fitted_role_closing && !READ_ONCE(s->u3d->attachment_quarantined))
+  schedule_work(&s->attachment_work);
+}
+void mtu3_attachment_kick(struct ssusb_mtk *s)
+{
+ unsigned long flags;
+
+ spin_lock_irqsave(&attachment_lock, flags);
+ attachment_queue_locked(s);
+ spin_unlock_irqrestore(&attachment_lock, flags);
+}
 void tb132fu_usb_attachment_publish(u64 epoch, u64 generation, bool attached, bool boundary)
 {
  unsigned long flags;
@@ -15,8 +31,7 @@ void tb132fu_usb_attachment_publish(u64 epoch, u64 generation, bool attached, bo
  if (epoch != attachment.epoch || boundary || (attachment.attached && !attached)) attachment.detach++;
  attachment.epoch = epoch; attachment.generation = generation;
  attachment.attached = epoch && attached && !attachment.fault;
- if (attachment_consumer && !attachment_consumer->attachment_paused && !attachment_consumer->attachment_stopping)
-  schedule_work(&attachment_consumer->attachment_work);
+ attachment_queue_locked(attachment_consumer);
  spin_unlock_irqrestore(&attachment_lock, flags);
 }
 EXPORT_SYMBOL_GPL(tb132fu_usb_attachment_publish);
@@ -32,9 +47,7 @@ void tb132fu_usb_attachment_revoke(u64 epoch, bool fault)
   attachment.detach++;
   attachment.attached = false;
   attachment.fault |= fault;
-  if (attachment_consumer && !attachment_consumer->attachment_paused &&
-      !attachment_consumer->attachment_stopping)
-   schedule_work(&attachment_consumer->attachment_work);
+  attachment_queue_locked(attachment_consumer);
  }
  spin_unlock_irqrestore(&attachment_lock, flags);
 }
@@ -125,6 +138,7 @@ static void attachment_restore_failed(struct ssusb_mtk *s, int error,
  first = !m->attachment_quarantined;
  if (first) {
   m->attachment_quarantined = true;
+  if (s->fitted_drd) WRITE_ONCE(s->fitted_role_error, error);
   m->attachment_dma_retired = dma_idle;
   m->irq_sources_enabled = 0;
   __pm_stay_awake(s->attachment_quarantine_ws);
@@ -133,7 +147,7 @@ static void attachment_restore_failed(struct ssusb_mtk *s, int error,
  s->attachment_initialized = 0;
  spin_unlock(&attachment_lock);
  spin_unlock_irqrestore(&m->lock, flags);
- if (!irq_masked) disable_irq_nosync(m->irq);
+ if (first && !irq_masked) disable_irq_nosync(m->irq);
  if (first)
   dev_err(s->dev, "USB context restore failed phase=%s first_error=%d dma_idle=%d; resources quarantined\n",
           phase, error, dma_idle);
@@ -227,8 +241,7 @@ void mtu3_attachment_role_publish(struct ssusb_mtk *s)
 
  spin_lock_irqsave(&attachment_lock,flags);
  s->attachment_initialized = 0;
- if (!s->attachment_paused && !s->attachment_stopping && !s->fitted_role_closing)
-  schedule_work(&s->attachment_work);
+ attachment_queue_locked(s);
  spin_unlock_irqrestore(&attachment_lock,flags);
 }
 
@@ -334,7 +347,7 @@ static void attachment_register(struct ssusb_mtk *s)
  unsigned long flags;
  if (!s->attachment_managed) return;
  spin_lock_irqsave(&attachment_lock, flags); attachment_consumer = s;
- schedule_work(&s->attachment_work); spin_unlock_irqrestore(&attachment_lock, flags);
+ attachment_queue_locked(s); spin_unlock_irqrestore(&attachment_lock, flags);
 }
 static void attachment_unregister(struct ssusb_mtk *s)
 {

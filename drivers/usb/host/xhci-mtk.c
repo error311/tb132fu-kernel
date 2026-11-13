@@ -485,6 +485,10 @@ static void xhci_mtk_quirks(struct device *dev, struct xhci_hcd *xhci)
 	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
 
 	xhci->quirks |= XHCI_MTK_HOST;
+	/* Generic setup selects the DMA mask after this callback. Keep the
+	 * fitted K52 32-bit aperture even when HC capability advertises AC64. */
+	if (mtk->parent_supplies)
+		xhci->quirks |= XHCI_NO_64BIT_SUPPORT;
 	/*
 	 * MTK host controller gives a spurious successful event after a
 	 * short transfer. Ignore it.
@@ -520,6 +524,10 @@ static int xhci_mtk_setup(struct usb_hcd *hcd)
 	ret = xhci_gen_setup(hcd, xhci_mtk_quirks);
 	if (ret)
 		return ret;
+	if (mtk->parent_supplies &&
+	    (!mtk->dev->dma_mask || *mtk->dev->dma_mask != DMA_BIT_MASK(32) ||
+	     mtk->dev->coherent_dma_mask != DMA_BIT_MASK(32)))
+		return -ERANGE;
 
 	if (usb_hcd_is_primary_hcd(hcd))
 		ret = xhci_mtk_sch_init(mtk);
