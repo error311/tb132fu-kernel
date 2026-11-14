@@ -565,10 +565,9 @@ static void xhci_mtk_quirks(struct device *dev, struct xhci_hcd *xhci)
 	struct xhci_hcd_mtk *mtk = hcd_to_mtk(hcd);
 
 	xhci->quirks |= XHCI_MTK_HOST;
-	/* Generic setup selects the DMA mask after this callback. Preserve the
-	 * conservative fitted aperture while the host path is qualified. */
-	if (mtk->parent_supplies)
-		xhci->quirks |= XHCI_NO_64BIT_SUPPORT;
+	/* Keep native capability-selected DMA. The fitted controller advertises
+	 * AC64 and LK disables SWIOTLB; an artificial DMA32 cap rejects ordinary
+	 * USB buffers above 4 GiB. Generic setup retains mask/fallback checks. */
 	/*
 	 * MTK host controller gives a spurious successful event after a
 	 * short transfer. Ignore it.
@@ -612,15 +611,12 @@ static int xhci_mtk_setup(struct usb_hcd *hcd)
 		return ret;
 	if (mtk->parent_supplies && usb_hcd_is_primary_hcd(hcd))
 		mtk->fitted_mem_owned = true;
-	if (mtk->parent_supplies &&
-	    (!mtk->dev->dma_mask || *mtk->dev->dma_mask != DMA_BIT_MASK(32) ||
-	     mtk->dev->coherent_dma_mask != DMA_BIT_MASK(32))) {
-		dev_err(mtk->dev, "cold HCD DMA aperture failed first_error=%d; checking setup inverse\n", -ERANGE);
-		tb132fu_aee_usb_progress(TB_USB_ADD_PRIMARY, false, -ERANGE);
-		if (usb_hcd_is_primary_hcd(hcd)) xhci_mtk_stop(hcd);
-		else xhci_mtk_checked_halt(hcd, "setup_dma_halt");
-		return -ERANGE;
-	}
+	if (mtk->parent_supplies && usb_hcd_is_primary_hcd(hcd))
+		dev_info(mtk->dev,
+			 "fitted native xHCI DMA mask=%#llx coherent=%#llx AC64=%u\n",
+			 (unsigned long long)*mtk->dev->dma_mask,
+			 (unsigned long long)mtk->dev->coherent_dma_mask,
+			 !!HCC_64BIT_ADDR(hcd_to_xhci(hcd)->hcc_params));
 
 	if (usb_hcd_is_primary_hcd(hcd)) {
 		ret = xhci_mtk_sch_init(mtk);
@@ -688,12 +684,6 @@ static int xhci_mtk_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err_probe(dev, ret, "Failed to get regulators\n");
 		goto report_result;
-	}
-	if (mtk->parent_supplies) {
-		/* Preserve the conservative aperture used by the fitted gadget;
-		 * K52's final AC64-selected mask is not established by source alone. */
-		ret = dma_set_mask_and_coherent(dev,DMA_BIT_MASK(32));
-		if (ret) goto report_result;
 	}
 
 	ret = xhci_mtk_clks_get(mtk);
