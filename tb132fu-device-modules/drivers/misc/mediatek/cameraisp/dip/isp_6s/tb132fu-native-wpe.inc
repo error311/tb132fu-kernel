@@ -4,9 +4,8 @@
  * Do not reset the live asynchronous link between individual frame jobs.
  */
 static struct clk *tb132fu_dip_wpe_clk;
-static void __iomem *tb132fu_dip_wpe_regs;
 static bool tb132fu_dip_wpe_held;
-static u64 tb132fu_dip_wpe_acquires, tb132fu_dip_wpe_stops, tb132fu_dip_wpe_puts;
+static u64 tb132fu_dip_wpe_acquires, tb132fu_dip_wpe_retires, tb132fu_dip_wpe_puts;
 
 /* This provider has no .is_enabled callback; CCF's count is bookkeeping.
  * Read the real bit only while the existing IMG supplier is checked live. */
@@ -34,14 +33,12 @@ static int tb132fu_dip_wpe_prepare(void)
 	struct of_phandle_args args;
 	struct resource resource;
 	struct clk *clk;
-	void __iomem *regs;
 	int index, ret = -EXDEV;
 
 	lockdep_assert_held(&tb132fu_dip_native_lock);
-	if (tb132fu_dip_wpe_clk && tb132fu_dip_wpe_regs)
+	if (tb132fu_dip_wpe_clk)
 		return 0;
-	if (tb132fu_dip_wpe_clk || tb132fu_dip_wpe_regs ||
-	    tb132fu_dip_wpe_held)
+	if (tb132fu_dip_wpe_held)
 		return -EUCLEAN;
 	node = of_find_node_by_path("/wpe_a@15011000");
 	provider = of_find_node_by_path("/syscon@15020000");
@@ -71,14 +68,7 @@ static int tb132fu_dip_wpe_prepare(void)
 		ret = PTR_ERR(clk);
 		goto out;
 	}
-	regs = ioremap(resource.start, resource_size(&resource));
-	if (!regs) {
-		clk_put(clk);
-		ret = -ENOMEM;
-		goto out;
-	}
 	tb132fu_dip_wpe_clk = clk;
-	tb132fu_dip_wpe_regs = regs;
 out:
 	of_node_put(provider);
 	of_node_put(node);
@@ -101,7 +91,7 @@ static int tb132fu_dip_wpe_get(void)
 		return __clk_get_enable_count(tb132fu_dip_wpe_clk) &&
 		       __clk_is_enabled(tb132fu_dip_wpe_clk) ?
 		       tb132fu_dip_wpe_gate(true) : -EUCLEAN;
-	/* No unowned WPE user may be reset at final DIP retirement. */
+	/* No other WPE clock owner may share this native retirement path. */
 	if (__clk_get_enable_count(tb132fu_dip_wpe_clk) ||
 	    __clk_is_enabled(tb132fu_dip_wpe_clk))
 		return -EBUSY;
@@ -120,49 +110,28 @@ static int tb132fu_dip_wpe_get(void)
 	return 0;
 }
 
-/* All CMDQ/file borrowers are gone; DIP IRQ is disabled. IMG, LARB9,
- * every DMA mapping and this clock remain live throughout the checked stop.
- * SW_CTL follows fitted K52/Lenovo ISP6s, with a real bounded ack/inverse.
+/* All CMDQ/file borrowers are gone. Every successful WPE job consumed its
+ * fresh EOF pair and real controller fence before returning to the HAL;
+ * failed jobs retain this same DIP file and cannot reach final close.
+ *
+ * K52 normal WPE/DIP close releases clocks. Its SW_CTL reset is a separate
+ * explicit reset/error operation, not a normal-close prerequisite. Check the
+ * real vote here, then require whole-IMG idle in the caller before retiring
+ * any DIP mapping or clock. No WPE register access or reset is needed.
  */
-static int tb132fu_dip_wpe_stop(void)
+static int tb132fu_dip_wpe_ready_to_retire(void)
 {
-	void __iomem *control;
-	u32 value;
-	unsigned int i;
-
 	lockdep_assert_held(&tb132fu_dip_native_lock);
 	if (!tb132fu_dip_wpe_held)
 		return 0;
-	if (!tb132fu_dip_wpe_regs || !tb132fu_dip_wpe_clk ||
+	if (!tb132fu_dip_wpe_clk ||
 	    __clk_get_enable_count(tb132fu_dip_wpe_clk) != 1 ||
-	    !__clk_is_enabled(tb132fu_dip_wpe_clk) ||
-	    tb132fu_dip_wpe_gate(true))
+	    !__clk_is_enabled(tb132fu_dip_wpe_clk))
 		return -EUCLEAN;
-	control = tb132fu_dip_wpe_regs + 0x34;
-	value = readl(control);
-	if (value == U32_MAX)
-		return -EIO;
-	writel(1, control);
-	for (i = 0; i < 1000; i++) {
-		udelay(1);
-		value = readl(control);
-		if (value == U32_MAX)
-			return -EIO;
-		if (value & BIT(1))
-			break;
-	}
-	if (i == 1000)
-		return -ETIMEDOUT;
-	writel(4, control);
-	writel(0, control);
-	value = readl(control);
-	if (value == U32_MAX || (value & 7))
-		return -EIO;
-	tb132fu_dip_wpe_stops++;
-	return 0;
+	return tb132fu_dip_wpe_gate(true);
 }
 
-/* Only after checked WPE stop, IMG idle and native DMA retirement. The IMG
+/* Only after owned frame retirement, IMG idle and native DMA retirement. The IMG
  * parent is still owned, so clock-gate readback cannot touch a powered-off IP.
  */
 static int tb132fu_dip_wpe_put(void)

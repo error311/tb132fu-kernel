@@ -9690,14 +9690,14 @@ static ssize_t native_dma_state_show(struct device *dev,
 	}
 	list_for_each_entry(session, &tb132fu_dip_native_sessions, link)
 		sessions++;
-	result = sysfs_emit(buf, "maps=%u ready=%u quarantined=%u sessions=%u users=%u poisoned=%u mapped_total=%llu retired_total=%llu wpe_held=%u wpe_acquires=%llu wpe_stops=%llu wpe_puts=%llu\n",
+	result = sysfs_emit(buf, "maps=%u ready=%u quarantined=%u sessions=%u users=%u poisoned=%u mapped_total=%llu retired_total=%llu wpe_held=%u wpe_acquires=%llu wpe_retires=%llu wpe_puts=%llu\n",
 			tb132fu_dip_dma_count, ready, quarantined, sessions,
 			tb132fu_dip_native_users, tb132fu_dip_native_poisoned,
 			(unsigned long long)tb132fu_dip_dma_mapped_total,
 			(unsigned long long)tb132fu_dip_dma_retired_total,
    tb132fu_dip_wpe_held,
    (unsigned long long)tb132fu_dip_wpe_acquires,
-   (unsigned long long)tb132fu_dip_wpe_stops,
+   (unsigned long long)tb132fu_dip_wpe_retires,
    (unsigned long long)tb132fu_dip_wpe_puts);
 	mutex_unlock(&tb132fu_dip_native_lock);
 	return result;
@@ -9708,23 +9708,18 @@ static void tb132fu_dip_native_cleanup(void)
 {
 	unsigned int i;
 
- if (tb132fu_dip_wpe_held) {
+ if (tb132fu_dip_wpe_held || tb132fu_dip_native_hold ||
+     tb132fu_dip_native_users || tb132fu_dip_native_session_count ||
+     tb132fu_dip_native_owner || tb132fu_dip_dma_count) {
   tb132fu_dip_native_poisoned = true;
+  pr_err("TB132FU native DIP cleanup retains owned backing and suppliers\n");
   return;
- }
- if (tb132fu_dip_wpe_regs) {
-  iounmap(tb132fu_dip_wpe_regs);
-  tb132fu_dip_wpe_regs = NULL;
  }
  if (tb132fu_dip_wpe_clk) {
   clk_put(tb132fu_dip_wpe_clk);
   tb132fu_dip_wpe_clk = NULL;
  }
 
-	if (tb132fu_dip_native_hold || tb132fu_dip_native_users ||
-	    tb132fu_dip_native_session_count || tb132fu_dip_native_owner ||
-	    tb132fu_dip_dma_count)
-		panic("TB132FU held native DIP retirement");
 	if (tb132fu_dip_native_irq) {
 		free_irq(tb132fu_dip_native_irq, tb132fu_dip_native_dev);
 		irq_dispose_mapping(tb132fu_dip_native_irq);
@@ -10128,12 +10123,12 @@ static int tb132fu_dip_native_release(struct inode *inode, struct file *file)
 	if (tb132fu_dip_native_users == 1) {
 		disable_irq(tb132fu_dip_native_irq);
 		tb132fu_dip_native_irq_enabled = false;
-  ret = tb132fu_dip_wpe_stop();
+  ret = tb132fu_dip_wpe_ready_to_retire();
   if (ret) {
    tb132fu_dip_native_poisoned = true;
    session->file = NULL;
    __pm_stay_awake(isp_mdp_wake_lock);
-   dev_err(tb132fu_dip_native_dev, "native WPE stop retained backing and suppliers: %d\n", ret);
+   dev_err(tb132fu_dip_native_dev, "native WPE vote retained backing and suppliers: %d\n", ret);
    goto out;
   }
 		ret = tb132fu_dip_idle_before_release();
@@ -10141,13 +10136,17 @@ static int tb132fu_dip_native_release(struct inode *inode, struct file *file)
 			/* A mapped buffer must retain its donor state on uncertain idle. */
 			tb132fu_dip_native_poisoned = true;
    session->file = NULL;
-   if (!tb132fu_dip_dma_count) {
+   if (!tb132fu_dip_dma_count && !tb132fu_dip_wpe_held) {
     DIP_release(inode, file); /* preserve R59 empty-lifetime behavior */
     tb132fu_dip_native_users = 0;
    }
 			dev_err(tb132fu_dip_native_dev, "native DIP close retained hardware: %d\n", ret);
 			goto out;
 		}
+  /* The last concrete file and whole-IMG idle proof now exclude further
+   * DMA. K52 normal close does not invoke the optional WPE reset path. */
+  if (tb132fu_dip_wpe_held)
+   tb132fu_dip_wpe_retires++;
   ret = tb132fu_dip_dma_drop();
   if (ret) {
    tb132fu_dip_native_poisoned = true;
@@ -10424,6 +10423,7 @@ static struct platform_driver tb132fu_dip_passive_driver = {
 	.driver = {
 		.name = "tb132fu-dip-passive",
 		.of_match_table = tb132fu_dip_passive_of_ids,
+		.suppress_bind_attrs = true,
 	},
 };
 #endif
