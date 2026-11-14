@@ -1015,8 +1015,10 @@ static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
  if (!node) return -ENODEV;
  client = of_find_i2c_device_by_node(node); of_node_put(node);
  if (!client) return -EPROBE_DEFER;
- if (request) device_lock(&client->dev);
- else if (!device_trylock(&client->dev)) {
+ /* Admission cannot wait for device_shutdown's TCPC device lock while
+  * a caller owns the primary charger lock. Reject before any lifetime,
+  * TCPM or hardware mutation; callers retain checked OFF/HZ and defer. */
+ if (!device_trylock(&client->dev)) {
   put_device(&client->dev); return -EAGAIN;
  }
  if (!client->dev.driver) { ret = -EPROBE_DEFER; goto done; }
