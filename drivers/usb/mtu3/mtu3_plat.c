@@ -409,17 +409,37 @@ int ssusb_fitted_ip_reset(struct ssusb_mtk *s)
      s->u3d->active_ep || !s->fitted_role_irq_held)
   return -EBUSY;
  v = mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL0);
- if (v == U32_MAX || (v & SSUSB_IP_SW_RST)) return -EIO;
+ if (v == U32_MAX) {
+  dev_err(s->dev, "USB native reset initial readback=%#x\n", v);
+  return -EIO;
+ }
+ /* K52's pulse accepts an already held reset. The fitted 4.14 off path
+  * deliberately leaves it asserted; it is not a failed reset transaction.
+  * Both DMA owners are already retired, so complete the native pulse while
+  * preserving the checked assert, hold, deassert and DEV_PDN sequence.
+  */
+ if (v & SSUSB_IP_SW_RST)
+  dev_info(s->dev, "USB native reset initially held; completing pulse\n");
  mtu3_setbits(s->ippc_base, U3D_SSUSB_IP_PW_CTRL0, SSUSB_IP_SW_RST);
  v = mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL0);
- if (v == U32_MAX || !(v & SSUSB_IP_SW_RST)) return -EIO;
+ if (v == U32_MAX || !(v & SSUSB_IP_SW_RST)) {
+  dev_err(s->dev, "USB native reset assert readback=%#x\n", v);
+  return -EIO;
+ }
  udelay(1);
  mtu3_clrbits(s->ippc_base, U3D_SSUSB_IP_PW_CTRL0, SSUSB_IP_SW_RST);
  v = mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL0);
- if (v == U32_MAX || (v & SSUSB_IP_SW_RST)) return -EIO;
+ if (v == U32_MAX || (v & SSUSB_IP_SW_RST)) {
+  dev_err(s->dev, "USB native reset deassert readback=%#x\n", v);
+  return -EIO;
+ }
  mtu3_setbits(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2, SSUSB_IP_DEV_PDN);
  v = mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2);
- return v == U32_MAX || !(v & SSUSB_IP_DEV_PDN) ? -EIO : 0;
+ if (v == U32_MAX || !(v & SSUSB_IP_DEV_PDN)) {
+  dev_err(s->dev, "USB native reset device-PDN readback=%#x\n", v);
+  return -EIO;
+ }
+ return 0;
 }
 
 static void fitted_host_queue_locked(struct ssusb_mtk *s)
