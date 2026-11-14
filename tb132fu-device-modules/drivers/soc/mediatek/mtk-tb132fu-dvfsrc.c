@@ -1864,7 +1864,12 @@ static int vcodec_floor_get(struct device *decoder,
 	}
 	h->wake = d->codec_wake[encoder ? 1 : 0];
 	if (!h->wake) { ret = -ENODEV; goto free; }
-	h->link = device_link_add(decoder, d->dev, DL_FLAG_STATELESS);
+	/* The supplier dependency follows the consumer binding, not each codec
+	 * job. Repeated managed adds reuse the link without a new kobject/uevent.
+	 * No PM_RUNTIME/RPM_ACTIVE vote: the real peak and wake below still own
+	 * every active hardware lease, including a retained failed inverse.
+	 */
+	h->link = device_link_add(decoder, d->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
 	if (!h->link) {
 		ret = -ENOMEM;
 		goto free;
@@ -1959,7 +1964,9 @@ int mtk_tb132fu_vdec_floor_put(struct mtk_tb132fu_vdec_floor **handle)
 	pm_runtime_mark_last_busy(demand_dev);
 	pm_request_autosuspend(demand_dev);
 	put_device(demand_dev);
-	device_link_del(h->link);
+	/* Driver core owns the managed link until consumer unbind. Its returned
+	 * pointer is only a presence check, never a per-lease reference to drop.
+	 */
 	put_device(h->decoder);
 	put_device(h->provider->dev);
 	kfree(h);
