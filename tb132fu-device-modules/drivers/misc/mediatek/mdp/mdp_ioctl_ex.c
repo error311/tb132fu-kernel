@@ -36,6 +36,7 @@
 #include "cmdq_helper_ext.h"
 #include "cmdq_record.h"
 #include "tb132fu_mdp_admission.h"
+#include "tb132fu_mdp_lifetime.h"
 #include "cmdq_device.h"
 
 #include "mdp_rdma_ex.h"
@@ -578,29 +579,6 @@ static unsigned long translate_fd(struct op_meta *meta,
 	return ion_addr;
 }
 
-static int tb132fu_wpe_dma_base(struct cmdqRecStruct *handle,
- u32 reg, u32 value, u32 mask)
-{
- static const u16 offsets[] = {
-  0x2c4, 0x2f4, 0x324, 0x354, 0x3c4, 0x3f0,
-  0x420, 0x450, 0x480, 0x4b0, 0x630,
- };
- unsigned int i;
-
- if (!cmdq_mdp_camera_wpe_main_supported(handle) ||
-     reg < 0x15011000 || reg >= 0x15012000)
-  return 0;
- for (i = 0; i < ARRAY_SIZE(offsets); i++) {
-  if (reg != 0x15011000 + offsets[i])
-   continue;
-  if (mask != U32_MAX)
-   return -EOPNOTSUPP;
-  /* Zero is the fitted inactive-channel value, not an IOVA permission. */
-  return value ? tb132fu_camera_dip_mdp_address(value) : 0;
- }
- return 0;
-}
-
 static s32 translate_meta(struct op_meta *meta,
 			  struct mdp_job_mapping *mapping_job,
 			  struct cmdqRecStruct *handle,
@@ -678,9 +656,6 @@ static s32 translate_meta(struct op_meta *meta,
 
 		tb132fu_v98_rdma_pt(handle, reg_addr, meta->value, meta->mask,
 				   meta);
-  status = tb132fu_wpe_dma_base(handle, reg_addr, meta->value, meta->mask);
-  if (status)
-   return status;
 		status = cmdq_op_write_reg_ex(handle, cmd_buf, reg_addr, meta->value, meta->mask);
 		if (!status)
 			tb132fu_dip_remember(addresses, reg_addr, meta->value, meta->mask);
@@ -972,6 +947,8 @@ static s32 translate_meta(struct op_meta *meta,
 	return status;
 }
 
+#include "tb132fu_wpe_packet.h"
+
 static s32 translate_user_job(struct mdp_submit *user_job,
 			struct mdp_job_mapping *mapping_job,
 			struct cmdqRecStruct *handle,
@@ -983,6 +960,7 @@ static s32 translate_user_job(struct mdp_submit *user_job,
 	u32 i, copy_size, copy_count, remain_count;
 	void *cur_src = CMDQ_U32_PTR(user_job->metas);
 	const u32 meta_count_in_page = PAGE_SIZE / sizeof(struct op_meta);
+	struct tb132fu_wpe_packet wpe = {0};
 
 	metas = kmalloc(PAGE_SIZE, GFP_KERNEL);
 	if (!metas) {
@@ -1006,7 +984,9 @@ static s32 translate_user_job(struct mdp_submit *user_job,
 				metas[i].op, metas[i].engine, metas[i].offset,
 				metas[i].value, metas[i].mask);
 #endif
-			status = translate_meta(&metas[i], mapping_job,
+			status = tb132fu_wpe_packet_meta(&wpe, handle, cmd_buf, &metas[i]);
+			if (!status)
+				status = translate_meta(&metas[i], mapping_job,
 						handle, cmd_buf, addresses);
 			if (unlikely(status < 0)) {
 				CMDQ_ERR(
@@ -1017,9 +997,15 @@ static s32 translate_user_job(struct mdp_submit *user_job,
 				break;
 			}
 		}
+		/* A failed page must not be overwritten by a later page's
+		 * successful translation or publish a partial command packet. */
+		if (status < 0)
+			break;
 		remain_count -= copy_count;
 		cur_src += copy_size;
 	}
+	if (!status)
+		status = tb132fu_wpe_packet_finish(&wpe, handle);
 
 	kfree(metas);
 	return status;
@@ -1120,6 +1106,49 @@ static int mdp_implement_read_v1(struct mdp_submit *user_job,
 
 #define CMDQ_MAX_META_COUNT 0x100000
 
+static int tb132fu_wpe_prepare_job(struct cmdqRecStruct *handle,
+                                 const struct mdp_submit *job)
+{
+ int ret;
+
+ if (!cmdq_mdp_camera_wpe_main_supported(handle))
+  return 0;
+ if (handle->camera_life || handle->secData.is_secure ||
+     handle->pkt->loop || handle->pkt->self_loop || handle->pkt_rb ||
+     job->read_count_v1 || job->readback_ext)
+  return -EOPNOTSUPP;
+ ret = tb132fu_mdp_lifetime_open(task_tgid(current), &handle->camera_life);
+ if (!ret)
+  ret = tb132fu_mdp_lifetime_bind_dip(handle->camera_life, task_tgid(current));
+ if (!ret)
+  ret = tb132fu_mdp_lifetime_wpe_prepare(handle->camera_life);
+ if (!ret) {
+  handle->camera_origin_admitted = true;
+  handle->camera_mdp_path = true;
+ }
+ return ret;
+}
+
+static int tb132fu_wpe_wait_retire(struct cmdqRecStruct *handle, int status)
+{
+ if (!cmdq_mdp_camera_wpe_main_supported(handle) || !handle->camera_life)
+  return 0;
+ /* cmdq_mdp_wait has fenced the actual controller task and run the checked
+  * MDP unprepare. Its void release may have failed: inspect real holds too.
+  * Normal WAIT owns the ioctl/file and removed this handle from active lists;
+  * cancellation/auto-release is deliberately not admitted by this hook. */
+ if (!status && (handle->auto_released || handle->async_callback ||
+     handle->camera_controller_held || handle->camera_supplier_held ||
+     handle->camera_common_acquired || handle->camera_mbox_acquired ||
+     handle->camera_larbs || handle->camera_common_clocks ||
+     !handle->camera_engine_retired || !handle->camera_submitted ||
+     !handle->finalized || handle->pkt_rb || handle->pkt->loop ||
+     handle->pkt->self_loop || atomic_read(&handle->exec) != 0 ||
+     smp_load_acquire(&handle->submission_state) != CMDQ_SUBMISSION_ADMITTED))
+  status = -EUCLEAN;
+ return tb132fu_mdp_lifetime_wpe_retire(handle->camera_life, status, false);
+}
+
 s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 {
 	struct mdp_submit user_job = {0};
@@ -1194,6 +1223,14 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 		goto done;
 	}
 
+	status = tb132fu_wpe_prepare_job(handle, &user_job);
+	if (status) {
+		cmdq_task_destroy(handle);
+		kfree(mapping_job);
+		kfree(cmd_buf.va_base);
+		goto done;
+	}
+
 #if IS_ENABLED(CONFIG_MTK_CMDQ_MBOX_EXT)
 	/* add perf begin for this handle->pkt while non-secure case */
 	if (!handle->secData.is_secure)
@@ -1209,6 +1246,7 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 
 	if (status < 0) {
 		CMDQ_ERR("%s translate fail:%d\n", __func__, status);
+		tb132fu_mdp_lifetime_wpe_retire(handle->camera_life, 0, true);
 		cmdq_task_destroy(handle);
 		kfree(mapping_job);
 		kfree(cmd_buf.va_base);
@@ -1218,6 +1256,7 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 	status = mdp_implement_read_v1(&user_job, handle, &cmd_buf);
 	if (status < 0) {
 		CMDQ_ERR("%s read_v1 fail:%d\n", __func__, status);
+		tb132fu_mdp_lifetime_wpe_retire(handle->camera_life, 0, true);
 		cmdq_task_destroy(handle);
 		kfree(mapping_job);
 		kfree(cmd_buf.va_base);
@@ -1225,6 +1264,7 @@ s32 mdp_ioctl_async_exec(struct file *pf, unsigned long param)
 	}
 
 	if (cmdq_handle_flush_cmd_buf(handle, &cmd_buf)) {
+		tb132fu_mdp_lifetime_wpe_retire(handle->camera_life, 0, true);
 		cmdq_task_destroy(handle);
 		kfree(mapping_job);
 		kfree(cmd_buf.va_base);
@@ -1350,6 +1390,12 @@ s32 mdp_ioctl_async_wait(unsigned long param)
 	do {
 		/* wait for task done */
 		status = cmdq_mdp_wait(handle, NULL);
+		{
+			int retired = tb132fu_wpe_wait_retire(handle, status);
+
+			if (!status)
+				status = retired;
+		}
 		if (status < 0) {
 			CMDQ_ERR("wait task result failed:%d handle:0x%p\n",
 				status, handle);

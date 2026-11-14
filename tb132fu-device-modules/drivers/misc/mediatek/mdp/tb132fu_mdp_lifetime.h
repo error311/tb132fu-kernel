@@ -36,6 +36,7 @@ enum tb132fu_mdp_fault_site {
  TB132FU_MDP_FAULT_WAIT_ERROR = 262145,
  TB132FU_MDP_FAULT_PRIOR_ERROR = 262146,
  TB132FU_MDP_FAULT_FENCE_ERROR = 262147,
+ TB132FU_MDP_FAULT_WPE_RETIRE = 262148,
 };
 enum tb132fu_mdp_hold {
 	TB132FU_MDP_HANDLE,       /* submission through final buffer destruction */
@@ -54,6 +55,14 @@ int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,
 int tb132fu_mdp_lifetime_bind_wpe(struct tb132fu_mdp_lifetime *life,
  struct pid *origin);
 int tb132fu_mdp_lifetime_check_wpe(struct tb132fu_mdp_lifetime *life);
+int tb132fu_mdp_lifetime_wpe_prepare(struct tb132fu_mdp_lifetime *life);
+bool tb132fu_mdp_lifetime_wpe_prepared(struct tb132fu_mdp_lifetime *life);
+int tb132fu_mdp_lifetime_wpe_address(struct tb132fu_mdp_lifetime *life,
+ u32 address, size_t length);
+int tb132fu_mdp_lifetime_wpe_validate(struct tb132fu_mdp_lifetime *life);
+int tb132fu_mdp_lifetime_wpe_dispatch(struct tb132fu_mdp_lifetime *life);
+int tb132fu_mdp_lifetime_wpe_retire(struct tb132fu_mdp_lifetime *life,
+ int status, bool unpublished);
 /* Caller already owns a hold. Acquire BEFORE publishing each child/obligation.
  * Allowed during QUIESCING for existing work; conveys NO submission grant.
  * On error do not publish the child. NULL is the authenticated noncamera path.
@@ -75,6 +84,18 @@ int tb132fu_mdp_lifetime_status(struct tb132fu_mdp_lifetime *life);
 bool tb132fu_mdp_lifetime_can_destroy(struct tb132fu_mdp_lifetime *life);
 bool tb132fu_mdp_lifetime_can_reset(struct tb132fu_mdp_lifetime *life);
 #else
+static inline int tb132fu_mdp_lifetime_wpe_prepare(struct tb132fu_mdp_lifetime *life)
+ { return -EOPNOTSUPP; }
+static inline bool tb132fu_mdp_lifetime_wpe_prepared(struct tb132fu_mdp_lifetime *life)
+ { return false; }
+static inline int tb132fu_mdp_lifetime_wpe_address(struct tb132fu_mdp_lifetime *life,
+ u32 address, size_t length) { return -EOPNOTSUPP; }
+static inline int tb132fu_mdp_lifetime_wpe_validate(struct tb132fu_mdp_lifetime *life)
+ { return -EOPNOTSUPP; }
+static inline int tb132fu_mdp_lifetime_wpe_dispatch(struct tb132fu_mdp_lifetime *life)
+ { return -EOPNOTSUPP; }
+static inline int tb132fu_mdp_lifetime_wpe_retire(struct tb132fu_mdp_lifetime *life,
+ int status, bool unpublished) { return 0; }
 static inline int tb132fu_mdp_lifetime_open(struct pid *origin,
  struct tb132fu_mdp_lifetime **out) { *out = NULL; return 0; }
 static inline int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,

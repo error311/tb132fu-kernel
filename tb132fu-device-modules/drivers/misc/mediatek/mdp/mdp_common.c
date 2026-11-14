@@ -2136,14 +2136,19 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
 	struct list_head *insert_pos = &mdp_ctx.tasks_wait;
 	struct cmdqRecStruct *entry;
 	s32 err = 0;
+	bool wpe_prepared = handle->camera_life &&
+		cmdq_mdp_camera_wpe_main_supported(handle) &&
+		tb132fu_mdp_lifetime_wpe_prepared(handle->camera_life);
 
 	CMDQ_MSG("dispatch handle:0x%p\n", handle);
 
- if (handle->camera_life)
+ if (handle->camera_life && !wpe_prepared)
   return -EBUSY;
- err = tb132fu_mdp_lifetime_open(task_tgid(current), &handle->camera_life);
- if (err)
-  return err;
+ if (!wpe_prepared) {
+  err = tb132fu_mdp_lifetime_open(task_tgid(current), &handle->camera_life);
+  if (err)
+   return err;
+ }
  handle->camera_origin_admitted = true;
  handle->camera_mdp_path = true;
  if (handle->camera_life &&
@@ -2165,11 +2170,23 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
    tb132fu_mdp_lifetime_bind_wpe(handle->camera_life, task_tgid(current)) :
    tb132fu_mdp_lifetime_bind_dip(handle->camera_life, task_tgid(current));
   if (err) {
+   /* Prepared raw leases still belong to this real handle. No pointer may
+    * be discarded if the checked inverse cannot retire their backing. */
+   if (wpe_prepared) {
+    tb132fu_mdp_lifetime_wpe_retire(handle->camera_life, 0, true);
+    return err;
+   }
    /* No CMDQ queue/controller/MDP clock has been published. */
    tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_DIP_BIND_REFUSAL);
    handle->camera_life = NULL;
    return err;
   }
+ }
+
+ if (wpe_prepared) {
+  err = tb132fu_mdp_lifetime_wpe_dispatch(handle->camera_life);
+  if (err)
+   return err;
  }
 
  /* set handle life cycle callback */

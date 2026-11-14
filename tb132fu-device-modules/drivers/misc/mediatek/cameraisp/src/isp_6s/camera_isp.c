@@ -9297,14 +9297,23 @@ static int tb132fu_cam_dma_borrow(struct ion_buffer *key, struct dma_buf *export
 		if (check_add_overflow(actual_offset, length, &end) || end > map->length ||
 		    resolved < 0x200000000ULL || resolved > 0x2ffffffffULL ||
 		    length - 1 > 0x2ffffffffULL - resolved) break;
-		/* Whole-allocation requests are created only by the MSS broker.
+		if (lease->consumer_broker == TB132FU_DMA_BROKER_WPE &&
+		    map->port != TB132FU_CAMERA_IOVA_PORT) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		/* Exact MSS and WPE callers may pin the whole allocation.
 		 * Authenticate original requested bytes and every full-allocation
 		 * bound before the existing full-map translation proof and pin.
 		 */
 		if (lease->whole_allocation &&
-		    (!address_only || lease->consumer_broker != TB132FU_DMA_BROKER_MSS ||
+		    (!address_only ||
+		     (lease->consumer_broker != TB132FU_DMA_BROKER_MSS &&
+		      lease->consumer_broker != TB132FU_DMA_BROKER_WPE) ||
 		     !map->buffer || !map->client || map->buffer->priv != map->key || !map->key ||
-		     !map->length || map->length > SZ_16M || !lower_32_bits(map->iova) ||
+		     !map->length ||
+		     map->length > (lease->consumer_broker == TB132FU_DMA_BROKER_WPE ?
+		                    SZ_64M : SZ_16M) || !lower_32_bits(map->iova) ||
 		     map->buffer->size != map->length ||
 		     map->iova < 0x200000000ULL || map->iova > 0x2ffffffffULL ||
 		     map->length - 1 > 0x2ffffffffULL - map->iova)) break;
@@ -9354,7 +9363,10 @@ static bool tb132fu_camera_dma_consumer_allowed(u32 broker)
 	return (IS_BUILTIN(CONFIG_MTK_CAMERA_RSC_ISP6S) &&
 		broker == TB132FU_DMA_BROKER_RSC) ||
 		(IS_BUILTIN(CONFIG_MTK_TB132FU_MSS_NATIVE) &&
-		broker == TB132FU_DMA_BROKER_MSS);
+		broker == TB132FU_DMA_BROKER_MSS) ||
+		(IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S) &&
+		 IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) &&
+		 broker == TB132FU_DMA_BROKER_WPE);
 }
 
 static int tb132fu_camera_dma_lease_get(struct device *consumer, u32 broker,
@@ -9370,6 +9382,8 @@ static int tb132fu_camera_dma_lease_get(struct device *consumer, u32 broker,
 	if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
 	if (!consumer || !address || !length || length > SZ_64M ||
 	    !tb132fu_camera_dma_consumer_allowed(broker)) return -EINVAL;
+	if (broker == TB132FU_DMA_BROKER_WPE &&
+	    (!address_only || !whole_allocation)) return -EACCES;
 	if (atomic_inc_return(&tb132fu_camera_dma_lease_count) >
 	    TB132FU_CAMERA_MAX_DMA_LEASES) {
 		atomic_dec(&tb132fu_camera_dma_lease_count);
@@ -9384,7 +9398,7 @@ static int tb132fu_camera_dma_lease_get(struct device *consumer, u32 broker,
 	ret = tb132fu_cam_dma_borrow(key, export, address, offset, length,
 			address_only, lease);
 #if IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S)
-	if (ret == -ENOENT)
+	if (ret == -ENOENT && broker != TB132FU_DMA_BROKER_WPE)
 		ret = tb132fu_dip_dma_borrow(key, export, address, offset, length,
 				address_only, lease);
 #endif
@@ -9409,6 +9423,8 @@ int tb132fu_camera_dma_lease_fd(struct device *consumer, u32 broker,
 	struct ion_buffer *key;
 	int ret;
 #endif
+	/* WPE has a separate ordinary-MDP, CAM-only entry point. */
+	if (broker == TB132FU_DMA_BROKER_WPE) return -EOPNOTSUPP;
 	if (tb132fu_camera_guard_enabled() &&
 	    tb132fu_camera_guard_check(task_tgid(current)))
 		return -EACCES;
@@ -9436,6 +9452,7 @@ int tb132fu_camera_dma_lease_fd(struct device *consumer, u32 broker,
 int tb132fu_camera_dma_lease_address(struct device *consumer, u32 broker,
 		u32 address, size_t length, struct tb132fu_camera_dma_lease **out)
 {
+	if (broker == TB132FU_DMA_BROKER_WPE) return -EOPNOTSUPP;
 	if (tb132fu_camera_guard_enabled() &&
 	    tb132fu_camera_guard_check(task_tgid(current)))
 		return -EACCES;
@@ -9461,6 +9478,34 @@ int tb132fu_camera_dma_lease_allocation_address(struct device *consumer,
 		NULL, NULL, address, 0, length, true, true, out);
 	if (!ret) *slice_offset = (*out)->requested_offset;
 	return ret;
+}
+
+
+/* Ordinary guarded MDP caller; no sensor-actor impersonation or DIP fallback.
+ * One requested byte identifies the containing native CAM allocation. The
+ * returned lease pins that COMPLETE allocation and verifies its full map.
+ * This lookup alone does not validate WPE's eventual image/vector fetch span.
+ */
+int tb132fu_camera_dma_wpe_address(struct device *consumer, u32 address,
+ struct tb132fu_camera_dma_lease **out)
+{
+ int ret;
+
+ if (!out || *out)
+  return -EINVAL;
+ if (in_atomic() || in_interrupt() || irqs_disabled())
+  return -EWOULDBLOCK;
+ if (!IS_BUILTIN(CONFIG_MTK_CAMERA_DIP_ISP6S) ||
+     !IS_BUILTIN(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) ||
+     !tb132fu_camera_guard_enabled())
+  return -EOPNOTSUPP;
+ if (tb132fu_camera_sensor_owned())
+  return -EACCES;
+ ret = tb132fu_camera_guard_validate(task_tgid(current));
+ if (ret)
+  return ret;
+ return tb132fu_camera_dma_lease_get(consumer, TB132FU_DMA_BROKER_WPE,
+  NULL, NULL, address, 0, 1, true, true, out);
 }
 
 dma_addr_t tb132fu_camera_dma_lease_iova(const struct tb132fu_camera_dma_lease *lease)

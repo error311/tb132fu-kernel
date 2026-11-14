@@ -8,6 +8,26 @@ static void __iomem *tb132fu_dip_wpe_regs;
 static bool tb132fu_dip_wpe_held;
 static u64 tb132fu_dip_wpe_acquires, tb132fu_dip_wpe_stops, tb132fu_dip_wpe_puts;
 
+/* This provider has no .is_enabled callback; CCF's count is bookkeeping.
+ * Read the real bit only while the existing IMG supplier is checked live. */
+static int tb132fu_dip_wpe_gate(bool enabled)
+{
+	u32 value;
+	int ret;
+
+	lockdep_assert_held(&tb132fu_dip_native_lock);
+	ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+				      tb132fu_dip_native_hold);
+	if (ret)
+		return ret;
+	if (!DIP_IMGSYS_CONFIG_BASE)
+		return -ENODEV;
+	value = readl(DIP_IMGSYS_CONFIG_BASE);
+	if (value == U32_MAX)
+		return -EIO;
+	return !!(value & BIT(7)) == !enabled ? 0 : -EIO;
+}
+
 static int tb132fu_dip_wpe_prepare(void)
 {
 	struct device_node *node = NULL, *provider = NULL;
@@ -79,7 +99,8 @@ static int tb132fu_dip_wpe_get(void)
 		return ret;
 	if (tb132fu_dip_wpe_held)
 		return __clk_get_enable_count(tb132fu_dip_wpe_clk) &&
-		       __clk_is_enabled(tb132fu_dip_wpe_clk) ? 0 : -EUCLEAN;
+		       __clk_is_enabled(tb132fu_dip_wpe_clk) ?
+		       tb132fu_dip_wpe_gate(true) : -EUCLEAN;
 	/* No unowned WPE user may be reset at final DIP retirement. */
 	if (__clk_get_enable_count(tb132fu_dip_wpe_clk) ||
 	    __clk_is_enabled(tb132fu_dip_wpe_clk))
@@ -89,7 +110,8 @@ static int tb132fu_dip_wpe_get(void)
 		return ret;
 	tb132fu_dip_wpe_held = true;
 	if (__clk_get_enable_count(tb132fu_dip_wpe_clk) != 1 ||
-	    !__clk_is_enabled(tb132fu_dip_wpe_clk)) {
+	    !__clk_is_enabled(tb132fu_dip_wpe_clk) ||
+	    tb132fu_dip_wpe_gate(true)) {
 		/* Retain the actual vote and backing if enable readback is uncertain. */
 		tb132fu_dip_native_poisoned = true;
 		return -EIO;
@@ -113,7 +135,8 @@ static int tb132fu_dip_wpe_stop(void)
 		return 0;
 	if (!tb132fu_dip_wpe_regs || !tb132fu_dip_wpe_clk ||
 	    __clk_get_enable_count(tb132fu_dip_wpe_clk) != 1 ||
-	    !__clk_is_enabled(tb132fu_dip_wpe_clk))
+	    !__clk_is_enabled(tb132fu_dip_wpe_clk) ||
+	    tb132fu_dip_wpe_gate(true))
 		return -EUCLEAN;
 	control = tb132fu_dip_wpe_regs + 0x34;
 	value = readl(control);
@@ -151,7 +174,8 @@ static int tb132fu_dip_wpe_put(void)
 		return -EUCLEAN;
 	clk_disable_unprepare(tb132fu_dip_wpe_clk);
 	if (__clk_get_enable_count(tb132fu_dip_wpe_clk) ||
-	    __clk_is_enabled(tb132fu_dip_wpe_clk))
+	    __clk_is_enabled(tb132fu_dip_wpe_clk) ||
+	    tb132fu_dip_wpe_gate(false))
 		return -EIO;
 	tb132fu_dip_wpe_held = false;
 	tb132fu_dip_wpe_puts++;

@@ -319,6 +319,12 @@ static int tb132fu_img1_probe(struct platform_device *pdev)
 		"imgsys1_mfb", 6);
 	if (ret)
 		return ret;
+	/* K52 WPE-A: onecell index4, IMG1 bit7. Publish the same checked
+	 * PG_ISP-owned gate; registration does not enable hardware. */
+	ret = tb132fu_img1_register_gate(dev, data, base, power, CLK_IMGSYS1_WPE,
+		"imgsys1_wpe", 7);
+	if (ret)
+		return ret;
 	ret = tb132fu_img1_register_gate(dev, data, base, power, CLK_IMGSYS1_MSS,
 		"imgsys1_mss", 8);
 	if (ret)

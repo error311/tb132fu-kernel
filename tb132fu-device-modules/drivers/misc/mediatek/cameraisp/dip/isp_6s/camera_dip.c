@@ -9461,6 +9461,88 @@ int tb132fu_camera_dip_mdp_wpe_get(struct pid *origin, struct file **out)
 }
 EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_wpe_get);
 
+/* Upgrade the SAME file acquired before metadata translation. A fresh global
+ * file lookup here could silently bind a replacement producer session.
+ */
+int tb132fu_camera_dip_mdp_wpe_enable(struct file *file)
+{
+ int ret;
+
+ if (!file || in_atomic() || in_interrupt() || irqs_disabled())
+  return -EINVAL;
+ mutex_lock(&tb132fu_dip_native_lock);
+ ret = tb132fu_dip_session_admit(file);
+ if (!ret)
+  ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+                                 tb132fu_dip_native_hold);
+ if (!ret)
+  ret = tb132fu_dip_wpe_get();
+ mutex_unlock(&tb132fu_dip_native_lock);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_wpe_enable);
+
+int tb132fu_camera_dip_mdp_wpe_borrow(struct file *file, u32 address,
+ struct tb132fu_camera_dma_lease **out)
+{
+ struct device *client = NULL;
+ int ret;
+
+ if (!file || !address || !out || *out ||
+     in_atomic() || in_interrupt() || irqs_disabled())
+  return -EINVAL;
+ mutex_lock(&tb132fu_dip_native_lock);
+ ret = tb132fu_dip_session_admit(file);
+ if (!ret)
+  ret = mtk_smi_tb132fu_wpe_dma_client(tb132fu_dip_native_dev,
+                                     tb132fu_dip_native_hold, &client);
+ mutex_unlock(&tb132fu_dip_native_lock);
+ /* Caller holds this actual DIP file through the complete CAM lease put.
+  * Never enter CAM's mutex while holding DIP's inverse-order mutex. */
+ if (!ret)
+  ret = tb132fu_camera_dma_wpe_address(client, address, out);
+ if (client)
+  put_device(client);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_wpe_borrow);
+
+/* Native DIP descriptor spans use the file already retained by this job. */
+int tb132fu_camera_dip_mdp_span(struct file *file, u32 address, size_t length)
+{
+ struct tb132fu_dip_dma_map *map;
+ dma_addr_t iova = 0x200000000ULL | address;
+ int ret = -EACCES;
+
+ if (!file || !address || !length ||
+     in_atomic() || in_interrupt() || irqs_disabled())
+  return -EINVAL;
+ mutex_lock(&tb132fu_dip_native_lock);
+ ret = tb132fu_dip_session_admit(file);
+ if (ret)
+  goto out;
+ ret = -ENOENT;
+ list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+  if (map->owner != task_tgid(current) ||
+      map->phase != TB132FU_DIP_DMA_READY || !map->length ||
+      iova < map->iova || iova - map->iova >= map->length)
+   continue;
+  if (length > map->length - (iova - map->iova)) {
+   ret = -ERANGE;
+   break;
+  }
+  ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+                                 tb132fu_dip_native_hold);
+  if (!ret)
+   ret = tb132fu_dip_dma_translations(map, true);
+  break;
+ }
+out:
+ mutex_unlock(&tb132fu_dip_native_lock);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_span);
+
 /* All native DIP maps are retained until final file release, including WPE
  * image/vector allocations using the exact bank2/port288 exporter. Validate
  * the full mapped allocation before encoding a raw nonzero WPE DMA base.

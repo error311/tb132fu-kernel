@@ -12009,6 +12009,29 @@ int mtk_smi_tb132fu_img_dma_client(struct device *img,
 	return ret;
 }
 
+/* The retained IMG transaction already commits larb9's WPE ports15..17
+ * to the same bank2 domain. Borrow that actual client, not DIP port0 and
+ * not a new IOMMU mapping. The caller retains h throughout the borrow.
+ */
+int mtk_smi_tb132fu_wpe_dma_client(struct device *img,
+		struct mtk_smi_tb132fu_img_handle *h, struct device **client)
+{
+	int ret;
+
+	if (!client)
+		return -EINVAL;
+	*client = NULL;
+	mutex_lock(&tb132fu_l9_power_lock);
+	ret = tb132fu_img_check(img, h, false);
+	if (!ret) {
+		*client = get_device(h->owner[10]);
+		if (!*client)
+			ret = -ENODEV;
+	}
+	mutex_unlock(&tb132fu_l9_power_lock);
+	return ret;
+}
+
 int mtk_smi_tb132fu_img_idle_classified(struct device *img,
 		struct mtk_smi_tb132fu_img_handle *h, bool *retryable)
 {

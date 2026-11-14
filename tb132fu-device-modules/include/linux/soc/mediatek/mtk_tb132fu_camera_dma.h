@@ -147,6 +147,21 @@ int mtk_smi_tb132fu_mss_put(struct device *mss,
 		struct mtk_smi_tb132fu_mss_handle **handle);
 #endif
 #define TB132FU_DMA_BROKER_MSS 5U
+
+#define TB132FU_DMA_BROKER_WPE 6U
+/* Exact WPE ordinary-MDP context: CAM-only port416 allocation borrow.
+ * Caller owns the authenticated native IMG consumer supplier. Existing CAM
+ * checks bind the current guarded owner, READY map, actual same DMA domain,
+ * full translations and counted producer borrower before releasing CAM lock.
+ * No new mapping, file reference, cache operation or shutdown ordering.
+ * Returns a full-allocation lease (<=native CAM64MiB); MSS stays<=16MiB.
+ * Raw address containment is NOT a hardware fetch-span/completion proof.
+ * Caller must retain this in opaque MDP ownership until verified normal-WAIT
+ * retirement and lease_put(true); cancellation/failure retains/quarantines it.
+ * Generic lease_fd/address calls reject broker6; only this entry admits it.
+ */
+int tb132fu_camera_dma_wpe_address(struct device *consumer, u32 address,
+ struct tb132fu_camera_dma_lease **out);
 int tb132fu_camera_dma_lease_fd(struct device *consumer, u32 broker,
 		u32 fd, u32 address, size_t offset, size_t length,
 		struct tb132fu_camera_dma_lease **out);
@@ -210,6 +225,9 @@ int mtk_smi_tb132fu_camera_dma_client(struct device *camsys,
 int mtk_smi_tb132fu_img_dma_client(struct device *img,
 		struct mtk_smi_tb132fu_img_handle *handle, u32 port,
 		struct device **client);
+/* Same committed IMG/larb9 transaction, for WPE ports15..17 only. */
+int mtk_smi_tb132fu_wpe_dma_client(struct device *img,
+		struct mtk_smi_tb132fu_img_handle *handle, struct device **client);
 
 /* Private built-in transaction: exact ION buffer/export and active ISP TGID. */
 int tb132fu_camera_owned_iova(struct ion_buffer *buffer, struct dma_buf *dmabuf,
