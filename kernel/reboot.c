@@ -14,6 +14,7 @@
 #include <linux/kmod.h>
 #include <linux/kmsg_dump.h>
 #include <linux/reboot.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/syscore_ops.h>
@@ -93,10 +94,22 @@ EXPORT_SYMBOL_GPL(emergency_restart);
 
 void kernel_restart_prepare(char *cmd)
 {
+	tb132fu_aee_shutdown_progress(TB_SD_REBOOT_NOTIFIERS, true,
+			"reboot-notifiers", "", 0);
 	blocking_notifier_call_chain(&reboot_notifier_list, SYS_RESTART, cmd);
+	tb132fu_aee_shutdown_progress(TB_SD_REBOOT_NOTIFIERS, false,
+			"reboot-notifiers", "", 0);
 	system_state = SYSTEM_RESTART;
+	tb132fu_aee_shutdown_progress(TB_SD_USERMODE_HELPERS, true,
+			"usermode-helpers", "", 0);
 	usermodehelper_disable();
+	tb132fu_aee_shutdown_progress(TB_SD_USERMODE_HELPERS, false,
+			"usermode-helpers", "", 0);
+	tb132fu_aee_shutdown_progress(TB_SD_DEVICE_SHUTDOWN, true,
+			"device-shutdown", "", 0);
 	device_shutdown();
+	tb132fu_aee_shutdown_progress(TB_SD_DEVICE_SHUTDOWN, false,
+			"device-shutdown", "", 0);
 }
 
 /**
@@ -278,15 +291,39 @@ static void do_kernel_restart_prepare(void)
 void kernel_restart(char *cmd)
 {
 	kernel_restart_prepare(cmd);
+	tb132fu_aee_shutdown_progress(TB_SD_RESTART_PREPARE, true,
+			"restart-prepare", "", 0);
 	do_kernel_restart_prepare();
+	tb132fu_aee_shutdown_progress(TB_SD_RESTART_PREPARE, false,
+			"restart-prepare", "", 0);
+	tb132fu_aee_shutdown_progress(TB_SD_MIGRATE_CPU, true,
+			"reboot-cpu", "", 0);
 	migrate_to_reboot_cpu();
+	tb132fu_aee_shutdown_progress(TB_SD_MIGRATE_CPU, false,
+			"reboot-cpu", "", 0);
+	tb132fu_aee_shutdown_progress(TB_SD_SYSCORE, true,
+			"syscore", "", 0);
 	syscore_shutdown();
+	tb132fu_aee_shutdown_progress(TB_SD_SYSCORE, false,
+			"syscore", "", 0);
+	tb132fu_aee_shutdown_progress(TB_SD_RESTART_MESSAGE, true,
+			"restart-message", "", 0);
 	if (!cmd)
 		pr_emerg("Restarting system\n");
 	else
 		pr_emerg("Restarting system with command '%s'\n", cmd);
+	tb132fu_aee_shutdown_progress(TB_SD_RESTART_MESSAGE, false,
+			"restart-message", "", 0);
+	tb132fu_aee_shutdown_progress(TB_SD_KMSG_DUMP, true,
+			"kmsg-dump", "", 0);
 	kmsg_dump(KMSG_DUMP_SHUTDOWN);
+	tb132fu_aee_shutdown_progress(TB_SD_KMSG_DUMP, false,
+			"kmsg-dump", "", 0);
+	tb132fu_aee_shutdown_progress(TB_SD_MACHINE_RESTART, true,
+			"machine-restart", "", 0);
 	machine_restart(cmd);
+	tb132fu_aee_shutdown_progress(TB_SD_MACHINE_RESTART, false,
+			"machine-restart", "", 0);
 }
 EXPORT_SYMBOL_GPL(kernel_restart);
 

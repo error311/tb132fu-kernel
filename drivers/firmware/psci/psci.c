@@ -17,6 +17,7 @@
 #include <linux/printk.h>
 #include <linux/psci.h>
 #include <linux/reboot.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
 
@@ -336,6 +337,9 @@ static int get_set_conduit_method(const struct device_node *np)
 static int psci_sys_reset(struct notifier_block *nb, unsigned long action,
 			  void *data)
 {
+	tb132fu_aee_shutdown_progress(TB_SD_PSCI_RESET, true,
+			"PSCI-reset", "psci", (unsigned long)psci_sys_reset);
+
 	if ((reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
 	    psci_system_reset2_supported) {
 		/*
@@ -348,6 +352,8 @@ static int psci_sys_reset(struct notifier_block *nb, unsigned long action,
 		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
 	}
 
+	tb132fu_aee_shutdown_progress(TB_SD_PSCI_RESET, false,
+			"PSCI-reset-return", "psci", (unsigned long)psci_sys_reset);
 	return NOTIFY_DONE;
 }
 

@@ -27,6 +27,7 @@
 #include <linux/stacktrace.h>
 #include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/sysfs.h>
+#include <trace/events/notifier.h>
 #include <linux/unaligned.h>
 #include <linux/utsname.h>
 #include <generated/utsrelease.h>
@@ -41,6 +42,13 @@
 #include "tb132fu-aee-abi.h"
 #include "tb132fu-aee-record.h"
 #include "tb132fu-aee-fault.h"
+#include "tb132fu-shutdown-codec.h"
+
+static_assert(TB58_RECORD_BYTES == 3 * sizeof(struct tb_aee_trace_event));
+static_assert(TB_AEE_TRACE_OFFSET + offsetof(struct tb_aee_trace, event) +
+	TB_AEE_SHUTDOWN_SLOT_A * sizeof(struct tb_aee_trace_event) == TB58_SLOT_A_MINI_OFFSET);
+static_assert(TB_AEE_TRACE_OFFSET + offsetof(struct tb_aee_trace, event) +
+	TB_AEE_SHUTDOWN_SLOT_B * sizeof(struct tb_aee_trace_event) == TB58_SLOT_B_MINI_OFFSET);
 
 #define TB_SRAM_PA 0x11d000
 #define TB_SRAM_SIZE 0x1000
@@ -70,6 +78,10 @@ static size_t previous_report_bytes;
 static atomic_t fault_claimed = ATOMIC_INIT(0);
 static atomic64_t sequence = ATOMIC64_INIT(0);
 static DEFINE_RAW_SPINLOCK(trace_lock);
+static DEFINE_RAW_SPINLOCK(shutdown_lock);
+static struct task_struct *shutdown_task;
+static bool shutdown_notifier_window, trace_notifier_registered;
+static u64 shutdown_sequence;
 static struct tb_aee_trace_event last_usb_progress;
 
 /* The WDT's verified CURRENT-stage handoff reuses this early initialized
@@ -87,6 +99,79 @@ bool tb132fu_aee_linux_record_ready(u32 *offset, u32 *bytes)
 static void flush_record(void *address, size_t bytes)
 {
 	dcache_clean_poc((unsigned long)address, (unsigned long)address + bytes);
+}
+
+static const u32 shutdown_stages[] = {
+	TB_SD_REBOOT_NOTIFIERS, TB_SD_USERMODE_HELPERS, TB_SD_DEVICE_SHUTDOWN,
+	TB_SD_WAIT_PROBES, TB_SD_CPUFREQ, TB_SD_DEVICE_LOCKS,
+	TB_SD_RUNTIME_BARRIER, TB_SD_CLASS_CALLBACK, TB_SD_BUS_CALLBACK,
+	TB_SD_DRIVER_CALLBACK, TB_SD_DEVICE_RELEASE, TB_SD_RESTART_PREPARE,
+	TB_SD_MIGRATE_CPU, TB_SD_SYSCORE, TB_SD_SYSCORE_CALLBACK,
+	TB_SD_RESTART_MESSAGE, TB_SD_KMSG_DUMP, TB_SD_MACHINE_RESTART,
+	TB_SD_PSCI_RESET, TB_SD_NOTIFIER_CALLBACK,
+};
+
+/* Software-only observation of the actual reboot task. No allocation,
+ * resource admission, return-value change, hardware read or reset occurs.
+ * Each copy carries its own identity and correction/checksum envelope, so
+ * partial damage to the surrounding firmware/trace header is independent.
+ */
+void tb132fu_aee_shutdown_progress(enum tb132fu_aee_shutdown_stage stage,
+		bool begin, const char *device, const char *driver,
+		unsigned long callback)
+{
+	struct tb58_fields fields = {};
+	u8 encoded[TB58_RECORD_BYTES], *target;
+	unsigned long flags;
+	u64 seq;
+	u32 slot;
+
+	if (!smp_load_acquire(&capture_ready))
+		return;
+	if (stage == TB_SD_REBOOT_NOTIFIERS && begin)
+		WRITE_ONCE(shutdown_task, current);
+	if (READ_ONCE(shutdown_task) != current)
+		return;
+	if (stage == TB_SD_REBOOT_NOTIFIERS || stage == TB_SD_RESTART_PREPARE)
+		WRITE_ONCE(shutdown_notifier_window, begin);
+	if (!raw_spin_trylock_irqsave(&shutdown_lock, flags))
+		return;
+	if (shutdown_sequence == U64_MAX)
+		goto out;
+	seq = ++shutdown_sequence;
+	memcpy(fields.nonce, trace->header.attempt, sizeof(fields.nonce));
+	memcpy(fields.build_id, trace->header.build_id, sizeof(fields.build_id));
+	fields.stage = stage;
+	fields.epoch = trace->header.capture_epoch;
+	fields.sequence = seq;
+	fields.time_ns = ktime_get_mono_fast_ns();
+	fields.callback = callback;
+	fields.pid = current->pid;
+	fields.cpu = raw_smp_processor_id();
+	fields.begin = begin;
+	strscpy((char *)fields.device_name, device ?: "", sizeof(fields.device_name));
+	strscpy((char *)fields.driver_name, driver ?: "", sizeof(fields.driver_name));
+	if (tb58_encode(encoded, &fields, shutdown_stages, ARRAY_SIZE(shutdown_stages)))
+		goto out;
+	slot = seq & 1 ? TB_AEE_SHUTDOWN_SLOT_A : TB_AEE_SHUTDOWN_SLOT_B;
+	target = (u8 *)&trace->event[slot];
+	/* Leave the other committed copy intact through every update. */
+	memset(target + TB58_COMMIT_OFFSET, 0, 8);
+	flush_record(target + TB58_COMMIT_OFFSET, 8);
+	memcpy(target, encoded, TB58_COMMIT_OFFSET);
+	flush_record(target, TB58_COMMIT_OFFSET);
+	memcpy(target + TB58_COMMIT_OFFSET, encoded + TB58_COMMIT_OFFSET, 8);
+	flush_record(target + TB58_COMMIT_OFFSET, 8);
+out:
+	raw_spin_unlock_irqrestore(&shutdown_lock, flags);
+}
+
+static void shutdown_notifier_trace(void *unused, void *callback)
+{
+	if (READ_ONCE(shutdown_notifier_window) &&
+	    READ_ONCE(shutdown_task) == current)
+		tb132fu_aee_shutdown_progress(TB_SD_NOTIFIER_CALLBACK, true,
+				"reboot-notifier", "", (unsigned long)callback);
 }
 
 static bool record_event(u32 event, u64 argument, s32 result, bool begin,
@@ -119,7 +204,7 @@ static bool record_event(u32 event, u64 argument, s32 result, bool begin,
  * CPU holding the ordinary trace lock cannot prevent fault publication.
  */
 	slot = &trace->event[fatal ? TB_AEE_TRACE_SLOTS - 1 :
-			    (seq - 1) % (TB_AEE_TRACE_SLOTS - 1)];
+			    (seq - 1) % TB_AEE_ORDINARY_SLOTS];
 	WRITE_ONCE(slot->sequence, 0);
 	memcpy((u8 *)slot + 8, (u8 *)&value + 8, sizeof(value) - 8);
 	flush_record(slot, sizeof(*slot));
@@ -453,7 +538,7 @@ static int fill_mini(void)
 		 TB_AEE_MINI_PA + TB_AEE_FAULT_OFFSET, TB_AEE_FAULT_BYTES);
 	header = &staged_trace->header;
 	memcpy(header->magic, "TB132AEE", 8);
-	header->version = 1;
+	header->version = TB_AEE_TRACE_VERSION;
 	header->total_size = sizeof(*trace);
 	header->slot_size = sizeof(struct tb_aee_trace_event);
 	header->slot_count = TB_AEE_TRACE_SLOTS;
@@ -519,14 +604,15 @@ static int prepare_previous_report(void)
 	const struct tb_aee_trace *old_trace = previous_mini + TB_AEE_TRACE_OFFSET;
 	const struct tb_aee_fault_detail *old_fault = previous_mini + TB_AEE_FAULT_OFFSET;
 	const u8 *raw;
-	size_t used, i, capacity = SZ_16K;
+	size_t used, i, capacity = SZ_32K;
 	u32 expected;
 	bool valid, fault_exportable;
 
 	memcpy(&header, &old_trace->header, sizeof(header));
 	expected = header.crc;
 	header.crc = 0;
-	valid = !memcmp(header.magic, "TB132AEE", 8) && header.version == 1 &&
+	valid = !memcmp(header.magic, "TB132AEE", 8) &&
+		(header.version == 1 || header.version == TB_AEE_TRACE_VERSION) &&
 		header.total_size == TB_AEE_TRACE_BYTES &&
 		header.slot_size == sizeof(struct tb_aee_trace_event) &&
 		header.slot_count == TB_AEE_TRACE_SLOTS &&
@@ -541,6 +627,14 @@ static int prepare_previous_report(void)
 		"\n--- TB132FU AEE PREVIOUS V1 (cached pre-initialization bytes) ---\n"
 		"trace_header_valid=%u hardware_retention_proven=0 "
 		"fault_cause_requires_attempt_and_ELF_match=1\n", valid);
+	/* Raw independent records remain exportable even when the outer trace
+	 * header is damaged. A host decoder must check their own ECC/CRC and
+	 * the independently known nonce, ELF and boot epoch before using them. */
+	used += scnprintf(previous_report + used, capacity - used, "shutdown_hex=");
+	raw = (const u8 *)&old_trace->event[TB_AEE_SHUTDOWN_SLOT_A];
+	for (i = 0; i < 2 * TB58_RECORD_BYTES; i++)
+		used += scnprintf(previous_report + used, capacity - used, "%02x", raw[i]);
+	used += scnprintf(previous_report + used, capacity - used, "\n");
 	if (!valid)
 		goto done;
 	/* Bound every textual field; old firmware bytes are untrusted input. */
@@ -819,6 +913,9 @@ static int __init tb_aee_capture_init(void)
 	ret = register_trace_suspend_resume(system_pm, NULL);
 	if (ret) goto fail;
 	trace_pm_registered = true;
+	ret = register_trace_notifier_run(shutdown_notifier_trace, NULL);
+	if (ret) goto fail;
+	trace_notifier_registered = true;
 	ret = atomic_notifier_chain_register(&panic_notifier_list, &panic_block);
 	if (ret) goto fail;
 	fault_registered = true;
@@ -868,6 +965,8 @@ fail:
 	if (die_registered) unregister_die_notifier(&die_block);
 	if (fault_registered) atomic_notifier_chain_unregister(&panic_notifier_list, &panic_block);
 	if (trace_pm_registered) unregister_trace_suspend_resume(system_pm, NULL);
+	if (trace_notifier_registered)
+		unregister_trace_notifier_run(shutdown_notifier_trace, NULL);
 	if (trace_init_registered) {
 		unregister_trace_initcall_start(init_start, NULL);
 		unregister_trace_initcall_finish(init_finish, NULL);

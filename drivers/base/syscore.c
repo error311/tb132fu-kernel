@@ -6,6 +6,7 @@
  */
 
 #include <linux/syscore_ops.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/suspend.h>
@@ -117,14 +118,20 @@ EXPORT_SYMBOL_GPL(syscore_resume);
 void syscore_shutdown(void)
 {
 	struct syscore_ops *ops;
+	unsigned long aee_callback;
 
 	mutex_lock(&syscore_ops_lock);
 
 	list_for_each_entry_reverse(ops, &syscore_ops_list, node)
 		if (ops->shutdown) {
+			aee_callback = (unsigned long)ops->shutdown;
+			tb132fu_aee_shutdown_progress(TB_SD_SYSCORE_CALLBACK, true,
+					"syscore", "", aee_callback);
 			if (initcall_debug)
 				pr_info("PM: Calling %pS\n", ops->shutdown);
 			ops->shutdown();
+			tb132fu_aee_shutdown_progress(TB_SD_SYSCORE_CALLBACK, false,
+					"syscore", "", aee_callback);
 		}
 
 	mutex_unlock(&syscore_ops_lock);

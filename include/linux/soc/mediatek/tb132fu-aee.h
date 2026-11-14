@@ -3,6 +3,41 @@
 #define __LINUX_SOC_MEDIATEK_TB132FU_AEE_H
 #include <linux/kconfig.h>
 #include <linux/types.h>
+
+enum tb132fu_aee_shutdown_stage {
+	TB_SD_REBOOT_NOTIFIERS = 1,
+	TB_SD_USERMODE_HELPERS,
+	TB_SD_DEVICE_SHUTDOWN,
+	TB_SD_WAIT_PROBES,
+	TB_SD_CPUFREQ,
+	TB_SD_DEVICE_LOCKS,
+	TB_SD_RUNTIME_BARRIER,
+	TB_SD_CLASS_CALLBACK,
+	TB_SD_BUS_CALLBACK,
+	TB_SD_DRIVER_CALLBACK,
+	TB_SD_DEVICE_RELEASE,
+	TB_SD_RESTART_PREPARE,
+	TB_SD_MIGRATE_CPU,
+	TB_SD_SYSCORE,
+	TB_SD_SYSCORE_CALLBACK,
+	TB_SD_RESTART_MESSAGE,
+	TB_SD_KMSG_DUMP,
+	TB_SD_MACHINE_RESTART,
+	TB_SD_PSCI_RESET,
+	TB_SD_NOTIFIER_CALLBACK,
+};
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_AEE_CAPTURE) && !defined(MODULE)
+void tb132fu_aee_shutdown_progress(enum tb132fu_aee_shutdown_stage stage,
+		bool begin, const char *device, const char *driver,
+		unsigned long callback);
+#else
+static inline void tb132fu_aee_shutdown_progress(
+		enum tb132fu_aee_shutdown_stage stage, bool begin,
+		const char *device, const char *driver, unsigned long callback)
+{}
+#endif
+
 enum tb132fu_aee_usb_stage {
 	TB_USB_COLD_BEGIN = 1,
 	TB_USB_ADD_PRIMARY,

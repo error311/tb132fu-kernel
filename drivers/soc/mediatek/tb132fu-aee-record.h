@@ -11,6 +11,10 @@
 #define TB_AEE_TRACE_OFFSET 0xf000
 #define TB_AEE_TRACE_BYTES 0x1000
 #define TB_AEE_TRACE_SLOTS 60
+#define TB_AEE_TRACE_VERSION 2
+#define TB_AEE_ORDINARY_SLOTS 53
+#define TB_AEE_SHUTDOWN_SLOT_A 53
+#define TB_AEE_SHUTDOWN_SLOT_B 56
 
 enum tb_aee_event {
 	TB_AEE_BOOT = 1,
@@ -57,4 +61,5 @@ static_assert(sizeof(struct tb_aee_trace_header) == 256);
 static_assert(sizeof(struct tb_aee_trace_event) == 64);
 static_assert(sizeof(struct tb_aee_trace) == TB_AEE_TRACE_BYTES);
 static_assert(TB_AEE_TRACE_OFFSET + TB_AEE_TRACE_BYTES == 0x10000);
+static_assert(TB_AEE_ORDINARY_SLOTS + 2 * 3 + 1 == TB_AEE_TRACE_SLOTS);
 #endif

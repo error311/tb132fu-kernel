@@ -12,6 +12,7 @@
 #include <linux/blkdev.h>
 #include <linux/cleanup.h>
 #include <linux/cpufreq.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/device.h>
 #include <linux/dma-map-ops.h> /* for dma_default_coherent */
 #include <linux/err.h>
@@ -4846,15 +4847,25 @@ EXPORT_SYMBOL(shutdown_register_callback);
 void device_shutdown(void)
 {
 	struct device *dev, *parent;
+	char aee_device[24], aee_driver[16];
+	unsigned long aee_callback;
 
 #if IS_ENABLED(CONFIG_MTK_AEE_UT)
 	char shutdown_device[64];
 #endif
 
+	tb132fu_aee_shutdown_progress(TB_SD_WAIT_PROBES, true,
+			"probe-join", "", 0);
 	wait_for_device_probe();
+	tb132fu_aee_shutdown_progress(TB_SD_WAIT_PROBES, false,
+			"probe-join", "", 0);
 	device_block_probing();
 
+	tb132fu_aee_shutdown_progress(TB_SD_CPUFREQ, true,
+			"cpufreq", "", 0);
 	cpufreq_suspend();
+	tb132fu_aee_shutdown_progress(TB_SD_CPUFREQ, false,
+			"cpufreq", "", 0);
 
 	spin_lock(&devices_kset->list_lock);
 	/*
@@ -4891,35 +4902,65 @@ void device_shutdown(void)
 #endif
 
 		/* hold lock to avoid race with probe/release */
+		strscpy(aee_device, dev_name(dev), sizeof(aee_device));
+		aee_driver[0] = '\0';
+		tb132fu_aee_shutdown_progress(TB_SD_DEVICE_LOCKS, true,
+				aee_device, aee_driver, 0);
 		if (parent)
 			device_lock(parent);
 		device_lock(dev);
+		strscpy(aee_driver, dev_driver_string(dev), sizeof(aee_driver));
+		tb132fu_aee_shutdown_progress(TB_SD_DEVICE_LOCKS, false,
+				aee_device, aee_driver, 0);
 
 		/* Don't allow any more runtime suspends */
+		tb132fu_aee_shutdown_progress(TB_SD_RUNTIME_BARRIER, true,
+				aee_device, aee_driver, 0);
 		pm_runtime_get_noresume(dev);
 		pm_runtime_barrier(dev);
+		tb132fu_aee_shutdown_progress(TB_SD_RUNTIME_BARRIER, false,
+				aee_device, aee_driver, 0);
 
 		if (dev->class && dev->class->shutdown_pre) {
+			aee_callback = (unsigned long)dev->class->shutdown_pre;
+			tb132fu_aee_shutdown_progress(TB_SD_CLASS_CALLBACK, true,
+					aee_device, aee_driver, aee_callback);
 			if (initcall_debug)
 				dev_info(dev, "shutdown_pre\n");
 			dev->class->shutdown_pre(dev);
+			tb132fu_aee_shutdown_progress(TB_SD_CLASS_CALLBACK, false,
+					aee_device, aee_driver, aee_callback);
 		}
 		if (dev->bus && dev->bus->shutdown) {
+			aee_callback = (unsigned long)dev->bus->shutdown;
+			tb132fu_aee_shutdown_progress(TB_SD_BUS_CALLBACK, true,
+					aee_device, aee_driver, aee_callback);
 			if (initcall_debug)
 				dev_info(dev, "shutdown\n");
 			dev->bus->shutdown(dev);
+			tb132fu_aee_shutdown_progress(TB_SD_BUS_CALLBACK, false,
+					aee_device, aee_driver, aee_callback);
 		} else if (dev->driver && dev->driver->shutdown) {
+			aee_callback = (unsigned long)dev->driver->shutdown;
+			tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+					aee_device, aee_driver, aee_callback);
 			if (initcall_debug)
 				dev_info(dev, "shutdown\n");
 			dev->driver->shutdown(dev);
+			tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+					aee_device, aee_driver, aee_callback);
 		}
 
+		tb132fu_aee_shutdown_progress(TB_SD_DEVICE_RELEASE, true,
+				aee_device, aee_driver, 0);
 		device_unlock(dev);
 		if (parent)
 			device_unlock(parent);
 
 		put_device(dev);
 		put_device(parent);
+		tb132fu_aee_shutdown_progress(TB_SD_DEVICE_RELEASE, false,
+				aee_device, aee_driver, 0);
 
 		spin_lock(&devices_kset->list_lock);
 	}
