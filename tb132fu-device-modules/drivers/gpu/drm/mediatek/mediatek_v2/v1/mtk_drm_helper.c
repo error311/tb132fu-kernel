@@ -259,6 +259,14 @@ void mtk_drm_helper_init(struct device *dev, struct mtk_drm_helper **helper_opt)
 		}
 #endif
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+  /* K52's fitted display advertises OVL wide-colour conversion. Firmware
+   * DTs that omit this helper still need that capability on TB132FU; explicit
+   * board/project values retain precedence. Other boards keep their defaults.
+   */
+  if (tmp_opt[i].opt == MTK_DRM_OPT_OVL_WCG && index1 < 0 && index2 < 0 &&
+      of_machine_is_compatible("lenovo,tb132fu") &&
+      of_machine_is_compatible("mediatek,MT6893"))
+   value = 1;
   /* The existing permanent TB132FU DDR owner now consumes these requests.
    * Never select the absent legacy MMDVFS regulator/provider. */
   if (tmp_opt[i].opt == MTK_DRM_OPT_MMDVFS_SUPPORT &&
