@@ -48,6 +48,7 @@
 #include <linux/of_platform.h>
 #include <linux/of_irq.h>
 #include <linux/of_address.h>
+#include <linux/of_clk.h>
 #include <mt-plat/mtk_printk_ctrl.h>
 
 #ifdef CONFIG_MTK_IOMMU_V2
@@ -8658,6 +8659,8 @@ static struct pid *tb132fu_dip_native_owner;
 static unsigned int tb132fu_dip_native_session_count;
 static bool tb132fu_dip_native_irq_enabled;
 
+#include "tb132fu-native-wpe.inc"
+
 /* Caller holds tb132fu_dip_native_lock. A quarantined entry has file=NULL. */
 static struct tb132fu_dip_file_session *tb132fu_dip_session(struct file *file)
 {
@@ -9367,7 +9370,8 @@ static int tb132fu_dip_dma_drop(void)
  */
 
 #if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
-int tb132fu_camera_dip_mdp_get(struct pid *origin, struct file **out)
+static int tb132fu_camera_dip_mdp_get_impl(struct pid *origin,
+ struct file **out, bool wpe)
 {
  struct tb132fu_dip_file_session *session;
  struct tb132fu_dip_dma_map *map;
@@ -9430,6 +9434,11 @@ int tb132fu_camera_dip_mdp_get(struct pid *origin, struct file **out)
   ret = -EUCLEAN;
   goto unlock;
  }
+ if (wpe) {
+  ret = tb132fu_dip_wpe_get();
+  if (ret)
+   goto unlock;
+ }
  *out = file;
  file = NULL;
  ret = 0;
@@ -9440,7 +9449,51 @@ unlock:
   fput(file);
  return ret;
 }
+int tb132fu_camera_dip_mdp_get(struct pid *origin, struct file **out)
+{
+ return tb132fu_camera_dip_mdp_get_impl(origin, out, false);
+}
 EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_get);
+
+int tb132fu_camera_dip_mdp_wpe_get(struct pid *origin, struct file **out)
+{
+ return tb132fu_camera_dip_mdp_get_impl(origin, out, true);
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_wpe_get);
+
+/* All native DIP maps are retained until final file release, including WPE
+ * image/vector allocations using the exact bank2/port288 exporter. Validate
+ * the full mapped allocation before encoding a raw nonzero WPE DMA base.
+ * No hardware or buffer contents are read and no reference escapes the lock.
+ */
+int tb132fu_camera_dip_mdp_address(u32 address)
+{
+ struct tb132fu_dip_dma_map *map;
+ dma_addr_t iova = 0x200000000ULL | address;
+ int ret = -EACCES;
+
+ if (!address || in_atomic() || in_interrupt() || irqs_disabled())
+  return -EINVAL;
+ mutex_lock(&tb132fu_dip_native_lock);
+ if (!tb132fu_dip_native_current_session() ||
+     tb132fu_dip_native_poisoned)
+  goto out;
+ list_for_each_entry(map, &tb132fu_dip_dma_maps, list) {
+  if (map->owner != task_tgid(current) ||
+      map->phase != TB132FU_DIP_DMA_READY || !map->length ||
+      iova < map->iova || iova - map->iova >= map->length)
+   continue;
+  ret = mtk_smi_tb132fu_img_ready(tb132fu_dip_native_dev,
+                                 tb132fu_dip_native_hold);
+  if (!ret)
+   ret = tb132fu_dip_dma_translations(map, true);
+  break;
+ }
+out:
+ mutex_unlock(&tb132fu_dip_native_lock);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(tb132fu_camera_dip_mdp_address);
 
 /* Called only by the optional, already-admitted packet observer in its
  * original sleepable owner context. Never wait for native_lock: observations
@@ -9555,11 +9608,15 @@ static ssize_t native_dma_state_show(struct device *dev,
 	}
 	list_for_each_entry(session, &tb132fu_dip_native_sessions, link)
 		sessions++;
-	result = sysfs_emit(buf, "maps=%u ready=%u quarantined=%u sessions=%u users=%u poisoned=%u mapped_total=%llu retired_total=%llu\n",
+	result = sysfs_emit(buf, "maps=%u ready=%u quarantined=%u sessions=%u users=%u poisoned=%u mapped_total=%llu retired_total=%llu wpe_held=%u wpe_acquires=%llu wpe_stops=%llu wpe_puts=%llu\n",
 			tb132fu_dip_dma_count, ready, quarantined, sessions,
 			tb132fu_dip_native_users, tb132fu_dip_native_poisoned,
 			(unsigned long long)tb132fu_dip_dma_mapped_total,
-			(unsigned long long)tb132fu_dip_dma_retired_total);
+			(unsigned long long)tb132fu_dip_dma_retired_total,
+   tb132fu_dip_wpe_held,
+   (unsigned long long)tb132fu_dip_wpe_acquires,
+   (unsigned long long)tb132fu_dip_wpe_stops,
+   (unsigned long long)tb132fu_dip_wpe_puts);
 	mutex_unlock(&tb132fu_dip_native_lock);
 	return result;
 }
@@ -9568,6 +9625,19 @@ static DEVICE_ATTR(native_dma_state, 0400, native_dma_state_show, NULL);
 static void tb132fu_dip_native_cleanup(void)
 {
 	unsigned int i;
+
+ if (tb132fu_dip_wpe_held) {
+  tb132fu_dip_native_poisoned = true;
+  return;
+ }
+ if (tb132fu_dip_wpe_regs) {
+  iounmap(tb132fu_dip_wpe_regs);
+  tb132fu_dip_wpe_regs = NULL;
+ }
+ if (tb132fu_dip_wpe_clk) {
+  clk_put(tb132fu_dip_wpe_clk);
+  tb132fu_dip_wpe_clk = NULL;
+ }
 
 	if (tb132fu_dip_native_hold || tb132fu_dip_native_users ||
 	    tb132fu_dip_native_session_count || tb132fu_dip_native_owner ||
@@ -9968,9 +10038,22 @@ static int tb132fu_dip_native_release(struct inode *inode, struct file *file)
   ret = -EUCLEAN;
   goto out; /* retain uncertain supplier and file state */
  }
+ if (tb132fu_dip_wpe_held && tb132fu_dip_native_poisoned) {
+  session->file = NULL;
+  ret = -EUCLEAN;
+  goto out;
+ }
 	if (tb132fu_dip_native_users == 1) {
 		disable_irq(tb132fu_dip_native_irq);
 		tb132fu_dip_native_irq_enabled = false;
+  ret = tb132fu_dip_wpe_stop();
+  if (ret) {
+   tb132fu_dip_native_poisoned = true;
+   session->file = NULL;
+   __pm_stay_awake(isp_mdp_wake_lock);
+   dev_err(tb132fu_dip_native_dev, "native WPE stop retained backing and suppliers: %d\n", ret);
+   goto out;
+  }
 		ret = tb132fu_dip_idle_before_release();
 		if (ret) {
 			/* A mapped buffer must retain its donor state on uncertain idle. */
@@ -10002,6 +10085,13 @@ static int tb132fu_dip_native_release(struct inode *inode, struct file *file)
   /* Donor private data is retired, but registry/PID/supplier ownership must
    * survive a failed inverse. Never match the dying file address again. */
   session->file = NULL;
+  ret = tb132fu_dip_wpe_put();
+  if (ret) {
+   tb132fu_dip_native_poisoned = true;
+   __pm_stay_awake(isp_mdp_wake_lock);
+   dev_err(tb132fu_dip_native_dev, "native WPE clock inverse retained IMG: %d\n", ret);
+   goto out;
+  }
   WRITE_ONCE(G_u4DipEnClkCnt, 0);
   clk_bulk_disable_unprepare(ARRAY_SIZE(tb132fu_dip_native_clks),
                             tb132fu_dip_native_clks);

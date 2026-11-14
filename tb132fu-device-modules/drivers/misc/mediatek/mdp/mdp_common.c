@@ -2148,6 +2148,9 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
  handle->camera_mdp_path = true;
  if (handle->camera_life &&
      !cmdq_mdp_camera_packet_supported(handle)) {
+  pr_warn_once("TB132FU camera MDP packet refused mask=%#llx scenario=%d secure=%u loop=%u self_loop=%u readback=%u\n",
+   handle->engineFlag, handle->scenario, handle->secData.is_secure,
+   handle->pkt->loop, handle->pkt->self_loop, !!handle->pkt_rb);
   /* Wholly unpublished; no hardware/callback/resource ownership exists. */
   tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_UNPUBLISHED_HANDLE);
   handle->camera_life = NULL;
@@ -2155,10 +2158,12 @@ s32 cmdq_mdp_flush_async_impl(struct cmdqRecStruct *handle)
  }
 
  if (handle->camera_life &&
-     cmdq_core_is_group_flag(cmdq_mdp_get_func()->getGroupIsp(),
-                             handle->engineFlag)) {
-  err = tb132fu_mdp_lifetime_bind_dip(handle->camera_life,
-                                      task_tgid(current));
+     (cmdq_mdp_camera_wpe_main_supported(handle) ||
+      cmdq_core_is_group_flag(cmdq_mdp_get_func()->getGroupIsp(),
+                             handle->engineFlag))) {
+  err = cmdq_mdp_camera_wpe_main_supported(handle) ?
+   tb132fu_mdp_lifetime_bind_wpe(handle->camera_life, task_tgid(current)) :
+   tb132fu_mdp_lifetime_bind_dip(handle->camera_life, task_tgid(current));
   if (err) {
    /* No CMDQ queue/controller/MDP clock has been published. */
    tb132fu_mdp_lifetime_put_at(handle->camera_life, TB132FU_MDP_HANDLE, 0, TB132FU_MDP_FAULT_DIP_BIND_REFUSAL);

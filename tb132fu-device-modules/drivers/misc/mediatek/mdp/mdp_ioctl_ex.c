@@ -35,6 +35,7 @@
 #include "cmdq_struct.h"
 #include "cmdq_helper_ext.h"
 #include "cmdq_record.h"
+#include "tb132fu_mdp_admission.h"
 #include "cmdq_device.h"
 
 #include "mdp_rdma_ex.h"
@@ -577,6 +578,29 @@ static unsigned long translate_fd(struct op_meta *meta,
 	return ion_addr;
 }
 
+static int tb132fu_wpe_dma_base(struct cmdqRecStruct *handle,
+ u32 reg, u32 value, u32 mask)
+{
+ static const u16 offsets[] = {
+  0x2c4, 0x2f4, 0x324, 0x354, 0x3c4, 0x3f0,
+  0x420, 0x450, 0x480, 0x4b0, 0x630,
+ };
+ unsigned int i;
+
+ if (!cmdq_mdp_camera_wpe_main_supported(handle) ||
+     reg < 0x15011000 || reg >= 0x15012000)
+  return 0;
+ for (i = 0; i < ARRAY_SIZE(offsets); i++) {
+  if (reg != 0x15011000 + offsets[i])
+   continue;
+  if (mask != U32_MAX)
+   return -EOPNOTSUPP;
+  /* Zero is the fitted inactive-channel value, not an IOVA permission. */
+  return value ? tb132fu_camera_dip_mdp_address(value) : 0;
+ }
+ return 0;
+}
+
 static s32 translate_meta(struct op_meta *meta,
 			  struct mdp_job_mapping *mapping_job,
 			  struct cmdqRecStruct *handle,
@@ -586,6 +610,13 @@ static s32 translate_meta(struct op_meta *meta,
 	u32 reg_addr;
 	s32 status = 0;
 
+ /* The observed WPE packet has no ioctl FD imports. Do not acquire an
+  * alternate backing class before its unpublished/error inverse is covered.
+  */
+ if (cmdq_mdp_camera_wpe_main_supported(handle) &&
+     (meta->op == CMDQ_MOP_WRITE_FD ||
+      meta->op == CMDQ_MOP_WRITE_FD_RDMA))
+  return -EOPNOTSUPP;
 	switch (meta->op) {
 	case CMDQ_MOP_WRITE_FD:
 	{
@@ -647,6 +678,9 @@ static s32 translate_meta(struct op_meta *meta,
 
 		tb132fu_v98_rdma_pt(handle, reg_addr, meta->value, meta->mask,
 				   meta);
+  status = tb132fu_wpe_dma_base(handle, reg_addr, meta->value, meta->mask);
+  if (status)
+   return status;
 		status = cmdq_op_write_reg_ex(handle, cmd_buf, reg_addr, meta->value, meta->mask);
 		if (!status)
 			tb132fu_dip_remember(addresses, reg_addr, meta->value, meta->mask);

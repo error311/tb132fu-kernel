@@ -3096,6 +3096,11 @@ int cmdq_mdp_camera_common_clock(struct cmdqRecStruct *handle, bool enable)
            (handle->engineFlag & MDP_ENG_LARB3 ? BIT(1) : 0);
  int i, j, ret;
 
+ if (cmdq_mdp_camera_wpe_main_supported(handle)) {
+  ret = tb132fu_mdp_lifetime_check_wpe(handle->camera_life);
+  if (ret)
+   return ret;
+ }
  if (!use) {
   /* This exact pure-ISP task owns no MDP common-clock or larb vote.
    * Its retained native DIP file owns IMG power, clocks, IRQ and maps.

@@ -13,6 +13,7 @@ struct tb132fu_mdp_lifetime {
 	spinlock_t lock;
 	struct tb132fu_camera_guard_ticket *ticket;
 	struct file *dip_file;
+ bool wpe_file;
 	unsigned int holds[TB132FU_MDP_HOLD_COUNT];
 	unsigned int total;
 	int error;
@@ -70,8 +71,8 @@ int tb132fu_mdp_lifetime_open(struct pid *origin,
 }
 
 /* The concrete file lease belongs to this opaque HANDLE lifetime. */
-int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,
-                                struct pid *origin)
+static int tb132fu_mdp_lifetime_bind_file(struct tb132fu_mdp_lifetime *life,
+ struct pid *origin, bool wpe)
 {
  struct file *file = NULL;
  unsigned long flags;
@@ -79,7 +80,8 @@ int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,
 
  if (!life)
   return -EINVAL;
- ret = tb132fu_camera_dip_mdp_get(origin, &file);
+ ret = wpe ? tb132fu_camera_dip_mdp_wpe_get(origin, &file) :
+             tb132fu_camera_dip_mdp_get(origin, &file);
  if (ret)
   return ret;
  if (!file)
@@ -89,12 +91,25 @@ int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,
   ret = life->error ?: -EUCLEAN;
  else {
   life->dip_file = file;
+  life->wpe_file = wpe;
   file = NULL;
  }
  spin_unlock_irqrestore(&life->lock, flags);
  if (file)
   fput(file);
  return ret;
+}
+
+int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,
+ struct pid *origin)
+{
+ return tb132fu_mdp_lifetime_bind_file(life, origin, false);
+}
+
+int tb132fu_mdp_lifetime_bind_wpe(struct tb132fu_mdp_lifetime *life,
+ struct pid *origin)
+{
+ return tb132fu_mdp_lifetime_bind_file(life, origin, true);
 }
 
 /* A native DIP session owns pure-ISP clocks/maps through final task tails.
@@ -115,6 +130,15 @@ int tb132fu_mdp_lifetime_check_dip(struct tb132fu_mdp_lifetime *life)
   ret = -EACCES;
  spin_unlock_irqrestore(&life->lock, flags);
  return ret;
+}
+
+int tb132fu_mdp_lifetime_check_wpe(struct tb132fu_mdp_lifetime *life)
+{
+ int ret = tb132fu_mdp_lifetime_check_dip(life);
+
+ if (ret)
+  return ret;
+ return READ_ONCE(life->wpe_file) ? 0 : -EACCES;
 }
 
 int tb132fu_mdp_lifetime_hold(struct tb132fu_mdp_lifetime *life,

@@ -16,9 +16,21 @@ struct tb132fu_dip_snapshot_info {
 
 #if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN)
 int tb132fu_camera_dip_mdp_get(struct pid *origin, struct file **out);
+int tb132fu_camera_dip_mdp_wpe_get(struct pid *origin, struct file **out);
+int tb132fu_camera_dip_mdp_address(u32 address);
 int tb132fu_camera_dip_snapshot(u32 address, void *first, void *second,
  size_t length, struct tb132fu_dip_snapshot_info *info);
 #else
+static inline int tb132fu_camera_dip_mdp_wpe_get(struct pid *origin, struct file **out)
+{
+ if (out)
+  *out = NULL;
+ return -EOPNOTSUPP;
+}
+static inline int tb132fu_camera_dip_mdp_address(u32 address)
+{
+ return -EOPNOTSUPP;
+}
 static inline int tb132fu_camera_dip_snapshot(u32 address, void *first,
  void *second, size_t length, struct tb132fu_dip_snapshot_info *info)
 {

@@ -78,6 +78,24 @@ static inline bool cmdq_mdp_camera_video_main_supported(struct cmdqRecStruct *ha
 #endif
 }
 
+/* Captured rear OV13B10 1080p30 stabilization stream, 0x44444000201.
+ * WPE-A has its own lazy supplier within the retained native DIP file.
+ * Neither a general WPE mask nor the unused WPE-B route is admitted.
+ */
+static inline bool cmdq_mdp_camera_wpe_main_supported(struct cmdqRecStruct *handle)
+{
+#if IS_ENABLED(CONFIG_MTK_TB132FU_NATIVE_GUARDIAN) && IS_ENABLED(CONFIG_MTK_MDP_MT6893)
+ return handle->scenario == CMDQ_SCENARIO_USER_MDP &&
+        handle->engineFlag ==
+         (BIT_ULL(CMDQ_ENG_WPEI) | BIT_ULL(CMDQ_ENG_MDP_CAMIN2) |
+          BIT_ULL(CMDQ_ENG_MDP_AAL2) | BIT_ULL(CMDQ_ENG_MDP_RSZ2) |
+          BIT_ULL(CMDQ_ENG_MDP_TDSHP2) | BIT_ULL(CMDQ_ENG_MDP_TCC2) |
+          BIT_ULL(CMDQ_ENG_MDP_WROT2));
+#else
+ return false;
+#endif
+}
+
 static inline bool cmdq_mdp_camera_packet_supported(struct cmdqRecStruct *handle)
 {
  return handle->camera_mdp_path && !handle->secData.is_secure &&
@@ -87,6 +105,7 @@ static inline bool cmdq_mdp_camera_packet_supported(struct cmdqRecStruct *handle
          cmdq_mdp_camera_mixed_supported(handle) ||
          cmdq_mdp_camera_jpeg_main_supported(handle) ||
          cmdq_mdp_camera_video_main_supported(handle) ||
+         cmdq_mdp_camera_wpe_main_supported(handle) ||
          cmdq_mdp_camera_front_supported(handle));
 }
 #endif

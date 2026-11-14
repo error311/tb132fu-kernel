@@ -51,6 +51,9 @@ int tb132fu_mdp_lifetime_open(struct pid *origin,
 		struct tb132fu_mdp_lifetime **out);
 int tb132fu_mdp_lifetime_bind_dip(struct tb132fu_mdp_lifetime *life,
  struct pid *origin);
+int tb132fu_mdp_lifetime_bind_wpe(struct tb132fu_mdp_lifetime *life,
+ struct pid *origin);
+int tb132fu_mdp_lifetime_check_wpe(struct tb132fu_mdp_lifetime *life);
 /* Caller already owns a hold. Acquire BEFORE publishing each child/obligation.
  * Allowed during QUIESCING for existing work; conveys NO submission grant.
  * On error do not publish the child. NULL is the authenticated noncamera path.
@@ -82,6 +85,10 @@ static inline void tb132fu_mdp_lifetime_put(struct tb132fu_mdp_lifetime *life,
  enum tb132fu_mdp_hold kind, int status) {}
 static inline void tb132fu_mdp_lifetime_put_at(struct tb132fu_mdp_lifetime *life,
  enum tb132fu_mdp_hold kind, int status, u32 site) {}
+static inline int tb132fu_mdp_lifetime_bind_wpe(struct tb132fu_mdp_lifetime *life,
+ struct pid *origin) { return -EOPNOTSUPP; }
+static inline int tb132fu_mdp_lifetime_check_wpe(struct tb132fu_mdp_lifetime *life)
+ { return -EOPNOTSUPP; }
 static inline int tb132fu_mdp_lifetime_check_dip(struct tb132fu_mdp_lifetime *life)
  { return -EOPNOTSUPP; }
 static inline int tb132fu_mdp_lifetime_status(struct tb132fu_mdp_lifetime *life)
