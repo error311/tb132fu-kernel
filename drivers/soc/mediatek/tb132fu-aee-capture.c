@@ -6,6 +6,7 @@
 #include <linux/buildid.h>
 #include <linux/crc32.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/kdebug.h>
@@ -168,7 +169,7 @@ out:
 
 static void shutdown_notifier_trace(void *unused, void *callback)
 {
-	if (READ_ONCE(shutdown_notifier_window) &&
+	if (in_task() && READ_ONCE(shutdown_notifier_window) &&
 	    READ_ONCE(shutdown_task) == current)
 		tb132fu_aee_shutdown_progress(TB_SD_NOTIFIER_CALLBACK, true,
 				"reboot-notifier", "", (unsigned long)callback);
