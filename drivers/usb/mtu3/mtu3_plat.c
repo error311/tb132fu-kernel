@@ -949,15 +949,22 @@ static void mtu3_shutdown(struct platform_device *pdev)
  int ret;
  if (!s || !s->fitted_drd) return;
  m = s->u3d;
+ tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_JOIN, true, 0);
  ssusb_fitted_role_stop(s); /* Child shutdown only closed ingress. Join here. */
  attachment_unregister(s);
+ tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_JOIN, false, 0);
+ tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_RETIRE, true, 0);
  ret = pm_runtime_resume_and_get(s->dev);
- if (ret < 0) goto retained;
+ if (ret < 0) {
+  tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_RETIRE, false, ret);
+  goto retained;
+ }
  mutex_lock(&s->bc12_gate);
  device_lock(&m->g.dev);
  ret = mtu3_attachment_role_retire(s);
  device_unlock(&m->g.dev);
  mutex_unlock(&s->bc12_gate);
+ tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_RETIRE, false, ret);
  if (ret) goto retained;
  ret = ssusb_fitted_host_depopulate(s);
  if (ret) goto retained;

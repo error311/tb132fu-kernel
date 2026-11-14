@@ -27,6 +27,9 @@ enum tb132fu_aee_usb_stage {
 	TB_USB_ROLE_HOST_READY,
 	TB_USB_ROLE_DEVICE_READY,
 	TB_USB_ROLE_FAILURE,
+	TB_USB_SHUTDOWN_JOIN,
+	TB_USB_SHUTDOWN_RETIRE,
+	TB_USB_SHUTDOWN_HANDOFF,
 };
 /* Low-rate, memory-only progress for the fitted built-in USB stack.
  * Capture loss never changes an operation's result or claims a fault. */

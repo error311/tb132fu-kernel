@@ -217,19 +217,59 @@ void ssusb_fitted_role_stop(struct ssusb_mtk *s)
  if (s->fitted_role_initialized) cancel_work_sync(&s->otg_switch.dr_work);
 }
 
+/* The caller has retired both DMA owners and carries the parent PM/IRQ
+ * exclusion until LK takes over. Establish DEVICE power before waiting for
+ * operational clocks; mtu3_stop() intentionally left DEV_PDN set. */
 int ssusb_fitted_restore_default(struct ssusb_mtk *s)
 {
-	int ret;
+ struct mtu3 *m = s->u3d;
+ u32 value, mask;
+ int ret = -EBUSY, i;
 
-	lockdep_assert_held(&s->bc12_gate);
-	lockdep_assert_held(&s->u3d->g.dev.mutex);
-	if (!s->fitted_role_closing || !ssusb_fitted_host_empty(s)) return -EBUSY;
-	ret = phy_set_mode(s->phys[0],PHY_MODE_USB_DEVICE);
-	if (ret) return ret;
-	ssusb_set_force_mode(s,MTU3_DR_FORCE_DEVICE);
-	ret = switch_port_to_device(s);
-	if (!ret) WRITE_ONCE(s->is_host,false);
-	return ret;
+ lockdep_assert_held(&s->bc12_gate);
+ lockdep_assert_held(&m->g.dev.mutex);
+ tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_HANDOFF, true, 0);
+ if (!s->fitted_role_closing || !ssusb_fitted_host_empty(s) ||
+     !s->fitted_role_irq_held || m->is_active || m->active_ep ||
+     m->connected || m->g.speed != USB_SPEED_UNKNOWN)
+  goto out;
+ for (i = 0; i < s->num_phys; i++) {
+  ret = phy_set_mode(s->phys[i], PHY_MODE_USB_DEVICE);
+  if (ret) goto out;
+ }
+ ssusb_set_force_mode(s, MTU3_DR_FORCE_DEVICE);
+ value = mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2);
+ if (value == U32_MAX) { ret = -ENODEV; goto out; }
+ mtu3_clrbits(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2, SSUSB_IP_DEV_PDN);
+ value = mtu3_readl(s->ippc_base, U3D_SSUSB_IP_PW_CTRL2);
+ if (value == U32_MAX || (value & SSUSB_IP_DEV_PDN)) {
+  ret = -EIO;
+  goto out;
+ }
+ ret = ssusb_port0_switch(s, USB2_PORT, false);
+ if (ret) goto out;
+ if (s->otg_switch.is_u3_drd) {
+  /* The fitted gadget is high-speed. Keep the unused U3 MAC quiescent
+   * and DEVICE-selected, rather than demand its operational clock. */
+  value = mtu3_readl(s->ippc_base, SSUSB_U3_CTRL(0));
+  if (value == U32_MAX) { ret = -ENODEV; goto out; }
+  mask = SSUSB_U3_PORT_PDN | SSUSB_U3_PORT_DIS;
+  value = (value & ~SSUSB_U3_PORT_HOST_SEL) | mask;
+  mtu3_writel(s->ippc_base, SSUSB_U3_CTRL(0), value);
+  value = mtu3_readl(s->ippc_base, SSUSB_U3_CTRL(0));
+  if (value == U32_MAX ||
+      (value & (mask | SSUSB_U3_PORT_HOST_SEL)) != mask) {
+   ret = -EIO;
+   goto out;
+  }
+ }
+ /* Native DEVICE enable checks common/U2 clocks after clearing DEV_PDN.
+  * Do not restart pullup, requests, QMU or IRQ sources during shutdown. */
+ ret = ssusb_check_clocks(s, 0);
+ if (!ret) WRITE_ONCE(s->is_host, false);
+out:
+ tb132fu_aee_usb_progress(TB_USB_SHUTDOWN_HANDOFF, false, ret);
+ return ret;
 }
 
 static int fitted_role_power_get(struct ssusb_mtk *s)
