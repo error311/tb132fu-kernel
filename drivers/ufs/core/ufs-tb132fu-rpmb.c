@@ -17,7 +17,7 @@
 #include <scsi/scsi_device.h>
 #include <scsi/scsi_eh.h>
 #include <scsi/scsi_host.h>
-#include <ufs/ufshcd.h>
+#include "ufshcd-priv.h"
 
 #include "ufs-tb132fu-rpmb.h"
 
@@ -160,10 +160,10 @@ static int tb132fu_rpmb_execute(struct ufs_hba *hba,
 	unsigned int i;
 	int ret;
 
-	ret = mutex_lock_interruptible(&hba->tb132fu_rpmb_lock);
+	ret = mutex_lock_interruptible(&to_hba_priv(hba)->tb132fu_rpmb_lock);
 	if (ret)
 		return ret;
-	if (READ_ONCE(hba->tb132fu_rpmb_closing)) {
+	if (READ_ONCE(to_hba_priv(hba)->tb132fu_rpmb_closing)) {
 		ret = -ESHUTDOWN;
 		goto unlock_host;
 	}
@@ -200,7 +200,7 @@ unlock_device:
 	device_unlock(&sdev->sdev_gendev);
 	scsi_device_put(sdev);
 unlock_host:
-	mutex_unlock(&hba->tb132fu_rpmb_lock);
+	mutex_unlock(&to_hba_priv(hba)->tb132fu_rpmb_lock);
 	return ret;
 }
 
@@ -209,13 +209,13 @@ int ufshcd_tb132fu_rpmb_ioctl(struct scsi_device *sdev, unsigned int cmd,
 {
 	struct ufs_hba *hba = shost_priv(sdev->host);
 	struct tb132fu_rpmb_xfer xfer = { };
-	u8 limit = READ_ONCE(hba->tb132fu_rpmb_rw_size);
+	u8 limit = READ_ONCE(to_hba_priv(hba)->tb132fu_rpmb_rw_size);
 	unsigned int i;
 	int ret;
 
 	if (cmd != TB132FU_RPMB_IOCTL || !of_machine_is_compatible("lenovo,tb132fu"))
 		return -ENOIOCTLCMD;
-	if (READ_ONCE(hba->tb132fu_rpmb_closing))
+	if (READ_ONCE(to_hba_priv(hba)->tb132fu_rpmb_closing))
 		return -ESHUTDOWN;
 	if (!limit)
 		return -EOPNOTSUPP;
@@ -244,7 +244,7 @@ out:
 void ufshcd_tb132fu_rpmb_stop(struct ufs_hba *hba)
 {
 	/* Withdraw new admission; let the admitted exchange finish before teardown. */
-	WRITE_ONCE(hba->tb132fu_rpmb_closing, true);
-	mutex_lock(&hba->tb132fu_rpmb_lock);
-	mutex_unlock(&hba->tb132fu_rpmb_lock);
+	WRITE_ONCE(to_hba_priv(hba)->tb132fu_rpmb_closing, true);
+	mutex_lock(&to_hba_priv(hba)->tb132fu_rpmb_lock);
+	mutex_unlock(&to_hba_priv(hba)->tb132fu_rpmb_lock);
 }

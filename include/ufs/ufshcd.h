@@ -1177,11 +1177,6 @@ struct ufs_hba {
 	bool tb132fu_rpm_link_terminal;
 	bool tb132fu_rpm_recovery_in_progress;
 	int tb132fu_rpm_link_first_error;
-
-	/* Fitted legacy TEE transaction; keep native queue/PM lifetime. */
-	struct mutex tb132fu_rpmb_lock;
-	bool tb132fu_rpmb_closing;
-	u8 tb132fu_rpmb_rw_size;
 };
 
 void ufshcd_managed_link_quarantine(struct ufs_hba *hba, int error);

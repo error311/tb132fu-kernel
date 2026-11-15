@@ -8925,7 +8925,7 @@ static int ufshcd_device_geo_params_init(struct ufs_hba *hba)
 	else if (desc_buf[GEOMETRY_DESC_PARAM_MAX_NUM_LUN] == 0)
 		hba->dev_info.max_lu_supported = 8;
 	if (of_machine_is_compatible("lenovo,tb132fu"))
-		hba->tb132fu_rpmb_rw_size = desc_buf[GEOMETRY_DESC_PARAM_RPMB_RW_SIZE];
+		to_hba_priv(hba)->tb132fu_rpmb_rw_size = desc_buf[GEOMETRY_DESC_PARAM_RPMB_RW_SIZE];
 
 out:
 	kfree(desc_buf);
@@ -10980,7 +10980,7 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
 	hba->dev = dev;
 	hba->dev_ref_clk_freq = REF_CLK_FREQ_INVAL;
 	hba->nop_out_timeout = NOP_OUT_TIMEOUT;
-	mutex_init(&hba->tb132fu_rpmb_lock);
+	mutex_init(&to_hba_priv(hba)->tb132fu_rpmb_lock);
 	ufshcd_set_sg_entry_size(hba, sizeof(struct ufshcd_sg_entry));
 	INIT_LIST_HEAD(&hba->clk_list_head);
 	spin_lock_init(&hba->outstanding_lock);

@@ -9,6 +9,11 @@
 struct ufs_hba_priv {
 	struct ufs_hba hba;
 	bool hid_sup;
+
+	/* Fitted legacy TEE transaction; keep native queue/PM lifetime. */
+	struct mutex tb132fu_rpmb_lock;
+	bool tb132fu_rpmb_closing;
+	u8 tb132fu_rpmb_rw_size;
 };
 
 static inline struct ufs_hba_priv *to_hba_priv(struct ufs_hba *hba)
