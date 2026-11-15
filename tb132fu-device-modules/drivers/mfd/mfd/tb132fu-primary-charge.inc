@@ -1311,9 +1311,10 @@ static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, b
  if (electrical_fault || state_fault) {
   /* The SC ADC/status transaction sleeps. A source may disappear after the
    * earlier admission but before these bytes arrive. An already OFF pump,
-   * zero native fault latch and low input voltage do not establish a new
-   * electrical fault against an unavailable/replaced source. Reconcile that
-   * exact production case before choosing the persistent hard-error path.
+   * zero native fault latch and ratio-low state do not establish a new
+   * electrical fault against an unavailable/replaced source. The earlier
+   * ADC values can still be in range when the later status already says OFF.
+   * Reconcile that production case before choosing a persistent hard error.
    *
    * This never accepts the sample or publishes its pair token. The existing
    * AUTO error path must still stop CP/buck/watchdog and prove the complete
@@ -1321,14 +1322,14 @@ static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, b
    */
   if (!electrical_fault && production && c->owner == TB132FU_CHARGE_AUTO &&
       c->pd_source && c->pps.pps_active && !sample.enabled && !sample.switching &&
-      sample.vbus_error_low && !sample.vbus_error_high && !vbus_valid &&
+      sample.vbus_error_low && !sample.vbus_error_high &&
       sample.vbus_mv >= 0 && sample.vbus_mv < (int)c->pps.voltage_mV) {
    int source = charge_same_source(p);
+   dev_info(&p->client->dev,
+     "PPS sampled source result=%d session=%llu epoch=%llu generation=%llu vbus_valid=%u; checked retirement required on source loss\n",
+     source, c->auto_session, c->cp_epoch, c->cp_generation, vbus_valid);
    if (source < 0) {
     charge_pps_vbus_reject(p, "SC_SOURCE", sample.vbus_mv * 1000, NULL);
-    dev_info(&p->client->dev,
-      "PPS sampled source result=%d session=%llu epoch=%llu generation=%llu; checked retirement required\n",
-      source, c->auto_session, c->cp_epoch, c->cp_generation);
     return source;
    }
   }
