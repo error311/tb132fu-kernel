@@ -612,6 +612,29 @@ static bool charge_pps_origin_equal(const struct tb132fu_pps_snapshot *a,
         a->physical_detach == b->physical_detach;
 }
 
+/* These observations refuse HZ retirement; they never authorize charging or
+ * a request to a replacement source. Keep the verified local OFF transaction
+ * serviceable until a fresh 5V pair or physical absence proves its inverse.
+ */
+static int charge_inverse_source_wait(struct tb132fu_flash_supply *p,
+ const char *stage, const struct tb132fu_pps_snapshot *old,
+ const struct tb132fu_pps_snapshot *observed, bool *pending)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+
+ if (observed->transport_error) return observed->transport_error;
+ *pending = true;
+ dev_info_ratelimited(&p->client->dev,
+  "PPS inverse pending stage=%s session=%llu cp_owned=%u hz_owned=%u old=%llu/%llu/%llu/%llu/%llu/%u/%u now=%llu/%llu/%llu/%llu/%llu/%u/%u transport=%d\n",
+  stage, c->auto_session, c->cp_owned, c->cp_hz_owned,
+  old->source.owner_epoch, old->source.generation, old->boundary,
+  old->caps_generation, old->physical_detach, old->pps_active, old->voltage_mV,
+  observed->source.owner_epoch, observed->source.generation, observed->boundary,
+  observed->caps_generation, observed->physical_detach,
+  observed->pps_active, observed->voltage_mV, observed->transport_error);
+ return -ESTALE;
+}
+
 /* A transition result is explicitly separate from an ADC/I2C/inverse error.
  * Only the former may retain OFF/HZ ownership for a fresh source observation. */
 static int charge_hz_restore(struct tb132fu_flash_supply *p, bool *pending,
@@ -638,7 +661,11 @@ static int charge_hz_restore(struct tb132fu_flash_supply *p, bool *pending,
    *pending = charge_source_transition(&source, ret);
    return source.transport_error ?: ret;
   }
-  if (source.pps_active || source.voltage_mV != 5000) return -ESTALE;
+  if (source.pps_active || source.voltage_mV != 5000) {
+   /* Pump and ordinary charger are OFF; retain HZ while the source
+    * finishes its transition. This is not a completed inverse. */
+   return charge_inverse_source_wait(p,"hz-source-high",&c->pps,&source,pending);
+  }
   if (!charge_pps_origin_equal(&source, &c->pps) ||
       source.source.generation != c->pps.source.generation) *changed = true;
   if (c->hz_adc_owner || c->adc_sampling || p->irq_owned || p->lease.prepared ||
@@ -654,7 +681,9 @@ static int charge_hz_restore(struct tb132fu_flash_supply *p, bool *pending,
    *pending = charge_source_transition(&after, ret);
    return after.transport_error ?: ret;
   }
-  if (after.pps_active || after.voltage_mV != 5000) return -ESTALE;
+  if (after.pps_active || after.voltage_mV != 5000) {
+   return charge_inverse_source_wait(p,"hz-after-high",&source,&after,pending);
+  }
   if (!charge_pps_origin_equal(&after, &source) ||
       after.source.generation != source.source.generation) {
    *changed = true; *pending = true;
@@ -700,7 +729,11 @@ static int charge_source_exit(struct tb132fu_flash_supply *p,
   *changed = !charge_pps_origin_equal(&before,initial) ||
              before.source.generation != expected->source.generation;
   if (!charge_pps_origin_equal(&before,initial) &&
-      (before.pps_active || before.voltage_mV != 5000)) return -ESTALE;
+      (before.pps_active || before.voltage_mV != 5000)) {
+   /* Never negotiate on the old owner's authority after origin change.
+    * Keep the checked OFF inverse serviceable for a later 5V or detach. */
+   return charge_inverse_source_wait(p,"exit-changed-origin",initial,&before,pending);
+  }
   if (before.pps_active) {
    ret = tb132fu_fitted_pps_request(&before,false,5000,3000,&after);
    if (ret) {
@@ -712,7 +745,9 @@ static int charge_source_exit(struct tb132fu_flash_supply *p,
    if (ret) { *pending = ret == -ESTALE; return ret; }
    if (after.pps_active || after.voltage_mV != 5000) return -EUCLEAN;
    before = after;
-  } else if (before.voltage_mV != 5000) return -ESTALE;
+  } else if (before.voltage_mV != 5000) {
+   return charge_inverse_source_wait(p,"exit-fixed-high",expected,&before,pending);
+  }
   p->charge.pps = before;
  }
  ret = charge_hz_restore(p,pending,changed,&present);
