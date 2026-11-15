@@ -1286,7 +1286,7 @@ static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, b
 {
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_charge_pump_sample sample;
- bool vbus_valid;
+ bool vbus_valid, electrical_fault, state_fault;
  bool production = enabled && c->cp_owned && c->cp_active && c->cp_qualified && !c->qualifying;
  int ret;
  c->cp_pmu_pair_valid = false;
@@ -1300,13 +1300,38 @@ static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, b
  c->cp_sample_ratio_high = sample.vbus_error_high;
  vbus_valid = charge_pps_vbus_valid(sample.vbus_mv * 1000,
    c->pps.voltage_mV * 1000, sample.ibus_ma, production);
- if (sample.faults || sample.enabled != enabled || (enabled && !sample.switching) ||
-     (!enabled && sample.switching) || sample.vbus_error_low || sample.vbus_error_high ||
+ electrical_fault = sample.faults ||
      sample.vbat_mv < 3500 || sample.vbat_mv > 4450 || sample.vbus_mv > 11000 ||
-     !vbus_valid ||
      sample.ibus_ma < 0 || sample.ibus_ma >= TB132FU_CHARGE_PUMP_BUS_OCP_MA ||
      sample.ibat_ma < 0 || sample.ibat_ma > 6000 ||
-     (!production && (sample.ibus_ma > 3000 || sample.ibus_ma > (int)c->pps.current_mA + 100))) {
+     (!production && (sample.ibus_ma > 3000 || sample.ibus_ma > (int)c->pps.current_mA + 100));
+ state_fault = sample.enabled != enabled || (enabled && !sample.switching) ||
+     (!enabled && sample.switching) || sample.vbus_error_low || sample.vbus_error_high ||
+     !vbus_valid;
+ if (electrical_fault || state_fault) {
+  /* The SC ADC/status transaction sleeps. A source may disappear after the
+   * earlier admission but before these bytes arrive. An already OFF pump,
+   * zero native fault latch and low input voltage do not establish a new
+   * electrical fault against an unavailable/replaced source. Reconcile that
+   * exact production case before choosing the persistent hard-error path.
+   *
+   * This never accepts the sample or publishes its pair token. The existing
+   * AUTO error path must still stop CP/buck/watchdog and prove the complete
+   * source/HZ inverse; a failed inverse remains fatal and retains ownership.
+   */
+  if (!electrical_fault && production && c->owner == TB132FU_CHARGE_AUTO &&
+      c->pd_source && c->pps.pps_active && !sample.enabled && !sample.switching &&
+      sample.vbus_error_low && !sample.vbus_error_high && !vbus_valid &&
+      sample.vbus_mv >= 0 && sample.vbus_mv < (int)c->pps.voltage_mV) {
+   int source = charge_same_source(p);
+   if (source < 0) {
+    charge_pps_vbus_reject(p, "SC_SOURCE", sample.vbus_mv * 1000, NULL);
+    dev_info(&p->client->dev,
+      "PPS sampled source result=%d session=%llu epoch=%llu generation=%llu; checked retirement required\n",
+      source, c->auto_session, c->cp_epoch, c->cp_generation);
+    return source;
+   }
+  }
   charge_pps_vbus_reject(p, vbus_valid ? "SC_SAMPLE" : "SC_VBUS", sample.vbus_mv * 1000, NULL);
   return -EHWPOISON;
  }

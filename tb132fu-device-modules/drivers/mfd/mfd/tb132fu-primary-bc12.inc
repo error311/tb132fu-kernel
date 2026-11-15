@@ -41,6 +41,14 @@ static int charge_same_source(struct tb132fu_flash_supply *p)
   if (p->charge.owner != TB132FU_CHARGE_AUTO || p->charge.configured_pc)
    return -ENOLINK;
   ret = tb132fu_fitted_pps_snapshot(&pd);
+  /* A pending source publication must not hide a retained TCPC/I2C fault.
+   * The provider deliberately preserves that error on failed snapshots. */
+  if (pd.transport_error) {
+   /* Preserve the raw failure even if its errno also denotes an ordinary
+    * source wait. The worker must choose checked fatal retirement here. */
+   charge_error(p, pd.transport_error);
+   return pd.transport_error;
+  }
   if (ret) return ret;
   if (!pd.pd || !pd.boundary || !pd.caps_generation ||
       !charge_source_equal(&p->charge.source, &pd.source) ||
