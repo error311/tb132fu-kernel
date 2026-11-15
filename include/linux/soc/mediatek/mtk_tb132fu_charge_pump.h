@@ -3,6 +3,11 @@
 #define MTK_TB132FU_CHARGE_PUMP_H
 #include <linux/types.h>
 
+/* Fitted PREPARE authenticates this DT value and reads back reg08=0x0a.
+ * This programmed protection threshold is separate from the 3A loop target.
+ */
+#define TB132FU_CHARGE_PUMP_BUS_OCP_MA 3500
+
 /* Only the primary charging owner may call these synchronous operations.
  * Preserve all three identities: a session never substitutes for a source
  * owner epoch or its generation. All values are in mV/mA. */

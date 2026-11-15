@@ -80,7 +80,7 @@ struct tb132fu_charge_policy {
  struct tb132fu_sink_snapshot source;
  struct tb132fu_pps_snapshot pps;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
- bool cp_hz_owned;
+ bool cp_hz_owned, cp_regulation_blocked;
  enum tb132fu_charge_retirement retirement;
  u64 retirement_until_ns;
  u64 retirement_source_seen;
@@ -432,7 +432,9 @@ static int supply_adc_inverse(struct tb132fu_flash_supply *p)
  * source regulation/current limiting can put measured VBUS below it. Without
  * measured TA output, do not infer cable resistance or a lower-voltage fault
  * from that difference. Actual SC ratio/fault/current/absolute limits and
- * the fresh paired PMU observation remain mandatory. Unloaded entry and
+ * the fresh paired PMU observation remain mandatory. Active samples below
+ * the checked OCP threshold can demand downward regulation; they do not
+ * alone authorize a health renewal. Unloaded entry and
  * watchdog qualification retain their symmetric250mV request check.
  */
 static bool charge_pps_vbus_valid(u32 measured_uV, u32 requested_uV,
@@ -441,7 +443,7 @@ static bool charge_pps_vbus_valid(u32 measured_uV, u32 requested_uV,
  int delta;
  if (loaded && (measured_uV < 7000000 || measured_uV > 11000000 ||
      requested_uV < 7000000 || requested_uV > 11000000 ||
-     ibus_mA < 0 || ibus_mA > 3000)) return false;
+     ibus_mA < 0 || ibus_mA >= TB132FU_CHARGE_PUMP_BUS_OCP_MA)) return false;
  delta = (int)measured_uV - (int)requested_uV;
  return (loaded || delta >= -250000) && delta <= 250000;
 }
@@ -457,7 +459,7 @@ static bool charge_pps_pmu_pair_ready(const struct tb132fu_charge_policy *c,
 {
  const struct tb132fu_pps_snapshot *s = &c->cp_pmu_pair_pps;
  return c->cp_pmu_pair_valid && c->owned && c->owner == TB132FU_CHARGE_AUTO &&
-  c->requested && !c->stopping && c->cp_owned && c->cp_active && !c->qualifying &&
+  c->requested && !c->stopping && c->cp_owned && c->cp_active && c->cp_qualified && !c->qualifying &&
   c->cp_pmu_pair_session == c->auto_session && c->cp_pmu_pair_samples == c->cp_samples &&
   c->cp_pmu_pair_ns && now >= c->cp_pmu_pair_ns &&
   now - c->cp_pmu_pair_ns <= CHARGE_ADC_TOTAL_NS &&

@@ -370,6 +370,7 @@ static void charge_pc_policy(struct tb132fu_charge_policy *c,
      c->pc_physical_detach != source->physical_detach) {
   c->pc_limited = false;
   c->cp_taper = false;
+  c->cp_regulation_blocked = false;
   c->cp_taper_since_ns = 0;
   if (c->auto_suppress_physical) {
    c->auto_suppressed = c->auto_suppress_physical = false;
@@ -1286,6 +1287,7 @@ static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, b
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_charge_pump_sample sample;
  bool vbus_valid;
+ bool production = enabled && c->cp_owned && c->cp_active && c->cp_qualified && !c->qualifying;
  int ret;
  c->cp_pmu_pair_valid = false;
  ret = tb132fu_charge_pump_sample(c->auto_session, c->cp_epoch, c->cp_generation, &sample);
@@ -1297,17 +1299,18 @@ static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, b
  c->cp_sample_ratio_low = sample.vbus_error_low;
  c->cp_sample_ratio_high = sample.vbus_error_high;
  vbus_valid = charge_pps_vbus_valid(sample.vbus_mv * 1000,
-   c->pps.voltage_mV * 1000, sample.ibus_ma, enabled && !c->qualifying);
+   c->pps.voltage_mV * 1000, sample.ibus_ma, production);
  if (sample.faults || sample.enabled != enabled || (enabled && !sample.switching) ||
      (!enabled && sample.switching) || sample.vbus_error_low || sample.vbus_error_high ||
      sample.vbat_mv < 3500 || sample.vbat_mv > 4450 || sample.vbus_mv > 11000 ||
      !vbus_valid ||
-     sample.ibus_ma < 0 || sample.ibus_ma > 3000 || sample.ibat_ma < 0 || sample.ibat_ma > 6000 ||
-     sample.ibus_ma > (int)c->pps.current_mA + 100) {
+     sample.ibus_ma < 0 || sample.ibus_ma >= TB132FU_CHARGE_PUMP_BUS_OCP_MA ||
+     sample.ibat_ma < 0 || sample.ibat_ma > 6000 ||
+     (!production && (sample.ibus_ma > 3000 || sample.ibus_ma > (int)c->pps.current_mA + 100))) {
   charge_pps_vbus_reject(p, vbus_valid ? "SC_SAMPLE" : "SC_VBUS", sample.vbus_mv * 1000, NULL);
   return -EHWPOISON;
  }
- if (enabled && !c->qualifying) {
+ if (production) {
   c->cp_pmu_pair_pps = c->pps;
   c->cp_pmu_pair_session = c->auto_session;
   c->cp_pmu_pair_samples = c->cp_samples;
@@ -1497,6 +1500,21 @@ static int charge_pump_isolation_admit(struct tb132fu_flash_supply *p,
  return charge_pump_admit(p);
 }
 
+/* The cycle still owns this inverse even if joint_stop retires its buck
+ * ledger before a source/HZ failure. Publish that hard failure here, before
+ * the worker's successor-owner guard can mistake it for an owner handoff.
+ */
+static int charge_pump_cycle_stop(struct tb132fu_flash_supply *p)
+{
+ int ret = charge_joint_stop(p);
+ if (ret && !charge_inverse_pending(p,ret)) {
+  p->charge.off_error = p->charge.off_error ?: ret;
+  charge_error(p,ret);
+  supply_poison(p,ret);
+ }
+ return ret;
+}
+
 /* One AUTO owner controls switch charger, adapter and pump. Enable starts at1A;
  * a strict STOP-selected ceiling permits bounded K52 current ramping.
  * K52's coupled CV/current loop and five-second taper use fresh gauge feedback. */
@@ -1505,6 +1523,8 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_pps_snapshot before, after;
  unsigned int target, current_limit, requested_current, voltage_limit, voltage_floor;
+ unsigned int accepted_current;
+ bool regulating, recovered;
  int battery_limit, battery_mV, step_vbat, step_ibat, step_ibus, step;
  u64 now = ktime_get_boottime_ns();
  int ret = charge_pump_admit(p);
@@ -1517,7 +1537,7 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
   * short permission can still use ordinary charging without entering PPS. */
  if (!c->auto_persistent && (now >= charge_auto_until(c) ||
      charge_auto_until(c) - now <= 4500 * NSEC_PER_MSEC)) {
-  ret = charge_joint_stop(p);
+  ret = charge_pump_cycle_stop(p);
   if (!ret && ktime_get_boottime_ns() >= charge_auto_until(c)) {
    c->auto_enabled = c->requested = false; return -ECANCELED;
   }
@@ -1526,12 +1546,12 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
  if (c->cp_owned && (c->pc_limited || c->cp_suspend_pause || c->jeita != CHARGE_JEITA_NORMAL)) {
   /* Temporary JEITA/suspend fallback must permit normal PPS recovery.
    * Only the actual near-CV/current dwell below latches cp_taper. */
-  ret = charge_joint_stop(p); return ret ?: 0;
+  ret = charge_pump_cycle_stop(p); return ret ?: 0;
  }
  if (!c->cp_owned) {
   unsigned long flags;
   u64 attachment_generation, session = c->auto_session;
-  if (c->pc_limited || !c->pd_source || c->cp_unavailable || !c->cp_qualified || c->cp_taper ||
+  if (c->pc_limited || !c->pd_source || c->cp_unavailable || !c->cp_qualified || c->cp_taper || c->cp_regulation_blocked ||
       c->cp_suspend_pause || c->jeita != CHARGE_JEITA_NORMAL ||
       c->battery_uV < 3500000 || c->battery_uV >= c->policy_cv_uV - 100000) return 0;
   ret = tb132fu_fitted_pps_snapshot(&before);
@@ -1586,21 +1606,31 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
   if (!c->cp_taper_since_ns) c->cp_taper_since_ns = now;
   else if (now - c->cp_taper_since_ns > 5 * NSEC_PER_SEC) {
    c->cp_taper = true;
-   ret = charge_joint_stop(p); return ret ?: 0;
+   ret = charge_pump_cycle_stop(p); return ret ?: 0;
   }
  } else c->cp_taper_since_ns = 0;
- if (c->health_deadline_ns - ktime_get_boottime_ns() <= 2500 * NSEC_PER_MSEC) {
+ /* Keep the original accepted current envelope, before changing a request.
+  * A clean sample above it may authorize only downward correction within
+  * the existing health lease, never an upward ramp or indefinite renewal.
+  */
+ accepted_current = c->pps.current_mA;
+ regulating = c->cp_ibus_ma > (int)min(3000U, accepted_current + 100);
+ now = ktime_get_boottime_ns();
+ if (regulating && (now >= c->health_deadline_ns ||
+     c->health_deadline_ns - now <= 4500 * NSEC_PER_MSEC)) goto regulation_fallback;
+ if (!regulating && c->health_deadline_ns - now <= 2500 * NSEC_PER_MSEC) {
   ret = charge_auto_renew(p); if (ret) return ret;
  }
  /* Thermal admission and fitted K52 3A input/6A battery limits constrain
   * every250mA current step. No higher-current enable precedes fresh health. */
  current_limit = min(c->cp_limit_mA ?: 2900U, min(c->pps.max_mA, 3000U));
- requested_current = c->pps.current_mA;
+ requested_current = accepted_current;
  /* K52 regulates excess current through voltage while keeping its admitted
   * wire-current ceiling. A250mA request drop followed by only20mV correction
   * falsely poisons a healthy settling sample. Freeze upward ramping during
-  * regulation; the unchanged voltage loop and65C refusal remain active. */
- if (requested_current < current_limit && c->thermal_max_mC < 55000 &&
+  * regulation; existing thermal, fresh-health and electrical checks remain active. */
+ if (!regulating && c->cp_ibus_ma <= (int)accepted_current &&
+     requested_current < current_limit && c->thermal_max_mC < 55000 &&
      c->cp_ibat_ma < 5500 && c->battery_current_mA < 5500)
   requested_current = min(current_limit, requested_current + 250);
  else if (requested_current > current_limit) requested_current = current_limit;
@@ -1617,6 +1647,7 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
  step_ibus = c->cp_ibus_ma > (int)requested_current ? -1 :
              c->cp_ibus_ma < (int)requested_current - 50 ? 1 : 0;
  step = min(step_vbat, min(step_ibat, step_ibus));
+ if (regulating) step = -1;
  if (c->thermal_max_mC >= 55000 || c->cp_ibat_ma >= 5500) step = -1;
  voltage_limit = min(c->pps.max_mV, 11000U);
  if (voltage_limit < 800 || voltage_limit - 800 < c->pps.min_mV) return -ERANGE;
@@ -1624,8 +1655,14 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
  if (voltage_limit < c->pps.min_mV) return -ERANGE;
  target = min(c->pps.voltage_mV, voltage_limit);
  voltage_floor = max(c->pps.min_mV, 7000U);
+ if (regulating && target < voltage_floor + 20) goto regulation_fallback;
  if (step < 0 && target >= voltage_floor + 20) target -= 20;
  else if (step > 0 && target + 20 <= voltage_limit) target += 20;
+ if (regulating)
+  dev_info_ratelimited(&p->client->dev,
+   "PPS current correction session=%llu ibus_ma=%d accepted_ma=%u next_ma=%u voltage_mv=%u->%u health_until_ns=%llu\n",
+   c->auto_session,c->cp_ibus_ma,accepted_current,requested_current,
+   c->pps.voltage_mV,target,c->health_deadline_ns);
  /* K52 FC2_TUNE repeats the accepted PPS request on every healthy300ms
   * production cycle. An unchanged target still needs wire traffic: omitting
   * it lets the source PPS watchdog hard-reset an otherwise valid contract.
@@ -1640,9 +1677,25 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
   if (!ret) ret = charge_pump_read(p, true);
  }
  if (!ret) ret = charge_pump_admit(p);
- if (!ret) ret = charge_auto_renew(p);
+ if (!ret) {
+  recovered = c->cp_ibus_ma <= (int)min(3000U, c->pps.current_mA + 100);
+  now = ktime_get_boottime_ns();
+  if (!recovered && (now >= c->health_deadline_ns ||
+      c->health_deadline_ns - now <= 4500 * NSEC_PER_MSEC)) goto regulation_fallback;
+  if (recovered) ret = charge_auto_renew(p);
+ }
  if (ret) return ret;
  return 1;
+regulation_fallback:
+ /* Ordinary 5V charging remains available after the checked inverse. Do
+  * not repeat a failed PPS correction on every new request generation.
+  * charge_pc_policy clears this decision only for a new physical source.
+  */
+ c->cp_regulation_blocked = true;
+ dev_info_ratelimited(&p->client->dev,
+  "PPS current fallback session=%llu ibus_ma=%d current_ma=%u epoch=%llu detach=%llu\n",
+  c->auto_session,c->cp_ibus_ma,c->pps.current_mA,c->pc_epoch,c->pc_physical_detach);
+ return charge_pump_cycle_stop(p);
 }
 
 static void charge_work(struct work_struct *work)
@@ -2954,7 +3007,7 @@ int tb132fu_primary_auto_acquire(struct tb132fu_flash_supply *p, u64 session)
  charge_pc_policy(&p->charge, &sample);
  p->charge.cp_unavailable = !fingerprint.authenticated || p->charge.cp_disabled;
  p->charge.cp_qualified = fingerprint.watchdog_qualified;
- p->charge.cp_qualification_requested = !p->charge.pc_limited && !p->charge.cp_disabled && fingerprint.authenticated && !fingerprint.watchdog_qualified &&
+ p->charge.cp_qualification_requested = !p->charge.pc_limited && !p->charge.cp_disabled && !p->charge.cp_regulation_blocked && fingerprint.authenticated && !fingerprint.watchdog_qualified &&
    settled.pd && settled.pps_supported && settled.max_mA >= 2000 && settled.max_mV >= 11000 &&
    charge_auto_until(&p->charge)-ktime_get_boottime_ns() > 30*NSEC_PER_SEC &&
    p->charge.battery_uV >= 3500000 && p->charge.battery_uV < p->charge.policy_cv_uV - 100000 &&
@@ -3039,7 +3092,7 @@ ssize_t tb132fu_primary_pps_show(struct tb132fu_flash_supply *p, char *buf)
  if (!p) return -ENODEV;
  observed = tb132fu_charge_pump_fingerprint(&f);
  mutex_lock(&p->lock);
- n = sysfs_emit(buf, "version=1 phase=%u session=%llu owner_epoch=%llu generation=%llu boundary=%llu caps_generation=%llu pd=%u supported=%u negotiated=%u voltage_mV=%u current_mA=%u min_mV=%u max_mV=%u max_mA=%u available=%u authenticated=%u watchdog_qualified=%u owned=%u enabled=%u switching=%u vbat_mV=%d ibat_mA=%d vbus_mV=%d ibus_mA=%d samples=%llu current_limit_mA=%u taper=%u suspend_pause=%u auth_reserved=%u error=%d qualifying=%u qualification_deadline_ns=%llu\n",
+ n = sysfs_emit(buf, "version=1 phase=%u session=%llu owner_epoch=%llu generation=%llu boundary=%llu caps_generation=%llu pd=%u supported=%u negotiated=%u voltage_mV=%u current_mA=%u min_mV=%u max_mV=%u max_mA=%u available=%u authenticated=%u watchdog_qualified=%u owned=%u enabled=%u switching=%u vbat_mV=%d ibat_mA=%d vbus_mV=%d ibus_mA=%d samples=%llu current_limit_mA=%u taper=%u suspend_pause=%u auth_reserved=%u error=%d qualifying=%u qualification_deadline_ns=%llu regulation_blocked=%u\n",
  p->charge.cp_phase, p->charge.auto_session, p->charge.cp_epoch, p->charge.cp_generation,
  p->charge.pps.boundary, p->charge.pps.caps_generation, p->charge.pps.pd,
  p->charge.pps.pps_supported, p->charge.pps.pps_active, p->charge.pps.voltage_mV,
@@ -3048,7 +3101,8 @@ ssize_t tb132fu_primary_pps_show(struct tb132fu_flash_supply *p, char *buf)
  p->charge.cp_switching, p->charge.cp_vbat_mv, p->charge.cp_ibat_ma,
  p->charge.cp_vbus_mv, p->charge.cp_ibus_ma, p->charge.cp_samples, p->charge.cp_limit_mA, p->charge.cp_taper,
  p->charge.cp_suspend_pause, p->charge.cp_auth_reserved, p->charge.cp_error ?: p->charge.error,
- p->charge.qualifying, p->charge.qualifying ? p->charge.qualification_deadline_ns : 0);
+ p->charge.qualifying, p->charge.qualifying ? p->charge.qualification_deadline_ns : 0,
+ p->charge.cp_regulation_blocked);
  mutex_unlock(&p->lock); return n;
 }
 

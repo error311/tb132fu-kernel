@@ -137,7 +137,7 @@ static const struct pump_protection protections[] = {
  {"ac-ovp-threshold",17,0x05,0x1f,0x1e,true}, /* 400mV / 5ms VDROP */
  {"bus-ovp-threshold",12000,0x06,0x7f,120,true},
  {"bus-ovp-alarm-threshold",11000,0x07,0xff,100,false},
- {"bus-ocp-threshold",3500,0x08,0x8f,10,true},
+ {"bus-ocp-threshold",TB132FU_CHARGE_PUMP_BUS_OCP_MA,0x08,0x8f,10,true},
  {"bus-ocp-alarm-threshold",3200,0x09,0xff,64,false},
  {"bus-therm-threshold",21,0x28,0xff,21,false},
  {"bat-therm-threshold",21,0x29,0xff,21,false},
