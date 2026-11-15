@@ -37,6 +37,7 @@
 #include "ufs-fault-injection.h"
 #include "ufs_bsg.h"
 #include "ufshcd-crypto.h"
+#include "ufs-tb132fu-rpmb.h"
 #include <linux/unaligned.h>
 
 #define CREATE_TRACE_POINTS
@@ -8923,6 +8924,8 @@ static int ufshcd_device_geo_params_init(struct ufs_hba *hba)
 		hba->dev_info.max_lu_supported = 32;
 	else if (desc_buf[GEOMETRY_DESC_PARAM_MAX_NUM_LUN] == 0)
 		hba->dev_info.max_lu_supported = 8;
+	if (of_machine_is_compatible("lenovo,tb132fu"))
+		hba->tb132fu_rpmb_rw_size = desc_buf[GEOMETRY_DESC_PARAM_RPMB_RW_SIZE];
 
 out:
 	kfree(desc_buf);
@@ -9432,6 +9435,7 @@ static const struct scsi_host_template ufshcd_driver_template = {
 	.module			= THIS_MODULE,
 	.name			= UFSHCD,
 	.proc_name		= UFSHCD,
+	.ioctl			= ufshcd_tb132fu_rpmb_ioctl,
 	.map_queues		= ufshcd_map_queues,
 	.queuecommand		= ufshcd_queuecommand,
 	.mq_poll		= ufshcd_poll,
@@ -10791,6 +10795,7 @@ static void ufshcd_wl_shutdown(struct device *dev)
 	struct ufs_hba *hba = shost_priv(sdev->host);
 	int ret;
 
+	ufshcd_tb132fu_rpmb_stop(hba);
 	down(&hba->host_sem);
 	hba->shutting_down = true;
 	up(&hba->host_sem);
@@ -10837,6 +10842,7 @@ static void ufshcd_wl_shutdown(struct device *dev)
  */
 void ufshcd_remove(struct ufs_hba *hba)
 {
+	ufshcd_tb132fu_rpmb_stop(hba);
 	if (hba->ufs_device_wlun)
 		ufshcd_rpm_get_sync(hba);
 	ufs_hwmon_remove(hba);
@@ -10974,6 +10980,7 @@ int ufshcd_alloc_host(struct device *dev, struct ufs_hba **hba_handle)
 	hba->dev = dev;
 	hba->dev_ref_clk_freq = REF_CLK_FREQ_INVAL;
 	hba->nop_out_timeout = NOP_OUT_TIMEOUT;
+	mutex_init(&hba->tb132fu_rpmb_lock);
 	ufshcd_set_sg_entry_size(hba, sizeof(struct ufshcd_sg_entry));
 	INIT_LIST_HEAD(&hba->clk_list_head);
 	spin_lock_init(&hba->outstanding_lock);
