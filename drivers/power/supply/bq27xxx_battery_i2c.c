@@ -404,7 +404,10 @@ int tb132fu_flash_battery_charge_voltage(int *uV)
  mutex_lock(&tb132fu_flash_battery_lock);
  di = tb132fu_flash_battery;
  if (!di) {
-  ret = -ENODEV;
+  /* Match the sample API: a supplier which has not published is not an
+   * authenticated unsupported pack. Never turn probe ordering into a
+   * permanent AUTO charging error. */
+  ret = -EPROBE_DEFER;
   goto unlock;
  }
  mutex_lock(&di->lock);

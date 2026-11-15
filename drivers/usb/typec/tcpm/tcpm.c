@@ -8283,7 +8283,15 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
  mutex_lock(&port->lock);
  if (ret) {
   port->pps_pending = false;
-  tcpm_set_state(port, ERROR_RECOVERY, 0);
+  /* SNK_UNATTACHED completed this fitted request with -ENOTCONN. It is
+   * source withdrawal, not a failed charger or a reason to restart a new
+   * attachment. Keep real TCPC errors in transport_error at unlock. */
+  if (ret == -ENOTCONN) {
+   tcpm_log(port, "fitted PPS source withdrew: completion=%d", ret);
+   ret = -ENOLINK;
+  } else {
+   tcpm_set_state(port, ERROR_RECOVERY, 0);
+  }
   goto unlock;
  }
  ret = fitted_pps_locked(port, out);

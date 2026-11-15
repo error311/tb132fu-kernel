@@ -164,11 +164,16 @@ int tb132fu_camera_thermal_sample(struct tb132fu_camera_thermal_snapshot *out)
  }
  mutex_lock(&camera_thermal_lock);
  if (!camera_thermal_providers[0].dev || !camera_thermal_providers[1].dev) {
-  ret = -ENODEV;
+  /* Publication can follow charger startup. Missing suppliers defer work;
+   * an incomplete/authentication-failed roster below remains a real error. */
+  ret = -EPROBE_DEFER;
   goto unlock_provider;
  }
  mutex_lock(&thermal_list_lock);
- if (thermal_pm_suspended) { ret = -EHOSTDOWN; goto unlock_zones; }
+ /* The charging POST notifier can queue work before thermal POST thaws
+  * these providers. This is known temporary readiness, not a callback I/O
+  * failure; no hardware may be read until a fresh complete sample is ready. */
+ if (thermal_pm_suspended) { ret = -EAGAIN; goto unlock_zones; }
  /* First establish the complete unique roster and authenticate every actual
   * callback before reading anything. A partial roster cannot grant a sample. */
  list_for_each_entry(tz, &thermal_tz_list, node) {

@@ -165,6 +165,17 @@ static int charge_classify(struct tb132fu_flash_supply *p)
  if (!ret && !charge_source_equal(&before, &after)) ret = -ESTALE;
  mutex_lock(&p->lock);
  p->charge.bc12_running = false;
+ /* The USB report separates detection from restoring the PHY/MAC. A
+  * normal source withdrawal must never mask that failed inverse or let
+  * AUTO acquire a successor while USB still owns the excluded data path. */
+ if (detection.inverse_error) {
+  if (!p->charge.bc12_first_error)
+   p->charge.bc12_first_error = detection.operation_error ?: ret ?: detection.inverse_error;
+  p->charge.off_error = detection.inverse_error;
+  charge_error(p,detection.operation_error ?: ret ?: detection.inverse_error);
+  supply_poison(p,detection.inverse_error);
+  ret = detection.operation_error ?: ret ?: detection.inverse_error;
+ }
  if (ret == -ETIMEDOUT && p->charge.bc12_completion_timeout &&
      detection.operation_error == -ETIMEDOUT && !detection.inverse_error &&
      detection.detector_off && detection.inverse_complete &&

@@ -1441,6 +1441,10 @@ static int charge_pump_entry(struct tb132fu_flash_supply *p, bool qualification,
   if (qualification) mutex_unlock(&p->lock);
   ret = tb132fu_fitted_pps_request(&before,true,target,1000,&after);
   if (qualification) mutex_lock(&p->lock);
+  if (after.transport_error) {
+   charge_error(p,after.transport_error);
+   ret = after.transport_error;
+  }
   if (!ret) { *stage = "PPS_ACCEPT"; ret = charge_pps_accept(p,&before,&after); }
   if (ret) return ret;
   if (!after.pps_active || after.voltage_mV != target || after.current_mA != 1000) return -EUCLEAN;
@@ -1673,7 +1677,10 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
              c->cp_ibus_ma < (int)requested_current - 50 ? 1 : 0;
  step = min(step_vbat, min(step_ibat, step_ibus));
  if (regulating) step = -1;
- if (c->thermal_max_mC >= 55000 || c->cp_ibat_ma >= 5500) step = -1;
+ /* The existing thermal admission/hold owns its55/65C hysteresis. Within
+  * that admitted range, ratcheting PPS voltage down solely for CPU warmth
+  * can violate the pump ratio even after current is already below limit. */
+ if (c->cp_ibat_ma >= 5500) step = -1;
  voltage_limit = min(c->pps.max_mV, 11000U);
  if (voltage_limit < 800 || voltage_limit - 800 < c->pps.min_mV) return -ERANGE;
  voltage_limit = (voltage_limit - 800) / 20 * 20;
@@ -1695,6 +1702,10 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
  {
   before = c->pps;
   ret = tb132fu_fitted_pps_request(&before, true, target, requested_current, &after);
+  if (after.transport_error) {
+   charge_error(p,after.transport_error);
+   ret = after.transport_error;
+  }
   if (!ret) ret = charge_pps_accept(p, &before, &after);
   if (!ret && (!after.pps_active || after.voltage_mV != target || after.current_mA != requested_current)) ret = -EUCLEAN;
   if (!ret && c->auto_enabled && !atomic_read(&c->irq_error)) c->requested = true;
@@ -2520,7 +2531,21 @@ int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
    spin_unlock_irqrestore(&p->charge.attachment_lock, flags);
   }
   if (i == 3 && (pending & BIT(3))) atomic_set(&p->charge.watchdog_event, 1);
-  if (!error && lease && ((i == 0 && (pending & 0x10)) || (i != 0 && i != 4))) {
+  if (lease && i == 0 && (pending & BIT(4))) {
+   unsigned int stat;
+   int status_error = regmap_read(p->map, 0xe0, &stat);
+   /* K52 chg_treg_evt reports the PMU's native regulation loop. This is
+    * not a critical trip; keep its hardware limit active and ACK the IRQ.
+    * A failed status read remains a real shared-bus failure. */
+   if (status_error) {
+    if (!error) error = status_error;
+   } else {
+    dev_info_ratelimited(&p->client->dev,
+     "primary thermal regulation active=%u status=%02x session=%llu\n",
+     !!(stat & BIT(4)), stat, READ_ONCE(p->charge.auto_session));
+   }
+  }
+  if (!error && lease && i != 0 && i != 4) {
    unsigned int stat0 = 0xffffffff, stat1 = 0xffffffff;
    int status_error = regmap_read(p->map, 0xe0, &stat0);
    if (!status_error) status_error = regmap_read(p->map, 0xe1, &stat1);
