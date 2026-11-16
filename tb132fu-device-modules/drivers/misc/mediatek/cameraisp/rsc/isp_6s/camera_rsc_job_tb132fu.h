@@ -321,11 +321,13 @@ static int tb132fu_rsc_access_shape(const struct RSC_Config *c,
 
 	/* SIZE.H excludes the appended APLI row. The installed HAL truncates
 	 * (RSSO_H / 2) for MV/BV: SIZE.H = 214 means RSSO_H = 215, hence 107 rows.
-	 * Preserve the existing 211..216 row/bandwidth maxima instead of rejecting
-	 * valid intermediate crop heights such as the observed rotation case 214.
+	 * The captured front recording uses SIZE.H=217 (RSSO_H=218): MV/BV need
+	 * 109 rows, and the appended APLI row ends at byte 62784. The unchanged
+	 * per-FD broker authenticates every complete span and alias below.
+	 * Keep the observed 211..217 envelope and all other mode predicates.
 	 */
 	image_rows = c->RSC_SIZE >> 16;
-	if ((c->RSC_SIZE & 0xffff) != 288 || image_rows < 211 || image_rows > 216)
+	if ((c->RSC_SIZE & 0xffff) != 288 || image_rows < 211 || image_rows > 217)
 		return -EOPNOTSUPP;
 	mv_rows = (image_rows + 1) / 2;
 	apli_delta = 288U * image_rows;
