@@ -395,17 +395,13 @@ static struct mtk_drm_gem_obj *tb132fu_gem_create_coherent(struct drm_device *de
 	struct mtk_drm_private *priv = dev->dev_private;
 	struct mtk_drm_gem_obj *gem;
 	struct device *dma_dev;
-	unsigned int flags;
 	int ret;
 
-	/* Allocation may be called below modeset/probe locks. Refuse a real
-	 * transition before ownership rather than waiting in reverse lock order.
-	 */
-	if (!tb132fu_gem_try_sleep_lock(&flags))
-		return ERR_PTR(-EBUSY);
+	if (in_atomic() || irqs_disabled())
+		return ERR_PTR(-EWOULDBLOCK);
 	gem = mtk_drm_gem_init(dev, size);
 	if (IS_ERR(gem))
-		goto unlock;
+		return gem;
 	INIT_LIST_HEAD(&gem->native_retained_node);
 	INIT_WORK(&gem->native_retire_work, tb132fu_gem_retire_work);
 	gem->native_coherent = true;
@@ -422,14 +418,11 @@ static struct mtk_drm_gem_obj *tb132fu_gem_create_coherent(struct drm_device *de
 			tb132fu_gem_retain(gem, ret);
 		else
 			tb132fu_gem_object_done(gem);
-		gem = ERR_PTR(ret);
-		goto unlock;
+		return ERR_PTR(ret);
 	}
 	gem->size = gem->base.size;
 	if (alloc_kmap)
 		gem->kvaddr = gem->cookie;
-unlock:
-	unlock_system_sleep(flags);
 	return gem;
 }
 #endif

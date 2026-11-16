@@ -5,12 +5,15 @@
 struct device;
 struct tb132fu_gem_dma_owner;
 
-/* Caller holds system_transition_mutex in process context, outside CCF,
- * DDR/PG/table locks, in the existing permanent fitted-driver lane (no manual
+/* Process context outside CCF/DDR/PG/table locks, in the existing permanent
+ * fitted-driver lane (no manual
  * driver/device unbinding). Idle ownership pins the allocation/domain records,
  * not active power. Each allocation/free separately owns MM and paired PG.
  * Negative/non-NULL owner is an actual retained transaction, not permission
  * to release its GEM object, backing or provider. No automatic retry/reset.
+ * Free additionally holds system_transition_mutex. Allocation uses the
+ * provider's real pending/active PM reservations rather than serializing
+ * healthy concurrent allocations through that global transition mutex.
  */
 int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
 	unsigned long attrs, struct tb132fu_gem_dma_owner **owner,

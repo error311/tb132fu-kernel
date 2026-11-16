@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Actual coherent GEM allocation ownership. No power reference is held while
- * an allocation is idle. Callers serialize with normal SYSTEM/reboot entry.
+ * an allocation is idle. Final release serializes with SYSTEM/reboot entry;
+ * allocation's actual pending/active provider leases block unsafe PM lowering.
  */
 #include <linux/iommu-dma.h>
 #include <linux/soc/mediatek/mtk_tb132fu_gem_dma.h>
@@ -197,7 +198,6 @@ int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
  *cpu_addr = NULL;
  *dma_handle = DMA_MAPPING_ERROR;
  if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
- lockdep_assert_held(&system_transition_mutex);
  if (!use_dma_iommu(dev) || !dev->iommu_group) return -EOPNOTSUPP;
  /* Permanent fitted consumers only. References below preserve records and
   * allocations; they do not authorize manual driver/device hot-unbinding.
