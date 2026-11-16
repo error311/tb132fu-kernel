@@ -354,6 +354,20 @@ static int tb132fu_ccu_wait(struct tb132fu_ccu_session *session, void __user *ar
 	return ret;
 }
 
+static int tb132fu_ccu_flush_log(struct tb132fu_ccu_session *session)
+{
+	struct tb132fu_ccu_driver *driver = session->driver;
+	int ret;
+
+	mutex_lock(&driver->lock);
+	if (driver->session != session || session->closing || !session->live)
+		ret = -EACCES;
+	else
+		ret = tb132fu_ccu_hw_cancel_log(driver->hardware);
+	mutex_unlock(&driver->lock);
+	return ret;
+}
+
 static long tb132fu_ccu_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct tb132fu_ccu_session *session = file->private_data;
@@ -366,6 +380,12 @@ static long tb132fu_ccu_ioctl(struct file *file, unsigned int cmd, unsigned long
 	if (!session || session->file != file || task_tgid(current) != session->owner ||
 	    !READ_ONCE(session->live) || READ_ONCE(session->closing))
 		return -EACCES;
+	/* This owner-only software cancellation must also work during failed or
+	 * powered-down cleanup. Fresh hardware admission is unrelated to waking
+	 * the log worker, and successful FLUSH_LOG does not authorize DMA release.
+	 */
+	if (cmd == CCU_IOCTL_FLUSH_LOG)
+		return tb132fu_ccu_flush_log(session);
 	if (tb132fu_camera_guard_enabled()) {
 		ret = tb132fu_camera_guard_check(session->owner);
 		if (ret)

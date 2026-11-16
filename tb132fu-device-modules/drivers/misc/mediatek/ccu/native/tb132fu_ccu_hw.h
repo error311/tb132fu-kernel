@@ -47,6 +47,8 @@ int tb132fu_ccu_hw_retired(struct tb132fu_ccu_hw *hw);
 int tb132fu_ccu_hw_destroy(struct tb132fu_ccu_hw *hw);
 int tb132fu_ccu_hw_wait_log(struct tb132fu_ccu_hw *hw, u64 *sequence,
 			   u32 *index, unsigned int timeout_ms);
+/* Cancel the HAL's log waiter only. No hardware stop or DMA-drain claim. */
+int tb132fu_ccu_hw_cancel_log(struct tb132fu_ccu_hw *hw);
 /* Main copies native user buffers into bounded kernel buffers before this. */
 int tb132fu_ccu_hw_control(struct tb132fu_ccu_hw *hw, u32 feature, u32 sensor,
 			  u32 message, const void *input, size_t input_bytes,

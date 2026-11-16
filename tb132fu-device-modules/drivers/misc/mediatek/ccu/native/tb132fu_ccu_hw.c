@@ -503,6 +503,20 @@ int tb132fu_ccu_hw_destroy(struct tb132fu_ccu_hw *hw)
 	return ret;
 }
 
+int tb132fu_ccu_hw_cancel_log(struct tb132fu_ccu_hw *hw)
+{
+	if (!hw)
+		return -ENODEV;
+	/* Lenovo FLUSH_LOG releases a userspace log worker before POWER_OFF.
+	 * Keep this cancellation separate from firmware, clocks and DMA retirement.
+	 * Main's driver lock binds it to the current owning file/session; a new
+	 * session cannot clear log_stopped until all old file operations return.
+	 */
+	WRITE_ONCE(hw->log_stopped, true);
+	wake_up_all(&hw->log_wait);
+	return 0;
+}
+
 int tb132fu_ccu_hw_wait_log(struct tb132fu_ccu_hw *hw, u64 *sequence,
 			   u32 *index, unsigned int timeout_ms)
 {
