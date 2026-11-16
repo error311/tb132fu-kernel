@@ -8,6 +8,10 @@
 
 #include <drm/drm_gem.h>
 #include <soc/mediatek/smi.h>
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include <linux/workqueue.h>
+#include <linux/soc/mediatek/mtk_tb132fu_gem_dma.h>
+#endif
 #ifdef IF_ZERO
 #include "mtk_iommu_ext.h"
 #include "pseudo_m4u.h"
@@ -38,6 +42,13 @@ struct mtk_drm_gem_obj {
 	bool sec;
 	bool is_dumb;
 	int sec_id;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct tb132fu_gem_dma_owner *native_dma_owner;
+	struct work_struct native_retire_work;
+	struct list_head native_retained_node;
+	int native_retirement_error;
+	bool native_coherent, native_drm_ref;
+#endif
 };
 
 #define to_mtk_gem_obj(x) container_of(x, struct mtk_drm_gem_obj, base)

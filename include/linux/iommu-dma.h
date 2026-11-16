@@ -43,6 +43,17 @@ size_t iommu_dma_opt_mapping_size(void);
 size_t iommu_dma_max_mapping_size(struct device *dev);
 void iommu_dma_free(struct device *dev, size_t size, void *cpu_addr,
 		dma_addr_t handle, unsigned long attrs);
+struct iommu_domain;
+struct iommu_iotlb_gather;
+/* Process context, strict DMA domain, and caller-owned device/domain/power
+ * lifetime. On failure the caller retains gather, IOVA and backing; this
+ * one-shot operation must not be retried as an ordinary DMA free.
+ */
+int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
+		dma_addr_t handle, unsigned long attrs,
+		struct iommu_iotlb_gather *gather, size_t *unmapped,
+		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
+		void *owner);
 dma_addr_t iommu_dma_map_resource(struct device *dev, phys_addr_t phys,
 		size_t size, enum dma_data_direction dir, unsigned long attrs);
 void iommu_dma_unmap_resource(struct device *dev, dma_addr_t handle,

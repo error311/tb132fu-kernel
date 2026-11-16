@@ -25,6 +25,7 @@
 #include <linux/dma-direction.h>
 #include <linux/scatterlist.h>
 #include <linux/pstore_ram.h>
+#include <linux/suspend.h>
 
 #include "mtk_drm_drv.h"
 #include "mtk_drm_gem.h"
@@ -301,9 +302,143 @@ void mtk_drm_fb_gem_release(struct drm_device *dev)
 	priv->fb_info.fb_gem = NULL;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+static DEFINE_SPINLOCK(tb132fu_gem_retained_lock);
+static LIST_HEAD(tb132fu_gem_retained);
+static unsigned int tb132fu_gem_retained_count;
+module_param_named(fitted_gem_retained, tb132fu_gem_retained_count, uint, 0444);
+
+static void tb132fu_gem_retain(struct mtk_drm_gem_obj *gem, int error)
+{
+	unsigned long flags;
+
+	/* Both a never-published constructor reference and the final zero-ref
+	 * callback own still-allocated storage. Never resurrect either kref.
+	 */
+	spin_lock_irqsave(&tb132fu_gem_retained_lock, flags);
+	if (!gem->native_retirement_error)
+		gem->native_retirement_error = error;
+	if (list_empty(&gem->native_retained_node)) {
+		list_add_tail(&gem->native_retained_node, &tb132fu_gem_retained);
+		tb132fu_gem_retained_count++;
+	}
+	spin_unlock_irqrestore(&tb132fu_gem_retained_lock, flags);
+	pr_err_ratelimited("TB132FU coherent GEM retained size=%zu error=%d\n",
+		gem->base.size, gem->native_retirement_error);
+}
+
+static void tb132fu_gem_object_done(struct mtk_drm_gem_obj *gem)
+{
+	struct drm_device *dev = gem->base.dev;
+
+	drm_gem_object_release(&gem->base);
+	if (gem->native_drm_ref)
+		drm_dev_put(dev);
+	kfree(gem);
+}
+
+static bool tb132fu_gem_try_sleep_lock(unsigned int *flags)
+{
+	if (in_atomic() || irqs_disabled())
+		return false;
+	*flags = current->flags;
+	current->flags |= PF_NOFREEZE;
+	if (mutex_trylock(&system_transition_mutex))
+		return true;
+	if (!(*flags & PF_NOFREEZE))
+		current->flags &= ~PF_NOFREEZE;
+	return false;
+}
+
+static void tb132fu_gem_retire_locked(struct mtk_drm_gem_obj *gem)
+{
+	int ret = mtk_iommu_tb132fu_gem_free(&gem->native_dma_owner);
+
+	if (ret)
+		tb132fu_gem_retain(gem, ret);
+	else
+		tb132fu_gem_object_done(gem);
+}
+
+static void tb132fu_gem_retire_work(struct work_struct *work)
+{
+	struct mtk_drm_gem_obj *gem = container_of(work, struct mtk_drm_gem_obj,
+		native_retire_work);
+	unsigned int flags = lock_system_sleep();
+
+	tb132fu_gem_retire_locked(gem);
+	unlock_system_sleep(flags);
+}
+
+static void tb132fu_gem_retire(struct mtk_drm_gem_obj *gem)
+{
+	unsigned int flags;
+
+	/* PM/reboot callers can already hold this mutex; IRQ callers cannot
+	 * acquire power. Transfer the existing zero-ref object to real process
+	 * work without blocking those callers or releasing any backing.
+	 * This queue is deliberately not freezable: its worker marks NOFREEZE
+	 * before waiting for the native system-transition exclusion.
+	 */
+	if (!tb132fu_gem_try_sleep_lock(&flags)) {
+		queue_work(system_unbound_wq, &gem->native_retire_work);
+		return;
+	}
+	tb132fu_gem_retire_locked(gem);
+	unlock_system_sleep(flags);
+}
+
+static struct mtk_drm_gem_obj *tb132fu_gem_create_coherent(struct drm_device *dev,
+		size_t size, bool alloc_kmap)
+{
+	struct mtk_drm_private *priv = dev->dev_private;
+	struct mtk_drm_gem_obj *gem;
+	struct device *dma_dev;
+	unsigned int flags;
+	int ret;
+
+	/* Allocation may be called below modeset/probe locks. Refuse a real
+	 * transition before ownership rather than waiting in reverse lock order.
+	 */
+	if (!tb132fu_gem_try_sleep_lock(&flags))
+		return ERR_PTR(-EBUSY);
+	gem = mtk_drm_gem_init(dev, size);
+	if (IS_ERR(gem))
+		goto unlock;
+	INIT_LIST_HEAD(&gem->native_retained_node);
+	INIT_WORK(&gem->native_retire_work, tb132fu_gem_retire_work);
+	gem->native_coherent = true;
+	drm_dev_get(dev);
+	gem->native_drm_ref = true;
+	gem->dma_attrs = DMA_ATTR_WRITE_COMBINE;
+	if (!alloc_kmap)
+		gem->dma_attrs |= DMA_ATTR_NO_KERNEL_MAPPING;
+	dma_dev = mtk_smmu_get_shared_device(priv->dma_dev);
+	ret = mtk_iommu_tb132fu_gem_alloc(dma_dev, gem->base.size, gem->dma_attrs,
+		&gem->native_dma_owner, &gem->cookie, &gem->dma_addr);
+	if (ret) {
+		if (gem->native_dma_owner)
+			tb132fu_gem_retain(gem, ret);
+		else
+			tb132fu_gem_object_done(gem);
+		gem = ERR_PTR(ret);
+		goto unlock;
+	}
+	gem->size = gem->base.size;
+	if (alloc_kmap)
+		gem->kvaddr = gem->cookie;
+unlock:
+	unlock_system_sleep(flags);
+	return gem;
+}
+#endif
+
 struct mtk_drm_gem_obj *mtk_drm_gem_create(struct drm_device *dev, size_t size,
 					   bool alloc_kmap)
 {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	return tb132fu_gem_create_coherent(dev, size, alloc_kmap);
+#else
 	struct mtk_drm_private *priv = dev->dev_private;
 	struct mtk_drm_gem_obj *mtk_gem;
 	struct drm_gem_object *obj;
@@ -349,6 +484,7 @@ err_gem_free:
 	drm_gem_object_release(obj);
 	kfree(mtk_gem);
 	return ERR_PTR(ret);
+#endif
 }
 
 struct mtk_drm_gem_obj *mtk_drm_gem_create_from_heap(struct drm_device *dev,
@@ -463,6 +599,13 @@ void mtk_drm_gem_free_object(struct drm_gem_object *obj)
 {
 	struct mtk_drm_gem_obj *mtk_gem = to_mtk_gem_obj(obj);
 	struct mtk_drm_private *priv = obj->dev->dev_private;
+
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (mtk_gem->native_coherent) {
+		tb132fu_gem_retire(mtk_gem);
+		return;
+	}
+#endif
 
 	tb132fu_v79_gem_log("free", &tb132fu_v79_gem_free_count,
 			    mtk_gem);

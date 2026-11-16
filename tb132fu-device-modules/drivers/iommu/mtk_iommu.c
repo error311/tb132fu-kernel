@@ -6045,6 +6045,7 @@ struct tb132fu_iommu_client {
 	unsigned int venc_memory_holds;
 	/* Allocation pin remains after hardware camera_holds retires. */
 	unsigned int camera_memory_holds;
+	unsigned int gem_memory_holds; /* Coherent allocation pin, not active power. */
 	unsigned int num_ids;
 	u32 ids[];
 };
@@ -8812,7 +8813,7 @@ static void tb132fu_iommu_k52_panel_release_device(struct device *dev)
 		if (tb132fu_vdec_iommu_client_held(client) ||
 		    client->hardware_held || client->camera_holds ||
 		    client->ccu_holds || client->venc_memory_holds ||
-		    client->camera_memory_holds) {
+		    client->camera_memory_holds || client->gem_memory_holds) {
 			mutex_unlock(&tb132fu_iommu_clients_lock);
 			panic("TB132FU K52 held first-panel client retirement");
 		}
@@ -9666,12 +9667,18 @@ EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_mdp_snapshot);
 
 int mtk_iommu_k52_first_panel_dma_ready(struct device *dev);
 
-int mtk_iommu_k52_first_panel_dma_ready(struct device *dev)
+struct tb132fu_gem_binding {
+	struct tb132fu_iommu_client *client;
+	struct device *provider;
+};
+
+static int tb132fu_panel_dma_lease(struct device *dev,
+		struct tb132fu_iommu_fault_lease *lease,
+		struct tb132fu_gem_binding *binding)
 {
 	struct tb132fu_iommu_k52_resource_stage *stage;
 	struct tb132fu_iommu_client *client;
 	struct mtk_iommu_k52_selection selection;
-	struct tb132fu_iommu_fault_lease lease;
 	struct tb132fu_iommu_domain *dom;
 	struct iommu_domain *domain;
 	u32 port;
@@ -9731,10 +9738,10 @@ int mtk_iommu_k52_first_panel_dma_ready(struct device *dev)
 	}
 	/* Real LIVE/non-retiring table-slot lease, not a metadata-only boolean. */
 	ret = tb132fu_iommu_fault_lease_enter(stage->table, selection.domain,
-					     &lease);
+					     lease);
 	if (ret)
 		goto out;
-	if (lease.domain != dom) {
+	if (lease->domain != dom) {
 		ret = -ESTALE;
 	} else if (READ_ONCE(stage->irq.poisoned) ||
 		   READ_ONCE(stage->irq.closing)) {
@@ -9745,12 +9752,38 @@ int mtk_iommu_k52_first_panel_dma_ready(struct device *dev)
 	} else {
 		ret = 0;
 	}
-	tb132fu_iommu_fault_lease_exit(&lease);
+	if (!ret && binding) {
+		if (binding->client) {
+			if (binding->client != client || !client->gem_memory_holds ||
+			    binding->provider != client->provider->data->dev)
+				ret = -ESTALE;
+		} else if (client->gem_memory_holds == UINT_MAX) {
+			ret = -EOVERFLOW;
+		} else {
+			binding->provider = get_device(client->provider->data->dev);
+			client->gem_memory_holds++;
+			binding->client = client;
+		}
+	}
+	if (ret)
+		tb132fu_iommu_fault_lease_exit(lease);
 out:
 	mutex_unlock(&tb132fu_iommu_clients_lock);
 	return ret;
 }
+int mtk_iommu_k52_first_panel_dma_ready(struct device *dev)
+{
+	struct tb132fu_iommu_fault_lease lease;
+	int ret = tb132fu_panel_dma_lease(dev, &lease, NULL);
+
+	if (!ret)
+		tb132fu_iommu_fault_lease_exit(&lease);
+	return ret;
+}
 EXPORT_SYMBOL_GPL(mtk_iommu_k52_first_panel_dma_ready);
+
+#include "tb132fu-gem-dma-retirement.inc"
+
 
 /* Software and live-table lease observation only. Caller retains the exact
  * pseudo consumer and its provider; this never acquires power or permits DMA.

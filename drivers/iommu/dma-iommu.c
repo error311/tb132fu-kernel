@@ -37,6 +37,7 @@
 
 #include "dma-iommu.h"
 #include "iommu-pages.h"
+#include "../../kernel/dma/debug.h"
 
 struct iommu_dma_msi_page {
 	struct list_head	list;
@@ -1630,6 +1631,63 @@ void iommu_dma_free(struct device *dev, size_t size, void *cpu_addr,
 	__iommu_dma_unmap(dev, handle, size);
 	__iommu_dma_free(dev, size, cpu_addr);
 }
+
+int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
+		dma_addr_t handle, unsigned long attrs,
+		struct iommu_iotlb_gather *gather, size_t *unmapped,
+		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
+		void *owner)
+{
+	struct iommu_domain *domain;
+	struct iommu_dma_cookie *cookie;
+	struct iova_domain *iovad;
+	dma_addr_t end;
+	size_t aligned;
+	int ret;
+
+	if (!dev || !size || !cpu_addr || !gather || !unmapped || !sync || !owner)
+		return -EINVAL;
+	*unmapped = 0;
+	if (in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	if (!use_dma_iommu(dev))
+		return -EOPNOTSUPP;
+#ifdef CONFIG_DMA_DECLARE_COHERENT
+	/* dma_alloc_attrs can bypass the IOMMU allocator for a declared pool. */
+	if (dev->dma_mem)
+		return -EOPNOTSUPP;
+#endif
+	domain = iommu_get_dma_domain(dev);
+	if (!domain || domain->type != IOMMU_DOMAIN_DMA || !domain->iova_cookie)
+		return -EOPNOTSUPP;
+	cookie = domain->iova_cookie;
+	if (cookie->type != IOMMU_DMA_IOVA_COOKIE || READ_ONCE(cookie->fq_domain))
+		return -EOPNOTSUPP;
+	iovad = &cookie->iovad;
+	if (iova_offset(iovad, handle) ||
+	    check_add_overflow(size, iova_mask(iovad), &aligned))
+		return -ERANGE;
+	aligned &= ~iova_mask(iovad);
+	if (!aligned || check_add_overflow(handle, (dma_addr_t)aligned - 1, &end) ||
+	    handle < domain->geometry.aperture_start || end > domain->geometry.aperture_end)
+		return -ERANGE;
+	iommu_iotlb_gather_init(gather);
+	*unmapped = iommu_unmap_fast(domain, handle, aligned, gather);
+	if (*unmapped != aligned)
+		return -EIO;
+	ret = sync(domain, gather, owner);
+	if (ret)
+		return ret;
+	/* Strict retirement must not discard an unexpected deferred page list. */
+	if (gather->queued || !list_empty(&gather->freelist) ||
+	    iommu_get_dma_domain(dev) != domain || domain->iova_cookie != cookie)
+		return -ESTALE;
+	iommu_dma_free_iova(cookie, handle, aligned, gather);
+	debug_dma_free_coherent(dev, size, cpu_addr, handle);
+	__iommu_dma_free(dev, size, cpu_addr);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(iommu_dma_free_checked);
 
 static void *iommu_dma_alloc_pages(struct device *dev, size_t size,
 		struct page **pagep, gfp_t gfp, unsigned long attrs)
