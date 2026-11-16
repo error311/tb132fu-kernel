@@ -33,7 +33,7 @@
 #include <linux/dma-buf.h>
 #ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
 #include <linux/suspend.h>
-#include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/soc/mediatek/mtk_tb132fu_gem_dma.h>
 #endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
