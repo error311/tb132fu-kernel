@@ -309,27 +309,25 @@ static int tb132fu_rsc_access_put(struct tb132fu_rsc_access *access, bool retire
  * RSCNode::prepareRSCEnqueData sets MV {ceil(ceil(W/2)/7)*16, RSSO_H/2} and
  * BV {W/2, RSSO_H/2}, retaining their image buffers through the real callback.
  * The checked lengths below include complete row padding/burst envelopes.
- * Admit only the captured front/rear 8-bit transactions and fixed tunables;
- * a new format/geometry/profile requires its own complete access contract.
+ * Keep the captured front/rear 8-bit width, row envelope and fixed tunables.
+ * RSSO crop rounding can vary by one row during reconfiguration. Derive each
+ * role span from that height; formats/widths or heights outside this validated
+ * envelope still require their own complete access contract.
  */
 static int tb132fu_rsc_access_shape(const struct RSC_Config *c,
 				  struct tb132fu_rsc_access *a)
 {
 	u32 image_rows, mv_rows, apli_delta;
 
-	/* SIZE.H excludes the appended APLI row. Keep the captured
-	 * geometries explicit; front lengths and all role policies stay exact.
+	/* SIZE.H excludes the appended APLI row. The installed HAL truncates
+	 * (RSSO_H / 2) for MV/BV: SIZE.H = 214 means RSSO_H = 215, hence 107 rows.
+	 * Preserve the existing 211..216 row/bandwidth maxima instead of rejecting
+	 * valid intermediate crop heights such as the observed rotation case 214.
 	 */
-	if (c->RSC_SIZE == 0x00d80120) {
-		image_rows = 216; mv_rows = 108;
-	} else if (c->RSC_SIZE == 0x00d30120) {
-		image_rows = 211; mv_rows = 106;
-	} else if (c->RSC_SIZE == 0x00d50120) {
-		/* Captured rear video: RSSO 288x214, appended row at 61344. */
-		image_rows = 213; mv_rows = 107;
-	} else {
+	image_rows = c->RSC_SIZE >> 16;
+	if ((c->RSC_SIZE & 0xffff) != 288 || image_rows < 211 || image_rows > 216)
 		return -EOPNOTSUPP;
-	}
+	mv_rows = (image_rows + 1) / 2;
 	apli_delta = 288U * image_rows;
 	if (c->RSC_CTRL != 0x14320d ||
 	    c->RSC_IMGI_C_STRIDE != 288 ||
@@ -385,8 +383,12 @@ static int tb132fu_rsc_access_get(const struct RSC_Config *c,
 	int ret;
 
 	ret = tb132fu_rsc_access_shape(c, a);
-	if (ret)
+	if (ret) {
+		dev_info_ratelimited(tb132fu_rsc_dev,
+			"RSC access shape rejected ret=%d size=%#x ctrl=%#x owner_tgid=%d; no DMA submission\n",
+			ret, c->RSC_SIZE, c->RSC_CTRL, pid_nr(tb132fu_rsc_owner));
 		return ret;
+	}
 	ret = mtk_smi_tb132fu_rsc_dma_client(tb132fu_rsc_dev,
 			tb132fu_rsc_smi, TB132FU_RSC_IOVA_PORT, &client);
 	if (ret)
