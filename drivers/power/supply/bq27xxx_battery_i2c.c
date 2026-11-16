@@ -236,13 +236,16 @@ static int tb132fu_flash_battery_decode(struct tb132fu_flash_battery_sample *out
  return 0;
 }
 
-int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out)
+int tb132fu_flash_battery_sample_classified(struct tb132fu_flash_battery_sample *out,
+ bool *stale_elapsed)
 {
  struct bq27xxx_device_info *di;
  int flags, temp, volt, raw_current, soc, after, ret;
  const u64 budget_ns = 100 * NSEC_PER_MSEC;
  const char *phase = "flags";
 
+ if (stale_elapsed)
+  *stale_elapsed = false;
  if (!out)
   return -EINVAL;
  memset(out, 0, sizeof(*out));
@@ -287,6 +290,8 @@ finished:
    * the existing retry/checked-OFF path; it is not an I2C transaction fault.
    * Keep the100ms freshness bound and every real bus error unchanged. */
   phase = "elapsed"; ret = -EAGAIN;
+  if (stale_elapsed)
+   *stale_elapsed = true;
   dev_warn_ratelimited(di->dev, "charge gauge stale sample elapsed_ns=%llu budget_ns=%llu\n",
    (unsigned long long)(out->finished_ns - out->started_ns),
    (unsigned long long)budget_ns);
@@ -300,6 +305,11 @@ unlock_di:
 unlock:
  mutex_unlock(&tb132fu_flash_battery_lock);
  return ret;
+}
+
+int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out)
+{
+ return tb132fu_flash_battery_sample_classified(out, NULL);
 }
 
 

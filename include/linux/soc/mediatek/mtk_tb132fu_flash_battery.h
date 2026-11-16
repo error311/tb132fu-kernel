@@ -18,12 +18,23 @@ struct tb132fu_flash_battery_sample {
 #if IS_BUILTIN(CONFIG_BATTERY_BQ27XXX_I2C) && \
  IS_BUILTIN(CONFIG_MTK_TB132FU_MT6360_TORCH)
 int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out);
+/* Same transaction and field-validity contract. stale_elapsed is false on
+ * entry and on every bus/auth/decode error. It is true only when all reads
+ * and decode succeeded but the completed observation exceeded100ms. That
+ * separate provenance may authorize a bounded new observation, never use of
+ * the rejected sample's fields as health evidence.
+ */
+int tb132fu_flash_battery_sample_classified(struct tb132fu_flash_battery_sample *out,
+ bool *stale_elapsed);
 /* Read the fitted pack's existing charging-voltage model. This never writes
  * model/data memory; callers retain any lower thermal/charger ceiling. */
 int tb132fu_flash_battery_charge_voltage(int *uV);
 #else
 static inline int tb132fu_flash_battery_sample(struct tb132fu_flash_battery_sample *out)
 { return -EOPNOTSUPP; }
+static inline int tb132fu_flash_battery_sample_classified(
+ struct tb132fu_flash_battery_sample *out, bool *stale_elapsed)
+{ if (stale_elapsed) *stale_elapsed = false; return -EOPNOTSUPP; }
 static inline int tb132fu_flash_battery_charge_voltage(int *uV)
 { return -EOPNOTSUPP; }
 #endif
