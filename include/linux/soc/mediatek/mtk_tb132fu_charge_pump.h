@@ -47,14 +47,20 @@ int tb132fu_charge_pump_emergency_off(void);
  * belongs to checked-OFF entry; active voltage follows the accepted contract.
  * Main OFF, verified CP switching, cancellable quiet9s and actual WD inverse.
  * Finish captures expiry before any restoration. Commit additionally requires
- * checked CP OFF and an authenticated, physically observed return to5V. */
+ * checked CP OFF and an authenticated, physically observed return to5V.
+ * source_recheck is true only for a fully read, otherwise safe low-input
+ * rejection after expected WD expiry. It never qualifies the failed sample;
+ * caller may examine the canonical source only after local OFF and quiet-gate
+ * retirement. Identity, raw I/O, native fault and initializer errors leave it
+ * false, even if their errno equals the input-state rejection. */
 int tb132fu_charge_pump_watchdog_arm(u64 session, u64 owner_epoch,
                                   u64 generation, u32 voltage_mV,
                                   u32 current_mA, u64 *armed_ns,
                                   struct tb132fu_charge_pump_sample *started);
 int tb132fu_charge_pump_watchdog_finish(u64 session, u64 owner_epoch,
                                      u64 generation,
-                                     struct tb132fu_charge_pump_sample *expired);
+                                     struct tb132fu_charge_pump_sample *expired,
+                                     bool *source_recheck);
 int tb132fu_charge_pump_watchdog_commit(u64 session, u64 owner_epoch,
                                      u64 generation, u64 deadline_ns,
                                      struct tb132fu_charge_pump_sample *returned);

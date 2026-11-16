@@ -2886,6 +2886,39 @@ static int charge_cp_qualification_admit(struct tb132fu_flash_supply *p)
  mutex_unlock(&p->lock); return ret;
 }
 
+/* This is rejection-only classification after local OFF and the quiet gate
+ * have retired. A TCPM worker may hold its locks while waiting for that gate,
+ * so no canonical source read is allowed earlier in the WD transaction.
+ * Qualification has no classified AUTO owner yet; compare the exact saved
+ * PPS contract rather than using charge_same_source's production admission.
+ */
+static int charge_cp_wd_source_recheck(struct tb132fu_flash_supply *p,
+ const struct tb132fu_pps_snapshot *accepted)
+{
+ struct tb132fu_pps_snapshot observed = {};
+ int ret;
+
+ lockdep_assert_held(&p->lock);
+ ret = tb132fu_fitted_pps_snapshot(&observed);
+ if (observed.transport_error) {
+  /* Raw I/O remains fatal even when its errno also names a source wait. */
+  charge_error(p,observed.transport_error);
+  return observed.transport_error;
+ }
+ if (!ret && (!charge_source_equal(&observed.source,&accepted->source) ||
+     !charge_pps_origin_equal(&observed,accepted) ||
+     observed.pd != accepted->pd || observed.pps_supported != accepted->pps_supported ||
+     observed.pps_active != accepted->pps_active ||
+     observed.voltage_mV != accepted->voltage_mV || observed.current_mA != accepted->current_mA ||
+     observed.min_mV != accepted->min_mV || observed.max_mV != accepted->max_mV ||
+     observed.max_mA != accepted->max_mA)) ret=-ESTALE;
+ dev_info(&p->client->dev,
+  "CP WD source recheck result=%d session=%llu old_epoch=%llu old_generation=%llu observed_epoch=%llu observed_generation=%llu; failed proof remains unqualified\n",
+  ret,p->charge.auto_session,accepted->source.owner_epoch,accepted->source.generation,
+  observed.source.owner_epoch,observed.source.generation);
+ return charge_source_transition(&observed,ret) ? ret : -EHWPOISON;
+}
+
 /* Only after both chargers are checked OFF and the quiet gate has retired.
  * This authenticates the source exit; charge_hz_restore() still requires a
  * fresh paired fixed-5V ADC observation before withdrawing the owned PMU HZ.
@@ -2902,6 +2935,7 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
  u64 armed_ns=0, session, epoch, generation, quiet_since, first_ns=0, cleanup_start;
  int ret=0, inverse=0, test_stop=0;
  bool irq_quiet=false, gated=false, returned=false, source_changed=false, watchdog_unsupported=false, pending=false;
+ bool source_recheck=false;
  const char *stage="OFF";
  mutex_lock(&p->lock);
  if (p->dead || p->poisoned || c->stopping || c->pm_preparing || c->error || c->qualifying || c->pc_limited ||
@@ -2952,7 +2986,8 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
  }
  if (!ret) { stage="WD_RECOVERY"; ret=tb132fu_charge_bus_recovery(); }
  if (!ret) {
-  stage="WD_FINISH"; ret=tb132fu_charge_pump_watchdog_finish(session,epoch,generation,&s);
+  memset(&s,0,sizeof(s));
+  stage="WD_FINISH"; ret=tb132fu_charge_pump_watchdog_finish(session,epoch,generation,&s,&source_recheck);
   watchdog_unsupported=ret == -EOPNOTSUPP;
  }
  cleanup_start=ktime_get_boottime_ns();
@@ -2985,6 +3020,18 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
   if (!inverse) inverse=irq_inverse;
   if (!irq_inverse) irq_quiet=false;
  }
+ /* Preserve the first WD_FINISH rejection above. Only its typed low-input
+  * case can become a source wait, and only after actual local OFF, gate
+  * retirement and IRQ restoration. No health or WD proof is published.
+  * The ordinary joint source/HZ inverse below must still finish or retain
+  * its pending ownership before a successor can be admitted. */
+ if (!inverse && !test_stop && gated && ret == -EHWPOISON && source_recheck &&
+     c->auto_enabled && c->auto_pending && !c->error && !p->poisoned && !p->dead &&
+     !c->stopping && !c->pm_preparing && !atomic_read(&c->irq_error) &&
+     !atomic_read(&c->qualification_cancel) &&
+     ktime_get_boottime_ns() < c->qualification_deadline_ns &&
+     ktime_get_boottime_ns() < charge_auto_until(c))
+  ret=charge_cp_wd_source_recheck(p,&before);
  if (!inverse)
   inverse=charge_joint_stop_mode(p,true,initial,&before,&returned,&source_changed);
  pending=charge_inverse_pending(p,inverse);

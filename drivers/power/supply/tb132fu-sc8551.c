@@ -459,14 +459,19 @@ int tb132fu_charge_pump_watchdog_arm(u64 session, u64 epoch,
 out: mutex_unlock(&pump_lock); return ret;
 }
 int tb132fu_charge_pump_watchdog_finish(u64 session, u64 epoch, u64 generation,
-                                      struct tb132fu_charge_pump_sample *expired)
+                                      struct tb132fu_charge_pump_sample *expired,
+                                      bool *source_recheck)
 {
  struct tb132fu_charge_pump_sample s;
  struct tb132fu_sc8551 *p;
  u64 quiet;
  u8 watchdog, control, status;
  int ret;
- if (!expired) return -EINVAL;
+ if (!expired || !source_recheck) return -EINVAL;
+ /* Provenance is false on every incomplete read, identity, expiry or
+  * initializer error. The caller must not infer it from an errno or reuse
+  * the earlier WD_ARM sample after a failed finish. */
+ *source_recheck = false;
  mutex_lock(&pump_lock); p=fitted_pump;
  if (!p) { ret=-ENODEV; goto out; }
  ret=pump_identity(p,session,epoch,generation); if (ret) goto out;
@@ -493,6 +498,24 @@ int tb132fu_charge_pump_watchdog_finish(u64 session, u64 epoch, u64 generation,
      p->activation_voltage_mV < 7000 || p->activation_voltage_mV > 11000 ||
      p->activation_current_mA != 1000 ||
      abs(s.vbus_mv - (int)p->activation_voltage_mV) > 500) {
+  /* The expected watchdog has already stopped the pump. A fully read,
+   * fault-free low-input observation may instead describe withdrawal of
+   * the PPS source during the quiet window. This is still a failed proof:
+   * only the primary may recheck the saved source AFTER local OFF and
+   * release of the quiet gate, never from inside this transaction. */
+  *source_recheck = !s.enabled && !s.switching &&
+   !(s.faults & ~BIT(24)) && !s.vbus_error_high &&
+   s.vbat_mv >= 3500 && s.vbat_mv < 4450 &&
+   s.ibus_ma >= 0 && s.ibus_ma <= 1100 &&
+   s.ibat_ma >= 0 && s.ibat_ma <= 2200 &&
+   p->activation_voltage_mV >= 7000 && p->activation_voltage_mV <= 11000 &&
+   p->activation_current_mA == 1000 &&
+   s.vbus_mv >= 0 && s.vbus_mv < (int)p->activation_voltage_mV;
+  dev_err(&p->client->dev,
+   "WD finish rejected session=%llu epoch=%llu generation=%llu wd=%02x control=%02x status=%02x faults=%08x enabled=%u switching=%u ratio_low=%u ratio_high=%u vbus_mv=%d vbat_mv=%d ibus_ma=%d ibat_ma=%d contract_mv=%u contract_ma=%u source_recheck=%u\n",
+   session,epoch,generation,watchdog,control,status,s.faults,s.enabled,s.switching,
+   s.vbus_error_low,s.vbus_error_high,s.vbus_mv,s.vbat_mv,s.ibus_ma,s.ibat_ma,
+   p->activation_voltage_mV,p->activation_current_mA,*source_recheck);
   ret=-EHWPOISON; goto out;
  }
  *expired=s;
