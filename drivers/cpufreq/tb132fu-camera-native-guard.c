@@ -2730,11 +2730,10 @@ static int guard_status_show(struct seq_file *m, void *unused)
 	error = guard_torch.error; pending = guard_torch.pending;
 	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
 
-	seq_printf(m, "enabled=%u phase=%u ready=%u error=%d owner=%d generation=%llu deadline_ns=%llu cpu_ns=%llu thermal_ns=%llu max_mC=%d snapshot_ret=%d dead_cleanup_error=%d\n",
+	seq_printf(m, "enabled=%u phase=%u ready=%u error=%d owner=%d generation=%llu deadline_ns=%llu cpu_ns=%llu thermal_ns=%llu max_mC=%d snapshot_ret=%d\n",
 		s.enabled, s.phase, s.ready, s.error, s.owner_tgid,
 		s.generation, s.deadline_ns, s.cpu_sample_ns,
-		s.thermal_sample_ns, s.max_mC, ret,
-		READ_ONCE(guard_dead_camera_cleanup_error));
+		s.thermal_sample_ns, s.max_mC, ret);
 	seq_printf(m, "torch_owner=%d torch_generation=%llu torch_tickets=%u torch_pending=%u torch_error=%d\n",
 		owner, generation, tickets, pending, error);
 	return 0;
