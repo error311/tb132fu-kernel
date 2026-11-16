@@ -148,7 +148,16 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_3);
 
 	/* resume frequency */
-	mtk_common_gpufreq_commit(g_curFreqID);
+	{
+		int ret = mtk_common_gpufreq_commit(g_curFreqID);
+
+		/* Power is owned but not proved retired on failure. Return to the
+		 * Mali PM owner, which has the lock needed for fault notification;
+		 * do not turn a failed DVFS resume into GPU-ready success.
+		 */
+		if (ret < 0)
+			return ret;
+	}
 
 	gpu_dvfs_status_footprint(GPU_DVFS_STATUS_STEP_4);
 

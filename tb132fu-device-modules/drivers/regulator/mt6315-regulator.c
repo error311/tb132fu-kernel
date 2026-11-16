@@ -112,16 +112,21 @@ static int mt6315_regulator_get_voltage_sel(struct regulator_dev *rdev)
 	int ret = 0, reg_addr = 0, reg_val = 0, reg_en = 0;
 
 	info = container_of(rdev->desc, struct mt6315_regulator_info, desc);
-	ret = regmap_read(rdev->regmap, info->da_reg, &reg_en);
-	if (ret != 0) {
-		dev_notice(&rdev->dev, "Failed to get enable reg: %d\n", ret);
-		return ret;
+	/* MT6893's fitted K52 provider reads the DA selector directly, including
+	 * disabled/probe callers. Do not add a preliminary DA-enable transaction
+	 * or silently substitute the programmed selector after its failure.
+	 * The actual selector read below still propagates every transport error.
+	 */
+	reg_addr = info->da_vsel_reg;
+	if (!IS_ENABLED(CONFIG_MTK_PLAT_POWER_6893)) {
+		ret = regmap_read(rdev->regmap, info->da_reg, &reg_en);
+		if (ret != 0) {
+			dev_notice(&rdev->dev, "Failed to get enable reg: %d\n", ret);
+			return ret;
+		}
+		if (!(reg_en & info->qi))
+			reg_addr = rdev->desc->vsel_reg;
 	}
-
-	if (reg_en & info->qi)
-		reg_addr = info->da_vsel_reg;
-	else
-		reg_addr = rdev->desc->vsel_reg;
 
 	ret = regmap_read(rdev->regmap, reg_addr, &reg_val);
 	if (ret != 0) {

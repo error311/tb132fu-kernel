@@ -693,6 +693,7 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 	unsigned long flags_m = 0;
 	unsigned int opc_u32 = 0, sid_u32 = 0, bc_u32 = 0, addr_u32 = 0;
 	int swinf_err = 0;
+	u32 completed_status = 0;
 
 	/* Check for argument validation. */
 	if (sid & ~(0xf))
@@ -757,13 +758,21 @@ static int pmif_spmi_read_cmd(struct spmi_controller *ctrl, u8 opc, u8 sid,
 		return ret;
 	}
 
-	swinf_err = GET_SWINF_ERR(data);
+	completed_status = data;
+	swinf_err = GET_SWINF_ERR(completed_status);
 
 	data = pmif_readl(arb->pmif_base[spmidev[sid].path], arb, inf_reg->rdata);
 	memcpy(buf, &data, (bc & 3) + 1);
 	pmif_writel(arb->pmif_base[spmidev[sid].path], arb, 1, inf_reg->ch_rdy);
 
 	if (swinf_err) {
+		/* Keep the completed-transfer error. Report only the status already
+		 * sampled under this owner, never an extra debug-register read or
+		 * the returned data payload. Valid clear above still retires it.
+		 */
+		dev_err_ratelimited(&ctrl->dev,
+			"SWINF read error sid=%u addr=%#x opc=%u len=%zu status=%#x\n",
+			sid, addr, opc, len, completed_status);
 		raw_spin_unlock_irqrestore(&arb->lock_m, flags_m);
 		return -EIO;
 	}

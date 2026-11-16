@@ -107,6 +107,7 @@ static unsigned int __gpufreq_get_fmeter_fgpu(void);
 static unsigned int __gpufreq_get_real_fgpu(void);
 static unsigned int __gpufreq_get_real_vgpu(void);
 static unsigned int __gpufreq_get_real_vsram(void);
+static int __gpufreq_read_voltage(struct regulator *reg, unsigned int *voltage);
 static unsigned int __gpufreq_get_vsram_by_vgpu(unsigned int vgpu);
 // static unsigned int __gpufreq_get_real_fstack(void);
 // static unsigned int __gpufreq_get_real_vstack(void);
@@ -119,7 +120,7 @@ static int __gpufreq_mtcmos_control(enum gpufreq_power_state power);
 static int __gpufreq_buck_control(enum gpufreq_power_state power);
 /* init function */
 static unsigned int __gpufreq_bringup(void);
-static void __gpufreq_init_opp_idx(void);
+static int __gpufreq_init_opp_idx(void);
 static void __gpufreq_init_shader_present(void);
 static void __gpufreq_segment_adjustment(struct platform_device *pdev);
 static int __gpufreq_init_opp_table(struct platform_device *pdev);
@@ -947,6 +948,13 @@ int __gpufreq_generic_commit_gpu(
 	}
 
 	mutex_lock(&gpufreq_lock_gpu);
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	/* A failed physical transition is not an ordinary disabled-DVFS no-op. */
+	ret = tb132fu_gpufreq_power_error();
+	if (ret)
+		goto done_unlock;
+#endif
 
 	/* check dvfs state */
 	if (g_dvfs_state & ~key) {
@@ -2007,6 +2015,7 @@ static int __gpufreq_freq_scale_gpu(
 	unsigned int pcw = 0;
 	unsigned int pll = 0;
 	unsigned int parking = false;
+	unsigned int measured_freq;
 	int ret = GPUFREQ_SUCCESS;
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
@@ -2025,6 +2034,7 @@ static int __gpufreq_freq_scale_gpu(
 	pcw = __gpufreq_calculate_pcw(freq_new, target_posdiv);
 	if (!pcw) {
 		GPUFREQ_LOGE("invalid pcw: %d", pcw);
+		ret = GPUFREQ_EINVAL;
 		goto done;
 	}
 	pll = (0x80000000) | (target_posdiv << POSDIV_SHIFT) | pcw;
@@ -2063,17 +2073,20 @@ static int __gpufreq_freq_scale_gpu(
 #if IS_ENABLED(CONFIG_MTK_FREQ_HOPPING)
 		ret = mt_dfs_general_pll(MFGPLL_FH_PLL, pcw);
 		if (unlikely(ret)) {
-			__gpufreq_abort(GPUFREQ_FHCTL_EXCEPTION,
-				"fail to hopping pcw: 0x%x (%d)", pcw, ret);
+			GPUFREQ_LOGE("fail to hopping pcw: 0x%x (%d)", pcw, ret);
 			goto done;
 		}
 #endif
 	}
 
-	g_gpu.cur_freq = __gpufreq_get_real_fgpu();
-	if (unlikely(g_gpu.cur_freq != freq_new))
-		__gpufreq_abort("inconsistent scaled Fgpu, cur_freq: %d, target_freq: %d",
-			g_gpu.cur_freq, freq_new);
+	measured_freq = __gpufreq_get_real_fgpu();
+	if (unlikely(measured_freq != freq_new)) {
+		GPUFREQ_LOGE("inconsistent scaled Fgpu, observed: %u, target: %u",
+			measured_freq, freq_new);
+		ret = -EUCLEAN;
+		goto done;
+	}
+	g_gpu.cur_freq = measured_freq;
 
 	GPUFREQ_LOGD("Fgpu: %d, pcw: 0x%x, pll: 0x%08x, parking: %d",
 		g_gpu.cur_freq, pcw, pll, parking);
@@ -2081,6 +2094,14 @@ static int __gpufreq_freq_scale_gpu(
 	/* todo: GED log buffer (gpufreq_pr_logbuf) */
 
 done:
+	if (ret) {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		/* Admission closes without inventing clock/rail retirement. The
+		 * existing Mali error consumers retain jobs and their backing.
+		 */
+		tb132fu_gpufreq_fault(ret);
+#endif
+	}
 	GPUFREQ_TRACE_END();
 
 	return ret;
@@ -2134,6 +2155,7 @@ static int __gpufreq_volt_scale_gpu(
 	unsigned int t_settle_vgpu = 0;
 	unsigned int t_settle_vsram = 0;
 	unsigned int t_settle = 0;
+	unsigned int measured_vgpu, measured_vsram;
 	int ret = GPUFREQ_SUCCESS;
 
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
@@ -2162,7 +2184,7 @@ static int __gpufreq_volt_scale_gpu(
 				vsram_new * 10,
 				VSRAM_MAX_VOLT * 10 + 125);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to set VSRAM (%d)", ret);
+			GPUFREQ_LOGE("fail to set VSRAM (%d)", ret);
 			goto done;
 		}
 
@@ -2173,7 +2195,7 @@ static int __gpufreq_volt_scale_gpu(
 				 g_gpu.working_table[tb132fu_flash_gpu_hw_index].volt * 10 :
 				 VGPU_MAX_VOLT * 10 + 125));
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to set VGPU (%d)", ret);
+			GPUFREQ_LOGE("fail to set VGPU (%d)", ret);
 			goto done;
 		}
 	} else if (vgpu_new < vgpu_old) {
@@ -2192,7 +2214,7 @@ static int __gpufreq_volt_scale_gpu(
 				 g_gpu.working_table[tb132fu_flash_gpu_hw_index].volt * 10 :
 				 VGPU_MAX_VOLT * 10 + 125));
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to set VGPU (%d)", ret);
+			GPUFREQ_LOGE("fail to set VGPU (%d)", ret);
 			goto done;
 		}
 
@@ -2201,7 +2223,7 @@ static int __gpufreq_volt_scale_gpu(
 				vsram_new * 10,
 				VSRAM_MAX_VOLT * 10 + 125);
 		if (unlikely(ret)) {
-			__gpufreq_abort("fail to set VSRAM (%d)", ret);
+			GPUFREQ_LOGE("fail to set VSRAM (%d)", ret);
 			goto done;
 		}
 	} else {
@@ -2214,15 +2236,23 @@ static int __gpufreq_volt_scale_gpu(
 		t_settle_vgpu : t_settle_vsram;
 	udelay(t_settle);
 
-	g_gpu.cur_volt = __gpufreq_get_real_vgpu();
-	if (unlikely(g_gpu.cur_volt != vgpu_new))
-		__gpufreq_abort("inconsistent scaled Vgpu, cur_volt: %d, target_volt: %d, vgpu_old: %d",
-			g_gpu.cur_volt, vgpu_new, vgpu_old);
-
-	g_gpu.cur_vsram = __gpufreq_get_real_vsram();
-	if (unlikely(g_gpu.cur_vsram != vsram_new))
-		__gpufreq_abort("inconsistent scaled Vsram, cur_vsram: %d, target_vsram: %d, vsram_old: %d",
-			g_gpu.cur_vsram, vsram_new, vsram_old);
+	ret = __gpufreq_read_voltage(g_pmic->reg_vgpu, &measured_vgpu);
+	if (ret)
+		goto done;
+	ret = __gpufreq_read_voltage(g_pmic->reg_vsram, &measured_vsram);
+	if (ret)
+		goto done;
+	if (unlikely(measured_vgpu != vgpu_new || measured_vsram != vsram_new)) {
+		GPUFREQ_LOGE("inconsistent scaled rails, Vgpu: %u/%u, Vsram: %u/%u",
+			measured_vgpu, vgpu_new, measured_vsram, vsram_new);
+		ret = -EUCLEAN;
+		goto done;
+	}
+	/* Publish a coherent measured pair only after both reads and both
+	 * target checks succeed. A negative regulator errno is never a voltage.
+	 */
+	g_gpu.cur_volt = measured_vgpu;
+	g_gpu.cur_vsram = measured_vsram;
 
 	/* todo: GED log buffer (gpufreq_pr_logbuf) */
 
@@ -2230,6 +2260,15 @@ static int __gpufreq_volt_scale_gpu(
 		g_gpu.cur_volt, g_gpu.cur_vsram, t_settle);
 
 done:
+	if (ret) {
+		GPUFREQ_LOGE("voltage transition failed (%d); measured state unpublished", ret);
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+		/* No PM callback under gpufreq/GED locks and no uncertain supplier
+		 * withdrawal. Existing Mali fault admission/retention observes this.
+		 */
+		tb132fu_gpufreq_fault(ret);
+#endif
+	}
 	GPUFREQ_TRACE_END();
 
 	return ret;
@@ -2273,11 +2312,13 @@ done:
 /*
  * API: set first OPP idx by init config
  */
-static void __gpufreq_init_opp_idx(void)
+static int __gpufreq_init_opp_idx(void)
 {
 	struct gpufreq_opp_info *opp_table = g_gpu.working_table;
 	unsigned int cur_freq = 0;
+	unsigned int measured_vgpu, measured_vsram;
 	int oppidx = 0;
+	int ret;
 
 	GPUFREQ_TRACE_START();
 
@@ -2303,10 +2344,16 @@ static void __gpufreq_init_opp_idx(void)
 		}
 	}
 
+	ret = __gpufreq_read_voltage(g_pmic->reg_vgpu, &measured_vgpu);
+	if (ret)
+		goto failed;
+	ret = __gpufreq_read_voltage(g_pmic->reg_vsram, &measured_vsram);
+	if (ret)
+		goto failed;
 	g_gpu.cur_oppidx = oppidx;
 	g_gpu.cur_freq = cur_freq;
-	g_gpu.cur_volt = __gpufreq_get_real_vgpu();
-	g_gpu.cur_vsram = __gpufreq_get_real_vsram();
+	g_gpu.cur_volt = measured_vgpu;
+	g_gpu.cur_vsram = measured_vsram;
 
 	if (!__gpufreq_dvfs_enable()) {
 		g_dvfs_state = DVFS_DISABLE;
@@ -2315,7 +2362,9 @@ static void __gpufreq_init_opp_idx(void)
 			GPUFREQ_LOGI("dvfs state: 0x%x, custom init OPP index: %d",
 				g_dvfs_state, oppidx);
 
-			__gpufreq_generic_commit_gpu(oppidx, DVFS_DISABLE);
+			ret = __gpufreq_generic_commit_gpu(oppidx, DVFS_DISABLE);
+			if (ret)
+				goto failed;
 		} else {
 			GPUFREQ_LOGI("dvfs state: 0x%x, disable dvfs",
 				g_dvfs_state);
@@ -2326,10 +2375,21 @@ static void __gpufreq_init_opp_idx(void)
 		GPUFREQ_LOGI("dvfs state: 0x%x, init OPP index: %d",
 			g_dvfs_state, oppidx);
 
-		__gpufreq_generic_commit_gpu(oppidx, DVFS_FREE);
+		ret = __gpufreq_generic_commit_gpu(oppidx, DVFS_FREE);
+		if (ret)
+			goto failed;
 	}
 
 	GPUFREQ_TRACE_END();
+	return 0;
+
+failed:
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_MCUPM_OWNER)
+	tb132fu_gpufreq_fault(ret);
+#endif
+	GPUFREQ_LOGE("initial operating-point transaction failed (%d)", ret);
+	GPUFREQ_TRACE_END();
+	return ret;
 }
 
 static unsigned int __gpufreq_get_fmeter_fgpu(void)
@@ -2367,15 +2427,35 @@ static unsigned int __gpufreq_get_real_fgpu(void)
 /*
  * API: get real current vsram from regulator (mV * 100)
  */
+static int __gpufreq_read_voltage(struct regulator *reg, unsigned int *voltage)
+{
+	int enabled, voltage_uV;
+
+	if (!voltage || IS_ERR_OR_NULL(reg))
+		return IS_ERR(reg) ? PTR_ERR(reg) : -ENODEV;
+	enabled = regulator_is_enabled(reg);
+	if (enabled < 0)
+		return enabled;
+	if (!enabled)
+		return -EHOSTDOWN;
+	voltage_uV = regulator_get_voltage(reg);
+	if (voltage_uV < 0)
+		return voltage_uV;
+	if (!voltage_uV || voltage_uV % 10)
+		return -ERANGE;
+	*voltage = voltage_uV / 10;
+	return 0;
+}
+
 static unsigned int __gpufreq_get_real_vsram(void)
 {
 	unsigned int volt = 0;
 
-	if (regulator_is_enabled(g_pmic->reg_vsram)) {
-		/* regulator_get_voltage prints volt with uV */
-		volt = regulator_get_voltage(g_pmic->reg_vsram) / 10;
-	}
-
+	/* Legacy observation ABI uses zero for unavailable/off, never for DVFS
+	 * admission. Mutation paths consume the signed result directly above.
+	 */
+	if (__gpufreq_read_voltage(g_pmic->reg_vsram, &volt))
+		return 0;
 	return volt;
 }
 
@@ -2386,11 +2466,8 @@ static unsigned int __gpufreq_get_real_vgpu(void)
 {
 	unsigned int volt = 0;
 
-	if (regulator_is_enabled(g_pmic->reg_vgpu)) {
-		/* regulator_get_voltage prints volt with uV */
-		volt = regulator_get_voltage(g_pmic->reg_vgpu) / 10;
-	}
-
+	if (__gpufreq_read_voltage(g_pmic->reg_vgpu, &volt))
+		return 0;
 	return volt;
 }
 
@@ -3443,7 +3520,9 @@ static int __gpufreq_pdrv_probe(struct platform_device *pdev)
 		__gpufreq_apply_aging(true);
 
 	/* init opp index by bootup freq */
-	__gpufreq_init_opp_idx();
+	ret = __gpufreq_init_opp_idx();
+	if (ret)
+		goto done;
 
 	/* power off after init first OPP index */
 	if (__gpufreq_power_ctrl_enable()) {
