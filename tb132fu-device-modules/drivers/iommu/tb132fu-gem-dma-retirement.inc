@@ -56,6 +56,11 @@ static int tb132fu_gem_members_ready(struct tb132fu_gem_dma_owner *o)
   m = &o->table->hardware.member[i];
   if (i < 2 && !m->data) { ret = -EPROBE_DEFER; break; }
   if (i >= 2 && m->data) { ret = -EXDEV; break; }
+  /* A fully drained OFF member is already excluded from hardware traffic;
+   * activation restores TTBR and invalidates before publishing ACTIVE.
+   * Preserve that native deferred-flush contract, not a fabricated ACK.
+   */
+  if (m->data && m->state == TB132FU_K52_MEMBER_OFF) continue;
   if (m->data && (m->state != TB132FU_K52_MEMBER_ACTIVE || !m->main_irq_armed)) {
    ret = -EHOSTDOWN; break;
   }
@@ -194,6 +199,10 @@ int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
  if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
  lockdep_assert_held(&system_transition_mutex);
  if (!use_dma_iommu(dev) || !dev->iommu_group) return -EOPNOTSUPP;
+ /* Permanent fitted consumers only. References below preserve records and
+  * allocations; they do not authorize manual driver/device hot-unbinding.
+  */
+ if (!device_is_bound(dev)) return -EPROBE_DEFER;
 #ifdef CONFIG_DMA_DECLARE_COHERENT
  if (dev->dma_mem) return -EOPNOTSUPP;
 #endif

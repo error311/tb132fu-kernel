@@ -8813,7 +8813,7 @@ static void tb132fu_iommu_k52_panel_release_device(struct device *dev)
 		if (tb132fu_vdec_iommu_client_held(client) ||
 		    client->hardware_held || client->camera_holds ||
 		    client->ccu_holds || client->venc_memory_holds ||
-		    client->camera_memory_holds || client->gem_memory_holds) {
+		    client->camera_memory_holds) {
 			mutex_unlock(&tb132fu_iommu_clients_lock);
 			panic("TB132FU K52 held first-panel client retirement");
 		}
