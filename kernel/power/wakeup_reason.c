@@ -64,9 +64,10 @@ static int wakeup_reason;
 static char non_irq_wake_reason[MAX_SUSPEND_ABORT_LEN];
 
 static ktime_t last_monotime; /* monotonic time before last suspend */
-static ktime_t curr_monotime; /* monotonic time after last suspend */
-static ktime_t last_stime; /* monotonic boottime offset before last suspend */
-static ktime_t curr_stime; /* monotonic boottime offset after last suspend */
+static ktime_t last_sleep_offset; /* actual BOOTTIME minus MONOTONIC offset */
+static ktime_t completed_overhead;
+static ktime_t completed_sleep;
+static int suspend_time_error;
 
 static void init_node(struct wakeup_irq_node *p, int irq)
 {
@@ -331,30 +332,27 @@ static ssize_t last_suspend_time_show(struct kobject *kobj,
 			struct kobj_attribute *attr, char *buf)
 {
 	struct timespec64 sleep_time;
-	struct timespec64 total_time;
 	struct timespec64 suspend_resume_time;
+	unsigned long flags;
+	int error;
 
 	/*
-	 * total_time is calculated from monotonic bootoffsets because
-	 * unlike CLOCK_MONOTONIC it include the time spent in suspend state.
+	 * Publish one completed pair. A reader during the next PREPARE must not
+	 * combine its new start with the previous cycle's completion.
 	 */
-	total_time = ktime_to_timespec64(ktime_sub(curr_stime, last_stime));
-
-	/*
-	 * suspend_resume_time is calculated as monotonic (CLOCK_MONOTONIC)
-	 * time interval before entering suspend and post suspend.
-	 */
-	suspend_resume_time =
-		ktime_to_timespec64(ktime_sub(curr_monotime, last_monotime));
-
-	/* sleep_time = total_time - suspend_resume_time */
-	sleep_time = timespec64_sub(total_time, suspend_resume_time);
+	spin_lock_irqsave(&wakeup_reason_lock, flags);
+	error = suspend_time_error;
+	suspend_resume_time = ktime_to_timespec64(completed_overhead);
+	sleep_time = ktime_to_timespec64(completed_sleep);
+	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
+	if (error)
+		return error;
 
 	/* Export suspend_resume_time and sleep_time in pair here. */
-	return sprintf(buf, "%llu.%09lu %llu.%09lu\n",
-		       (unsigned long long)suspend_resume_time.tv_sec,
+	return sysfs_emit(buf, "%lld.%09lu %lld.%09lu\n",
+		       suspend_resume_time.tv_sec,
 		       suspend_resume_time.tv_nsec,
-		       (unsigned long long)sleep_time.tv_sec,
+		       sleep_time.tv_sec,
 		       sleep_time.tv_nsec);
 }
 
@@ -374,19 +372,36 @@ static struct attribute_group attr_group = {
 static int wakeup_reason_pm_event(struct notifier_block *notifier,
 		unsigned long pm_event, void *unused)
 {
+	unsigned long flags;
+	ktime_t overhead, sleep;
+
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
+		spin_lock_irqsave(&wakeup_reason_lock, flags);
 		/* monotonic time since boot */
 		last_monotime = ktime_get();
-		/* monotonic time since boot including the time spent in suspend */
-		last_stime = ktime_get_boottime();
+		/* Separate advancing clock reads can create negative sleep from
+		 * sampling skew in an aborted/zero-sleep cycle. Read only the real
+		 * accumulated suspend offset, using the native timekeeping API.
+		 */
+		last_sleep_offset = ktime_mono_to_any(0, TK_OFFS_BOOT);
+		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		clear_wakeup_reasons();
 		break;
 	case PM_POST_SUSPEND:
-		/* monotonic time since boot */
-		curr_monotime = ktime_get();
-		/* monotonic time since boot including the time spent in suspend */
-		curr_stime = ktime_get_boottime();
+		spin_lock_irqsave(&wakeup_reason_lock, flags);
+		overhead = ktime_sub(ktime_get(), last_monotime);
+		sleep = ktime_sub(ktime_mono_to_any(0, TK_OFFS_BOOT), last_sleep_offset);
+		/* A backwards clock is a measurement error, not a huge duration
+		 * or a fabricated successful zero-sleep observation.
+		 */
+		suspend_time_error = ktime_to_ns(overhead) < 0 || ktime_to_ns(sleep) < 0 ?
+			-ERANGE : 0;
+		if (!suspend_time_error) {
+			completed_overhead = overhead;
+			completed_sleep = sleep;
+		}
+		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		print_wakeup_sources();
 		break;
 	default:

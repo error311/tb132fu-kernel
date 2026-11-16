@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
+#include "tb132fu-charge-irq-latch.h"
 /* One fitted owner for ordinary charging, PPS and the SC8551 pump. K52 is
  * the board baseline; Lyriq supplies modern lifetime/API adaptation.
  * All charger/ADC mutations use the flash supplier's mutex and checked inverse.
@@ -2579,17 +2580,32 @@ int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
    }
   }
   if (!error && lease && i != 0 && i != 4) {
+   bool acked = false;
    unsigned int stat0 = 0xffffffff, stat1 = 0xffffffff;
-   int status_error = regmap_read(p->map, 0xe0, &stat0);
+   int status_error;
+   int latch_error = i == 1 ? tb132fu_charge_retire_vbatov(p->map,
+                          pending, &stat1, &acked) : -EHWPOISON;
+
+   /* IRQ ownership includes partial admission, before hardware unmask.
+    * Apply the same latch distinction if another shared source dispatches
+    * this handler during that window. Do not ACK a new event twice.
+    */
+   if (acked) pending = 0;
+   if (!latch_error) {
+    dev_info_ratelimited(&p->client->dev,
+     "primary IRQ retired inactive VBAT event raw=%02x live=%02x\n", v, stat1);
+    continue;
+   }
+   status_error = regmap_read(p->map, 0xe0, &stat0);
    if (!status_error) status_error = regmap_read(p->map, 0xe1, &stat1);
    dev_err(&p->client->dev,
     "primary IRQ first fault reg=%02x raw=%02x mask=%02x pending=%02x status0=%02x status1=%02x status_error=%d session=%llu cp_phase=%u main_active=%u cp_active=%u time_ns=%llu\n",
     regs[i], v, mask, pending, stat0, stat1, status_error,
     READ_ONCE(p->charge.auto_session), READ_ONCE(p->charge.cp_phase),
     READ_ONCE(p->charge.active), READ_ONCE(p->charge.cp_active), ktime_get_boottime_ns());
-   error = -EHWPOISON;
+   error = latch_error;
   }
-  ret = regmap_write(p->map, regs[i], pending);
+  ret = pending ? regmap_write(p->map, regs[i], pending) : 0;
   if (ret && !error) error = ret;
  }
  if (error) tb132fu_primary_charge_irq_fault(p, error);
