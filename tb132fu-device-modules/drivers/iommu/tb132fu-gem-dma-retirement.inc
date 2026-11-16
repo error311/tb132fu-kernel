@@ -454,3 +454,34 @@ unlock:
  return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_sg_unmap);
+
+int mtk_iommu_tb132fu_sg_retire_try(struct tb132fu_sg_dma_owner **handle)
+{
+ unsigned int flags;
+ int ret;
+ if (!handle || !*handle) return -EINVAL;
+ if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+ flags = current->flags;
+ current->flags |= PF_NOFREEZE;
+ if (!mutex_trylock(&system_transition_mutex)) {
+  if (!(flags & PF_NOFREEZE)) current->flags &= ~PF_NOFREEZE;
+  return 1; /* No mapping, power or native owner mutation occurred. */
+ }
+ ret = mtk_iommu_tb132fu_sg_unmap(handle);
+ unlock_system_sleep(flags);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_sg_retire_try);
+
+int mtk_iommu_tb132fu_sg_retire_wait(struct tb132fu_sg_dma_owner **handle)
+{
+ unsigned int flags;
+ int ret;
+ if (!handle || !*handle) return -EINVAL;
+ if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+ flags = lock_system_sleep();
+ ret = mtk_iommu_tb132fu_sg_unmap(handle);
+ unlock_system_sleep(flags);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_sg_retire_wait);

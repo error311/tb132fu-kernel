@@ -34,4 +34,12 @@ int mtk_iommu_tb132fu_sg_map(struct device *dev, struct sg_table *sgt,
 	size_t size, enum dma_data_direction dir, unsigned long attrs,
 	struct tb132fu_sg_dma_owner **owner);
 int mtk_iommu_tb132fu_sg_unmap(struct tb132fu_sg_dma_owner **owner);
+/* Exporter callbacks use these native transaction boundaries without
+ * importing unrelated suspend/swap implementation types into legacy ION.
+ * try returns1 ONLY before mutation when system-transition exclusion is busy.
+ * Negative values are real failures, including a failed inverse's EAGAIN.
+ * wait is for the independent process worker, never a SYSTEM/CCF/PG caller.
+ */
+int mtk_iommu_tb132fu_sg_retire_try(struct tb132fu_sg_dma_owner **owner);
+int mtk_iommu_tb132fu_sg_retire_wait(struct tb132fu_sg_dma_owner **owner);
 #endif

@@ -164,6 +164,7 @@ static DEFINE_MUTEX(scp_startup_mutex);
 static DECLARE_WAIT_QUEUE_HEAD(scp_startup_terminal_wait);
 static bool scp_sensor_autostart_selected;
 static bool scp_sensor_autostart_evaluated;
+static int scp_sensor_autostart_temperature_mC;
 
 char *core_ids[SCP_CORE_TOTAL] = {"SCP A"};
 DEFINE_SPINLOCK(scp_awake_spinlock);
@@ -3670,13 +3671,13 @@ static int scp_sensor_autostart_admission(void)
 		return guard.error;
 	if (guard.owner_tgid)
 		return -EBUSY;
-	/* snapshot.ready combines freshness, the retained CPU ceiling, reset
-	 * readiness and the 55 C admission threshold.  Preserve retry only for an
-	 * incomplete snapshot; a fresh over-temperature sample is terminal. */
-	if (guard.max_mC >= 55000)
-		return -ERANGE;
+	/* Keep real freshness, ownership and reset/CPU readiness. Native SoC
+	 * cooling and critical protection own thermal policy; an extra bring-up
+	 * temperature ceiling must not strand SCP and its shared DVFS floor.
+	 */
 	if (!guard.ready)
 		return -EAGAIN;
+	WRITE_ONCE(scp_sensor_autostart_temperature_mC, guard.max_mC);
 	return 0;
 }
 
@@ -3754,6 +3755,8 @@ static int __init scp_sensor_autostart_init(void)
 		return ret;
 	}
 	pdev = scp_lifetime.pdev;
+	pr_info("[SCP] automatic sensor startup admitted temperature_mC=%d\n",
+		READ_ONCE(scp_sensor_autostart_temperature_mC));
 	ret = mtk_nanohub_boot_wait_arm(&generation);
 	if (ret) {
 		scp_lifetime.activation_error = ret;

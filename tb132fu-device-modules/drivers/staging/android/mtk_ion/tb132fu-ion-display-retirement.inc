@@ -111,12 +111,13 @@ static int ion_display_map_owned(struct dma_buf_attachment *attachment,
  return 0;
 }
 
-static int ion_display_retire(struct ion_dma_buf_attachment *a)
+static int ion_display_retire(struct ion_dma_buf_attachment *a, bool wait)
 {
  struct ion_buffer *b = a->display_buffer->priv;
  int ret;
- lockdep_assert_held(&system_transition_mutex);
- ret = mtk_iommu_tb132fu_sg_unmap(&a->display_owner);
+ ret = wait ? mtk_iommu_tb132fu_sg_retire_wait(&a->display_owner) :
+  mtk_iommu_tb132fu_sg_retire_try(&a->display_owner);
+ if (ret == 1) return 1; /* Exact pre-mutation deferral, not an error. */
  mutex_lock(&b->lock);
  if (!ret) {
   a->dma_mapped = false;
@@ -133,25 +134,13 @@ static void ion_display_retire_work(struct work_struct *work)
  struct ion_dma_buf_attachment *a = container_of(work,
   struct ion_dma_buf_attachment, display_retire_work);
  struct ion_buffer *b = a->display_buffer->priv;
- unsigned int flags = lock_system_sleep();
- int ret = ion_display_retire(a);
+ int ret = ion_display_retire(a, true);
  mutex_lock(&b->lock);
  if (!ret) list_del_init(&a->list);
  a->display_queued = false;
  mutex_unlock(&b->lock);
  atomic_dec(&ion_display_pending_count);
- unlock_system_sleep(flags);
  if (!ret) ion_display_drop(a);
-}
-
-static bool ion_display_try_sleep_lock(unsigned int *flags)
-{
- if (in_atomic() || irqs_disabled()) return false;
- *flags = current->flags;
- current->flags |= PF_NOFREEZE;
- if (mutex_trylock(&system_transition_mutex)) return true;
- if (!(*flags & PF_NOFREEZE)) current->flags &= ~PF_NOFREEZE;
- return false;
 }
 
 static void ion_display_unmap(struct dma_buf_attachment *attachment,
@@ -159,7 +148,6 @@ static void ion_display_unmap(struct dma_buf_attachment *attachment,
 {
  struct ion_dma_buf_attachment *a = attachment->priv;
  struct ion_buffer *b = a->display_buffer->priv;
- unsigned int flags;
  unsigned long attrs = attachment->dma_map_attrs;
  int ret;
  if (!ion_buffer_cached(b)) attrs |= DMA_ATTR_SKIP_CPU_SYNC;
@@ -178,9 +166,7 @@ static void ion_display_unmap(struct dma_buf_attachment *attachment,
   * A refused context is still pending, not a completed DMA inverse. The
   * immediately following detach transfers independent private ownership.
   */
- if (!ion_display_try_sleep_lock(&flags)) return;
- ion_display_retire(a);
- unlock_system_sleep(flags);
+ ion_display_retire(a, false);
 }
 
 static void ion_display_detach(struct dma_buf *dmabuf,
