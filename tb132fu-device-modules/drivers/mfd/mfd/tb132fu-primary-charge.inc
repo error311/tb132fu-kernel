@@ -340,6 +340,30 @@ static bool charge_jeita(struct tb132fu_charge_policy *c, int temperature)
  return c->jeita != CHARGE_JEITA_LOW && c->jeita != CHARGE_JEITA_HIGH;
 }
 
+/* Enumeration identifies a data host, not its power contract. Keep the
+ * conservative500mA default, but let an authenticated fixed5V PD contract
+ * supply its accepted current through the existing fitted buck path. This
+ * only calculates an upper bound: all fresh source/PMU checks still precede
+ * hardware programming. The PC latch continues to prohibit pump/PPS entry.
+ */
+static unsigned int charge_pc_input_cap(const struct tb132fu_charge_policy *c)
+{
+ if (!c->pc_limited || c->owner != TB132FU_CHARGE_AUTO || !c->pc_epoch ||
+     !c->classified_mode || !c->classified ||
+     c->bc12_type != 4 || !c->pd_source || !c->pps.pd ||
+     c->pps.pps_active || c->pps.voltage_mV != 5000 ||
+     c->pps.source.owner_epoch != c->pc_epoch ||
+     c->source.owner_epoch != c->pc_epoch ||
+     c->pps.source.generation != c->source.generation ||
+     c->pps.source.current_mA != c->pps.current_mA ||
+     c->pps.physical_detach != c->pc_physical_detach ||
+     c->pps.current_mA < 500 || c->pps.current_mA > 3000 ||
+     c->source.current_mA < 500 || c->source.current_mA > 3000 ||
+     c->pps.current_mA % 10 || c->source.current_mA % 10)
+  return 500000;
+ return min(3000U, min(c->pps.current_mA, c->source.current_mA)) * 1000;
+}
+
 /* The stock pack model may be lower than the board's nominal4450mV.
  * Apply the same ceiling to buck, pump entry/regulation/taper and recharge.
  * This consumes an existing model value; it never reprograms the gauge. */
@@ -352,8 +376,9 @@ static bool charge_jeita_fitted(struct tb132fu_charge_policy *c,
  allowed = charge_jeita(c, sample->temp);
  c->policy_cv_uV = min(c->policy_cv_uV, (unsigned int)sample->model_cv_uV);
  if (c->pc_limited) {
-  c->policy_aicr_uA = min(c->policy_aicr_uA, 500000U);
-  c->policy_ichg_uA = min(c->policy_ichg_uA, 500000U);
+  unsigned int input_cap = charge_pc_input_cap(c);
+  c->policy_aicr_uA = min(c->policy_aicr_uA, input_cap);
+  c->policy_ichg_uA = min(c->policy_ichg_uA, input_cap);
  }
  return allowed;
 }
@@ -386,7 +411,7 @@ static void charge_pc_policy(struct tb132fu_charge_policy *c,
  * accepted fixed contract; caller verifies fresh source/PMU before writing. */
 static unsigned int charge_fixed_input_budget(const struct tb132fu_charge_policy *c)
 {
- if (c->pc_limited) return 500000;
+ if (c->pc_limited) return charge_pc_input_cap(c);
  if (!c->classified_mode || !c->classified || c->bc12_type != 4) return 500000;
  if (!c->pd_source || !c->pps.pd || c->pps.pps_active || c->pps.voltage_mV != 5000)
   return 1000000;
@@ -403,7 +428,7 @@ static int charge_buck_policy(struct tb132fu_flash_supply *p)
  /* JEITA already caps both independently. Do not turn a500mA input limit
   * back into a larger ICHG using the buck voltage-ratio calculation.
   */
- if (c->pc_limited) return 0;
+ if (c->pc_limited && charge_pc_input_cap(c) <= 500000) return 0;
  if (c->owner != TB132FU_CHARGE_AUTO || c->jeita != CHARGE_JEITA_NORMAL ||
      !c->pd_source || c->battery_uV < 3500000) return 0;
  if (c->cp_owned || c->cp_active || c->cp_hz_owned || c->pps.pps_active ||
@@ -1923,6 +1948,13 @@ static void charge_work(struct work_struct *work)
  }
  if (!ret) { cycle_stage = "FIXED_ADC"; ret = charge_adc(p); }
  if (!ret && automatic) { cycle_stage = "BUCK_POLICY"; ret = charge_buck_policy(p); }
+ /* ADC and policy work can sleep. Revalidate the accepted source before
+  * changing current even when CHG_EN was already active on this cable.
+  */
+ if (!ret && c->classified_mode) {
+  cycle_stage = "BANK_SOURCE";
+  ret = charge_same_source(p);
+ }
  if (!ret) cycle_stage = "BANK_UPDATE_AND_RENEW";
  if (!ret) ret = charge_update(p, 0, 8 | (c->active ? 1 : 0) | (automatic ? BIT(4) : 0));
  if (!ret) ret = charge_update(p, 1, (automatic ? (c->policy_aicr_uA - 100000) / 50000 : (c->classified_mode ? 18 : 8)) << 2);
@@ -3263,7 +3295,18 @@ int tb132fu_primary_charge_property(struct tb132fu_flash_supply *p,
       !p->charge.pd_source && !p->charge.cp_owned && !p->charge.pps.pps_active &&
       !p->charge.source.current_mA)
    value->intval = p->charge.policy_aicr_uA;
-  if (p->charge.pc_limited) value->intval = min(value->intval, 500000);
+  if (p->charge.pc_limited) {
+   unsigned int cap = charge_pc_input_cap(&p->charge);
+   /* Report an increase only after owned bank readback and actual enable.
+    * Contract capacity alone must not imply that it has been applied.
+    */
+   if (p->charge.owned && p->charge.requested && p->charge.active &&
+       !p->charge.error && !p->charge.off_error)
+    cap = min(cap, 100000U + (p->charge.fields[1].expected >> 2) * 50000U);
+   else
+    cap = min(cap, 500000U);
+   value->intval = min(value->intval, (int)cap);
+  }
   if (p->charge.owned) value->intval = min(value->intval,
    (int)(p->charge.cp_active ? p->charge.pps.current_mA * 1000 : p->charge.owner == TB132FU_CHARGE_AUTO ? p->charge.policy_aicr_uA : p->charge.classified_mode ? 1000000 : 500000));
   break;
