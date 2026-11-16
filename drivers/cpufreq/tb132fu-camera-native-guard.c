@@ -76,6 +76,8 @@ static struct wakeup_source *guard_wake;
 static atomic_t guard_enabled = ATOMIC_INIT(0);
 static atomic_t guard_phase = ATOMIC_INIT(GUARD_OFF);
 static atomic_t guard_terminal_error = ATOMIC_INIT(0);
+/* An owner-death cancellation cannot erase a later cleanup/provider failure. */
+static int guard_dead_camera_cleanup_error;
 static bool guard_initialized;
 static bool guard_boot_enable;
 /* owner_lock protects PM callback identity and central admission reservation. */
@@ -1633,6 +1635,171 @@ out:
  return ret;
 }
 
+static bool guard_dead_camera_matches_locked(struct pid *owner, u64 generation)
+{
+	lockdep_assert_held(&guard_state_lock);
+	return atomic_read(&guard_phase) == GUARD_TERMINAL &&
+		atomic_read(&guard_terminal_error) == -ESRCH &&
+		guard_first_error_reason == TB132FU_CAMREC_WATCH_OWNER_DEAD &&
+		!guard_dead_camera_cleanup_error && owner && generation &&
+		guard_owner == owner && guard_generation == generation &&
+		guard_remembered_owner == owner && !guard_ticket_count &&
+		guard_idle_owner_kind == TB132FU_IDLE_OWNER_NONE &&
+		!guard_pm_pending && !guard_pm_early && !guard_torch_busy_locked();
+}
+
+/* The old HAL's exit can race the last ordinary retire sample. Its dead TGID
+ * is cancellation, not proof of an active DMA failure. Recover only this exact
+ * first-error class, after every provider has independently retired to its
+ * existing empty barrier. No hardware is reset, powered up, or declared idle
+ * here. In particular, quarantined buffers and partial supplier inverses keep
+ * their provider barrier closed. All old grants stay closed until commit.
+ */
+static int guard_dead_camera_retire_locked(void)
+{
+	struct guard_health h = { };
+	struct pid *owner;
+	unsigned long flags;
+	u64 generation, cleanup_deadline;
+	u32 reason;
+	int ret, held = 0;
+	bool alive;
+
+	lockdep_assert_held(&guard_owner_lock);
+	raw_spin_lock_irqsave(&guard_state_lock, flags);
+	owner = guard_owner;
+	generation = guard_generation;
+	ret = guard_dead_camera_cleanup_error ?: -ESHUTDOWN;
+	if (guard_dead_camera_matches_locked(owner, generation))
+		ret = 0;
+	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+	if (ret)
+		return ret;
+	rcu_read_lock();
+	alive = pid_has_task(owner, PIDTYPE_TGID);
+	rcu_read_unlock();
+	if (alive)
+		return -EBUSY;
+
+	/* TERMINAL stopped periodic rearming. Cached health is not fresh cleanup
+	 * evidence. Drain the old callbacks before taking a new native sample.
+	 * This cleanup bound never renews the old work/admission deadline.
+	 */
+	del_timer_sync(&guard_watch_timer);
+	cancel_delayed_work_sync(&guard_sample_work);
+	/* A sampler already running at owner death may have published a real
+	 * failure after the first ESRCH. Do not overwrite that error with a new
+	 * successful sample and reinterpret the episode as cancellation alone.
+	 */
+	raw_spin_lock_irqsave(&guard_state_lock, flags);
+	ret = guard_last_health_error;
+	if (!ret)
+		ret = guard_health_read(&h) ? h.error : -EAGAIN;
+	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+	if (ret)
+		goto failed;
+	cleanup_deadline = ktime_get_boottime_ns() + 2ULL * NSEC_PER_SEC;
+	ret = guard_measure(&h, &reason);
+	guard_publish_health(&h, ret);
+	if (ret)
+		goto failed;
+	ret = guard_health_retire(&h, ktime_get_boottime_ns());
+	if (ret)
+		goto failed;
+
+	ret = tb132fu_cam_guard_lock_empty();
+	if (ret)
+		goto barrier_failed;
+	held = 1;
+	ret = tb132fu_dip_guard_lock_empty();
+	if (ret)
+		goto barrier_failed;
+	held = 2;
+	ret = tb132fu_ccu_guard_lock_empty();
+	if (ret)
+		goto barrier_failed;
+	held = 3;
+	ret = tb132fu_mss_guard_lock_empty();
+	if (ret)
+		goto barrier_failed;
+	held = 4;
+	ret = tb132fu_rsc_guard_lock_empty();
+	if (ret)
+		goto barrier_failed;
+	held = 5;
+	raw_spin_lock_irqsave(&guard_state_lock, flags);
+	ret = guard_dead_camera_matches_locked(owner, generation) ? 0 : -EUCLEAN;
+	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+	ret = ret ?: tb132fu_camera_cpu_guard_failure();
+	ret = ret ?: guard_health_retire(&h, ktime_get_boottime_ns());
+	if (ret)
+		goto failed;
+	guard_record(TB132FU_CAMREC_RETIRE_PROVIDER_ENTER, -ESRCH,
+		     GUARD_TERMINAL, false);
+	if (guard_capture_cpu_held) {
+		ret = tb132fu_camera_cpu_capture_put(owner, generation);
+		if (ret)
+			goto failed;
+		WRITE_ONCE(guard_capture_cpu_held, false);
+	}
+	if (guard_mm_peak) {
+		ret = mtk_tb132fu_mm_peak_put(&guard_mm_peak);
+		if (ret)
+			goto failed;
+	}
+	raw_spin_lock_irqsave(&guard_state_lock, flags);
+	ret = guard_dead_camera_matches_locked(owner, generation) ? 0 : -EUCLEAN;
+	ret = ret ?: tb132fu_camera_cpu_guard_failure();
+	if (!ret && ktime_get_boottime_ns() >= cleanup_deadline)
+		ret = -ETIMEDOUT;
+	if (!ret) {
+		/* Preserve the original episode before disarming it. This is not a
+		 * successful frame result or permission to resume the dead owner's work.
+		 */
+		WRITE_ONCE(guard_owner, NULL);
+		WRITE_ONCE(guard_generation, 0);
+		WRITE_ONCE(guard_deadline_ns, 0);
+		WRITE_ONCE(guard_last_native_progress_ns, 0);
+		guard_first_stream_started = false;
+		guard_capture_admitted = false;
+		guard_first_error_ns = 0;
+		guard_first_error_reason = 0;
+		atomic_set(&guard_terminal_error, 0);
+		atomic_set_release(&guard_phase, GUARD_READY);
+	}
+	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+	if (ret)
+		goto failed;
+	pr_info("TB132FU_CAMERA dead owner retired owner=%d generation=%llu first_error=%d; native suppliers empty\n",
+		pid_nr(owner), generation, -ESRCH);
+	put_pid(owner);
+	__pm_relax(guard_wake);
+	queue_delayed_work(guard_sample_queue, &guard_sample_work, 0);
+	goto out;
+barrier_failed:
+	if (ret == -EBUSY)
+		goto out; /* Ordinary close still owns a provider; grant nothing. */
+failed:
+	/* guard_terminal() preserves the initial ESRCH and cannot record a second
+	 * terminal transition. Keep a separate sticky disqualifier for this inverse.
+	 */
+	raw_spin_lock_irqsave(&guard_state_lock, flags);
+	if (!guard_dead_camera_cleanup_error)
+		guard_dead_camera_cleanup_error = ret;
+	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+	guard_record(TB132FU_CAMREC_RETIRE_PROVIDER_FAILURE, ret,
+		     GUARD_TERMINAL, false);
+	pr_err("TB132FU_CAMERA dead-owner cleanup failed owner=%d generation=%llu first_error=%d cleanup_error=%d; ownership retained\n",
+		pid_nr(owner), generation, -ESRCH, ret);
+out:
+	if (held >= 5) tb132fu_rsc_guard_unlock();
+	if (held >= 4) tb132fu_mss_guard_unlock();
+	if (held >= 3) tb132fu_ccu_guard_unlock();
+	if (held >= 2) tb132fu_dip_guard_unlock();
+	if (held >= 1) tb132fu_cam_guard_unlock();
+	return ret;
+}
+
 /* owner_lock serializes admission against the sleepable retirement barrier. */
 static int guard_admit_locked(struct pid *owner, bool capture)
 {
@@ -1683,6 +1850,11 @@ static int guard_admit_locked(struct pid *owner, bool capture)
 	if (guard_dec_phase(atomic_read(&guard_phase))) {
 		ret = -EBUSY;
 		goto out;
+	}
+	if (atomic_read(&guard_phase) == GUARD_TERMINAL) {
+		ret = guard_dead_camera_retire_locked();
+		if (ret)
+			goto out;
 	}
 	if (atomic_read(&guard_phase) != GUARD_READY) {
 		ret = -ESHUTDOWN;
@@ -2558,10 +2730,11 @@ static int guard_status_show(struct seq_file *m, void *unused)
 	error = guard_torch.error; pending = guard_torch.pending;
 	raw_spin_unlock_irqrestore(&guard_state_lock, flags);
 
-	seq_printf(m, "enabled=%u phase=%u ready=%u error=%d owner=%d generation=%llu deadline_ns=%llu cpu_ns=%llu thermal_ns=%llu max_mC=%d snapshot_ret=%d\n",
+	seq_printf(m, "enabled=%u phase=%u ready=%u error=%d owner=%d generation=%llu deadline_ns=%llu cpu_ns=%llu thermal_ns=%llu max_mC=%d snapshot_ret=%d dead_cleanup_error=%d\n",
 		s.enabled, s.phase, s.ready, s.error, s.owner_tgid,
 		s.generation, s.deadline_ns, s.cpu_sample_ns,
-		s.thermal_sample_ns, s.max_mC, ret);
+		s.thermal_sample_ns, s.max_mC, ret,
+		READ_ONCE(guard_dead_camera_cleanup_error));
 	seq_printf(m, "torch_owner=%d torch_generation=%llu torch_tickets=%u torch_pending=%u torch_error=%d\n",
 		owner, generation, tickets, pending, error);
 	return 0;
