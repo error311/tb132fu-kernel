@@ -21,13 +21,18 @@ struct tb132fu_gem_dma_owner {
  size_t size, unmapped;
  unsigned long attrs;
  bool default_owned, pg_claimed, pg_put_attempted;
- bool busy, backing;
+ bool busy, backing, mm_counted;
  int first_error, inverse_error;
 };
 static DEFINE_MUTEX(tb132fu_gem_owners_lock);
 static LIST_HEAD(tb132fu_gem_owners);
 static unsigned int tb132fu_gem_quarantined;
+static unsigned int tb132fu_gem_allocations, tb132fu_gem_retirements, tb132fu_gem_mm_refs;
 module_param_named(fitted_gem_dma_quarantined, tb132fu_gem_quarantined, uint, 0444);
+/* Software ownership/completion counters; reads never access a powered island. */
+module_param_named(fitted_gem_dma_allocations, tb132fu_gem_allocations, uint, 0444);
+module_param_named(fitted_gem_dma_retirements, tb132fu_gem_retirements, uint, 0444);
+module_param_named(fitted_gem_dma_mm_refs, tb132fu_gem_mm_refs, uint, 0444);
 
 static bool tb132fu_gem_owner_known(struct tb132fu_gem_dma_owner *owner)
 {
@@ -66,6 +71,9 @@ static int tb132fu_gem_access_get(struct tb132fu_gem_dma_owner *o)
   return -EBUSY;
  ret = mtk_tb132fu_mm_peak_get(TB132FU_MM_DISPLAY, &o->peak);
  if (ret) return ret;
+ mutex_lock(&tb132fu_gem_owners_lock);
+ o->mm_counted = true; tb132fu_gem_mm_refs++;
+ mutex_unlock(&tb132fu_gem_owners_lock);
  ret = mtk_tb132fu_pg_display_get(&o->pg_claimed);
  if (ret) return ret;
  ret = tb132fu_panel_dma_lease(o->dev, &o->lease, &o->binding);
@@ -92,7 +100,13 @@ static int tb132fu_gem_access_put(struct tb132fu_gem_dma_owner *o)
   o->pg_claimed = false;
   o->pg_put_attempted = false;
  }
- return o->peak ? mtk_tb132fu_mm_peak_put(&o->peak) : 0;
+ ret = o->peak ? mtk_tb132fu_mm_peak_put(&o->peak) : 0;
+ if (!ret && o->mm_counted) {
+  mutex_lock(&tb132fu_gem_owners_lock);
+  tb132fu_gem_mm_refs--; o->mm_counted = false;
+  mutex_unlock(&tb132fu_gem_owners_lock);
+ }
+ return ret;
 }
 
 static int tb132fu_gem_sync(struct iommu_domain *domain,
@@ -204,7 +218,9 @@ int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
  inverse = tb132fu_gem_access_put(o);
  if (inverse) return tb132fu_gem_retain(o, inverse, inverse);
  *cpu_addr = o->cpu_addr; *dma_handle = o->handle;
- mutex_lock(&tb132fu_gem_owners_lock); o->busy = false; mutex_unlock(&tb132fu_gem_owners_lock);
+ mutex_lock(&tb132fu_gem_owners_lock);
+ o->busy = false; tb132fu_gem_allocations++;
+ mutex_unlock(&tb132fu_gem_owners_lock);
  return 0;
 abort:
  inverse = tb132fu_gem_access_put(o);
@@ -239,7 +255,10 @@ int mtk_iommu_tb132fu_gem_free(struct tb132fu_gem_dma_owner **handle)
  ret = tb132fu_gem_access_put(o);
  if (ret) return tb132fu_gem_retain(o, ret, ret);
  ret = tb132fu_gem_owner_drop(handle);
- return ret ? tb132fu_gem_retain(o, ret, 0) : 0;
+ if (ret) return tb132fu_gem_retain(o, ret, 0);
+ mutex_lock(&tb132fu_gem_owners_lock); tb132fu_gem_retirements++;
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ return 0;
 unlock:
  mutex_unlock(&tb132fu_gem_owners_lock);
  return ret;

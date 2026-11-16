@@ -33,6 +33,7 @@
 #include <linux/swiotlb.h>
 #include <linux/vmalloc.h>
 #include <trace/events/swiotlb.h>
+#include <trace/events/dma.h>
 #include <trace/hooks/iommu.h>
 
 #include "dma-iommu.h"
@@ -1683,6 +1684,7 @@ int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
 	    iommu_get_dma_domain(dev) != domain || domain->iova_cookie != cookie)
 		return -ESTALE;
 	iommu_dma_free_iova(cookie, handle, aligned, gather);
+	trace_dma_free(dev, cpu_addr, handle, size, attrs);
 	debug_dma_free_coherent(dev, size, cpu_addr, handle);
 	__iommu_dma_free(dev, size, cpu_addr);
 	return 0;

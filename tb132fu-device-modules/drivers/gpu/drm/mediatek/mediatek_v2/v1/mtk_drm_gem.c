@@ -10,6 +10,7 @@
 #endif
 
 #include <drm/drm_gem.h>
+#include <drm/drm_drv.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-mapping.h>
 #include <uapi/drm/mediatek_drm.h>
