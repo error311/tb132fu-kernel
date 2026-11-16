@@ -187,16 +187,13 @@ static int tb132fu_gem_retain(struct tb132fu_gem_dma_owner *o, int error, int in
  return o->first_error;
 }
 
-int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
- unsigned long attrs, struct tb132fu_gem_dma_owner **handle,
- void **cpu_addr, dma_addr_t *dma_handle)
+static int tb132fu_gem_owner_new(struct device *dev, size_t size,
+ unsigned long attrs, bool coherent, struct tb132fu_gem_dma_owner **handle)
 {
  struct tb132fu_gem_dma_owner *o;
  int ret, inverse;
- if (!handle || *handle || !cpu_addr || !dma_handle || !dev || !size ||
+ if (!handle || *handle || !dev || !size ||
      !PAGE_ALIGNED(size)) return -EINVAL;
- *cpu_addr = NULL;
- *dma_handle = DMA_MAPPING_ERROR;
  if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
  if (!use_dma_iommu(dev) || !dev->iommu_group) return -EOPNOTSUPP;
  /* Permanent fitted consumers only. References below preserve records and
@@ -204,7 +201,7 @@ int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
   */
  if (!device_is_bound(dev)) return -EPROBE_DEFER;
 #ifdef CONFIG_DMA_DECLARE_COHERENT
- if (dev->dma_mem) return -EOPNOTSUPP;
+ if (coherent && dev->dma_mem) return -EOPNOTSUPP;
 #endif
  o = kzalloc(sizeof(*o), GFP_KERNEL);
  if (!o) return -ENOMEM;
@@ -219,6 +216,25 @@ int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
  o->default_owned = true;
  o->domain = iommu_get_dma_domain(dev);
  if (!o->domain || o->domain->type != IOMMU_DOMAIN_DMA) { ret = -EXDEV; goto abort; }
+ return 0;
+abort:
+ inverse = tb132fu_gem_access_put(o);
+ if (!inverse && !o->backing) inverse = tb132fu_gem_owner_drop(handle);
+ return *handle ? tb132fu_gem_retain(o, ret, inverse) : ret;
+}
+
+int mtk_iommu_tb132fu_gem_alloc(struct device *dev, size_t size,
+ unsigned long attrs, struct tb132fu_gem_dma_owner **handle,
+ void **cpu_addr, dma_addr_t *dma_handle)
+{
+ struct tb132fu_gem_dma_owner *o;
+ int ret, inverse;
+ if (!handle || *handle || !cpu_addr || !dma_handle) return -EINVAL;
+ *cpu_addr = NULL;
+ *dma_handle = DMA_MAPPING_ERROR;
+ ret = tb132fu_gem_owner_new(dev, size, attrs, true, handle);
+ if (ret) return ret;
+ o = *handle;
  ret = tb132fu_gem_access_get(o);
  if (ret) goto abort;
  o->cpu_addr = dma_alloc_attrs(dev, size, &o->handle, GFP_KERNEL, attrs);
@@ -273,3 +289,168 @@ unlock:
  return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_gem_free);
+
+/* Keep the coherent owner's type/ABI intact. The SG wrapper owns its own
+ * registry entry and immutable mapping identity around that same reservation
+ * implementation; it never exposes a coherent-free handle to SG callers.
+ */
+struct tb132fu_sg_dma_owner {
+ struct list_head node;
+ struct tb132fu_gem_dma_owner *access;
+ struct sg_table *sgt;
+ enum dma_data_direction direction;
+ unsigned int orig_nents, mapped_nents;
+ dma_addr_t start;
+ size_t span;
+ bool busy;
+ int error;
+};
+static LIST_HEAD(tb132fu_sg_owners);
+static unsigned int tb132fu_sg_maps, tb132fu_sg_unmaps, tb132fu_sg_quarantined;
+module_param_named(fitted_display_sg_maps, tb132fu_sg_maps, uint, 0444);
+module_param_named(fitted_display_sg_unmaps, tb132fu_sg_unmaps, uint, 0444);
+module_param_named(fitted_display_sg_quarantined, tb132fu_sg_quarantined, uint, 0444);
+
+static bool tb132fu_sg_known(struct tb132fu_sg_dma_owner *owner)
+{
+ struct tb132fu_sg_dma_owner *p;
+ lockdep_assert_held(&tb132fu_gem_owners_lock);
+ list_for_each_entry(p, &tb132fu_sg_owners, node)
+  if (p == owner) return true;
+ return false;
+}
+
+static int tb132fu_sg_shape(struct tb132fu_sg_dma_owner *s, bool initial)
+{
+ struct sg_table *t = s->sgt;
+ struct scatterlist *sg;
+ dma_addr_t start, next;
+ unsigned int i;
+ if (!t || !t->sgl || !t->nents || t->nents > t->orig_nents ||
+     t->orig_nents != s->orig_nents) return -EINVAL;
+ if (sg_dma_is_swiotlb(t->sgl)) return -EOPNOTSUPP;
+ start = next = sg_dma_address(t->sgl);
+ if (!start || !PAGE_ALIGNED(start)) return -ERANGE;
+ for_each_sgtable_dma_sg(t, sg, i) {
+  if (sg_dma_is_bus_address(sg)) return -EOPNOTSUPP;
+  if (!sg_dma_len(sg) || sg_dma_address(sg) != next ||
+      check_add_overflow(next, (dma_addr_t)sg_dma_len(sg), &next)) return -ERANGE;
+ }
+ if (next <= start || !PAGE_ALIGNED(next - start) ||
+     next - start < s->access->size) return -ERANGE;
+ if (!initial && (s->mapped_nents != t->nents || s->start != start ||
+                  s->span != next - start)) return -ESTALE;
+ if (initial) {
+  s->mapped_nents = t->nents; s->start = start; s->span = next - start;
+ }
+ return 0;
+}
+
+static int tb132fu_sg_retain(struct tb132fu_sg_dma_owner *s, int error, int inverse)
+{
+ mutex_lock(&tb132fu_gem_owners_lock);
+ if (!s->error) { s->error = error ?: inverse ?: -EIO; tb132fu_sg_quarantined++; }
+ s->busy = false;
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ if (s->access) tb132fu_gem_retain(s->access, s->error, inverse);
+ return s->error;
+}
+
+static int tb132fu_sg_drop(struct tb132fu_sg_dma_owner **handle)
+{
+ struct tb132fu_sg_dma_owner *s = *handle;
+ int ret = s->access ? tb132fu_gem_owner_drop(&s->access) : 0;
+ if (ret) return ret;
+ mutex_lock(&tb132fu_gem_owners_lock);
+ list_del(&s->node);
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ *handle = NULL;
+ kfree(s);
+ return 0;
+}
+
+int mtk_iommu_tb132fu_sg_map(struct device *dev, struct sg_table *sgt,
+ size_t size, enum dma_data_direction dir, unsigned long attrs,
+ struct tb132fu_sg_dma_owner **handle)
+{
+ struct tb132fu_sg_dma_owner *s;
+ struct tb132fu_gem_dma_owner *o;
+ int ret, inverse;
+ if (!handle || *handle || !sgt || !sgt->sgl || !sgt->orig_nents ||
+     sgt->orig_nents > INT_MAX || sgt->nents != sgt->orig_nents ||
+     !valid_dma_direction(dir)) return -EINVAL;
+ if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+ s = kzalloc(sizeof(*s), GFP_KERNEL);
+ if (!s) return -ENOMEM;
+ s->sgt = sgt; s->orig_nents = sgt->orig_nents; s->direction = dir; s->busy = true;
+ mutex_lock(&tb132fu_gem_owners_lock);
+ list_add_tail(&s->node, &tb132fu_sg_owners);
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ *handle = s;
+ ret = tb132fu_gem_owner_new(dev, size, attrs, false, &s->access);
+ if (ret) goto abort;
+ o = s->access;
+ ret = tb132fu_gem_access_get(o);
+ if (ret) goto abort;
+ ret = dma_map_sgtable(dev, sgt, dir, attrs);
+ if (ret) goto abort;
+ o->backing = true; /* Actual attachment IOVA, not coherent CPU backing. */
+ ret = tb132fu_sg_shape(s, true);
+ /* Do not guess an allocation extent from malformed output and unmap some
+  * unrelated IOVA. Keep the actual SG/backing and suppliers for diagnosis.
+  */
+ if (ret) return tb132fu_sg_retain(s, ret, 0);
+ o->handle = s->start;
+ inverse = tb132fu_gem_access_put(o);
+ if (inverse) return tb132fu_sg_retain(s, inverse, inverse);
+ mutex_lock(&tb132fu_gem_owners_lock);
+ s->busy = o->busy = false; tb132fu_sg_maps++;
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ return 0;
+abort:
+ if (s->access && s->access->first_error)
+  return tb132fu_sg_retain(s, ret, s->access->inverse_error);
+ inverse = s->access ? tb132fu_gem_access_put(s->access) : 0;
+ if (!inverse) inverse = tb132fu_sg_drop(handle);
+ return *handle ? tb132fu_sg_retain(s, ret, inverse) : ret;
+}
+EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_sg_map);
+
+int mtk_iommu_tb132fu_sg_unmap(struct tb132fu_sg_dma_owner **handle)
+{
+ struct tb132fu_sg_dma_owner *s;
+ struct tb132fu_gem_dma_owner *o;
+ int ret;
+ if (!handle || !*handle) return -EINVAL;
+ if (in_atomic() || irqs_disabled()) return -EWOULDBLOCK;
+ lockdep_assert_held(&system_transition_mutex);
+ mutex_lock(&tb132fu_gem_owners_lock);
+ s = *handle;
+ if (!tb132fu_sg_known(s)) { ret = -ESTALE; goto unlock; }
+ if (s->error || s->busy || !s->access || !s->access->backing) {
+  ret = s->error ?: -EBUSY; goto unlock;
+ }
+ s->busy = true; o = s->access;
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ ret = tb132fu_sg_shape(s, false);
+ if (ret) return tb132fu_sg_retain(s, ret, 0);
+ if (o->dev->iommu_group != o->group || iommu_get_dma_domain(o->dev) != o->domain)
+  return tb132fu_sg_retain(s, -ESTALE, 0);
+ ret = tb132fu_gem_access_get(o);
+ if (ret) return tb132fu_sg_retain(s, ret, 0);
+ ret = iommu_dma_unmap_sgtable_checked(o->dev, s->sgt, s->direction,
+  o->attrs, &o->gather, &o->unmapped, tb132fu_gem_sync, o);
+ if (ret) return tb132fu_sg_retain(s, ret, 0);
+ o->backing = false;
+ ret = tb132fu_gem_access_put(o);
+ if (ret) return tb132fu_sg_retain(s, ret, ret);
+ ret = tb132fu_sg_drop(handle);
+ if (ret) return tb132fu_sg_retain(s, ret, 0);
+ mutex_lock(&tb132fu_gem_owners_lock); tb132fu_sg_unmaps++;
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ return 0;
+unlock:
+ mutex_unlock(&tb132fu_gem_owners_lock);
+ return ret;
+}
+EXPORT_SYMBOL_GPL(mtk_iommu_tb132fu_sg_unmap);

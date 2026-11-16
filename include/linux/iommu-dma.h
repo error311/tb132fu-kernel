@@ -54,6 +54,11 @@ int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
 		struct iommu_iotlb_gather *gather, size_t *unmapped,
 		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
 		void *owner);
+int iommu_dma_unmap_sgtable_checked(struct device *dev, struct sg_table *sgt,
+		enum dma_data_direction dir, unsigned long attrs,
+		struct iommu_iotlb_gather *gather, size_t *unmapped,
+		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
+		void *owner);
 dma_addr_t iommu_dma_map_resource(struct device *dev, phys_addr_t phys,
 		size_t size, enum dma_data_direction dir, unsigned long attrs);
 void iommu_dma_unmap_resource(struct device *dev, dma_addr_t handle,

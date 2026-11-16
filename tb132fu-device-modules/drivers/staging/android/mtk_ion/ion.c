@@ -31,6 +31,11 @@
 #include <linux/proc_fs.h>
 #endif
 #include <linux/dma-buf.h>
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include <linux/suspend.h>
+#include <linux/module.h>
+#include <linux/soc/mediatek/mtk_tb132fu_gem_dma.h>
+#endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
 #include <linux/device.h>
 #include <linux/of.h>
@@ -1641,6 +1646,13 @@ struct ion_dma_buf_attachment {
 	bool dma_mapped;
 	enum dma_data_direction dma_direction;
 	unsigned long dma_attrs;
+	bool display, display_detached, display_pending, display_queued;
+	int display_error;
+	struct dma_buf *display_buffer;
+	struct dma_buf_attachment *display_attachment;
+	struct tb132fu_sg_dma_owner *display_owner;
+	struct work_struct display_retire_work;
+	struct list_head display_retained;
 #endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
  bool decoder, decoder_mapped;
@@ -1850,6 +1862,10 @@ static void ion_tb132fu_vdec_detach(struct dma_buf *dmabuf,
 }
 #endif
 
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+#include "tb132fu-ion-display-retirement.inc"
+#endif
+
 static int ion_dma_buf_attach(struct dma_buf *dmabuf,
 			      struct dma_buf_attachment *attachment)
 {
@@ -1895,6 +1911,12 @@ static int ion_dma_buf_attach(struct dma_buf *dmabuf,
 	a->table = table;
 	a->dev = attachment->dev;
 	a->sync_ready = false;
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+	{
+		int ret = ion_display_attach_get(a, dmabuf, attachment);
+		if (ret) { free_duped_table(table); kfree(a); return ret; }
+	}
+#endif
 #ifdef TB132FU_ION_CAMERA_OWNED
 	/* Classify before publication: CPU cache callbacks must never sync an
 	 * unmapped camera table through the generic legacy branch.
@@ -1934,6 +1956,12 @@ static void ion_dma_buf_detatch(struct dma_buf *dmabuf,
 		return;
 	}
 	buffer = dmabuf->priv;
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+	if (a->display) {
+		ion_display_detach(dmabuf, attachment, a);
+		return;
+	}
+#endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
  if (a->decoder) {
   ion_tb132fu_vdec_detach(dmabuf, attachment, a);
@@ -2197,9 +2225,9 @@ retry:
 		if (buffer->heap->ops->dma_buf_config &&
 		    m4u_get_dma_buf_port(a->dev) ==
 				M4U_PORT_L1_OVL_2L_RDMA0) {
-			if (WARN_ON(a->dma_mapped)) {
+			if (!a->display) {
 				mutex_unlock(&buffer->lock);
-				return ERR_PTR(-EBUSY);
+				return ERR_PTR(-ESTALE);
 			}
 			tb132fu_sequence =
 				atomic_inc_return(&tb132fu_p38_sequence);
@@ -2209,59 +2237,26 @@ retry:
 						   buffer->size,
 						   ((u64)direction << 32) |
 						   a->table->orig_nents);
-			a->dma_attrs = attachment->dma_map_attrs;
-			if (!ion_buffer_cached(buffer))
-				a->dma_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 			mutex_unlock(&buffer->lock);
-			ret = dma_map_sgtable(a->dev, a->table, direction,
-					      a->dma_attrs);
+			ret = ion_display_map_owned(attachment, direction);
 			if (tb132fu_record)
 				tb132fu_diag_event(TB132FU_DIAG_ION_P38_MAP,
 						   (u64)(s64)ret,
 						   ret ? 0 :
 						   sg_dma_address(a->table->sgl));
 			if (ret) {
-#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
 				tb132fu_v82_afbc_event("display_dma_map_fail",
 					buffer, a->dev, direction,
 					a->dma_attrs, ret, 0, TB132FU_V82_DISPLAY);
-#endif
-				IONMSG("TB132FU_612_V29_DMA_MAP failed dev:%s ret:%d\n",
-				       dev_name(a->dev), ret);
 				return ERR_PTR(ret);
 			}
-			ret = ion_tb132fu_validate_contiguous_iova(a->table,
-								 buffer->size);
-			if (tb132fu_record)
-				tb132fu_diag_event(TB132FU_DIAG_ION_P38_VALIDATE,
-						   (u64)(s64)ret,
-						   ((u64)a->table->nents << 32) |
-						   min_t(u64, buffer->size,
-							 U32_MAX));
-			if (ret) {
-#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
-				tb132fu_v82_afbc_event("display_validate_fail",
-					buffer, a->dev, direction,
-					a->dma_attrs, ret, 0, TB132FU_V82_DISPLAY);
-#endif
-				dma_unmap_sgtable(a->dev, a->table, direction,
-						  a->dma_attrs);
-				a->table->nents = a->table->orig_nents;
-				IONMSG("TB132FU_612_V29_DMA_MAP invalid dev:%s ret:%d\n",
-				       dev_name(a->dev), ret);
-				return ERR_PTR(ret);
-			}
-			mutex_lock(&buffer->lock);
-			a->dma_direction = direction;
-			a->dma_mapped = true;
-			/* End-CPU can run between DMA map's clean and this lock.
-			 * Complete that handoff before publishing sync readiness.
+			/* Native map validated the actual complete IOVA geometry while
+			 * MM/PG/table ownership was still held. No void rollback here.
 			 */
-			if (ion_buffer_cached(buffer) &&
-			    !(a->dma_attrs & DMA_ATTR_SKIP_CPU_SYNC))
-				dma_sync_sgtable_for_device(a->dev, a->table, direction);
-			a->sync_ready = true;
-			mutex_unlock(&buffer->lock);
+			if (tb132fu_record)
+				tb132fu_diag_event(TB132FU_DIAG_ION_P38_VALIDATE, 0,
+					((u64)a->table->nents << 32) |
+					min_t(u64, buffer->size, U32_MAX));
 #ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
 			tb132fu_v82_afbc_event("display_ready", buffer,
 					 a->dev, direction, a->dma_attrs, 0,
@@ -2342,6 +2337,13 @@ static void ion_unmap_dma_buf(struct dma_buf_attachment *attachment,
 			      enum dma_data_direction direction)
 {
 	dma_resv_assert_held(attachment->dmabuf->resv);
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+	if (attachment->priv &&
+	    ((struct ion_dma_buf_attachment *)attachment->priv)->display) {
+		ion_display_unmap(attachment, table, direction);
+		return;
+	}
+#endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
 	{
 		struct ion_dma_buf_attachment *a = attachment->priv;
@@ -2663,6 +2665,28 @@ static int ion_dma_buf_begin_cpu_access(struct dma_buf *dmabuf,
 
 		mutex_lock(&buffer->lock);
 		list_for_each_entry(a, &buffer->attachments, list) {
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+			if (a->display) {
+				int error = a->display_error;
+				if (!error && a->sync_ready &&
+				    (!a->dma_mapped || !a->display_owner ||
+				     a->display_detached || !a->display_attachment ||
+				     a->dev != a->display_attachment->dev))
+					error = a->display_error = -ESTALE;
+				if (error) {
+					mutex_unlock(&buffer->lock);
+					return cohort_cpu_alias_put(cache_alias, error);
+				}
+				if (!a->sync_ready) continue;
+				/* DMA merging changes nents; physical CPU cache sync
+				 * must cover orig_nents through the SG-table API.
+				 */
+				dma_sync_sgtable_for_cpu(a->dev, a->table,
+					a->dma_direction);
+				synced++;
+				continue;
+			}
+#endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
    if (a->decoder) {
     if (a->decoder_error) {
@@ -2745,6 +2769,28 @@ static int ion_dma_buf_end_cpu_access(struct dma_buf *dmabuf,
 
 		mutex_lock(&buffer->lock);
 		list_for_each_entry(a, &buffer->attachments, list) {
+#ifdef CONFIG_MTK_TB132FU_DRM_V1_COHORT
+			if (a->display) {
+				int error = a->display_error;
+				if (!error && a->sync_ready &&
+				    (!a->dma_mapped || !a->display_owner ||
+				     a->display_detached || !a->display_attachment ||
+				     a->dev != a->display_attachment->dev))
+					error = a->display_error = -ESTALE;
+				if (error) {
+					mutex_unlock(&buffer->lock);
+					return cohort_cpu_alias_put(cache_alias, error);
+				}
+				if (!a->sync_ready) continue;
+				/* DMA merging changes nents; physical CPU cache sync
+				 * must cover orig_nents through the SG-table API.
+				 */
+				dma_sync_sgtable_for_device(a->dev, a->table,
+					a->dma_direction);
+				synced++;
+				continue;
+			}
+#endif
 #if IS_BUILTIN(CONFIG_MTK_TB132FU_K52_VDEC_COHORT)
    if (a->decoder) {
     if (a->decoder_error) {

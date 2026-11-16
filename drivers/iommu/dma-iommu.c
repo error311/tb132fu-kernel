@@ -1633,8 +1633,8 @@ void iommu_dma_free(struct device *dev, size_t size, void *cpu_addr,
 	__iommu_dma_free(dev, size, cpu_addr);
 }
 
-int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
-		dma_addr_t handle, unsigned long attrs,
+static int iommu_dma_retire_checked(struct device *dev, size_t size,
+		dma_addr_t handle,
 		struct iommu_iotlb_gather *gather, size_t *unmapped,
 		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
 		void *owner)
@@ -1646,18 +1646,13 @@ int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
 	size_t aligned;
 	int ret;
 
-	if (!dev || !size || !cpu_addr || !gather || !unmapped || !sync || !owner)
+	if (!dev || !size || !gather || !unmapped || !sync || !owner)
 		return -EINVAL;
 	*unmapped = 0;
 	if (in_atomic() || irqs_disabled())
 		return -EWOULDBLOCK;
 	if (!use_dma_iommu(dev))
 		return -EOPNOTSUPP;
-#ifdef CONFIG_DMA_DECLARE_COHERENT
-	/* dma_alloc_attrs can bypass the IOMMU allocator for a declared pool. */
-	if (dev->dma_mem)
-		return -EOPNOTSUPP;
-#endif
 	domain = iommu_get_dma_domain(dev);
 	if (!domain || domain->type != IOMMU_DOMAIN_DMA || !domain->iova_cookie)
 		return -EOPNOTSUPP;
@@ -1684,12 +1679,82 @@ int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
 	    iommu_get_dma_domain(dev) != domain || domain->iova_cookie != cookie)
 		return -ESTALE;
 	iommu_dma_free_iova(cookie, handle, aligned, gather);
+	return 0;
+}
+
+int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
+		dma_addr_t handle, unsigned long attrs,
+		struct iommu_iotlb_gather *gather, size_t *unmapped,
+		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
+		void *owner)
+{
+	int ret;
+
+	if (!dev || !cpu_addr)
+		return -EINVAL;
+#ifdef CONFIG_DMA_DECLARE_COHERENT
+	/* Coherent allocation, unlike an SG mapping, can use a declared pool. */
+	if (dev->dma_mem)
+		return -EOPNOTSUPP;
+#endif
+	ret = iommu_dma_retire_checked(dev, size, handle, gather, unmapped,
+				       sync, owner);
+	if (ret)
+		return ret;
 	trace_dma_free(dev, cpu_addr, handle, size, attrs);
 	debug_dma_free_coherent(dev, size, cpu_addr, handle);
 	__iommu_dma_free(dev, size, cpu_addr);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(iommu_dma_free_checked);
+
+/* The fitted display exporter supplies page-aligned ordinary RAM segments
+ * in one gapless IOVA allocation. Refuse other DMA implementations instead
+ * of silently applying that contract to SWIOTLB/P2P or padded mappings.
+ * SG and backing remain owned by the caller on every refusal/short/sync error.
+ */
+int iommu_dma_unmap_sgtable_checked(struct device *dev, struct sg_table *sgt,
+		enum dma_data_direction dir, unsigned long attrs,
+		struct iommu_iotlb_gather *gather, size_t *unmapped,
+		int (*sync)(struct iommu_domain *, struct iommu_iotlb_gather *, void *),
+		void *owner)
+{
+	struct scatterlist *sg;
+	dma_addr_t start, end;
+	size_t size;
+	unsigned int i;
+	int ret;
+
+	if (!dev || !sgt || !sgt->sgl || !sgt->nents ||
+	    sgt->orig_nents > INT_MAX || sgt->nents > sgt->orig_nents || dir == DMA_NONE ||
+	    !valid_dma_direction(dir) || !unmapped)
+		return -EINVAL;
+	*unmapped = 0;
+	if (in_atomic() || irqs_disabled())
+		return -EWOULDBLOCK;
+	if (!use_dma_iommu(dev) || sg_dma_is_swiotlb(sgt->sgl))
+		return -EOPNOTSUPP;
+	start = end = sg_dma_address(sgt->sgl);
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		if (sg_dma_is_bus_address(sg) || !sg_dma_len(sg) ||
+		    sg_dma_address(sg) != end ||
+		    check_add_overflow(end, (dma_addr_t)sg_dma_len(sg), &end))
+			return -ERANGE;
+	}
+	size = end - start;
+	if (!size || !PAGE_ALIGNED(start) || !PAGE_ALIGNED(size))
+		return -ERANGE;
+	if (!(attrs & DMA_ATTR_SKIP_CPU_SYNC))
+		iommu_dma_sync_sg_for_cpu(dev, sgt->sgl, sgt->orig_nents, dir);
+	ret = iommu_dma_retire_checked(dev, size, start, gather, unmapped,
+				       sync, owner);
+	if (ret)
+		return ret;
+	trace_dma_unmap_sg(dev, sgt->sgl, sgt->orig_nents, dir, attrs);
+	debug_dma_unmap_sg(dev, sgt->sgl, sgt->orig_nents, dir);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(iommu_dma_unmap_sgtable_checked);
 
 static void *iommu_dma_alloc_pages(struct device *dev, size_t size,
 		struct page **pagep, gfp_t gfp, unsigned long attrs)
