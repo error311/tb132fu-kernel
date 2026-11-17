@@ -13603,13 +13603,24 @@ static int tb132fu_smi_pm_replay(struct tb132fu_smi_pm_node *n)
 			writel(value, base + SMI_LARB_NONSEC_CON(i));
 		}
 	wmb();
-	for (i = 0; i < n->nr_regs; i++)
-		if (readl(base + n->regs[i].offset) != n->regs[i].value)
+	for (i = 0; i < n->nr_regs; i++) {
+		value = readl(base + n->regs[i].offset);
+		if (value != n->regs[i].value) {
+			dev_err(n->dev, "cyclic SMI replay mismatch offset=%#x expected=%#x actual=%#x\n",
+				n->regs[i].offset, n->regs[i].value, value);
 			return -EIO;
+		}
+	}
 	if (larb)
-		for (i = 0; i < n->ports; i++)
-			if (readl(base + SMI_LARB_NONSEC_CON(i)) != n->nonsec[i])
+		for (i = 0; i < n->ports; i++) {
+			value = readl(base + SMI_LARB_NONSEC_CON(i));
+			if (value != n->nonsec[i]) {
+				dev_err(n->dev, "cyclic SMI replay mismatch port=%u offset=%#x expected=%#x actual=%#x mmu=%#x bank=%u\n",
+					i, SMI_LARB_NONSEC_CON(i), n->nonsec[i], value,
+					n->mmu, n->bank[i]);
 				return -EIO;
+			}
+		}
 	return 0;
 }
 

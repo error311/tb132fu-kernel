@@ -1573,7 +1573,7 @@ static int tb132fu_iommu_k52_member_activate(struct tb132fu_iommu_table *table,
 {
 	struct tb132fu_iommu_k52_member *member;
 	unsigned long flags;
-	u32 ttbr;
+	u32 ttbr, observed;
 	int index, ret;
 
 	if (!table || !data || id >= ARRAY_SIZE(table->hardware.member))
@@ -1594,7 +1594,10 @@ static int tb132fu_iommu_k52_member_activate(struct tb132fu_iommu_table *table,
 	ttbr = table->cfg.arm_v7s_cfg.ttbr;
 	writel(ttbr, data->base + REG_MMU_PT_BASE_ADDR);
 	tb132fu_iommu_k52_tlb_all_active(data->base, &table->hardware.lock);
-	if (readl(data->base + REG_MMU_PT_BASE_ADDR) != ttbr) {
+	observed = readl(data->base + REG_MMU_PT_BASE_ADDR);
+	if (observed != ttbr) {
+		dev_err(data->dev, "tb132fu_mm member activate id=%u TTBR expected=%#x actual=%#x\n",
+			id, ttbr, observed);
 		ret = -EIO;
 		goto out;
 	}
@@ -2968,7 +2971,7 @@ static irqreturn_t mtk_iommu_k52_normal_irq(int irq, void *dev_id)
 	struct mtk_k52_fw_result result;
 	unsigned int logical;
 	int ret, dump_ret, report_ret, disable_ret = 0;
-	bool guarded = false, debug = false, handled = false;
+	bool guarded = false, debug_attempted = false, handled = false;
 
 	if (!bank || irq != bank->irq)
 		return IRQ_NONE;
@@ -2981,6 +2984,7 @@ static irqreturn_t mtk_iommu_k52_normal_irq(int irq, void *dev_id)
 	if (ret)
 		return IRQ_NONE;
 	guarded = true;
+	debug_attempted = true; /* Failed readback may follow a real write. */
 	ret = mtk_k52_fw_call(txn->firmware, MTK_K52_FW_DEBUG_ENABLE,
 			MTK_K52_FW_ALL_BANKS, &result);
 	if (ret) {
@@ -2989,7 +2993,6 @@ static irqreturn_t mtk_iommu_k52_normal_irq(int irq, void *dev_id)
 			bank->id, ret, result.raw_status);
 		goto out;
 	}
-	debug = true;
 	ret = mtk_iommu_k52_normal_snapshot(bank, txn, &snapshot);
 	if (ret)
 		goto out;
@@ -3057,7 +3060,7 @@ static irqreturn_t mtk_iommu_k52_normal_irq(int irq, void *dev_id)
 		handled = true;
 	}
 out:
-	if (debug) {
+	if (debug_attempted) {
 		disable_ret = mtk_k52_fw_call(txn->firmware, MTK_K52_FW_DEBUG_DISABLE,
 				MTK_K52_FW_ALL_BANKS, &result);
 		if (disable_ret) {
@@ -3081,6 +3084,13 @@ out:
  * The provider owns this storage and its actual power/DMA resources until
  * stop, hardware quiesce/roster retirement, and finish have all completed.
  */
+/* Fitted firmware aliases every physical IOMMU debug-access command to
+ * one hardware bit. Serialize whole windows, including hard IRQ windows.
+ * Existing rank: power -> lifecycle -> shared debug -> table state/hardware.
+ * Never call CCF or wait for IRQ drain while this lock is held.
+ */
+static DEFINE_SPINLOCK(tb132fu_iommu_k52_debug_lock);
+
 struct tb132fu_iommu_k52_irq_owner {
 	struct mtk_iommu_data *data;
 	struct mtk_iommu_k52_banks *banks;
@@ -3092,7 +3102,6 @@ struct tb132fu_iommu_k52_irq_owner {
 	unsigned int physical;
 	int irqs[4];
 	struct mutex lifecycle;
-	spinlock_t debug_lock;
 	struct mtk_iommu_k52_normal_irq_guard guard;
 	bool ready;
 	bool poisoned;
@@ -3115,7 +3124,7 @@ static int tb132fu_iommu_k52_irq_guard_enter(void *cookie,
 
 	if (!owner || owner->data != data || owner->physical != physical)
 		return -EXDEV;
-	spin_lock_irqsave(&owner->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	if (!owner->ready || owner->poisoned || owner->closing) {
 		ret = owner->poisoned ? -EIO : -ESHUTDOWN;
 		goto out;
@@ -3129,7 +3138,7 @@ static int tb132fu_iommu_k52_irq_guard_enter(void *cookie,
 	/* Hold the transaction lock through firmware, MMIO and domain reporting. */
 	return 0;
 out:
-	spin_unlock_irqrestore(&owner->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	return ret;
 }
 
@@ -3138,7 +3147,7 @@ static void tb132fu_iommu_k52_irq_mask_lines_locked(
 {
 	unsigned int i;
 
-	lockdep_assert_held(&owner->debug_lock);
+	lockdep_assert_held(&tb132fu_iommu_k52_debug_lock);
 	for (i = 0; i < ARRAY_SIZE(owner->irqs); i++) {
 		if (!(owner->enabled & BIT(i)))
 			continue;
@@ -3153,7 +3162,7 @@ static void tb132fu_iommu_k52_irq_guard_poison(void *cookie,
 {
 	struct tb132fu_iommu_k52_irq_owner *owner = cookie;
 
-	lockdep_assert_held(&owner->debug_lock);
+	lockdep_assert_held(&tb132fu_iommu_k52_debug_lock);
 	WARN_ON_ONCE(owner->data != data || owner->physical != physical || !error);
 	owner->poisoned = true;
 	owner->ready = false;
@@ -3167,11 +3176,11 @@ static void tb132fu_iommu_k52_irq_guard_exit(void *cookie,
 	struct tb132fu_iommu_k52_irq_owner *owner = cookie;
 	unsigned long flags;
 
-	lockdep_assert_held(&owner->debug_lock);
+	lockdep_assert_held(&tb132fu_iommu_k52_debug_lock);
 	WARN_ON_ONCE(owner->data != data || owner->physical != physical);
 	flags = owner->entry_flags;
 	tb132fu_iommu_table_exit(owner->table, owner->entry_index);
-	spin_unlock_irqrestore(&owner->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 }
 
 /*
@@ -3215,7 +3224,6 @@ static int tb132fu_iommu_k52_irq_owner_init(
 	owner->physical = physical;
 	memcpy(owner->irqs, irqs, sizeof(irqs));
 	mutex_init(&owner->lifecycle);
-	spin_lock_init(&owner->debug_lock);
 	atomic_set(&owner->camera_faults, 0);
 	owner->guard = (struct mtk_iommu_k52_normal_irq_guard) {
 		.enter = tb132fu_iommu_k52_irq_guard_enter,
@@ -3247,7 +3255,7 @@ static int tb132fu_iommu_k52_irq_owner_start(
 	ret = tb132fu_iommu_table_enter(owner->table, &index);
 	if (ret)
 		goto out_lifecycle;
-	spin_lock_irqsave(&owner->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	if (owner->poisoned || owner->closing || owner->ready || owner->enabled) {
 		ret = owner->poisoned ? -EIO : owner->closing ? -ESHUTDOWN : -EALREADY;
 		goto out;
@@ -3271,24 +3279,24 @@ static int tb132fu_iommu_k52_irq_owner_start(
 		goto out;
 	owner->ready = true;
 out:
-	spin_unlock_irqrestore(&owner->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	if (!ret) {
 		/* enable_irq can invoke sleeping bus operations; never hold a spinlock. */
 		for (i = 0; i < ARRAY_SIZE(owner->irqs); i++) {
-			spin_lock_irqsave(&owner->debug_lock, flags);
+			spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 			if (owner->poisoned) {
 				ret = -EIO;
-				spin_unlock_irqrestore(&owner->debug_lock, flags);
+				spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 				break;
 			}
 			owner->enabled |= BIT(i);
-			spin_unlock_irqrestore(&owner->debug_lock, flags);
+			spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 			enable_irq(owner->irqs[i]);
 		}
-		spin_lock_irqsave(&owner->debug_lock, flags);
+		spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 		if (owner->poisoned)
 			ret = -EIO;
-		spin_unlock_irqrestore(&owner->debug_lock, flags);
+		spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	}
 	tb132fu_iommu_table_exit(owner->table, index);
 out_lifecycle:
@@ -3307,10 +3315,10 @@ static void tb132fu_iommu_k52_irq_owner_stop(
 		return;
 	might_sleep();
 	mutex_lock(&owner->lifecycle);
-	spin_lock_irqsave(&owner->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	owner->ready = false;
 	tb132fu_iommu_k52_irq_mask_lines_locked(owner);
-	spin_unlock_irqrestore(&owner->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	/* No debug/roster/state lock or software lease spans these waits. */
 	for (i = 0; i < ARRAY_SIZE(owner->irqs); i++)
 		synchronize_irq(owner->irqs[i]);
@@ -3336,11 +3344,11 @@ static int tb132fu_iommu_k52_irq_owner_finish(
 	might_sleep();
 	mutex_lock(&owner->lifecycle);
 	table = owner->table;
-	spin_lock_irqsave(&owner->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	owner->closing = true;
 	owner->ready = false;
 	tb132fu_iommu_k52_irq_mask_lines_locked(owner);
-	spin_unlock_irqrestore(&owner->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	for (i = 0; i < ARRAY_SIZE(owner->irqs); i++)
 		synchronize_irq(owner->irqs[i]);
 	spin_lock_irqsave(&table->hardware.lock, flags);
@@ -3746,7 +3754,7 @@ static int tb132fu_iommu_k52_normal_prepare(
 	unsigned long flags, hw_flags;
 	unsigned int i;
 	int index, ret, disable_ret;
-	bool debug = false, hardware_locked = false;
+	bool debug_attempted = false, hardware_locked = false;
 
 	if (!power || !power->initialized || !owner || !READ_ONCE(owner->table) ||
 	    !transaction)
@@ -3772,7 +3780,7 @@ static int tb132fu_iommu_k52_normal_prepare(
 	ret = tb132fu_iommu_table_enter(owner->table, &index);
 	if (ret)
 		goto out_lifecycle;
-	spin_lock_irqsave(&owner->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	if (owner->poisoned || owner->closing || owner->ready || owner->enabled) {
 		ret = owner->poisoned ? -EIO : -EBUSY;
 		goto out_debug;
@@ -3813,6 +3821,7 @@ static int tb132fu_iommu_k52_normal_prepare(
 			goto out_debug;
 	}
 	/* Actual existing K52 debug-access transport; no modern donor opcode. */
+	debug_attempted = true; /* Retire attempted firmware writes on failure. */
 	ret = mtk_k52_fw_call((enum mtk_k52_fw_provider)
 			      (MTK_K52_FW_DISP + owner->physical),
 			MTK_K52_FW_DEBUG_ENABLE,
@@ -3820,16 +3829,16 @@ static int tb132fu_iommu_k52_normal_prepare(
 	if (ret) {
 		dev_err(owner->data->dev, "K52 normal setup debug enable: %d status=%#lx\n",
 			ret, result.raw_status);
-		goto out_debug;
+		goto out_debug_close;
 	}
-	debug = true;
 	for (i = 0; i < ARRAY_SIZE(candidate); i++) {
 		ret = mtk_iommu_k52_normal_setup(candidate[i].bank, &candidate[i]);
 		if (ret)
 			break;
 	}
-	/* Always finish the successful debug-enable transaction before publication. */
-	if (debug) {
+out_debug_close:
+	/* Close every attempted enable before publication or failure return. */
+	if (debug_attempted) {
 		disable_ret = mtk_k52_fw_call((enum mtk_k52_fw_provider)
 					     (MTK_K52_FW_DISP + owner->physical),
 				MTK_K52_FW_DEBUG_DISABLE,
@@ -3840,7 +3849,8 @@ static int tb132fu_iommu_k52_normal_prepare(
 				disable_ret, result.raw_status);
 			tb132fu_iommu_k52_irq_guard_poison(owner, owner->data,
 						 owner->physical, disable_ret);
-			ret = disable_ret;
+			if (!ret)
+				ret = disable_ret;
 		}
 	}
 	if (!ret) {
@@ -3852,7 +3862,7 @@ static int tb132fu_iommu_k52_normal_prepare(
 out_debug:
 	if (hardware_locked)
 		spin_unlock_irqrestore(&owner->table->hardware.lock, hw_flags);
-	spin_unlock_irqrestore(&owner->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	tb132fu_iommu_table_exit(owner->table, index);
 out_lifecycle:
 	mutex_unlock(&owner->lifecycle);
@@ -4128,7 +4138,7 @@ static irqreturn_t mtk_iommu_k52_main_irq(int irq, void *dev_id)
 	struct mtk_k52_fw_result result;
 	unsigned int physical, logical;
 	int ret, report_ret, disable_ret = 0;
-	bool guarded = false, debug = false, handled = false;
+	bool guarded = false, debug_attempted = false, handled = false;
 	bool trace_fault = false;
 	bool v87_captured = false;
 	bool v88_captured = false;
@@ -4147,6 +4157,7 @@ static irqreturn_t mtk_iommu_k52_main_irq(int irq, void *dev_id)
 	if (ret)
 		return IRQ_NONE;
 	guarded = true;
+	debug_attempted = true; /* Failed readback may follow a real write. */
 	ret = mtk_k52_fw_call((enum mtk_k52_fw_provider)(MTK_K52_FW_DISP + physical),
 		MTK_K52_FW_DEBUG_ENABLE, MTK_K52_FW_ALL_BANKS, &result);
 	if (ret) {
@@ -4155,7 +4166,6 @@ static irqreturn_t mtk_iommu_k52_main_irq(int irq, void *dev_id)
 			physical, ret, result.raw_status);
 		goto out;
 	}
-	debug = true;
 	ret = mtk_iommu_k52_main_snapshot(data, &snapshot);
 	if (ret)
 		goto out;
@@ -4223,7 +4233,7 @@ static irqreturn_t mtk_iommu_k52_main_irq(int irq, void *dev_id)
 		handled = true;
 	}
 out:
-	if (debug) {
+	if (debug_attempted) {
 		disable_ret = mtk_k52_fw_call((enum mtk_k52_fw_provider)(MTK_K52_FW_DISP + physical),
 			MTK_K52_FW_DEBUG_DISABLE, MTK_K52_FW_ALL_BANKS, &result);
 		if (disable_ret) {
@@ -6362,7 +6372,7 @@ static int tb132fu_iommu_k52_publish_provider(struct mtk_iommu_data *data,
 	ret = tb132fu_iommu_table_enter(table, &index);
 	if (ret)
 		goto out_lifecycle;
-	spin_lock_irqsave(&owner->debug_lock, debug_flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, debug_flags);
 	if (!owner->ready || owner->poisoned || owner->closing ||
 	    owner->enabled != GENMASK(ARRAY_SIZE(owner->irqs) - 1, 0)) {
 		ret = owner->poisoned ? -EIO : -EHOSTDOWN;
@@ -6395,7 +6405,7 @@ static int tb132fu_iommu_k52_publish_provider(struct mtk_iommu_data *data,
 out_hardware:
 	spin_unlock_irqrestore(&table->hardware.lock, hardware_flags);
 out_debug:
-	spin_unlock_irqrestore(&owner->debug_lock, debug_flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, debug_flags);
 	tb132fu_iommu_table_exit(table, index);
 out_lifecycle:
 	mutex_unlock(&owner->lifecycle);
@@ -9502,7 +9512,7 @@ static int tb132fu_mdp_memory_reference_read(struct mtk_iommu_data *data,
 	};
 	struct mtk_k52_fw_result result = { };
 	unsigned int i, mmu, slot, word;
-	int ret;
+	int ret, close_ret;
 
 	snapshot->entry_ns = ktime_get_ns();
 	for (i = 0; i < ARRAY_SIZE(offsets); i++)
@@ -9513,21 +9523,23 @@ static int tb132fu_mdp_memory_reference_read(struct mtk_iommu_data *data,
 			      MTK_K52_FW_ALL_BANKS, &result);
 	snapshot->enable_rc = ret;
 	snapshot->enable_status = result.raw_status;
-	if (ret)
-		goto out;
-	snapshot->sta = readl(data->base + REG_MMU_STA);
-	for (mmu = 0; mmu < TB132FU_MDP_REFERENCE_MMUS; mmu++)
-		for (slot = 0; slot < TB132FU_MDP_REFERENCE_RS_SLOTS; slot++)
-			for (word = 0; word < TB132FU_MDP_REFERENCE_RS_WORDS; word++)
-				snapshot->rs[mmu][slot][word] = readl(data->base +
-					REG_MMU_RS_VA(mmu, slot) + word * sizeof(u32));
-	ret = mtk_k52_fw_call(MTK_K52_FW_MDP, MTK_K52_FW_DEBUG_DISABLE,
+	if (!ret) {
+		snapshot->sta = readl(data->base + REG_MMU_STA);
+		for (mmu = 0; mmu < TB132FU_MDP_REFERENCE_MMUS; mmu++)
+			for (slot = 0; slot < TB132FU_MDP_REFERENCE_RS_SLOTS; slot++)
+				for (word = 0; word < TB132FU_MDP_REFERENCE_RS_WORDS; word++)
+					snapshot->rs[mmu][slot][word] = readl(data->base +
+						REG_MMU_RS_VA(mmu, slot) + word * sizeof(u32));
+	}
+	/* Enable may change the shared gate before reporting failure. */
+	close_ret = mtk_k52_fw_call(MTK_K52_FW_MDP, MTK_K52_FW_DEBUG_DISABLE,
 			      MTK_K52_FW_ALL_BANKS, &result);
-	snapshot->disable_rc = ret;
+	snapshot->disable_rc = close_ret;
 	snapshot->disable_status = result.raw_status;
 	if (!ret)
+		ret = close_ret;
+	if (!ret)
 		snapshot->valid |= TB132FU_MDP_REFERENCE_GATED_REGISTERS_VALID;
-out:
 	snapshot->exit_ns = ktime_get_ns();
 	return ret;
 }
@@ -9626,7 +9638,7 @@ int mtk_iommu_tb132fu_mdp_snapshot(struct device *larb,
 	if (ret)
 		goto out_lease;
 	ret = -EBUSY;
-	if (!spin_trylock_irqsave(&owner->debug_lock, debug_flags))
+	if (!spin_trylock_irqsave(&tb132fu_iommu_k52_debug_lock, debug_flags))
 		goto out_lease;
 	if (!owner->ready || owner->poisoned || owner->closing ||
 	    owner->enabled != GENMASK(ARRAY_SIZE(owner->irqs) - 1, 0)) {
@@ -9645,11 +9657,11 @@ int mtk_iommu_tb132fu_mdp_snapshot(struct device *larb,
 		captured = true;
 	}
 	spin_unlock_irqrestore(&table->hardware.lock, hardware_flags);
-	if (captured && !candidate.enable_rc && candidate.disable_rc)
+	if (captured && candidate.disable_rc)
 		tb132fu_iommu_k52_irq_guard_poison(owner, stage->data, 1,
 						 candidate.disable_rc);
 out_debug:
-	spin_unlock_irqrestore(&owner->debug_lock, debug_flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, debug_flags);
 out_lease:
 	srcu_read_unlock(&table->operations, index);
 out_lifecycle:
@@ -11949,7 +11961,7 @@ static int tb132fu_mm_pm_snapshot(
 
 	mutex_lock(&stage->power.lock);
 	mutex_lock(&irq->lifecycle);
-	spin_lock_irqsave(&irq->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	spin_lock_irqsave(&stage->table->hardware.lock, hw_flags);
 	member = &stage->table->hardware.member[id];
 	ret = tb132fu_mm_pm_bank_identity(stage, id);
@@ -11989,7 +12001,8 @@ static int tb132fu_mm_pm_snapshot(
 		MTK_K52_FW_DEBUG_DISABLE, MTK_K52_FW_ALL_BANKS, &pm->firmware[1]);
 	if (close_ret) {
 		irq->poisoned = true;
-		ret = close_ret;
+		if (!ret)
+			ret = close_ret;
 	}
 	if (!ret) {
 		/* Publish the complete host/security image only after debug closes. */
@@ -11998,7 +12011,7 @@ static int tb132fu_mm_pm_snapshot(
 	}
 out:
 	spin_unlock_irqrestore(&stage->table->hardware.lock, hw_flags);
-	spin_unlock_irqrestore(&irq->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	mutex_unlock(&irq->lifecycle);
 	mutex_unlock(&stage->power.lock);
 	return ret;
@@ -12020,19 +12033,28 @@ static int tb132fu_mm_pm_restore_registers(
 		return -EUCLEAN;
 	mutex_lock(&stage->power.lock);
 	mutex_lock(&irq->lifecycle);
-	spin_lock_irqsave(&irq->debug_lock, flags);
+	spin_lock_irqsave(&tb132fu_iommu_k52_debug_lock, flags);
 	spin_lock_irqsave(&stage->table->hardware.lock, hw_flags);
 	ret = tb132fu_mm_pm_bank_identity(stage, id);
 	if (ret || irq->poisoned || irq->closing || irq->ready || irq->enabled) {
 		ret = ret ? ret : -EIO;
+		dev_err(stage->data->dev, "tb132fu_mm_pm id=%u restore stage=guard error=%d poisoned=%u closing=%u ready=%u enabled=%#lx\n",
+			id, ret, irq->poisoned, irq->closing, irq->ready,
+			(unsigned long)irq->enabled);
 		goto out;
 	}
 	ret = mtk_k52_fw_call(MTK_K52_FW_DISP + id,
 		MTK_K52_FW_SECURITY_RESTORE, MTK_K52_FW_ALL_BANKS, &pm->firmware[3]);
-	if (ret)
+	if (ret) {
+		dev_err(stage->data->dev, "tb132fu_mm_pm id=%u restore stage=security error=%d a0=%lx\n",
+			id, ret, pm->firmware[3].raw_status);
 		goto out;
+	}
 	ret = mtk_k52_fw_call(MTK_K52_FW_DISP + id,
 		MTK_K52_FW_DEBUG_ENABLE, MTK_K52_FW_ALL_BANKS, &pm->firmware[4]);
+	if (ret)
+		dev_err(stage->data->dev, "tb132fu_mm_pm id=%u restore stage=debug_open error=%d a0=%lx\n",
+			id, ret, pm->firmware[4].raw_status);
 	if (!ret) {
 		for (bank = 0; bank < ARRAY_SIZE(pm->saved); bank++) {
 			base = bank ? stage->banks->bank[bank - 1].base : stage->data->base;
@@ -12046,8 +12068,14 @@ static int tb132fu_mm_pm_restore_registers(
 			wmb();
 			for (reg = 0; reg < (bank ? 8 : ARRAY_SIZE(tb132fu_mm_pm_offsets)); reg++) {
 				u32 expected = reg == 6 || reg == 7 ? 0 : pm->saved[bank][reg];
-				if (readl(base + tb132fu_mm_pm_offsets[reg]) != expected)
+				u32 observed = readl(base + tb132fu_mm_pm_offsets[reg]);
+				if (observed != expected) {
+					if (!ret)
+						dev_err(stage->data->dev, "tb132fu_mm_pm id=%u restore stage=readback bank=%u offset=%#x saved=%#x expected=%#x actual=%#x\n",
+							id, bank, (unsigned int)tb132fu_mm_pm_offsets[reg],
+							pm->saved[bank][reg], expected, observed);
 					ret = -EIO;
+				}
 			}
 			/* Runtime idle may leave MDP powered while software mappings
 			 * change. Invalidate main and normal banks, including unchanged
@@ -12061,12 +12089,15 @@ static int tb132fu_mm_pm_restore_registers(
 	close_ret = mtk_k52_fw_call(MTK_K52_FW_DISP + id,
 		MTK_K52_FW_DEBUG_DISABLE, MTK_K52_FW_ALL_BANKS, &pm->firmware[5]);
 	if (close_ret) {
+		dev_err(stage->data->dev, "tb132fu_mm_pm id=%u restore stage=debug_close first_error=%d cleanup_error=%d a0=%lx\n",
+			id, ret, close_ret, pm->firmware[5].raw_status);
 		irq->poisoned = true;
-		ret = close_ret;
+		if (!ret)
+			ret = close_ret;
 	}
 out:
 	spin_unlock_irqrestore(&stage->table->hardware.lock, hw_flags);
-	spin_unlock_irqrestore(&irq->debug_lock, flags);
+	spin_unlock_irqrestore(&tb132fu_iommu_k52_debug_lock, flags);
 	mutex_unlock(&irq->lifecycle);
 	mutex_unlock(&stage->power.lock);
 	return ret;
@@ -12083,17 +12114,23 @@ static int tb132fu_mm_pm_restore(struct mtk_iommu_data *data)
 		return 0;
 	if (pm->clocks_off) {
 		ret = tb132fu_iommu_k52_power_on(&stage->power);
-		if (ret)
+		if (ret) {
+			dev_err(data->dev, "tb132fu_mm_pm id=%u restore substage=clocks error=%d\n", id, ret);
 			return ret;
+		}
 		pm->clocks_off = false;
 	}
 	ret = tb132fu_mm_pm_restore_registers(stage, id);
-	if (ret)
+	if (ret) {
+		dev_err(data->dev, "tb132fu_mm_pm id=%u restore substage=registers error=%d\n", id, ret);
 		return ret;
+	}
 	if (pm->member_off) {
 		ret = tb132fu_iommu_k52_member_activate(stage->table, data, id);
-		if (ret)
+		if (ret) {
+			dev_err(data->dev, "tb132fu_mm_pm id=%u restore substage=member error=%d\n", id, ret);
 			return ret;
+		}
 		pm->member_off = false;
 	} else {
 		unsigned long flags;
@@ -12102,8 +12139,10 @@ static int tb132fu_mm_pm_restore(struct mtk_iommu_data *data)
 		spin_unlock_irqrestore(&stage->table->hardware.lock, flags);
 	}
 	ret = mtk_smi_tb132fu_pm_resume(pm->smi);
-	if (ret)
+	if (ret) {
+		dev_err(data->dev, "tb132fu_mm_pm id=%u restore substage=smi error=%d\n", id, ret);
 		return ret;
+	}
 	pm->phase = TB132FU_MM_PM_RESTORED;
 	return 0;
 }
