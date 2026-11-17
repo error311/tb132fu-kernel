@@ -1986,7 +1986,11 @@ static u32 tb132fu_i2c_errors(struct mtk_i2c *i2c)
 static bool tb132fu_fifo_comp_scope(struct mtk_i2c *i2c, bool is_dma,
 				   bool polling, int num)
 {
-	return i2c->tb132fu_k52_io && !is_dma && !polling && num == 1 &&
+	/* K52 also waits for COMP on a combined FIFO write/read. An early
+	 * NACK may precede completion of the AP channel's arbitration.
+	 */
+	return i2c->tb132fu_k52_io && !is_dma && !polling &&
+	       (num == 1 || (num == 2 && i2c->op == I2C_MASTER_WRRD)) &&
 	       !i2c->auto_restart && i2c->ch_offset_i2c == I2C_OFFSET_AP &&
 	       i2c->ch_offset_i2c == i2c->i2c_offset_ap;
 }
