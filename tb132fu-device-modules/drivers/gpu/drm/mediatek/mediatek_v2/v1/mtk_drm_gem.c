@@ -1458,6 +1458,13 @@ int mtk_drm_sec_hnd_to_gem_hnd(struct drm_device *dev, void *data,
 	int sec = -1;
 	int ret = -1;
 
+	/* The fitted cohort has no complete secure-import/scanout backend.
+	 * Refuse before allocating or reusing a PRIME handle with unvalidated
+	 * secure metadata. Ordinary PRIME imports use their separate path.
+	 */
+	if (IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT))
+		return -EOPNOTSUPP;
+
 	mtk_gem_obj = kzalloc(sizeof(*mtk_gem_obj), GFP_KERNEL);
 	if (!mtk_gem_obj)
 		return -ENOMEM;
