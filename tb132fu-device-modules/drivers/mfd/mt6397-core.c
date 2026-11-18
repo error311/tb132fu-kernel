@@ -5,11 +5,13 @@
  */
 
 #include <linux/interrupt.h>
+#include <linux/delay.h>
 #include <linux/ioport.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/regmap.h>
+#include <linux/reboot.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/mt6323/core.h>
 #include <linux/mfd/mt6357/core.h>
@@ -770,6 +772,44 @@ static const struct chip_data mt6397_core = {
 	.irq_init = mt6397_irq_init,
 };
 
+/* Fitted K52 MT6359P final power cut, after normal device/syscore teardown.
+ * The MT6885/MT6359P PWRAP uses non-RT fast-I/O regmap and bounded MMIO polling;
+ * its clocks and mapping remain owned through this atomic shutdown callback.
+ */
+#define TB132FU_MT6359P_PPCCTL0	0x0a08
+#define TB132FU_MT6359P_PWRHOLD	BIT(0)
+
+static bool mt6359p_tb132fu_poweroff_device(struct platform_device *pdev,
+					 const struct chip_data *data)
+{
+	return of_machine_is_compatible("lenovo,tb132fu") &&
+	       of_machine_is_compatible("mediatek,MT6893") &&
+	       of_device_is_compatible(pdev->dev.of_node, "mediatek,mt6359p") &&
+	       data == &mt6359p_core;
+}
+
+static int mt6359p_tb132fu_poweroff(struct sys_off_data *data)
+{
+	struct mt6397_chip *pmic = data->cb_data;
+	int ret;
+
+	ret = regmap_update_bits(pmic->regmap, TB132FU_MT6359P_PPCCTL0,
+				TB132FU_MT6359P_PWRHOLD, 0);
+	/* The provider can also return a positive MPU-violation failure. */
+	if (ret) {
+		dev_emerg(pmic->dev, "fitted PMIC power-off request failed: %d; falling back\n",
+			  ret);
+		return NOTIFY_DONE;
+	}
+
+	/* PWRAP posts the write. Give the PMIC its power-sequence interval without
+	 * reading hardware which may already have lost power. If execution
+	 * continues, retain the existing PSCI power-off callback as fallback.
+	 */
+	mdelay(1000);
+	return NOTIFY_DONE;
+}
+
 static int mt6397_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -812,6 +852,14 @@ static int mt6397_probe(struct platform_device *pdev)
 	}
 
 	pmic->chip_id = (id >> pmic_core->cid_shift) & 0xff;
+	if (mt6359p_tb132fu_poweroff_device(pdev, pmic_core)) {
+		ret = devm_register_sys_off_handler(&pdev->dev,
+				SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
+				mt6359p_tb132fu_poweroff, pmic);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "failed to register fitted PMIC power-off\n");
+	}
 
 	platform_set_drvdata(pdev, pmic);
 
