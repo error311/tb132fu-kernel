@@ -1842,6 +1842,8 @@ static bool bq27xxx_battery_is_full(struct bq27xxx_device_info *di, int flags)
 		return (flags & BQ27XXX_FLAG_FC);
 }
 
+static bool bq27xxx_tb132fu_charge_counter(struct bq27xxx_device_info *di);
+
 /*
  * Return the battery average current in µA and the status
  * Note that current can be negative signed as well
@@ -1889,7 +1891,15 @@ static int bq27xxx_battery_current_and_status(
 		val_curr->intval = curr;
 
 	if (val_status) {
-		if (bq27xxx_battery_is_full(di, flags))
+		/* The fitted MM8013 can retain FC while DSG is set (0x0201).
+		 * K52 and the native MM8013 driver prioritize discharge. Keep
+		 * that reporting ABI without changing charge/SoC measurements.
+		 * The existing board predicate also selects charge_counter.
+		 */
+		if (bq27xxx_tb132fu_charge_counter(di) &&
+		    (flags & BQ27XXX_FLAG_DSC))
+			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if (bq27xxx_battery_is_full(di, flags))
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
 		else if (curr > 0)
 			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
