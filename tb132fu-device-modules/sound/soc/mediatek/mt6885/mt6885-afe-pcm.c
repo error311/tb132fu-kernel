@@ -3640,6 +3640,20 @@ static int mt6885_afe_component_probe(struct snd_soc_component *component)
 	struct snd_soc_card *sndcard = component->card;
 	struct snd_card *card = sndcard->snd_card;
 	int ret = 0;
+	int irq;
+
+	/* STOP masks the memif source, but an already running handler can still
+	 * hold its substream. Let the PCM core join that handler before prepare,
+	 * hw_params or hw_free replaces/frees the old backing. The platform
+	 * interrupt has already been requested before this component is bound.
+	 */
+	irq = platform_get_irq(to_platform_device(afe->dev), 0);
+	if (irq <= 0)
+		return irq < 0 ? irq : -ENXIO;
+	if (card->sync_irq > 0 && card->sync_irq != irq)
+		return dev_err_probe(afe->dev, -EBUSY,
+				     "conflicting PCM synchronization IRQ\n");
+	card->sync_irq = irq;
 
 	mtk_afe_add_sub_dai_control(component);
 	mt6885_add_misc_control(component);

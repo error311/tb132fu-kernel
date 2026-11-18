@@ -925,7 +925,8 @@ static void cs35l43_hibernate_work(struct work_struct *work)
 		container_of(dwork, struct cs35l43_private, hb_work);
 
 	mutex_lock(&cs35l43->hb_lock);
-	cs35l43_enter_hibernate(cs35l43);
+	if (!cs35l43->pcm_users)
+		cs35l43_enter_hibernate(cs35l43);
 	mutex_unlock(&cs35l43->hb_lock);
 }
 
@@ -1455,21 +1456,40 @@ static int cs35l43_pcm_startup(struct snd_pcm_substream *substream,
 {
 	struct cs35l43_private *cs35l43 =
 				snd_soc_component_get_drvdata(dai->component);
-	int ret = 0;
+	int ret;
 
 	dev_info(cs35l43->dev, "%s\n", __func__);
 
-	if (cs35l43->hibernate_state == CS35L43_HIBERNATE_STANDBY) {
-		cancel_delayed_work(&cs35l43->hb_work);
-		mutex_lock(&cs35l43->hb_lock);
-		ret = cs35l43_exit_hibernate(cs35l43);
-		mutex_unlock(&cs35l43->hb_lock);
+	if (substream->runtime) {
+		ret = snd_pcm_hw_constraint_list(substream->runtime, 0,
+				SNDRV_PCM_HW_PARAM_RATE, &cs35l43_constraints);
+		if (ret)
+			return ret;
 	}
 
-	if (substream->runtime)
-		return snd_pcm_hw_constraint_list(substream->runtime, 0,
-				SNDRV_PCM_HW_PARAM_RATE, &cs35l43_constraints);
+	/* A previous close may have queued sleep while we are still AWAKE. */
+	cancel_delayed_work_sync(&cs35l43->hb_work);
+	mutex_lock(&cs35l43->hb_lock);
+	ret = cs35l43_exit_hibernate(cs35l43);
+	if (!ret)
+		cs35l43->pcm_users++;
+	mutex_unlock(&cs35l43->hb_lock);
+
 	return ret;
+}
+
+static void cs35l43_pcm_shutdown(struct snd_pcm_substream *substream,
+				struct snd_soc_dai *dai)
+{
+	struct cs35l43_private *cs35l43 =
+				snd_soc_component_get_drvdata(dai->component);
+
+	mutex_lock(&cs35l43->hb_lock);
+	if (cs35l43->pcm_users)
+		cs35l43->pcm_users--;
+	else
+		dev_warn_ratelimited(cs35l43->dev, "Unbalanced PCM shutdown\n");
+	mutex_unlock(&cs35l43->hb_lock);
 }
 
 static int cs35l41_get_fs_mon_config_index(int freq)
@@ -1890,6 +1910,7 @@ err:
 
 static const struct snd_soc_dai_ops cs35l43_ops = {
 	.startup = cs35l43_pcm_startup,
+	.shutdown = cs35l43_pcm_shutdown,
 	.set_fmt = cs35l43_set_dai_fmt,
 	.hw_params = cs35l43_pcm_hw_params,
 	.set_sysclk = cs35l43_dai_set_sysclk,

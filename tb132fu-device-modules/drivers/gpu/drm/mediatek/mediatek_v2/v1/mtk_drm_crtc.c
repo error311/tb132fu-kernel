@@ -7604,6 +7604,33 @@ void mtk_drm_crtc_mode_check(struct drm_crtc *crtc,
 	old_mode = &old_state->adjusted_mode;
 	new_mode = &new_state->adjusted_mode;
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Generic KMS clients change MODE_ID, whereas the vendor panel-switch
+	 * transaction follows DISP_MODE_IDX. Resolve an unchanged private index
+	 * from the requested, supported timing before the old same-size shortcut.
+	 * Explicit HWC index changes keep their existing path.
+	 */
+	if (new_state->mode_changed && mtk_crtc->avail_modes &&
+	    old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] ==
+	    new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] &&
+	    !drm_mode_equal(old_mode, new_mode)) {
+		unsigned int mode_idx;
+
+		for (mode_idx = 0; mode_idx < mtk_crtc->avail_modes_num;
+		     mode_idx++) {
+			const struct drm_display_mode *candidate =
+				&mtk_crtc->avail_modes[mode_idx];
+
+			if (candidate->clock == new_mode->clock &&
+			    drm_mode_equal(candidate, new_mode)) {
+				new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] =
+					mode_idx;
+				break;
+			}
+		}
+	}
+#endif
+
 	if ((old_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX] ==
 		new_mtk_state->prop_val[CRTC_PROP_DISP_MODE_IDX]) &&
 		(new_mode->hdisplay == old_mode->hdisplay) &&

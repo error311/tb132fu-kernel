@@ -5231,9 +5231,18 @@ static const struct snd_kcontrol_new mt6359_snd_vow_controls[] = {
 	SOC_SINGLE_EXT("Audio_Vow_SINGLE_MIC_Select",
 		       SND_SOC_NOPM, 0, 0x80000, 0,
 		       audio_vow_cfg_get, audio_vow_cfg_set),
-	SND_SOC_BYTES_TLV("Audio_VOW_Periodic_Param",
-			  sizeof(struct mt6359_vow_periodic_on_off_data),
-			  NULL, audio_vow_periodic_parm_set),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Audio_VOW_Periodic_Param",
+		.access = SNDRV_CTL_ELEM_ACCESS_TLV_WRITE |
+			  SNDRV_CTL_ELEM_ACCESS_TLV_CALLBACK,
+		.tlv.c = snd_soc_bytes_tlv_callback,
+		.info = snd_soc_bytes_info_ext,
+		.private_value = (unsigned long)&(struct soc_bytes_ext) {
+			.max = sizeof(struct mt6359_vow_periodic_on_off_data),
+			.put = audio_vow_periodic_parm_set,
+		},
+	},
 };
 
 /* misc control */
@@ -5444,8 +5453,20 @@ static const struct snd_kcontrol_new mt6359_snd_misc_controls[] = {
 	SOC_SINGLE_EXT("Audio HP ImpeDance Setting",
 		       SND_SOC_NOPM, 0, 0x10000, 0,
 		       hp_impedance_get, NULL),
-	SOC_ENUM_EXT("PMIC_REG_CLEAR", misc_control_enum[0],
-		     NULL, mt6359_rcv_dcc_set),
+	/* A NULL getter is a write-only command, not readable mixer state.
+	 * Modern ALSA mixer enumeration otherwise tries the advertised read and
+	 * fails with EPERM before ordinary desktop volume setup can complete.
+	 * Classify the command as CARD: simple mixer enumeration reads every
+	 * MIXER enum even when its access flags say write-only.
+	 */
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_CARD,
+		.name = "PMIC_REG_CLEAR",
+		.access = SNDRV_CTL_ELEM_ACCESS_WRITE,
+		.info = snd_soc_info_enum_double,
+		.put = mt6359_rcv_dcc_set,
+		.private_value = (unsigned long)&misc_control_enum[0],
+	},
 	SOC_ENUM_EXT("DMic Used", misc_control_enum[0], dmic_used_get, NULL),
 #if IS_ENABLED(CONFIG_MTK_VOW_SUPPORT)
 	SOC_ENUM_EXT("VOW PBUF Channel", misc_control_enum[0], vow_pbuf_ch_get, NULL),

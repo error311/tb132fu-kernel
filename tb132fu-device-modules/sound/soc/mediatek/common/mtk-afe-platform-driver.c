@@ -8,6 +8,7 @@
 
 #include <linux/module.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <sound/soc.h>
 
 #include "mtk-afe-platform-driver.h"
@@ -187,6 +188,50 @@ static int default_read_copy(struct snd_pcm_substream *substream,
 
 }
 
+/* The vendor SRAM pool is mapped by of_iomap(), not by the DMA allocator.
+ * Never pass that __iomem address to ordinary iterator/memory copies. Keep
+ * user faults outside the I/O access and commit only a complete small chunk.
+ */
+static int sram_write_copy(struct snd_pcm_substream *substream,
+			   int channel, unsigned long hwoff,
+			   struct iov_iter *iter, unsigned long bytes)
+{
+	u8 buffer[256];
+	u8 __iomem *area = (u8 __iomem *)
+		get_dma_ptr(substream->runtime, channel, hwoff);
+
+	while (bytes) {
+		size_t count = min_t(size_t, bytes, sizeof(buffer));
+
+		if (copy_from_iter(buffer, count, iter) != count)
+			return -EFAULT;
+		memcpy_toio(area, buffer, count);
+		area += count;
+		bytes -= count;
+	}
+	return 0;
+}
+
+static int sram_read_copy(struct snd_pcm_substream *substream,
+			  int channel, unsigned long hwoff,
+			  struct iov_iter *iter, unsigned long bytes)
+{
+	u8 buffer[256];
+	u8 __iomem *area = (u8 __iomem *)
+		get_dma_ptr(substream->runtime, channel, hwoff);
+
+	while (bytes) {
+		size_t count = min_t(size_t, bytes, sizeof(buffer));
+
+		memcpy_fromio(buffer, area, count);
+		if (copy_to_iter(buffer, count, iter) != count)
+			return -EFAULT;
+		area += count;
+		bytes -= count;
+	}
+	return 0;
+}
+
 int mtk_afe_pcm_copy_user(struct snd_soc_component *component,
 			  struct snd_pcm_substream *substream,
 			  int channel, unsigned long hwoff,
@@ -203,20 +248,65 @@ int mtk_afe_pcm_copy_user(struct snd_soc_component *component,
 	struct mtk_base_afe_memif *memif = &afe->memif[memif_num];
 
 	sp_copy = is_playback ? default_write_copy : default_read_copy;
+	if (memif->using_sram)
+		sp_copy = is_playback ? sram_write_copy : sram_read_copy;
 
 	if (afe->copy && !(memif->fast_palyback == 1)) {
 		ret = afe->copy(substream, channel, hwoff,
 				buf, bytes, sp_copy);
-		if (ret)
-			return -EFAULT;
 	} else {
-		sp_copy(substream, channel, hwoff,
+		ret = sp_copy(substream, channel, hwoff,
 			buf, bytes);
 	}
 
-	return 0;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(mtk_afe_pcm_copy_user);
+
+static int mtk_afe_pcm_fill_silence(struct snd_pcm_substream *substream,
+				    int channel, unsigned long hwoff,
+				    unsigned long bytes)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct snd_soc_component *component =
+		snd_soc_rtdcom_lookup(rtd, AFE_PCM_NAME);
+	struct mtk_base_afe *afe = snd_soc_component_get_drvdata(component);
+	struct mtk_base_afe_memif *memif =
+		&afe->memif[snd_soc_rtd_to_cpu(rtd, 0)->id];
+	void *area = get_dma_ptr(runtime, channel, hwoff);
+	u8 silence[256];
+	int width, ret;
+
+	if (!memif->using_sram)
+		return snd_pcm_format_set_silence(runtime->format, area,
+					 bytes_to_samples(runtime, bytes));
+
+	/* Modern ALSA also fills silence at drain/underrun. That path must
+	 * not use the core's ordinary memset() on this of_iomap() buffer.
+	 */
+	width = snd_pcm_format_physical_width(runtime->format);
+	if (width <= 0 || width % 8)
+		return -EINVAL;
+	width /= 8;
+	if (bytes % width)
+		return -EINVAL;
+
+	dev_info_once(afe->dev, "SRAM silence uses I/O accessors\n");
+	while (bytes) {
+		size_t count = min_t(size_t, bytes,
+				     round_down(sizeof(silence), width));
+
+		ret = snd_pcm_format_set_silence(runtime->format, silence,
+					       count / width);
+		if (ret)
+			return ret;
+		memcpy_toio((void __iomem *)area, silence, count);
+		area += count;
+		bytes -= count;
+	}
+	return 0;
+}
 
 int mtk_afe_pcm_ack(struct snd_pcm_substream *substream)
 {
@@ -252,6 +342,7 @@ int mtk_afe_pcm_new(struct snd_soc_component *component,
 					      afe->dev, size, size);
 
 	rtd->ops.ack = mtk_afe_pcm_ack;
+	rtd->ops.fill_silence = mtk_afe_pcm_fill_silence;
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_PLAYBACK, &rtd->ops);
 
 	return 0;

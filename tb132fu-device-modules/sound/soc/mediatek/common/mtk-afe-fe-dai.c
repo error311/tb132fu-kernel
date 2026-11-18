@@ -390,7 +390,12 @@ int mtk_afe_fe_hw_params(struct snd_pcm_substream *substream,
 
 	substream->runtime->dma_bytes = params_buffer_bytes(params);
 
+	/* The default coherent-DMA mmap cannot map this of_iomap SRAM pool.
+	 * Keep ordinary mmap clients on the existing preallocated DRAM path.
+	 */
 	if (memif->use_dram_only == 0 &&
+	    (params_access(params) == SNDRV_PCM_ACCESS_RW_INTERLEAVED ||
+	     params_access(params) == SNDRV_PCM_ACCESS_RW_NONINTERLEAVED) &&
 	    mtk_audio_sram_allocate(afe->sram,
 				    &substream->runtime->dma_addr,
 				    &substream->runtime->dma_area,

@@ -115,6 +115,8 @@ struct cs35l43_private {
 	struct mutex hb_lock;
 	struct mutex rate_lock;
 	struct cs35l43_write_seq power_on_seq;
+	/* Protected by hb_lock; includes playback and capture startup owners. */
+	unsigned int pcm_users;
 };
 
 int cs35l43_probe(struct cs35l43_private *cs35l43,
