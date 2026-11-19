@@ -80,7 +80,8 @@ struct tb132fu_charge_policy {
  struct tb132fu_sink_snapshot source;
  struct tb132fu_pps_snapshot pps;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
- bool cp_hz_owned, cp_regulation_blocked;
+ bool cp_hz_owned, cp_regulation_blocked, cp_vbat_deferred;
+ u64 cp_vbat_retry_after_ns;
  enum tb132fu_charge_retirement retirement;
  u64 retirement_until_ns;
  u64 retirement_source_seen;
@@ -500,7 +501,7 @@ static void charge_pps_vbus_reject(struct tb132fu_flash_supply *p,
  c->vbus_reject_logged = true;
  c->vbus_reject_session = c->auto_session;
  dev_err(&p->client->dev,
-  "PPS VBUS first_reject stage=%s session=%llu epoch=%llu generation=%llu phase=%u qualifying=%u request_mV=%u request_mA=%u measured_uV=%u sc_vbus_mV=%d sc_ibus_mA=%d loaded=%u lower_uV=%u sc_faults=%u sc_enabled=%u sc_switching=%u sc_ratio_low=%u sc_ratio_high=%u samples=%llu raw_present=%u raw=%02x:%02x:%02x\n",
+  "PPS VBUS first_reject stage=%s session=%llu epoch=%llu generation=%llu phase=%u qualifying=%u request_mV=%u request_mA=%u measured_uV=%u sc_vbus_mV=%d sc_ibus_mA=%d loaded=%u lower_uV=%u sc_faults=%u sc_enabled=%u sc_switching=%u sc_ratio_low=%u sc_ratio_high=%u samples=%llu raw_present=%u raw=%02x:%02x:%02x sc_vbat_mV=%d sc_ibat_mA=%d gauge_uV=%d cv_uV=%u\n",
   stage, c->auto_session, c->cp_epoch, c->cp_generation, c->cp_phase,
   c->qualifying, c->pps.voltage_mV, c->pps.current_mA, measured_uV,
   c->cp_vbus_mv, c->cp_ibus_ma, loaded,
@@ -508,7 +509,8 @@ static void charge_pps_vbus_reject(struct tb132fu_flash_supply *p,
   c->cp_sample_faults, c->cp_sample_enabled, c->cp_switching,
   c->cp_sample_ratio_low, c->cp_sample_ratio_high,
   c->cp_samples, !!report, report ? report[0] : 0,
-  report ? report[1] : 0, report ? report[2] : 0);
+  report ? report[1] : 0, report ? report[2] : 0,
+  c->cp_vbat_mv,c->cp_ibat_ma,c->battery_uV,c->policy_cv_uV);
 }
 
 static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, bool enabled);
