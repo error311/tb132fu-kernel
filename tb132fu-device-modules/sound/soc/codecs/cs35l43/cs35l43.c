@@ -783,6 +783,8 @@ err_free:
 	return ret;
 }
 
+static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
+
 static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		       struct snd_kcontrol *kcontrol, int event)
 {
@@ -791,6 +793,10 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
 
+	/* Join the previous generation's idle work before touching DSP memory. */
+	if (event == SND_SOC_DAPM_PRE_PMU || event == SND_SOC_DAPM_PRE_PMD)
+		cancel_delayed_work_sync(&cs35l43->hb_work);
+	mutex_lock(&cs35l43->hb_lock);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		wm_adsp_early_event(w, kcontrol, event);
@@ -800,13 +806,16 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		wm_adsp_event(w, kcontrol, event);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		wm_adsp_early_event(w, kcontrol, event);
+		/* Raw DSP-library I/O does not use component_write's wake wrapper. */
+		cs35l43_exit_hibernate(cs35l43);
 		wm_adsp_event(w, kcontrol, event);
+		wm_adsp_early_event(w, kcontrol, event);
 		cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
 		break;
 	default:
 		break;
 	}
+	mutex_unlock(&cs35l43->hb_lock);
 
 	return 0;
 }
