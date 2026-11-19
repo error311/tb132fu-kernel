@@ -3514,6 +3514,12 @@ int wm_adsp_early_event(struct snd_soc_dapm_widget *w,
 		if (dsp->ops->disable_memory)
 			dsp->ops->disable_memory(dsp);
 
+		/* The PM wake script is generated for one firmware load, not tuning. */
+		ctl = wm_adsp_get_ctl(dsp, "POWER_ON_SEQUENCE", WMFW_ADSP2_XM,
+				      0x5f206);
+		if (ctl)
+			ctl->set = 0;
+
 		list_for_each_entry(ctl, &dsp->ctl_list, list)
 			ctl->enabled = 0;
 

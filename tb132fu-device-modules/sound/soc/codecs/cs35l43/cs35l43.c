@@ -792,6 +792,7 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
+	struct cs35l43_write_seq_elem *elem, *next;
 
 	/* Join the previous generation's idle work before touching DSP memory. */
 	if (event == SND_SOC_DAPM_PRE_PMU || event == SND_SOC_DAPM_PRE_PMD)
@@ -810,6 +811,17 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		cs35l43_exit_hibernate(cs35l43);
 		wm_adsp_event(w, kcontrol, event);
 		wm_adsp_early_event(w, kcontrol, event);
+		if (cs35l43->power_on_seq.num_ops) {
+			list_for_each_entry_safe(elem, next,
+					&cs35l43->power_on_seq.list_head, list) {
+				list_del(&elem->list);
+				kfree(elem->words);
+				devm_kfree(cs35l43->dev, elem);
+			}
+		}
+		cs35l43->power_on_seq.num_ops = 0;
+		cs35l43->power_on_seq.name = NULL;
+		cs35l43->power_on_seq.length = 0;
 		cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
 		break;
 	default:
