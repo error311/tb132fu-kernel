@@ -785,6 +785,44 @@ err_free:
 
 static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43);
 
+/* Called with idle work joined and hb_lock held. */
+static int cs35l43_dsp_unload(struct cs35l43_private *cs35l43,
+		struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol)
+{
+	struct cs35l43_write_seq_elem *elem, *next;
+	int ret;
+
+	flush_work(&cs35l43->dsp.boot_work);
+	ret = cs35l43_exit_hibernate(cs35l43);
+	if (ret)
+		goto retained;
+	ret = wm_adsp_event(w, kcontrol, SND_SOC_DAPM_PRE_PMD);
+	if (ret)
+		goto retained;
+	ret = wm_adsp_early_event(w, kcontrol, SND_SOC_DAPM_PRE_PMD);
+	if (ret)
+		goto retained;
+
+	if (cs35l43->power_on_seq.num_ops) {
+		list_for_each_entry_safe(elem, next,
+				&cs35l43->power_on_seq.list_head, list) {
+			list_del(&elem->list);
+			kfree(elem->words);
+			devm_kfree(cs35l43->dev, elem);
+		}
+	}
+	cs35l43->power_on_seq.num_ops = 0;
+	cs35l43->power_on_seq.name = NULL;
+	cs35l43->power_on_seq.length = 0;
+	cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
+	return 0;
+
+retained:
+	/* DAPM may proceed after an event error; keep the old generation owned. */
+	cs35l43->dsp.fatal_error = true;
+	return ret;
+}
+
 static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		       struct snd_kcontrol *kcontrol, int event)
 {
@@ -792,7 +830,7 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs35l43_private *cs35l43 =
 		snd_soc_component_get_drvdata(component);
-	struct cs35l43_write_seq_elem *elem, *next;
+	int ret = 0;
 
 	/* Join the previous generation's idle work before touching DSP memory. */
 	if (event == SND_SOC_DAPM_PRE_PMU || event == SND_SOC_DAPM_PRE_PMD)
@@ -800,36 +838,37 @@ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
 	mutex_lock(&cs35l43->hb_lock);
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		wm_adsp_early_event(w, kcontrol, event);
+		if (cs35l43->dsp.fatal_error) {
+			ret = cs35l43_dsp_unload(cs35l43, w, kcontrol);
+			if (ret)
+				break;
+		}
+		if (!cs35l43->dsp.booted)
+			ret = wm_adsp_early_event(w, kcontrol, event);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
-		regmap_write(cs35l43->regmap, CS35L43_PWRMGT_CTL, CS35L43_MEM_RDY);
-		wm_adsp_event(w, kcontrol, event);
+		if (cs35l43->dsp.fatal_error) {
+			ret = -EIO;
+			break;
+		}
+		if (cs35l43->dsp.running)
+			break;
+		ret = regmap_write(cs35l43->regmap, CS35L43_PWRMGT_CTL,
+				   CS35L43_MEM_RDY);
+		if (!ret)
+			ret = wm_adsp_event(w, kcontrol, event);
+		if (ret)
+			cs35l43->dsp.fatal_error = true;
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
-		/* Raw DSP-library I/O does not use component_write's wake wrapper. */
-		cs35l43_exit_hibernate(cs35l43);
-		wm_adsp_event(w, kcontrol, event);
-		wm_adsp_early_event(w, kcontrol, event);
-		if (cs35l43->power_on_seq.num_ops) {
-			list_for_each_entry_safe(elem, next,
-					&cs35l43->power_on_seq.list_head, list) {
-				list_del(&elem->list);
-				kfree(elem->words);
-				devm_kfree(cs35l43->dev, elem);
-			}
-		}
-		cs35l43->power_on_seq.num_ops = 0;
-		cs35l43->power_on_seq.name = NULL;
-		cs35l43->power_on_seq.length = 0;
-		cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
+		ret = cs35l43_dsp_unload(cs35l43, w, kcontrol);
 		break;
 	default:
 		break;
 	}
 	mutex_unlock(&cs35l43->hb_lock);
 
-	return 0;
+	return ret;
 }
 
 static int cs35l43_dsp_audio_ev(struct snd_soc_dapm_widget *w,
@@ -910,23 +949,44 @@ static int cs35l43_enter_hibernate(struct cs35l43_private *cs35l43)
 
 static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43)
 {
+	int ret = 0, first_error = 0, i;
+
 	if (cs35l43->hibernate_state != CS35L43_HIBERNATE_STANDBY &&
 		cs35l43->hibernate_state != CS35L43_HIBERNATE_UPDATE)
 		return 0;
 
 	dev_info(cs35l43->dev, "%s\n", __func__);
 
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_WAKEUP);
-	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
-					CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
-	regcache_drop_region(cs35l43->regmap, CS35L43_DEVID,
-					CS35L43_MIXER_NGATE_CH2_CFG);
+	/* The sleeping I2C interface can NACK the transaction that wakes it. */
+	for (i = 0; i < 20; i++) {
+		ret = regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+				   CS35L43_MBOX_CMD_WAKEUP);
+		if (!ret)
+			ret = regmap_write(cs35l43->regmap,
+					   CS35L43_DSP_VIRTUAL1_MBOX_1,
+					   CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
+		if (!ret)
+			break;
+		if (!first_error)
+			first_error = ret;
+		if (ret != -EREMOTEIO && ret != -ENXIO && ret != -EIO)
+			break;
+		usleep_range(1000, 1500);
+	}
+	if (ret) {
+		dev_err(cs35l43->dev, "Wake failed: first=%d last=%d\n",
+			first_error, ret);
+		return ret;
+	}
+	ret = regcache_drop_region(cs35l43->regmap, CS35L43_DEVID,
+				  CS35L43_MIXER_NGATE_CH2_CFG);
+	if (ret)
+		return ret;
 
-	cs35l43->hibernate_state = CS35L43_HIBERNATE_AWAKE;
-
-	regmap_write(cs35l43->regmap, CS35L43_IRQ1_MASK_1, 0xFFFFFFFF);
-	regmap_update_bits(cs35l43->regmap, CS35L43_IRQ1_MASK_1,
+	ret = regmap_write(cs35l43->regmap, CS35L43_IRQ1_MASK_1, 0xFFFFFFFF);
+	if (ret)
+		return ret;
+	ret = regmap_update_bits(cs35l43->regmap, CS35L43_IRQ1_MASK_1,
 				CS35L43_AMP_ERR_EINT1_MASK |
 				CS35L43_BST_SHORT_ERR_EINT1_MASK |
 				CS35L43_BST_DCM_UVP_ERR_EINT1_MASK |
@@ -935,6 +995,10 @@ static int cs35l43_exit_hibernate(struct cs35l43_private *cs35l43)
 				CS35L43_DC_WATCHDOG_IRQ_RISE_EINT1_MASK |
 				CS35L43_WKSRC_STATUS6_EINT1_MASK |
 				CS35L43_WKSRC_STATUS_ANY_EINT1_MASK, 0);
+	if (ret)
+		return ret;
+
+	cs35l43->hibernate_state = CS35L43_HIBERNATE_AWAKE;
 
 	return 0;
 }
@@ -1010,6 +1074,14 @@ static int cs35l43_main_amp_event(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
+		mutex_lock(&cs35l43->hb_lock);
+		ret = cs35l43_exit_hibernate(cs35l43);
+		if (!ret && (!cs35l43->dsp.booted || !cs35l43->dsp.running ||
+			     cs35l43->dsp.fatal_error))
+			ret = -EIO;
+		mutex_unlock(&cs35l43->hb_lock);
+		if (ret)
+			return ret;
 		regmap_update_bits(cs35l43->regmap,
 					CS35L43_BLOCK_ENABLES, 1, 1);
 		regmap_write(cs35l43->regmap, CS35L43_GLOBAL_ENABLES, 1);
@@ -1596,9 +1668,11 @@ int cs35l43_component_write(struct snd_soc_component *component,
 	if (cs35l43->hibernate_state == CS35L43_HIBERNATE_STANDBY) {
 		mutex_lock(&cs35l43->hb_lock);
 		ret = cs35l43_exit_hibernate(cs35l43);
-		regmap_write(cs35l43->regmap, reg, val);
+		if (!ret)
+			ret = regmap_write(cs35l43->regmap, reg, val);
 		mutex_unlock(&cs35l43->hb_lock);
-		queue_delayed_work(cs35l43->wq, &cs35l43->hb_work,
+		if (!ret)
+			queue_delayed_work(cs35l43->wq, &cs35l43->hb_work,
 				msecs_to_jiffies(cs35l43->hibernate_delay_ms));
 		return ret;
 	} else

@@ -3473,7 +3473,7 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
 
 	flush_work(&dsp->boot_work);
 
-	return 0;
+	return dsp->fatal_error ? -EIO : 0;
 }
 EXPORT_SYMBOL_GPL(wm_adsp2_preloader_put);
 
