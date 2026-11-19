@@ -221,7 +221,12 @@ static int pump_adc(struct tb132fu_sc8551 *p, u8 reg, int num, int den, int *out
   ret = pump_read(p,reg + 1,&lo); if (ret) return ret;
   ret = pump_read(p,reg,&h2); if (ret) return ret;
   if (h1 == h2) {
-   if (h1 & 0xf0) return -ERANGE;
+   if (h1 & 0xf0) {
+    dev_warn_ratelimited(&p->client->dev,
+     "SC ADC range rejected reg=%02x raw=%02x:%02x:%02x session=%llu epoch=%llu generation=%llu\n",
+     reg,h1,lo,h2,p->session,p->owner_epoch,p->generation);
+    return -ERANGE;
+   }
    *out = (((int)h1 << 8) | lo) * num / den;
    return 0;
   }

@@ -62,6 +62,8 @@ struct tb132fu_flash_supply_lease {
 enum tb132fu_charge_owner { TB132FU_CHARGE_NONE, TB132FU_CHARGE_FINITE, TB132FU_CHARGE_AUTO };
 enum tb132fu_charge_retirement { TB132FU_RETIRE_NONE, TB132FU_RETIRE_SOURCE,
                                 TB132FU_RETIRE_DETECTOR };
+enum tb132fu_cp_defer_reason { TB132FU_CP_DEFER_NONE, TB132FU_CP_DEFER_VBAT,
+                              TB132FU_CP_DEFER_WD_THERMAL };
 struct tb132fu_charge_policy {
  enum tb132fu_charge_owner owner;
  bool auto_enabled, auto_pending, auto_suppressed;
@@ -80,8 +82,9 @@ struct tb132fu_charge_policy {
  struct tb132fu_sink_snapshot source;
  struct tb132fu_pps_snapshot pps;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
- bool cp_hz_owned, cp_regulation_blocked, cp_vbat_deferred;
- u64 cp_vbat_retry_after_ns;
+ bool cp_hz_owned, cp_regulation_blocked, cp_entry_deferred;
+ u64 cp_entry_retry_after_ns;
+ enum tb132fu_cp_defer_reason cp_entry_defer_reason;
  enum tb132fu_charge_retirement retirement;
  u64 retirement_until_ns;
  u64 retirement_source_seen;

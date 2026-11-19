@@ -11,9 +11,9 @@ static int charge_joint_stop(struct tb132fu_flash_supply *p);
 static int charge_hz_check(struct tb132fu_flash_supply *p);
 static int charge_pump_entry_sample(struct tb132fu_flash_supply *p,
                                     struct tb132fu_charge_pump_sample *s,
-                                    bool *vbat_wait);
+                                    bool *entry_wait);
 static int charge_cp_qualification_admit(struct tb132fu_flash_supply *p,
-                                        bool *vbat_wait);
+                                        bool *entry_wait);
 static int charge_buck_restore(struct tb132fu_flash_supply *p);
 
 /* This is an unfinished inverse owned by the existing primary policy, not
@@ -243,6 +243,16 @@ static int charge_environment(int *temp, int *soc)
  *temp = b.temperature_mC / 100; *soc = b.soc_percent; return 0;
 }
 
+static int charge_environment_range_reject(struct tb132fu_flash_supply *p,
+ const char *reason, const struct charge_environment_sample *sample, bool active)
+{
+ dev_warn_ratelimited(&p->client->dev,
+  "charging ENV range rejected reason=%s active=%u source_mV=%u source_mA=%u min_mV=%u max_mV=%u max_mA=%u battery_uV=%d battery_temp=%d soc=%d model_cv_uV=%d; no new measurement taken\n",
+  reason,active,sample->source.voltage_mV,sample->source.current_mA,
+  sample->source.min_mV,sample->source.max_mV,sample->source.max_mA,
+  sample->battery_uV,sample->temp,sample->soc,sample->model_cv_uV);
+ return -ERANGE;
+}
 static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge_environment_sample *sample, bool active)
 {
  struct tb132fu_pps_snapshot source, expected;
@@ -259,6 +269,7 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
  mutex_unlock(&p->lock);
  ret = tb132fu_fitted_pps_snapshot(&source);
  if (ret) return ret;
+ sample->source = source;
  if (pump && (source.source.owner_epoch != expected.source.owner_epoch ||
      source.physical_detach != expected.physical_detach ||
      source.source.generation != expected.source.generation || source.boundary != expected.boundary ||
@@ -268,7 +279,7 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
   if (!pump || !source.pd || !source.pps_supported) return -EOPNOTSUPP;
   if (source.voltage_mV < source.min_mV || source.voltage_mV > source.max_mV ||
       source.voltage_mV > 11000 || source.current_mA < 1000 || source.current_mA > source.max_mA ||
-      source.current_mA > 3000) return -ERANGE;
+      source.current_mA > 3000) return charge_environment_range_reject(p,"PPS_CONTRACT",sample,active);
  } else {
   if (source.voltage_mV != 5000) return -EOPNOTSUPP;
   /* A negotiated fixed-PD current is not an Rp enumeration. A real 5V
@@ -277,7 +288,7 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
    */
   if (source.pd) {
    if (source.current_mA < 500 || source.current_mA > 3000 ||
-       source.current_mA % 10) return -ERANGE;
+       source.current_mA % 10) return charge_environment_range_reject(p,"FIXED_PD_CURRENT",sample,active);
   } else {
    /* Zero is the fitted TCPM's authenticated default-Rp/no-PD state,
     * not a negotiated current. Let AUTO reach BC1.2/configured-PC detection;
@@ -291,7 +302,6 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
   * outside the supplier mutex, including enumeration after initial classify.
   * Absence/busy/PM never grants an upgrade from a previously learned limit.
   */
- sample->source = source;
  sample->pc_configured = false;
  if (!source.pps_active && source.voltage_mV == 5000) {
   ret = tb132fu_usb_configured_sink(&source.source);
@@ -305,18 +315,23 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
  ret = tb132fu_flash_battery_sample(&b); if (ret) return ret;
  now = ktime_get_boottime_ns();
  if (now < b.finished_ns || b.finished_ns < b.started_ns || now - b.started_ns > 100 * NSEC_PER_MSEC) return -ESTALE;
- if (b.flags & (BIT(15) | BIT(14) | BIT(11) | BIT(10))) return -EAGAIN;
- if (b.soc_percent < 0 || b.soc_percent > 100 || b.voltage_uV < 3000000 || b.voltage_uV > 4500000 ||
-     b.temperature_mC < -40000 || b.temperature_mC > 85000) return -ERANGE;
- if (b.current_uA < -6000000 || b.current_uA > 6000000) return -EHWPOISON;
  sample->temp = b.temperature_mC / 100; sample->soc = b.soc_percent; sample->battery_uV = b.voltage_uV;
  sample->battery_current_mA = b.current_uA / 1000;
+ if (b.flags & (BIT(15) | BIT(14) | BIT(11) | BIT(10))) return -EAGAIN;
+ if (b.soc_percent < 0 || b.soc_percent > 100 || b.voltage_uV < 3000000 || b.voltage_uV > 4500000 ||
+     b.temperature_mC < -40000 || b.temperature_mC > 85000)
+  return charge_environment_range_reject(p,"PACK_RANGE",sample,active);
+ if (b.current_uA < -6000000 || b.current_uA > 6000000) return -EHWPOISON;
  ret = tb132fu_camera_thermal_sample(&thermal); if (ret) return ret;
  now = ktime_get_boottime_ns();
  if (thermal.completed != TB132FU_CAMERA_THERMAL_COUNT || now < thermal.finished_ns ||
      thermal.finished_ns < thermal.started_ns || now - thermal.started_ns > 100 * NSEC_PER_MSEC) return -ESTALE;
  sample->thermal_max_mC = thermal.max_mC;
- return thermal.max_mC >= (active ? 65000 : 55000) ? -ERANGE : 0;
+ /* Ordinary charging follows fitted battery JEITA, native CPU/GPU cooling
+  * and charger hardware protections. The old max-LVTS55/65 binary veto was
+  * a bring-up policy, absent from fitted K52. Measurement failures above
+  * remain failures; private watchdog proof keeps its separate admission. */
+ return 0;
 }
 /* Exact fitted K52 thresholds and recovery hysteresis. Cold350mA request is
  * floored to the native PMU300mA step; never round it up to400mA. */
@@ -374,8 +389,11 @@ static bool charge_jeita_fitted(struct tb132fu_charge_policy *c,
  const struct charge_environment_sample *sample)
 {
  bool allowed;
- if (sample->model_cv_uV < 4200000 || sample->model_cv_uV > 4480000)
+ if (sample->model_cv_uV < 4200000 || sample->model_cv_uV > 4480000) {
+  pr_warn_ratelimited("tb132fu charging model CV rejected session=%llu model_cv_uV=%d battery_uV=%d temperature=%d\n",
+   c->auto_session,sample->model_cv_uV,sample->battery_uV,sample->temp);
   return false;
+ }
  allowed = charge_jeita(c, sample->temp);
  c->policy_cv_uV = min(c->policy_cv_uV, (unsigned int)sample->model_cv_uV);
  if (c->pc_limited) {
@@ -390,23 +408,30 @@ static bool charge_jeita_fitted(struct tb132fu_charge_policy *c,
  * over STOP, flash pause, provider retry, suspend and same-cable PD reset.
  * Source contract validation below remains separate and equally strict.
  */
-static void charge_cp_defer_vbat(struct tb132fu_charge_policy *c)
+static void charge_cp_defer(struct tb132fu_charge_policy *c,
+                             enum tb132fu_cp_defer_reason reason)
 {
  /* Scheduling backoff, not a new electrical threshold. Leave ordinary buck
   * running between expensive OFF/WD qualifications of an ineligible pump. */
- c->cp_vbat_deferred = true;
- c->cp_vbat_retry_after_ns = ktime_get_boottime_ns() + 60 * NSEC_PER_SEC;
+ c->cp_entry_deferred = true;
+ c->cp_entry_defer_reason = reason;
+ c->cp_entry_retry_after_ns = ktime_get_boottime_ns() + 60 * NSEC_PER_SEC;
+}
+static void charge_cp_defer_vbat(struct tb132fu_charge_policy *c)
+{
+ charge_cp_defer(c,TB132FU_CP_DEFER_VBAT);
 }
 static bool charge_cp_vbat_ready(const struct tb132fu_charge_policy *c)
 {
  return c->battery_uV >= 3500000 &&
         c->battery_uV < (int)c->policy_cv_uV - 100000;
 }
-static bool charge_cp_vbat_retry_ready(const struct tb132fu_charge_policy *c,
+static bool charge_cp_entry_retry_ready(const struct tb132fu_charge_policy *c,
                                       u64 now)
 {
- return c->cp_vbat_deferred && c->active && c->classified &&
-        charge_cp_vbat_ready(c) && now >= c->cp_vbat_retry_after_ns;
+ return c->cp_entry_deferred && c->active && c->classified &&
+        charge_cp_vbat_ready(c) && (c->cp_qualified || c->thermal_max_mC < 55000) &&
+        now >= c->cp_entry_retry_after_ns;
 }
 static void charge_pc_policy(struct tb132fu_charge_policy *c,
  const struct charge_environment_sample *sample)
@@ -417,8 +442,9 @@ static void charge_pc_policy(struct tb132fu_charge_policy *c,
   c->pc_limited = false;
   c->cp_taper = false;
   c->cp_regulation_blocked = false;
-  c->cp_vbat_deferred = false;
-  c->cp_vbat_retry_after_ns = 0;
+  c->cp_entry_deferred = false;
+  c->cp_entry_retry_after_ns = 0;
+  c->cp_entry_defer_reason = TB132FU_CP_DEFER_NONE;
   c->cp_taper_since_ns = 0;
   if (c->auto_suppress_physical) {
    c->auto_suppressed = c->auto_suppress_physical = false;
@@ -1229,19 +1255,19 @@ static int charge_flash_pause(struct tb132fu_flash_supply *p)
 }
 /* Every owned field, fresh source and enabled readback belongs to this cycle.
  * Only this function can renew AUTO. No observer or unrelated I2C traffic can. */
-static int charge_auto_renew(struct tb132fu_flash_supply *p, bool *vbat_wait)
+static int charge_auto_renew(struct tb132fu_flash_supply *p, bool *entry_wait)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_charge_pump_sample pump;
  unsigned int i, v;
  u64 now, next;
  int ret = 0;
- if (vbat_wait) *vbat_wait = false;
+ if (entry_wait) *entry_wait = false;
  if (c->cp_owned) {
   ret = charge_hz_check(p);
   /* Entry may need several adapter requests. Renew only from real OFF ADC
    * health while it converges, never from a fabricated active flag. */
-  if (!ret && !c->cp_active) ret = charge_pump_entry_sample(p,&pump,vbat_wait);
+  if (!ret && !c->cp_active) ret = charge_pump_entry_sample(p,&pump,entry_wait);
   if (!ret && !c->cp_active) ret = charge_adc(p);
  }
  for (i = 0; !ret && i < ARRAY_SIZE(charge_fields); i++) {
@@ -1423,11 +1449,11 @@ static void charge_cp_record(struct tb132fu_charge_policy *c,
  * unexpected switching and out-of-contract measurements remain failures. */
 static int charge_pump_entry_sample(struct tb132fu_flash_supply *p,
                                     struct tb132fu_charge_pump_sample *s,
-                                    bool *vbat_wait)
+                                    bool *entry_wait)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  int ret;
- if (vbat_wait) *vbat_wait = false;
+ if (entry_wait) *entry_wait = false;
  ret = tb132fu_charge_pump_sample(c->auto_session,c->cp_epoch,c->cp_generation,s);
  if (ret) return ret;
  charge_cp_record(c,s);
@@ -1442,7 +1468,7 @@ static int charge_pump_entry_sample(struct tb132fu_flash_supply *p,
  }
  if (s->vbat_mv < 3500 || s->vbat_mv >= (int)c->policy_cv_uV / 1000 - 100) {
   charge_cp_defer_vbat(c);
-  if (vbat_wait) *vbat_wait = true;
+  if (entry_wait) *entry_wait = true;
   dev_info(&p->client->dev,
    "CP entry VBAT deferred session=%llu sc_vbat_mV=%d sc_ibat_mA=%d gauge_uV=%d cv_uV=%u; pump remains unqualified for this entry\n",
    c->auto_session,s->vbat_mv,s->ibat_ma,c->battery_uV,c->policy_cv_uV);
@@ -1453,22 +1479,22 @@ static int charge_pump_entry_sample(struct tb132fu_flash_supply *p,
 /* Entry callers hold p->lock. Qualification's provider admission needs it
  * dropped; recheck the exact preparation owner after reacquisition. */
 static int charge_pump_entry_admit(struct tb132fu_flash_supply *p, bool qualification,
-                                   bool *vbat_wait)
+                                   bool *entry_wait)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  u64 session = c->auto_session, epoch = c->cp_epoch, generation = c->cp_generation;
  int ret;
- *vbat_wait = false;
+ *entry_wait = false;
  if (qualification) {
   mutex_unlock(&p->lock);
-  ret = charge_cp_qualification_admit(p,vbat_wait);
+  ret = charge_cp_qualification_admit(p,entry_wait);
   mutex_lock(&p->lock);
  } else ret = charge_pump_fresh(p);
  if (session != c->auto_session || epoch != c->cp_epoch || generation != c->cp_generation ||
-     !c->cp_owned || !c->cp_hz_owned) { *vbat_wait = false; return -ECANCELED; }
+     !c->cp_owned || !c->cp_hz_owned) { *entry_wait = false; return -ECANCELED; }
  if (!ret) ret = charge_hz_check(p);
  if (!ret && !charge_cp_vbat_ready(c)) {
-  charge_cp_defer_vbat(c); *vbat_wait = true; ret = -EAGAIN;
+  charge_cp_defer_vbat(c); *entry_wait = true; ret = -EAGAIN;
  }
  return ret;
 }
@@ -1476,7 +1502,7 @@ static int charge_pump_entry_admit(struct tb132fu_flash_supply *p, bool qualific
  * entry/re-entry. Donor +/-20mV tuning is bounded by25 corrections, live health
  * and enough remaining time for OFF/5V inverse (plus WD quiet when selected). */
 static int charge_pump_entry(struct tb132fu_flash_supply *p, bool qualification,
-                              const char **stage, bool *vbat_wait)
+                              const char **stage, bool *entry_wait)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_pps_snapshot before, after;
@@ -1484,14 +1510,14 @@ static int charge_pump_entry(struct tb132fu_flash_supply *p, bool qualification,
  unsigned int target;
  u64 now;
  int ret, tries;
- *vbat_wait = false;
- *stage = "ADMISSION"; ret = charge_pump_entry_admit(p,qualification,vbat_wait);
+ *entry_wait = false;
+ *stage = "ADMISSION"; ret = charge_pump_entry_admit(p,qualification,entry_wait);
  if (ret) return ret;
- *stage = "ADC"; ret = charge_pump_entry_sample(p,&s,vbat_wait);
+ *stage = "ADC"; ret = charge_pump_entry_sample(p,&s,entry_wait);
  if (ret) return ret;
  target = DIV_ROUND_UP(2*s.vbat_mv+300,20)*20;
  for (tries=0; tries<=25; tries++) {
-  *stage = "PPS_ADMISSION"; ret = charge_pump_entry_admit(p,qualification,vbat_wait);
+  *stage = "PPS_ADMISSION"; ret = charge_pump_entry_admit(p,qualification,entry_wait);
   if (ret) return ret;
   now = ktime_get_boottime_ns();
   if (qualification) {
@@ -1501,7 +1527,7 @@ static int charge_pump_entry(struct tb132fu_flash_supply *p, bool qualification,
    if (!c->auto_persistent && (now >= charge_auto_until(c) ||
        charge_auto_until(c)-now <= 4500*NSEC_PER_MSEC)) return -ECANCELED;
    if (c->health_deadline_ns-now <= 2500*NSEC_PER_MSEC) {
-    ret = charge_auto_renew(p,vbat_wait); if (ret) return ret;
+    ret = charge_auto_renew(p,entry_wait); if (ret) return ret;
    }
   }
   before = c->pps;
@@ -1518,13 +1544,13 @@ static int charge_pump_entry(struct tb132fu_flash_supply *p, bool qualification,
   if (ret) return ret;
   if (!after.pps_active || after.voltage_mV != target || after.current_mA != 1000) return -EUCLEAN;
   if (!qualification && c->auto_enabled && !atomic_read(&c->irq_error)) c->requested = true;
-  *stage = "PPS_ADMISSION"; ret = charge_pump_entry_admit(p,qualification,vbat_wait);
+  *stage = "PPS_ADMISSION"; ret = charge_pump_entry_admit(p,qualification,entry_wait);
   if (ret) return ret;
-  *stage = "ADC"; ret = charge_pump_entry_sample(p,&s,vbat_wait);
+  *stage = "ADC"; ret = charge_pump_entry_sample(p,&s,entry_wait);
   if (ret) return ret;
   if (s.vbus_error_low || s.vbus_mv*100 < s.vbat_mv*207) target += 20;
   else if (s.vbus_error_high || s.vbus_mv*100 > s.vbat_mv*211) target -= 20;
-  else return charge_pump_entry_admit(p,qualification,vbat_wait);
+  else return charge_pump_entry_admit(p,qualification,entry_wait);
  }
  return -ERANGE;
 }
@@ -1654,12 +1680,12 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
   if (c->pc_limited || !c->pd_source || c->cp_unavailable || c->cp_taper || c->cp_regulation_blocked ||
       c->cp_suspend_pause || c->jeita != CHARGE_JEITA_NORMAL ||
       !charge_cp_vbat_ready(c)) return 0;
-  if (!c->cp_qualified && !c->cp_vbat_deferred) return 0;
-  if (c->cp_vbat_deferred && !charge_cp_vbat_retry_ready(c,now)) return 0;
+  if (!c->cp_qualified && !c->cp_entry_deferred) return 0;
+  if (c->cp_entry_deferred && !charge_cp_entry_retry_ready(c,now)) return 0;
   /* Do not give up healthy active buck unless a fresh OFF-only admission
    * could actually qualify the pump. Active thermal tolerance and short
    * remaining AUTO permissions are not new-entry permissions. */
-  if (c->thermal_max_mC >= 55000 || (!c->cp_qualified &&
+  if (!c->cp_qualified && (c->thermal_max_mC >= 55000 ||
       charge_auto_until(c)-now <= 30*NSEC_PER_SEC)) return 0;
   ret = tb132fu_fitted_pps_snapshot(&before);
   if (ret) return ret;
@@ -1670,12 +1696,13 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
       before.boundary != c->pps.boundary || before.caps_generation != c->pps.caps_generation ||
       before.source.owner_epoch != c->source.owner_epoch ||
       before.source.generation != c->source.generation) return -ESTALE;
-  if (c->cp_vbat_deferred) {
+  if (c->cp_entry_deferred) {
    /* Existing worker retires the real buck ledger, then reacquires legally
     * for OFF-only WD proof. APDO/source/thermal checks above precede this. */
    if (!c->cp_qualified) return -EAGAIN;
-   c->cp_vbat_deferred = false;
-   c->cp_vbat_retry_after_ns = 0;
+   c->cp_entry_deferred = false;
+   c->cp_entry_retry_after_ns = 0;
+   c->cp_entry_defer_reason = TB132FU_CP_DEFER_NONE;
   }
   spin_lock_irqsave(&c->attachment_lock, flags);
   attachment_generation = atomic64_read(&c->attachment_generation);
@@ -1696,9 +1723,9 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
   c->cp_phase = CHARGE_PUMP_NEGOTIATE;
   {
    const char *stage;
-   bool vbat_wait = false;
-   ret = charge_pump_entry(p,false,&stage,&vbat_wait);
-   if (ret == -EAGAIN && vbat_wait) {
+   bool entry_wait = false;
+   ret = charge_pump_entry(p,false,&stage,&entry_wait);
+   if (ret == -EAGAIN && entry_wait) {
     /* Only a completed physical OFF/5V/HZ inverse can resume buck. A
      * source wait retains the existing deferred-retirement ownership. */
     ret = charge_pump_cycle_stop(p);
@@ -1751,7 +1778,7 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
   * falsely poisons a healthy settling sample. Freeze upward ramping during
   * regulation; existing thermal, fresh-health and electrical checks remain active. */
  if (!regulating && c->cp_ibus_ma <= (int)accepted_current &&
-     requested_current < current_limit && c->thermal_max_mC < 55000 &&
+     requested_current < current_limit &&
      c->cp_ibat_ma < 5500 && c->battery_current_mA < 5500)
   requested_current = min(current_limit, requested_current + 250);
  else if (requested_current > current_limit) requested_current = current_limit;
@@ -1769,9 +1796,8 @@ static int charge_pump_cycle(struct tb132fu_flash_supply *p)
              c->cp_ibus_ma < (int)requested_current - 50 ? 1 : 0;
  step = min(step_vbat, min(step_ibat, step_ibus));
  if (regulating) step = -1;
- /* The existing thermal admission/hold owns its55/65C hysteresis. Within
-  * that admitted range, ratcheting PPS voltage down solely for CPU warmth
-  * can violate the pump ratio even after current is already below limit. */
+ /* Fresh battery JEITA, native cooling and charger hardware own thermal
+  * policy. CPU warmth alone is not a PPS-ratio correction command. */
  if (c->cp_ibat_ma >= 5500) step = -1;
  voltage_limit = min(c->pps.max_mV, 11000U);
  if (voltage_limit < 800 || voltage_limit - 800 < c->pps.min_mV) return -ERANGE;
@@ -1924,9 +1950,7 @@ static void charge_work(struct work_struct *work)
  if (c->auto_enabled || automatic) {
   if (!environment) charge_pc_policy(c, &sample);
   c->thermal_max_mC = sample.thermal_max_mC; c->battery_uV = sample.battery_uV;
-  if (sample.thermal_max_mC >= 65000) c->thermal_hold = true;
-  else if (!environment && sample.thermal_max_mC < 55000) c->thermal_hold = false;
-  if (!environment && (!charge_jeita_fitted(c, &sample) || c->thermal_hold)) environment = -ERANGE;
+  if (!environment && !charge_jeita_fitted(c, &sample)) environment = -ERANGE;
   if (!environment && c->complete &&
       sample.battery_uV < max(c->completion_cv_uV, (int)c->policy_cv_uV) - 100000) {
    c->complete = false; c->recharge = true; c->recharges++;
@@ -2977,12 +3001,12 @@ int tb132fu_primary_auto_reserve(struct tb132fu_flash_supply *p, u64 session)
  mutex_unlock(&p->lock); return ret;
 }
 static int charge_cp_qualification_admit(struct tb132fu_flash_supply *p,
-                                        bool *vbat_wait)
+                                        bool *entry_wait)
 {
  struct tb132fu_charge_policy *c=&p->charge;
  struct charge_environment_sample sample={};
  int ret=charge_auto_environment(p,&sample,false);
- *vbat_wait = false;
+ *entry_wait = false;
  mutex_lock(&p->lock);
  if (p->dead || p->poisoned || c->stopping || c->pm_preparing || c->error ||
      !c->cp_qualifying || !c->auto_pending || !c->auto_enabled || c->owned || p->lease.published ||
@@ -2997,8 +3021,14 @@ static int charge_cp_qualification_admit(struct tb132fu_flash_supply *p,
       (c->user_limit && sample.soc >= c->user_limit)) ret=-ERANGE;
  }
  if (!ret && c->cp_owned) ret = charge_hz_check(p);
+ if (!ret && sample.thermal_max_mC >= 55000) {
+  /* This isolated OFF/WD proof keeps its old conservative admission.
+   * It must not turn into a veto on healthy ordinary charging. */
+  charge_cp_defer(c,TB132FU_CP_DEFER_WD_THERMAL);
+  *entry_wait = true; ret=-EAGAIN;
+ }
  if (!ret && !charge_cp_vbat_ready(c)) {
-  charge_cp_defer_vbat(c); *vbat_wait = true; ret=-EAGAIN;
+  charge_cp_defer_vbat(c); *entry_wait = true; ret=-EAGAIN;
  }
  mutex_unlock(&p->lock); return ret;
 }
@@ -3043,8 +3073,8 @@ static int charge_cp_wd_source_recheck(struct tb132fu_flash_supply *p,
 /* Separate from main's OFF-only inverse. A real PPS source supplies the
  * complete K52 voltage-before-enable transaction, followed by active WD proof
  * and authenticated5V cleanup. No production lease is armed during quiet. */
-static bool charge_cp_vbat_fallback_ready(struct tb132fu_flash_supply *p,
- const struct tb132fu_pps_snapshot *initial, int result, bool vbat_wait,
+static bool charge_cp_entry_fallback_ready(struct tb132fu_flash_supply *p,
+ const struct tb132fu_pps_snapshot *initial, int result, bool entry_wait,
  int inverse, bool pending, bool returned, bool source_changed,
  bool gated, int test_stop)
 {
@@ -3053,7 +3083,7 @@ static bool charge_cp_vbat_fallback_ready(struct tb132fu_flash_supply *p,
  /* This typed pre-enable decline is not a successful pump/WD proof. Every
   * physical inverse and source check must have completed before ordinary
   * buck can be acquired by the caller. Raw errno alone grants nothing. */
- return result == -EAGAIN && vbat_wait && !inverse && !pending && returned &&
+ return result == -EAGAIN && entry_wait && !inverse && !pending && returned &&
   !source_changed && !gated && !test_stop && c->auto_enabled && c->auto_pending &&
   !c->error && !p->poisoned && !p->dead && !c->stopping && !c->pm_preparing &&
   !atomic_read(&c->irq_error) && !atomic_read(&c->qualification_cancel) &&
@@ -3073,7 +3103,7 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
  u64 armed_ns=0, session, epoch, generation, quiet_since, first_ns=0, cleanup_start;
  int ret=0, inverse=0, test_stop=0;
  bool irq_quiet=false, gated=false, returned=false, source_changed=false, watchdog_unsupported=false, pending=false;
- bool source_recheck=false, vbat_wait=false;
+ bool source_recheck=false, entry_wait=false;
  const char *stage="OFF";
  mutex_lock(&p->lock);
  if (p->dead || p->poisoned || c->stopping || c->pm_preparing || c->error || c->qualifying || c->pc_limited ||
@@ -3100,10 +3130,10 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
   c->cp_owned=true;
   stage="PREPARE"; ret=tb132fu_charge_pump_prepare(session,epoch,generation);
  }
- if (!ret) ret=charge_pump_entry(p,true,&stage,&vbat_wait);
+ if (!ret) ret=charge_pump_entry(p,true,&stage,&entry_wait);
  before=c->pps;
  mutex_unlock(&p->lock);
- if (!ret) { stage="ADMISSION"; ret=charge_cp_qualification_admit(p,&vbat_wait); }
+ if (!ret) { stage="ADMISSION"; ret=charge_cp_qualification_admit(p,&entry_wait); }
  if (!ret && (ktime_get_boottime_ns() >= c->qualification_deadline_ns ||
               c->qualification_deadline_ns-ktime_get_boottime_ns() <= 15*NSEC_PER_SEC)) ret=-ETIME;
  if (!ret) { stage="WD_GATE"; ret=tb132fu_charge_bus_test_begin_deadline(c->qualification_deadline_ns); }
@@ -3185,18 +3215,18 @@ static int charge_cp_qualify(struct tb132fu_flash_supply *p,
   ret=tb132fu_charge_pump_watchdog_commit(session,epoch,generation,c->qualification_deadline_ns,&s);
   if (!ret) {
    charge_cp_record(c,&s); c->cp_qualified=true;
-   c->cp_vbat_deferred=false; c->cp_vbat_retry_after_ns=0;
+   c->cp_entry_deferred=false; c->cp_entry_retry_after_ns=0; c->cp_entry_defer_reason=TB132FU_CP_DEFER_NONE;
   }
  } else if (!ret && atomic_read(&c->qualification_cancel)) ret=-ECANCELED;
  if (inverse && !pending) {
   c->off_error=inverse; charge_error(p,ret ?: inverse); supply_poison(p,inverse);
   if (!ret) ret=inverse;
  }
- if (charge_cp_vbat_fallback_ready(p,initial,ret,vbat_wait,inverse,pending,
+ if (charge_cp_entry_fallback_ready(p,initial,ret,entry_wait,inverse,pending,
                                  returned,source_changed,gated,test_stop)) {
   dev_info(&p->client->dev,
-   "CP VBAT decline retired at5V session=%llu; ordinary buck allowed, WD remains unqualified\n",
-   session);
+   "CP entry decline retired at5V session=%llu reason=%u; ordinary buck allowed, WD remains unqualified\n",
+   session,c->cp_entry_defer_reason);
   ret=0;
  }
  if (watchdog_unsupported && ret == -EOPNOTSUPP && !inverse && returned &&
@@ -3266,11 +3296,15 @@ int tb132fu_primary_auto_acquire(struct tb132fu_flash_supply *p, u64 session)
    settled.pd && settled.pps_supported && settled.max_mA >= 2000 && settled.max_mV >= 11000 &&
    charge_auto_until(&p->charge)-ktime_get_boottime_ns() > 30*NSEC_PER_SEC &&
    (!p->charge.user_limit || p->charge.capacity < p->charge.user_limit) && p->charge.jeita == CHARGE_JEITA_NORMAL;
- if (cp_capable && !charge_cp_vbat_ready(&p->charge) && !p->charge.cp_vbat_deferred)
+ if (cp_capable && !charge_cp_vbat_ready(&p->charge) && !p->charge.cp_entry_deferred)
   charge_cp_defer_vbat(&p->charge);
+ if (cp_capable && !fingerprint.watchdog_qualified && sample.thermal_max_mC >= 55000 &&
+     !p->charge.cp_entry_deferred)
+  charge_cp_defer(&p->charge,TB132FU_CP_DEFER_WD_THERMAL);
  p->charge.cp_qualification_requested = cp_capable && !fingerprint.watchdog_qualified &&
-   charge_cp_vbat_ready(&p->charge) && (!p->charge.cp_vbat_deferred ||
-   ktime_get_boottime_ns() >= p->charge.cp_vbat_retry_after_ns);
+   sample.thermal_max_mC < 55000 &&
+   charge_cp_vbat_ready(&p->charge) && (!p->charge.cp_entry_deferred ||
+   ktime_get_boottime_ns() >= p->charge.cp_entry_retry_after_ns);
  p->charge.source = source; p->charge.pps = settled;
  p->charge.cp_epoch = source.owner_epoch; p->charge.cp_generation = source.generation;
  p->charge.startup_qualifying = true;
@@ -3304,7 +3338,7 @@ ssize_t tb132fu_primary_auto_show(struct tb132fu_flash_supply *p, char *buf)
  ssize_t n;
  if (!p) return -ENODEV;
  mutex_lock(&p->lock);
- n = sysfs_emit(buf, "version=1 enabled=%u pending=%u owner=%u session=%llu expires_ns=%llu health_deadline_ns=%llu health_cycles=%llu wait_error=%d persistent=%u complete=%u recharge=%u jeita=%u thermal_hold=%u thermal_max_mC=%d battery_uV=%d policy_cv_uV=%u policy_aicr_uA=%u policy_ichg_uA=%u ieoc_uA=%u completions=%llu recharges=%llu pm_preparing=%u manual_boot=%u present_known=%u present=%u presence_generation=%llu detached_quiet=%u pc_limited=%u pc_epoch=%llu pc_detach=%llu cp_vbat_deferred=%u cp_vbat_retry_after_ns=%llu\n",
+ n = sysfs_emit(buf, "version=1 enabled=%u pending=%u owner=%u session=%llu expires_ns=%llu health_deadline_ns=%llu health_cycles=%llu wait_error=%d persistent=%u complete=%u recharge=%u jeita=%u thermal_hold=%u thermal_max_mC=%d battery_uV=%d policy_cv_uV=%u policy_aicr_uA=%u policy_ichg_uA=%u ieoc_uA=%u completions=%llu recharges=%llu pm_preparing=%u manual_boot=%u present_known=%u present=%u presence_generation=%llu detached_quiet=%u pc_limited=%u pc_epoch=%llu pc_detach=%llu cp_entry_deferred=%u cp_entry_retry_after_ns=%llu cp_entry_defer_reason=%u\n",
  p->charge.auto_enabled, p->charge.auto_pending, p->charge.owner,
  p->charge.auto_session, p->charge.auto_expires_ns, p->charge.health_deadline_ns,
  p->charge.health_cycles, p->charge.auto_wait_error, p->charge.auto_persistent,
@@ -3317,7 +3351,7 @@ ssize_t tb132fu_primary_auto_show(struct tb132fu_flash_supply *p, char *buf)
  (unsigned int)READ_ONCE(p->charge_detached_quiet), p->charge.pc_limited,
  (unsigned long long)p->charge.pc_epoch,
  (unsigned long long)p->charge.pc_physical_detach,
- p->charge.cp_vbat_deferred, p->charge.cp_vbat_retry_after_ns);
+ p->charge.cp_entry_deferred, p->charge.cp_entry_retry_after_ns, p->charge.cp_entry_defer_reason);
  mutex_unlock(&p->lock); return n;
 }
 
