@@ -222,6 +222,9 @@ bool cs35l43_readable_reg(struct device *dev, unsigned int reg)
 	case CS35L43_DSP_VIRTUAL2_MBOX_8:
 	case CS35L43_DSP1_SYS_INFO_ID:
 	case CS35L43_DSP1_CLOCK_FREQ:
+	/* Native HALO stop uses read/modify/write on these control registers. */
+	case CS35L43_DSP1_CORE_SOFT_RESET:
+	case CS35L43_DSP1_WDT_CONTROL:
 	case CS35L43_DSP1_SCRATCH1:
 	case CS35L43_DSP1_SCRATCH2:
 	case CS35L43_DSP1_SCRATCH3:
@@ -270,6 +273,8 @@ bool cs35l43_precious_reg(struct device *dev, unsigned int reg)
 bool cs35l43_volatile_reg(struct device *dev, unsigned int reg)
 {
 	switch (reg) {
+	case CS35L43_DSP1_CORE_SOFT_RESET:
+	case CS35L43_DSP1_WDT_CONTROL:
 	case CS35L43_DACPCM1_INPUT:
 	case CS35L43_IRQ1_STATUS:
 	case CS35L43_IRQ1_EINT_1:

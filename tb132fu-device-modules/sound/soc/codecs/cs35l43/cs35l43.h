@@ -327,11 +327,13 @@
 /************************************************/
 #define CS35L43_DSP1_SYS_INFO_ID		0x25E0000
 #define CS35L43_DSP1_CLOCK_FREQ			0x2B80000
+#define CS35L43_DSP1_CORE_SOFT_RESET		0x2B80010
 #define CS35L43_DSP1_SCRATCH1			0x2B805C0
 #define CS35L43_DSP1_SCRATCH2			0x2B805C8
 #define CS35L43_DSP1_SCRATCH3			0x2B805D0
 #define CS35L43_DSP1_SCRATCH4			0x2B805D8
 #define CS35L43_DSP1_CCM_CORE_CONTROL		0x2BC1000
+#define CS35L43_DSP1_WDT_CONTROL			0x2BC7000
 
 /************************************************/
 /* Halo Y Memory 				*/
