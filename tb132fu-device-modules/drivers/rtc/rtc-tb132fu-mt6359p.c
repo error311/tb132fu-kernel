@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Fitted TB132FU RTC: ordinary time and one-shot alarm, no power-off policy. */
+/* Fitted TB132FU RTC: time/alarm and the K52 terminal oscillator handoff.
+ * The parent PMIC remains the final power-off owner.
+ */
 #include <linux/interrupt.h>
 #include <linux/irqdomain.h>
 #include <linux/mfd/mt6397/core.h>
@@ -26,6 +28,11 @@
 #define KEY_MASK 0xff00
 #define KEY 0x4300
 #define MASK_DOW BIT(4)
+#define SCK_TOP_CKPDN_CON0 0x514
+#define SCK_TOP_CKPDN_CON0_CLR 0x518
+#define RTC_EOSC32_CK_PDN BIT(2)
+#define AL_YEA 0x24
+#define K_EOSC_RSV_2 BIT(10)
 
 struct fitted_rtc {
 	struct device *dev;
@@ -46,6 +53,55 @@ static int trigger(struct fitted_rtc *r)
 		return ret;
 	return regmap_read_poll_timeout(r->map, BASE + BBPU, value,
 				       !(value & CBUSY), 10, 500000);
+}
+
+static int shutdown_oscillator_locked(struct fitted_rtc *r)
+{
+	unsigned int value;
+	int ret;
+
+	lockdep_assert_held(&r->lock);
+	/* K52's fitted MT6359P revised handoff, default cali_td=0. The clear
+	 * alias is W1C: writing adjacent gates would change unrelated clocks.
+	 */
+	ret = regmap_write(r->map, SCK_TOP_CKPDN_CON0_CLR, RTC_EOSC32_CK_PDN);
+	if (ret)
+		return ret;
+	ret = regmap_read(r->map, SCK_TOP_CKPDN_CON0, &value);
+	if (ret)
+		return ret;
+	if (value & RTC_EOSC32_CK_PDN)
+		return -EIO;
+
+	/* The alarm year shares this register with vendor spare/calibration
+	 * bits. Preserve the year, alarms, exported 32k votes and VRTC28.
+	 */
+	ret = regmap_update_bits(r->map, BASE + AL_YEA, K_EOSC_RSV_2,
+				 K_EOSC_RSV_2);
+	if (ret)
+		return ret;
+	ret = trigger(r);
+	if (ret)
+		return ret;
+	ret = regmap_read(r->map, BASE + AL_YEA, &value);
+	if (ret)
+		return ret;
+	return value & K_EOSC_RSV_2 ? 0 : -EIO;
+}
+
+static void fitted_shutdown(struct platform_device *pdev)
+{
+	struct fitted_rtc *r = platform_get_drvdata(pdev);
+	int ret;
+
+	mutex_lock(&r->lock);
+	ret = shutdown_oscillator_locked(r);
+	mutex_unlock(&r->lock);
+	if (ret)
+		dev_err(r->dev, "RTC oscillator handoff failed: %d; continuing shutdown\n",
+			ret);
+	else
+		dev_info(r->dev, "RTC terminal oscillator handoff complete\n");
 }
 
 static int decode(const u16 *v, struct rtc_time *tm)
@@ -393,6 +449,7 @@ static const struct of_device_id fitted_match[] = {
 MODULE_DEVICE_TABLE(of, fitted_match);
 static struct platform_driver fitted_driver = {
 	.probe = fitted_probe,
+	.shutdown = fitted_shutdown,
 	.driver = { .name = "tb132fu-mt6359p-rtc", .of_match_table = fitted_match,
 		    .pm = pm_sleep_ptr(&fitted_pm) },
 };

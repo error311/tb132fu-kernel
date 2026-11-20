@@ -2857,15 +2857,19 @@ static void vb2ops_vdec_buf_queue(struct vb2_buffer *vb)
 		/* If not support the source, eg: w/h,
 		 * bitdepth, level, we need to stop to play it
 		 */
-		if (need_seq_header) {
+		if (mtk_vcodec_unsupport || last_frame_type != NON_EOS) {
+			/* A terminal/unsupported input cannot be recovered by waiting
+			 * for another header. Preserve its error event even if the
+			 * backend also reports NEED_SEQ_HEADER.
+			 */
+			mtk_v4l2_err("[%d]Error!! Codec driver not support the file!",
+							 ctx->id);
+			mtk_vdec_queue_error_event(ctx);
+		} else if (need_seq_header) {
 			vb2_v4l2->flags |= V4L2_BUF_FLAG_OUTPUT_NOT_GENERATED;
 			mtk_v4l2_debug(3, "[%d]Error!! Need seq header!",
 						 ctx->id);
 			mtk_vdec_queue_noseqheader_event(ctx);
-		} else if (mtk_vcodec_unsupport || last_frame_type != NON_EOS) {
-			mtk_v4l2_err("[%d]Error!! Codec driver not support the file!",
-						 ctx->id);
-			mtk_vdec_queue_error_event(ctx);
 		} else if (ret == -EIO) {
 			/* ipi timeout / VPUD crashed ctx abort */
 			ctx->state = MTK_STATE_ABORT;
@@ -3749,6 +3753,42 @@ unlock:
 
 }
 
+/* A completed pre-header START can still own its input: NEED_SEQ_HEADER is
+ * not a FREE_BS notification. Only this stopped, current-generation source
+ * case extends K52's HEADER-only RESET boundary. No pending/stale START or
+ * failed owner is authorized by this query.
+ */
+static int mtk_vdec_preheader_reset_needed(struct mtk_vcodec_ctx *ctx,
+ bool *needed)
+{
+ struct tb132fu_vdec_buffer_owner *o;
+ int ret = 0;
+
+ lockdep_assert_held(&ctx->worker_lock);
+ *needed = false;
+ mutex_lock(&ctx->native_buffer_owner_lock);
+ list_for_each_entry(o, &ctx->native_buffer_owners, node) {
+  if (!V4L2_TYPE_IS_OUTPUT(o->type)) continue;
+  if (o->ctx != ctx || !o->generation ||
+      o->context_generation != ctx->native_context_generation) {
+   ret = -ESTALE;
+   break;
+  }
+  if (o->first_error) { ret = o->first_error; break; }
+  if (o->state == TB_VDEC_BUFFER_READY) continue;
+  if (o->state != TB_VDEC_BUFFER_SUBMITTED || !o->vb ||
+      o->vb->state != VB2_BUF_STATE_ACTIVE || o->start_pending ||
+      !o->start_epoch || !o->start_serial ||
+      o->completed_serial != o->start_serial) {
+   ret = -EBUSY;
+   break;
+  }
+  if (!o->free_seen) *needed = true;
+ }
+ mutex_unlock(&ctx->native_buffer_owner_lock);
+ return ret;
+}
+
 static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  enum v4l2_buf_type type)
 {
@@ -3758,6 +3798,7 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  const char *stage = "worker_drain";
  int ret;
  bool reset_acked = false, commit_capture_shape = false;
+ bool preheader_stop = false, preheader_reset = false;
  if (type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
      type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) return -EINVAL;
  q = v4l2_m2m_get_vq(ctx->m2m_ctx, type);
@@ -3777,7 +3818,13 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  flush_work(&ctx->decode_work);
  mutex_lock(&ctx->worker_lock);
  if (ctx->state == MTK_STATE_ABORT) { ret = -EIO; goto out; }
- if (ctx->state >= MTK_STATE_HEADER) {
+ if (ctx->state == MTK_STATE_INIT && V4L2_TYPE_IS_OUTPUT(type)) {
+  preheader_stop = true;
+  stage = "preheader_source";
+  ret = mtk_vdec_preheader_reset_needed(ctx, &preheader_reset);
+  if (ret) goto out;
+ }
+ if (ctx->state >= MTK_STATE_HEADER || preheader_reset) {
   stage = "RESET";
   ret = mtk_vdec_flush_decoder(ctx, NULL);
   if (ret) goto out;
@@ -3808,6 +3855,12 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  }
  if (!ret && commit_capture_shape)
   ctx->q_data[MTK_Q_DATA_DST] = next_capture_shape;
+ /* Keep FLUSH through the actual RESET, stopped completion fence and source
+  * inverse. There is still no parsed picture after a pre-header stop: a later
+  * STREAMON must not promote FLUSH to HEADER and skip parsing fresh headers.
+  */
+ if (!ret && preheader_stop)
+  ctx->state = MTK_STATE_INIT;
  if (!ret) {
   stage = "queue_reopen";
   ret = tb132fu_vdec_queue_reopen_stopped(ctx, type);
