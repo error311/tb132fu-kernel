@@ -9463,6 +9463,44 @@ static void mt6893_pm_complete(struct device *dev)
  }
 out: mt6893_pm_unlock(d); mutex_unlock(&mt6893_pm_trial_lock);
 }
+
+/* K52 notifies the already-owned SSPM thermal channel during device shutdown.
+ * This is not system suspend: leave calibrated sensing and hardware trips
+ * intact until the final PMIC cut/reset, and never start or reset a provider.
+ */
+static void mt6893_lvts_shutdown(struct platform_device *pdev)
+{
+ struct lvts_data *d = platform_get_drvdata(pdev);
+ struct mt6893_thermal_sspm_result reply = {};
+ int ret;
+
+ if (!d || !d->k52_devinfo_calibration) return;
+ ret = mt6893_pm_lock(d);
+ if (ret) goto report;
+ if (mt6893_gpu_reader_live != d || !d->init_done ||
+     !smp_load_acquire(&d->mt6893_startup_ready) ||
+     d->mt6893_startup_error || d->mt6893_pm_first_error ||
+     d->mt6893_pm_phase != LVTS_PM_IDLE ||
+     !d->mt6893_source_clock_enabled || !d->mt6893_protection_ready ||
+     d->mt6893_protection_failed) {
+  ret = d->mt6893_startup_error ?: d->mt6893_pm_first_error ?: -EAGAIN;
+  goto unlock;
+ }
+ ret = mt6893_lifetime_context(d);
+ if (!ret)
+  ret = mt6893_thermal_sspm_exchange(MT6893_THERMAL_SUSPEND_RESUME, 1, &reply);
+ if (!ret && (!reply.send_called || !reply.ack_valid ||
+              reply.transport_status || reply.firmware_ack))
+  ret = reply.transport_status ?: reply.firmware_ack ?: -EIO;
+unlock:
+ if (ret && !d->mt6893_pm_first_error) d->mt6893_pm_first_error = ret;
+ mt6893_pm_unlock(d);
+report:
+ if (ret)
+  dev_err(&pdev->dev, "shutdown SSPM thermal handoff failed: %d; native protection retained\n", ret);
+ else
+  dev_info(&pdev->dev, "shutdown SSPM thermal handoff acknowledged\n");
+}
 #endif
 
 static const struct dev_pm_ops lvts_pm_ops = {
@@ -9545,6 +9583,9 @@ MODULE_DEVICE_TABLE(of, lvts_of_match);
 static struct platform_driver soc_temp_lvts = {
 	.probe = lvts_probe,
 	.remove = lvts_remove,
+#if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
+	.shutdown = mt6893_lvts_shutdown,
+#endif
 	.driver = {
 #if IS_ENABLED(CONFIG_MTK_TB132FU_LVTS_PROTECTION)
 		.suppress_bind_attrs = true,

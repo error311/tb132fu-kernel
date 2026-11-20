@@ -522,7 +522,9 @@ static int charge_flash_release(struct tb132fu_flash_supply *p)
 
 static int charge_adc(struct tb132fu_flash_supply *p)
 {
- int ret = supply_snapshot(p);
+ int ret;
+ p->charge.adc_failure.reason = TB132FU_ADC_FAILURE_NONE;
+ ret = supply_snapshot(p);
  if (ret) return ret;
  p->charge.adc_sampling = true;
  ret = supply_adc(p);
@@ -1223,6 +1225,72 @@ static int charge_auto_retire(struct tb132fu_flash_supply *p, int reason)
  }
  return 0;
 }
+
+/* Consume only the ADC producer's checked, session/source-bound setup
+ * classification. No other -ETIMEDOUT, and no missed health permission,
+ * becomes a soft wait. Preserve the failed observation before RETURN5/HZ
+ * inverse performs its own fresh ADC and replaces the accepted contract.
+ */
+static bool charge_adc_setup_retire(struct tb132fu_flash_supply *p,
+                                   int error, int *result)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+ struct tb132fu_adc_failure failure = c->adc_failure;
+ u64 now = ktime_get_boottime_ns();
+ bool canceled;
+
+ c->adc_failure.reason = TB132FU_ADC_FAILURE_NONE;
+ if (error != -ETIMEDOUT || failure.error != error ||
+     failure.reason != TB132FU_ADC_LOCAL_SETUP_DEADLINE ||
+     failure.session != c->auto_session ||
+     failure.observed_ns > now || !c->owned || c->owner != TB132FU_CHARGE_AUTO ||
+     !c->auto_persistent ||
+     c->error || c->off_error || p->poisoned || p->dead ||
+     atomic_read(&c->irq_error) || tb132fu_charge_bus_quarantine_since() ||
+     now >= c->deadline_ns || now >= c->health_deadline_ns ||
+     failure.epoch != c->pps.source.owner_epoch ||
+     failure.physical_detach != c->pps.physical_detach)
+  return false;
+ canceled = !READ_ONCE(c->auto_enabled) || !READ_ONCE(c->requested) ||
+  READ_ONCE(c->stopping) || atomic_read(&c->attachment_events) ||
+  atomic64_read(&c->attachment_generation) != c->authorization_generation;
+ if (!canceled && (failure.epoch != c->pc_epoch ||
+                   failure.physical_detach != c->pc_physical_detach))
+  return false;
+ c->adc_last_failure = failure;
+ if (canceled) {
+  /* STOP and physical/source cancellation keep their published intent.
+   * Only retire this still-owned session; never enable a successor here.
+   */
+  c->adc_setup_cancellations++;
+ } else if (failure.pps) {
+  /* Stay on ordinary 5V after this physical source's PPS setup failure.
+   * Existing charge_pc_policy resets it only on real detach/new provider.
+   */
+  c->cp_regulation_blocked = true;
+ } else {
+  /* A fixed-source setup failure must not spin a new AUTO every second.
+   * Keep the ordinary attachment owner available to detect a real replug.
+   */
+  c->auto_suppressed = c->auto_suppress_physical = true;
+  c->auto_suppress_epoch = failure.epoch;
+  c->auto_suppress_detach = failure.physical_detach;
+ }
+ if (!canceled) c->adc_setup_fallbacks++;
+ dev_info(&p->client->dev,
+  "ADC local setup expiry phase=%s session=%llu epoch=%llu detach=%llu error=%d pps=%u canceled=%u; checked retirement before successor\n",
+  failure.phase ?: "unknown", failure.session, failure.epoch, failure.physical_detach,
+  error, failure.pps, canceled);
+ *result = charge_auto_retire(p, error);
+ if (*result && !charge_inverse_pending(p, *result)) {
+  /* A setup wait does not make a failed SC/OFF/RETURN5/HZ/IRQ inverse
+   * recoverable, even when that inverse already retired the buck bank.
+   */
+  if (!c->off_error) c->off_error = *result;
+  supply_poison(p, *result);
+ }
+ return true;
+}
 /* Called with supplier lock, before publishing any flash lease. The existing
  * checked inverse drains charging IRQ ownership, restores the field ledger and
  * releases the charging-only bus watchdog. A queued AUTO worker then sees
@@ -1866,6 +1934,7 @@ static void charge_work(struct work_struct *work)
      READ_ONCE(p->source.stopping)) return;
  if (READ_ONCE(c->pm_preparing) && !READ_ONCE(c->pm_servicing)) return;
  mutex_lock(&p->lock);
+ c->adc_failure.reason = TB132FU_ADC_FAILURE_NONE;
  if (charge_retirement_service(p)) {
   mutex_unlock(&p->lock);
   return;
@@ -2075,6 +2144,7 @@ cycle_error:
   * The retired AUTO worker must never touch that successor ledger. */
  if (charge_inverse_pending(p,ret)) goto rearm;
  if (automatic && (!c->owned || c->owner != TB132FU_CHARGE_AUTO)) { ret = 0; goto out; }
+ if (automatic && ret && charge_adc_setup_retire(p, ret, &ret)) goto rearm;
  /* A published STOP is cancellation, including a finite caller. Its checked
   * inverse must still succeed; an IRQ/bus or earlier policy error stays fatal.
   */
@@ -3338,7 +3408,7 @@ ssize_t tb132fu_primary_auto_show(struct tb132fu_flash_supply *p, char *buf)
  ssize_t n;
  if (!p) return -ENODEV;
  mutex_lock(&p->lock);
- n = sysfs_emit(buf, "version=1 enabled=%u pending=%u owner=%u session=%llu expires_ns=%llu health_deadline_ns=%llu health_cycles=%llu wait_error=%d persistent=%u complete=%u recharge=%u jeita=%u thermal_hold=%u thermal_max_mC=%d battery_uV=%d policy_cv_uV=%u policy_aicr_uA=%u policy_ichg_uA=%u ieoc_uA=%u completions=%llu recharges=%llu pm_preparing=%u manual_boot=%u present_known=%u present=%u presence_generation=%llu detached_quiet=%u pc_limited=%u pc_epoch=%llu pc_detach=%llu cp_entry_deferred=%u cp_entry_retry_after_ns=%llu cp_entry_defer_reason=%u\n",
+ n = sysfs_emit(buf, "version=1 enabled=%u pending=%u owner=%u session=%llu expires_ns=%llu health_deadline_ns=%llu health_cycles=%llu wait_error=%d persistent=%u complete=%u recharge=%u jeita=%u thermal_hold=%u thermal_max_mC=%d battery_uV=%d policy_cv_uV=%u policy_aicr_uA=%u policy_ichg_uA=%u ieoc_uA=%u completions=%llu recharges=%llu pm_preparing=%u manual_boot=%u present_known=%u present=%u presence_generation=%llu detached_quiet=%u pc_limited=%u pc_epoch=%llu pc_detach=%llu cp_entry_deferred=%u cp_entry_retry_after_ns=%llu cp_entry_defer_reason=%u adc_setup_reason=%u adc_setup_error=%d adc_setup_phase=%s adc_setup_session=%llu adc_setup_epoch=%llu adc_setup_detach=%llu adc_setup_ns=%llu adc_setup_fallbacks=%llu adc_setup_cancellations=%llu\n",
  p->charge.auto_enabled, p->charge.auto_pending, p->charge.owner,
  p->charge.auto_session, p->charge.auto_expires_ns, p->charge.health_deadline_ns,
  p->charge.health_cycles, p->charge.auto_wait_error, p->charge.auto_persistent,
@@ -3351,7 +3421,12 @@ ssize_t tb132fu_primary_auto_show(struct tb132fu_flash_supply *p, char *buf)
  (unsigned int)READ_ONCE(p->charge_detached_quiet), p->charge.pc_limited,
  (unsigned long long)p->charge.pc_epoch,
  (unsigned long long)p->charge.pc_physical_detach,
- p->charge.cp_entry_deferred, p->charge.cp_entry_retry_after_ns, p->charge.cp_entry_defer_reason);
+ p->charge.cp_entry_deferred, p->charge.cp_entry_retry_after_ns, p->charge.cp_entry_defer_reason,
+ (unsigned int)p->charge.adc_last_failure.reason, p->charge.adc_last_failure.error,
+ p->charge.adc_last_failure.phase ?: "none", p->charge.adc_last_failure.session,
+ p->charge.adc_last_failure.epoch, p->charge.adc_last_failure.physical_detach,
+ p->charge.adc_last_failure.observed_ns, p->charge.adc_setup_fallbacks,
+ p->charge.adc_setup_cancellations);
  mutex_unlock(&p->lock); return n;
 }
 

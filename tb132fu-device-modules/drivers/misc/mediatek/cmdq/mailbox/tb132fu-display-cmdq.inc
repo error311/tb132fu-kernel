@@ -42,6 +42,10 @@ int cmdq_mbox_display_loop_stop_checked(struct cmdq_client *client,
 
 	mutex_lock(&client->chan_mutex);
 	mutex_lock(&cmdq->mbox_mutex);
+	if (READ_ONCE(cmdq->terminal_closed)) {
+		ret = -ESHUTDOWN;
+		goto out_owner;
+	}
 	if (cmdq->suspended || cmdq->camera_poisoned ||
 	    !cmdq->tb132fu_checked_active || atomic_read(&cmdq->usage) <= 0 ||
 	    atomic_read(&thread->usage) < 0 ||

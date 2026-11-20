@@ -18,10 +18,10 @@ struct mt6893_thermal_sspm_result {
 	bool ack_valid;
 };
 
-/* Inactive built-in-only service proposal. Requires one reviewed, initialized
+/* Built-in service for the authenticated, initialized
  * SSPM-v2 provider lifetime and exclusive thermal-channel ownership. Process
  * context only; no unload, provider reset/rebind or automatic retry contract.
- * Keep the provider's inherited fatal completion-timeout behavior intact.
+ * A failed completion retains the provider and its first error.
  */
 int mt6893_thermal_sspm_exchange(enum mt6893_thermal_sspm_command command,
 	s32 argument, struct mt6893_thermal_sspm_result *result);

@@ -209,6 +209,7 @@ ifeq ($(CONFIG_DEVICE_MODULES_MFD_MT6360),y)
 ifeq ($(CONFIG_DEVICE_MODULES_REGULATOR_MT6360),y)
 ifeq ($(CONFIG_CRC8),y)
 obj-y += tb132fu-mt6360-ldo.o
+obj-y += tb132fu-mt6360-poweroff.o
 endif
 endif
 endif

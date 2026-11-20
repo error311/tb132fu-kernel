@@ -294,6 +294,15 @@ struct cmdq_thread {
 	bool thread_timeout;
 };
 
+/* Terminal supplier shutdown only; callers retain the gate across the
+ * actual submission/destruction transaction and pair a successful begin.
+ */
+struct rw_semaphore;
+struct cmdq_terminal_guard { struct rw_semaphore *gate; };
+bool cmdq_mbox_terminal_guard_begin(struct mbox_chan *chan, struct cmdq_terminal_guard *guard);
+void cmdq_mbox_terminal_guard_end(struct cmdq_terminal_guard *guard);
+bool cmdq_mbox_terminal_channel_held(struct mbox_chan *chan);
+
 struct cmdq_skip_timeout_cb_data {
 	struct cmdq_pkt *pkt;
 	dma_addr_t pa_curr;

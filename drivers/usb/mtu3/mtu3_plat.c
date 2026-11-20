@@ -18,6 +18,7 @@
 #include <linux/pm_wakeirq.h>
 #include <linux/pm_wakeup.h>
 #include <linux/reset.h>
+#include <linux/reboot.h>
 
 #include "mtu3.h"
 #include "mtu3_dr.h"
@@ -962,6 +963,36 @@ static void mtu3_remove(struct platform_device *pdev)
 	pm_runtime_set_suspended(&pdev->dev);
 }
 
+/* Carry the completed stop proof without reading a parked gadget's QMU.
+ * Role/attachment work is joined; the two lifetime locks exclude new UDC
+ * producers while the software ownership and held IRQ are checked.
+ */
+static int mtu3_shutdown_retired(struct ssusb_mtk *s)
+{
+ struct mtu3 *m = s->u3d;
+ unsigned long flags;
+ int i, ret = 0;
+
+ lockdep_assert_held(&s->bc12_gate);
+ lockdep_assert_held(&m->g.dev.mutex);
+ if (!s->fitted_role_closing || !s->attachment_stopping ||
+     !ssusb_fitted_host_empty(s) || !s->fitted_role_irq_held)
+  return -EUCLEAN;
+ spin_lock_irqsave(&m->lock, flags);
+ if (m->attachment_quarantined || m->bc12_busy || m->is_active ||
+     m->irq_sources_enabled || m->active_ep || m->connected ||
+     m->g.speed != USB_SPEED_UNKNOWN ||
+     m->ep0_state != MU3D_EP0_STATE_SETUP || m->delayed_status ||
+     !list_empty(&m->ep0->req_list))
+  ret = -EUCLEAN;
+ for (i = 1; !ret && i < m->num_eps; i++)
+  if (!list_empty(&m->in_eps[i].req_list) ||
+      !list_empty(&m->out_eps[i].req_list))
+   ret = -EUCLEAN;
+ spin_unlock_irqrestore(&m->lock, flags);
+ return ret;
+}
+
 static void mtu3_shutdown(struct platform_device *pdev)
 {
  struct ssusb_mtk *s = platform_get_drvdata(pdev);
@@ -990,11 +1021,35 @@ static void mtu3_shutdown(struct platform_device *pdev)
  if (ret) goto retained;
  mutex_lock(&s->bc12_gate);
  device_lock(&m->g.dev);
+ ret = mtu3_shutdown_retired(s);
+ if (ret) {
+  device_unlock(&m->g.dev);
+  mutex_unlock(&s->bc12_gate);
+  goto retained;
+ }
+ /* A real power-off/halt has no LK USB handoff. Both DMA owners and their
+  * producers are now retired; do not power the gadget back up merely to
+  * require its operational clocks before the PMIC cut. K52 has no such
+  * parent shutdown restoration. Retain backing and the parent PM vote.
+  */
+ if (system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_HALT) {
+  device_unlock(&m->g.dev);
+  mutex_unlock(&s->bc12_gate);
+  __pm_relax(s->fitted_role_ws);
+  dev_info(s->dev, "fitted shutdown: both DMA owners retired; power-off handoff complete\n");
+  return;
+ }
  ret = ssusb_fitted_restore_default(s);
- if (ret) goto retained;
+ /* Restoration never starts pullup, QMU or IRQs, so its failure does not
+  * invalidate the preceding retirement. Quarantine that exact error and
+  * retained backing without parking PID1 or leaving either mutex held.
+  */
+ if (ret)
+  mtu3_attachment_role_failed(s, ret, "shutdown_device_handoff");
  device_unlock(&m->g.dev);
  mutex_unlock(&s->bc12_gate);
  __pm_relax(s->fitted_role_ws);
+ if (ret) return;
  dev_info(s->dev, "fitted shutdown: child removed, both DMA owners retired, DEVICE handoff ready\n");
  return; /* Keep parent/gadget backing valid until LK. */
 retained:

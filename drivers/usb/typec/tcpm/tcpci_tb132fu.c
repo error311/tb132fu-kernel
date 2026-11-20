@@ -864,15 +864,109 @@ static void fitted_remove(struct i2c_client *client)
  fitted_source_destroy(xchg(&m->source, NULL));
  fitted_connector_put(m);
 }
+
+/* Healthy terminal handoff from the selected K52 MT6360 driver. Runtime,
+ * remove and fault retirement keep quiet_hardware()'s fixed Rd state.
+ * DRP/LOOK here never enables the source regulator, VCONN or a TCPM worker.
+ */
+static int fitted_shutdown_handoff(struct fitted_tcpc *m)
+{
+ static const struct { u8 reg, mask, value; } sequence[] = {
+  { TCPC_ROLE_CTRL, 0xff, 0x4a }, /* DRP, default Rp, Rd/Rd */
+  { 0x91, BIT(1), 0 },           /* VSAFE0V alert off */
+  { 0xec, BIT(7), 0 },           /* automatic Rp connect */
+  { 0xec, BIT(6), BIT(6) },      /* one-shot Rp detection */
+  { 0x8f, BIT(3), 0 },           /* automatic idle off */
+  { 0x91, BIT(1), 0 },
+  { 0x90, 0xff, 0x9e },         /* K52 low-power + NORP source detection */
+  { TCPC_COMMAND, 0xff, 0x99 },  /* LOOK_CONNECTION */
+  { TCPC_ROLE_CTRL, 0xff, 0x0f }, /* CC_OPEN */
+  { 0xec, BIT(7), BIT(7) },      /* automatic Rp connect off */
+  { 0xec, BIT(6), BIT(6) },
+ };
+ static const struct { u8 reg, mask, value; } checks[] = {
+  { TCPC_ROLE_CTRL, 0xff, 0x0f },
+  { 0xec, BIT(7) | BIT(6), BIT(7) | BIT(6) },
+  { 0x91, BIT(1), 0 },
+  { 0x8f, BIT(3), 0 },
+  { 0x90, 0xff, 0x9e },
+ };
+ int ret, value;
+ unsigned int i;
+ u8 reg = 0;
+ bool changed = false, final = false;
+
+ lockdep_assert_held(&m->lifetime);
+ ret = atomic_read(&m->first_error);
+ if (ret) return ret;
+ if (!m->stopping || m->ready || m->port || atomic_read(&m->irq_active))
+  return -EBUSY;
+ down(&m->io_gate);
+ ret = tb132fu_charge_bus_begin(true);
+ if (ret) goto unlock;
+ for (i = 0; i < ARRAY_SIZE(sequence); i++) {
+  reg = sequence[i].reg;
+  value = sequence[i].value;
+  if (sequence[i].mask != 0xff) {
+   ret = i2c_smbus_read_byte_data(m->client, reg);
+   if (ret < 0) goto end;
+   value |= ret & ~sequence[i].mask;
+  }
+  ret = i2c_smbus_write_byte_data(m->client, reg, value);
+  if (ret) { ret = ret < 0 ? ret : -EIO; goto end; }
+  changed = true;
+ }
+ for (i = 0; i < ARRAY_SIZE(checks); i++) {
+  reg = checks[i].reg;
+  ret = i2c_smbus_read_byte_data(m->client, reg);
+  if (ret < 0) goto end;
+  if ((ret & checks[i].mask) != checks[i].value) {
+   ret = -EIO;
+   goto end;
+  }
+ }
+ /* Last transaction: K52's chip-local I2C timeout (5 * 12.5 ms). No
+  * follow-up read, retry or private device-reset action after this write.
+  */
+ reg = MT6360_REG_I2CTORST;
+ final = true;
+ ret = i2c_smbus_write_byte_data(m->client, reg, 0x84);
+ if (ret > 0) ret = -EIO;
+end:
+ tb132fu_charge_bus_end(ret);
+unlock:
+ up(&m->io_gate);
+ if (ret) poison(m, ret, reg, "shutdown-handoff");
+ /* A failed prefix must not leave new DRP intent behind. Re-admit the
+  * existing quiet inverse through the same shared bus gate; a poisoned or
+  * pump-owned bus still refuses it. Never access after attempting bf84.
+  */
+ if (ret && changed && !final)
+  (void)quiet_hardware(m);
+ return ret;
+}
+
 static void fitted_shutdown(struct i2c_client *client)
 {
  struct fitted_tcpc *m = i2c_get_clientdata(client);
+ int ret;
  if (m->source_status_created) device_remove_file(&client->dev, &dev_attr_source_status);
- (void)fitted_source_retire(m->source);
+ ret = fitted_source_retire(m->source);
+ if (!ret && m->source) {
+  ret = regulator_is_enabled(m->source->vbus);
+  if (ret > 0) ret = -EBUSY; /* A second vote must not conceal live OPA. */
+ }
  mutex_lock(&m->lifetime);
  stop_port(m);
  mutex_unlock(&m->lifetime);
  cancel_work_sync(&m->fault_work);
+ mutex_lock(&m->lifetime);
+ if (!ret) ret = fitted_shutdown_handoff(m);
+ mutex_unlock(&m->lifetime);
+ if (ret)
+  dev_err(&client->dev, "terminal CC handoff refused/failed: %d\n", ret);
+ else
+  dev_info(&client->dev, "terminal DRP/OPEN handoff complete\n");
  fitted_source_destroy(xchg(&m->source, NULL));
 }
 static int fitted_suspend(struct device *dev)

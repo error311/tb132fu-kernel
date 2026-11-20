@@ -28,6 +28,7 @@
 #include <linux/suspend.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_domain.h>
+#include <linux/rwsem.h>
 #include "../../../../../include/linux/soc/mediatek/mtk_sip_svc.h"
 #include <linux/arm-smccc.h>
 #if IS_ENABLED(CONFIG_VHOST_CMDQ)
@@ -259,6 +260,12 @@ struct cmdq_mmp_event {
 struct cmdq_mmp_event	cmdq_mmp;
 
 struct cmdq {
+ /* Terminal-only exclusion; no new runtime packet or DMA ownership policy. */
+ bool terminal_supported, terminal_closed;
+ struct rw_semaphore terminal_gate;
+ int terminal_error[CMDQ_THR_MAX_COUNT];
+ bool terminal_retired[CMDQ_THR_MAX_COUNT];
+ struct mbox_client *terminal_owner[CMDQ_THR_MAX_COUNT];
  unsigned int camera_usage[CMDQ_THR_MAX_COUNT]; /* mbox_mutex, paired refs */
  bool camera_poisoned;
 	struct mbox_controller	mbox;
@@ -363,6 +370,9 @@ struct gce_plat {
 #endif
 
 static struct cmdq *g_cmdq[4];
+static const struct mbox_chan_ops cmdq_mbox_chan_ops;
+
+#include "tb132fu-terminal-cmdq.inc"
 u8 gce_hw_cnt;
 EXPORT_SYMBOL(gce_hw_cnt);
 
@@ -1725,6 +1735,8 @@ static void cmdq_thread_irq_handler(struct cmdq *cmdq,
 	u32 end_cnt = 0;
 #endif
 
+	if (READ_ONCE(cmdq->terminal_closed))
+		return;
 	cmdq_thrd_irq_history_record(cmdq->hwid, thread->idx);
 
 	cmdq_mtcmos_by_fast(cmdq, true);
@@ -1995,6 +2007,8 @@ static irqreturn_t cmdq_irq_handler(int irq, void *dev)
 	u32 end_cnt = 0;
 #endif
 
+	if (READ_ONCE(cmdq->terminal_closed))
+		return IRQ_HANDLED;
 	cmdq_trace_begin("%s hwid:%d", __func__, cmdq->hwid);
 
 	cmdq_mtcmos_by_fast(cmdq, true);
@@ -2397,7 +2411,7 @@ static void cmdq_thread_handle_timeout_work(struct work_struct *work_item)
 	INIT_LIST_HEAD(&removes);
 
 	spin_lock_irqsave(&thread->chan->lock, flags);
-	if (list_empty(&thread->task_busy_list)) {
+	if (READ_ONCE(cmdq->terminal_closed) || list_empty(&thread->task_busy_list)) {
 		spin_unlock_irqrestore(&thread->chan->lock, flags);
 		return;
 	}
@@ -2487,6 +2501,8 @@ static void cmdq_thread_handle_timeout_work(struct work_struct *work_item)
 		spin_lock_irqsave(&thread->chan->lock, flags);
 		thread->dirty = false;
 		thread->thread_timeout = false;
+		if (READ_ONCE(cmdq->terminal_closed))
+			goto unlock_free_done;
 
 		task = list_first_entry_or_null(&thread->task_busy_list,
 			struct cmdq_task, list_entry);
@@ -2531,7 +2547,7 @@ static void cmdq_thread_handle_timeout(struct timer_list *t)
 	bool empty;
 
 	spin_lock_irqsave(&thread->chan->lock, flags);
-	empty = list_empty(&thread->task_busy_list);
+	empty = READ_ONCE(cmdq->terminal_closed) || list_empty(&thread->task_busy_list);
 	spin_unlock_irqrestore(&thread->chan->lock, flags);
 	if (empty)
 		return;
@@ -2924,7 +2940,7 @@ void cmdq_thread_dump_all_seq(void *mbox_cmdq, struct seq_file *seq)
 }
 EXPORT_SYMBOL(cmdq_thread_dump_all_seq);
 
-void cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
+static void __cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
 	struct cmdq_pkt *pkt)
 {
 	struct cmdq_thread *thread = (struct cmdq_thread *)chan->con_priv;
@@ -2937,6 +2953,8 @@ void cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
 	struct list_head removes;
 
 	INIT_LIST_HEAD(&removes);
+	if (READ_ONCE(cmdq->terminal_closed))
+		return;
 
 	cmdq_mtcmos_by_fast(cmdq, true);
 	spin_lock_irqsave(&thread->chan->lock, flags);
@@ -3033,6 +3051,15 @@ void cmdq_mbox_thread_remove_task(struct mbox_chan *chan,
 		kfree(task);
 	}
 }
+void cmdq_mbox_thread_remove_task(struct mbox_chan *chan, struct cmdq_pkt *pkt)
+{
+	struct cmdq_terminal_guard guard;
+	if (!cmdq_mbox_terminal_guard_begin(chan, &guard))
+		return;
+	if (!cmdq_mbox_terminal_channel_held(chan))
+		__cmdq_mbox_thread_remove_task(chan, pkt);
+	cmdq_mbox_terminal_guard_end(&guard);
+}
 EXPORT_SYMBOL(cmdq_mbox_thread_remove_task);
 
 void cmdq_check_thread_complete(struct mbox_chan *chan)
@@ -3062,6 +3089,8 @@ static void cmdq_mbox_thread_stop(struct cmdq_thread *thread)
 	struct cmdq_task *timeout_task = NULL;
 
 	INIT_LIST_HEAD(&removes);
+	if (READ_ONCE(cmdq->terminal_closed))
+		return; /* The terminal owner retains the exact tasks/backing. */
 
 	cmdq_mtcmos_by_fast(cmdq, true);
 	spin_lock_irqsave(&thread->chan->lock, flags);
@@ -3126,7 +3155,12 @@ static void cmdq_mbox_thread_stop(struct cmdq_thread *thread)
 
 void cmdq_mbox_channel_stop(struct mbox_chan *chan)
 {
-	cmdq_mbox_thread_stop(chan->con_priv);
+	struct cmdq_terminal_guard guard;
+	if (!cmdq_mbox_terminal_guard_begin(chan, &guard))
+		return;
+	if (!cmdq_mbox_terminal_channel_held(chan))
+		cmdq_mbox_thread_stop(chan->con_priv);
+	cmdq_mbox_terminal_guard_end(&guard);
 }
 EXPORT_SYMBOL(cmdq_mbox_channel_stop);
 
@@ -3184,6 +3218,8 @@ static void cmdq_remove(struct platform_device *pdev)
 
 static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 {
+	if (cmdq_mbox_terminal_channel_held(chan))
+		return -ESHUTDOWN;
 #ifdef TB132FU_CMDQ_NORMAL_ONLY
 	struct cmdq_pkt *pkt = data;
 	struct cmdq_thread *thread = chan->con_priv;
@@ -3201,6 +3237,8 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 static int cmdq_mbox_startup(struct mbox_chan *chan)
 {
 	struct cmdq_thread *thread = chan->con_priv;
+	if (cmdq_mbox_terminal_channel_held(chan))
+		return -ESHUTDOWN;
 
 #ifdef TB132FU_CMDQ_NORMAL_ONLY
 	/* Normal MDP owns thread 12; 8..11 remain unavailable here. */
@@ -3213,10 +3251,18 @@ static int cmdq_mbox_startup(struct mbox_chan *chan)
 
 static void cmdq_mbox_shutdown(struct mbox_chan *chan)
 {
+	struct cmdq_terminal_guard guard;
 	struct cmdq_thread *thread = chan->con_priv;
+	if (!cmdq_mbox_terminal_guard_begin(chan, &guard))
+		return;
+	if (cmdq_mbox_terminal_channel_held(chan)) {
+		cmdq_mbox_terminal_guard_end(&guard);
+		return; /* Core clears cl; the retained owner is independently saved. */
+	}
 
 	cmdq_mbox_thread_stop(chan->con_priv);
 	thread->occupied = false;
+	cmdq_mbox_terminal_guard_end(&guard);
 }
 
 static bool cmdq_mbox_last_tx_done(struct mbox_chan *chan)
@@ -3464,12 +3510,88 @@ static s32 cmdq_genpd_init(struct device *dev, struct cmdq *cmdq)
 	return 0;
 }
 
+/* Retain terminal packets, callbacks, pools and client/clock references until
+ * cutoff/reset, even after a checked stop. Legacy completion waiters can free
+ * command-referenced surfaces, so an uncertain stop must not wake them as if
+ * ordinary ownership had completed. No removal/unbind path uses this policy.
+ */
+static void cmdq_terminal_shutdown(struct cmdq *cmdq)
+{
+	struct cmdq_thread *thread;
+	unsigned long flags;
+	unsigned int i;
+	int ret;
+
+	down_write(&cmdq->terminal_gate);
+	mutex_lock(&cmdq->mbox_mutex);
+	WRITE_ONCE(cmdq->terminal_closed, true);
+	mutex_unlock(&cmdq->mbox_mutex);
+	up_write(&cmdq->terminal_gate);
+	/* No channel, client or clock lock spans IRQ/work joining. */
+	if (cmdq->irq[mtk_cmdq] > 0)
+		disable_irq(cmdq->irq[mtk_cmdq]);
+	for (i = 0; i < ARRAY_SIZE(cmdq->thread); i++) {
+		timer_shutdown_sync(&cmdq->thread[i].timeout);
+		cancel_work_sync(&cmdq->thread[i].timeout_work);
+	}
+	mutex_lock(&cmdq->mbox_mutex);
+	for (i = 0; i < min_t(unsigned int, cmdq->gce_thread_nr, ARRAY_SIZE(cmdq->thread)); i++) {
+		thread = &cmdq->thread[i];
+		if (!thread->chan)
+			continue;
+		spin_lock_irqsave(&thread->chan->lock, flags);
+		cmdq->terminal_owner[i] = thread->chan->cl;
+		if (list_empty(&thread->task_busy_list))
+			goto unlock;
+		ret = -ESHUTDOWN;
+		/* A display loop can borrow a counted CFG clock. Its channel's
+		 * usage==0 does not waive, or invalidate, the actual shared vote.
+		 */
+		if (cmdq->suspended || cmdq->fast_mtcmos ||
+		    !cmdq->tb132fu_checked_active || atomic_read(&cmdq->usage) <= 0 ||
+		    IS_ERR_OR_NULL(cmdq->clock) || IS_ERR_OR_NULL(cmdq->clock_timer) ||
+		    !__clk_get_enable_count(cmdq->clock) ||
+		    !__clk_get_enable_count(cmdq->clock_timer) ||
+		    !__clk_is_enabled(cmdq->clock) || !__clk_is_enabled(cmdq->clock_timer))
+			goto failed;
+		ret = cmdq_thread_suspend(cmdq, thread);
+		if (ret)
+			goto failed;
+		ret = cmdq_thread_reset(cmdq, thread);
+		if (ret)
+			goto failed;
+		writel(0, thread->base + CMDQ_THR_IRQ_ENABLE);
+		writel(CMDQ_THR_DISABLED, thread->base + CMDQ_THR_ENABLE_TASK);
+		if (readl(thread->base + CMDQ_THR_IRQ_ENABLE) ||
+		    (readl(thread->base + CMDQ_THR_ENABLE_TASK) & CMDQ_THR_ENABLED) ||
+		    (readl(thread->base + CMDQ_THR_WARM_RESET) & CMDQ_THR_DO_WARM_RESET)) {
+			ret = -EIO;
+			goto failed;
+		}
+		cmdq->terminal_retired[i] = true;
+		cmdq_msg("terminal hwid:%u thread:%u stopped; backing retained until reset", cmdq->hwid, i);
+		goto unlock;
+failed:
+		if (!cmdq->terminal_error[i])
+			cmdq->terminal_error[i] = ret;
+		cmdq_err("terminal hwid:%u thread:%u first=%d; tasks/backing/clocks retained",
+			 cmdq->hwid, i, cmdq->terminal_error[i]);
+unlock:
+		spin_unlock_irqrestore(&thread->chan->lock, flags);
+	}
+	mutex_unlock(&cmdq->mbox_mutex);
+}
+
 static void cmdq_shutdown(struct platform_device *pdev)
 {
 	struct cmdq *cmdq = platform_get_drvdata(pdev);
 	s32 usage, i;
 
 	cmdq_msg("%s hwid:%d enter", __func__, cmdq->hwid);
+	if (cmdq->terminal_supported) {
+		cmdq_terminal_shutdown(cmdq);
+		return;
+	}
 
 	usage = atomic_read(&cmdq->usage);
 	for (i = 0; i < ARRAY_SIZE(cmdq->thread); i++)
@@ -3656,6 +3778,11 @@ static int cmdq_probe(struct platform_device *pdev)
 	}
 
 	mutex_init(&cmdq->mbox_mutex);
+	init_rwsem(&cmdq->terminal_gate);
+	cmdq->terminal_supported =
+		of_machine_is_compatible("lenovo,tb132fu") &&
+		of_machine_is_compatible("mediatek,MT6893") &&
+		(cmdq->base_pa == 0x10228000 || cmdq->base_pa == 0x10318000);
 	smi_cnt = of_count_phandle_with_args(dev->of_node, "mediatek,smi", NULL);
 	for (i = 0; i < smi_cnt; i++) {
 		node = of_parse_phandle(dev->of_node, "mediatek,smi", i);
@@ -4064,6 +4191,10 @@ static int cmdq_mbox_enable_internal(void *chan, bool checked,
 
 	mutex_lock(&cmdq->mbox_mutex);
  owned_usage = vdec ? cmdq->vdec_usage : cmdq->camera_usage;
+	if (READ_ONCE(cmdq->terminal_closed)) {
+		mutex_unlock(&cmdq->mbox_mutex);
+		return -ESHUTDOWN;
+	}
 
 	usage = atomic_read(&cmdq->usage);
 	if (cmdq->suspended) {
@@ -4552,6 +4683,7 @@ static int cmdq_mbox_owned_disable(struct mbox_chan *chan, bool vdec)
  thread = chan->con_priv;
  owned_usage = vdec ? cmdq->vdec_usage : cmdq->camera_usage;
  mutex_lock(&cmdq->mbox_mutex);
+ if (READ_ONCE(cmdq->terminal_closed)) { ret = -ESHUTDOWN; goto out; }
  if (thread->idx >= ARRAY_SIZE(cmdq->thread) ||
      thread != &cmdq->thread[thread->idx]) {
   ret = -EINVAL;
@@ -4616,6 +4748,10 @@ void cmdq_mbox_disable(void *chan)
 #endif
 
 	mutex_lock(&cmdq->mbox_mutex);
+	if (READ_ONCE(cmdq->terminal_closed)) {
+		mutex_unlock(&cmdq->mbox_mutex);
+		return; /* Keep the real shared and borrowed supplier clock votes. */
+	}
 
 	usage = atomic_read(&cmdq->usage);
 	if (cmdq->suspended) {

@@ -64,6 +64,15 @@ enum tb132fu_charge_retirement { TB132FU_RETIRE_NONE, TB132FU_RETIRE_SOURCE,
                                 TB132FU_RETIRE_DETECTOR };
 enum tb132fu_cp_defer_reason { TB132FU_CP_DEFER_NONE, TB132FU_CP_DEFER_VBAT,
                               TB132FU_CP_DEFER_WD_THERMAL };
+enum tb132fu_adc_failure_reason { TB132FU_ADC_FAILURE_NONE,
+                                 TB132FU_ADC_LOCAL_SETUP_DEADLINE };
+struct tb132fu_adc_failure {
+ enum tb132fu_adc_failure_reason reason;
+ int error;
+ u64 session, epoch, physical_detach, observed_ns;
+ const char *phase;
+ bool pps;
+};
 struct tb132fu_charge_policy {
  enum tb132fu_charge_owner owner;
  bool auto_enabled, auto_pending, auto_suppressed;
@@ -135,6 +144,8 @@ struct tb132fu_charge_policy {
   */
  u64 pc_epoch, pc_physical_detach;
  bool pc_limited;
+ struct tb132fu_adc_failure adc_failure, adc_last_failure;
+ u64 adc_setup_fallbacks, adc_setup_cancellations;
 };
 struct tb132fu_usb_source {
  struct regulator_dev *rdev;
@@ -518,10 +529,43 @@ static void charge_pps_vbus_reject(struct tb132fu_flash_supply *p,
 
 static __always_inline int charge_pump_observe(struct tb132fu_flash_supply *p, bool enabled);
 
+/* Only this explicit software clock check identifies a local setup expiry.
+ * The same errno from a provider/IRQ/I2C operation is not equivalent.
+ */
+static int supply_adc_setup_deadline(int result, u64 until, bool *local)
+{
+ if (result) return result;
+ if (ktime_get_boottime_ns() < until) return 0;
+ *local = true;
+ return -ETIMEDOUT;
+}
+
+static bool supply_adc_setup_recoverable(struct tb132fu_flash_supply *p, u64 now)
+{
+ struct tb132fu_charge_policy *c = &p->charge;
+
+ return c->adc_sampling && c->owned && c->owner == TB132FU_CHARGE_AUTO &&
+  c->auto_persistent &&
+  !c->qualifying && !c->cp_qualifying && !c->testing &&
+  !c->startup_qualifying && !c->adc_retiring && c->hz_adc_owner != current &&
+  !p->dead && !p->poisoned && !p->lease.published && !p->lease.prepared &&
+  !p->irq_owned && !c->error && !c->off_error && !atomic_read(&c->irq_error) &&
+  now < c->deadline_ns && now < c->health_deadline_ns &&
+  (!c->qualification_deadline_ns || now < c->qualification_deadline_ns) &&
+  !tb132fu_charge_bus_quarantine_since();
+}
+
 static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_stop)
 {
 	bool charging = p->charge.adc_sampling;
 	bool voltage_policy_stop = false;
+	bool local_setup_timeout = false;
+	struct tb132fu_adc_failure origin = {
+		.session = p->charge.auto_session,
+		.epoch = p->charge.pps.source.owner_epoch,
+		.physical_detach = p->charge.pps.physical_detach,
+		.pps = p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.pps.pps_active,
+	};
 	u64 started = ktime_get_boottime_ns();
 	u64 total = charging ? CHARGE_ADC_TOTAL_NS : SUPPLY_ADC_NS;
 	u64 deadline = started + total, setup_deadline = started + SUPPLY_ADC_NS;
@@ -532,6 +576,7 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	u32 voltage = 0;
 	int ret, inverse;
 	if (policy_stop) *policy_stop = false;
+	if (charging) p->charge.adc_failure.reason = TB132FU_ADC_FAILURE_NONE;
 	/* Do not extend a live permission/health/qualification interval. The
 	 * checked-OFF HZ inverse remains usable after the retired policy expires.
 	 */
@@ -546,27 +591,41 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	if (ret) return ret;
 	ret = supply_fields_check(p);
 	if (ret) return ret;
-	if (ktime_get_boottime_ns() >= setup_deadline) return -ETIMEDOUT;
+	phase = "pre-irq-setup";
+	ret = supply_adc_setup_deadline(0, setup_deadline, &local_setup_timeout);
+	if (ret) goto inverse;
 	reinit_completion(&p->adc_done); p->irq_owned = true;
+	phase = "irq-acquire";
 	ret = p->ops.set_owned(p->context, true, &p->adc_done);
-	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
-	if (!ret) ret = supply_update(p, S_REPORT, 1 << 4);
-	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
+	ret = supply_adc_setup_deadline(ret, setup_deadline, &local_setup_timeout);
+	if (!ret) {
+		phase = "report-select";
+		ret = supply_update(p, S_REPORT, 1 << 4);
+		ret = supply_adc_setup_deadline(ret, setup_deadline, &local_setup_timeout);
+	}
 	/* Snapshot/configuration may consume their own setup budget. Pair SC
 	 * with the conversion, not with the start of that earlier register work.
 	 * All existing SC safety checks and the one-use 400ms token remain. */
 	if (!ret && charging && p->charge.owned &&
 	    p->charge.owner == TB132FU_CHARGE_AUTO &&
 	    p->charge.cp_owned && p->charge.cp_active &&
-	    p->charge.pps.pps_active && !p->charge.qualifying && !p->lease.published)
+	    p->charge.pps.pps_active && !p->charge.qualifying && !p->lease.published) {
+		phase = "pump-observe";
 		ret = charge_pump_observe(p, true);
-	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
-	if (!ret) ret = supply_update(p, S_ADC, BIT(7));
-	if (!ret && ktime_get_boottime_ns() >= setup_deadline) ret = -ETIMEDOUT;
-	if (!ret) ret = supply_update(p, S_CHANNELS, BIT(1));
+		ret = supply_adc_setup_deadline(ret, setup_deadline, &local_setup_timeout);
+	}
+	if (!ret) {
+		phase = "adc-enable";
+		ret = supply_update(p, S_ADC, BIT(7));
+		ret = supply_adc_setup_deadline(ret, setup_deadline, &local_setup_timeout);
+	}
+	if (!ret) {
+		phase = "channel-enable";
+		ret = supply_update(p, S_CHANNELS, BIT(1));
+	}
 	if (!ret) {
 		enabled = ktime_get_boottime_ns();
-		if (enabled >= setup_deadline) ret = -ETIMEDOUT;
+		ret = supply_adc_setup_deadline(0, setup_deadline, &local_setup_timeout);
 	}
 	/* Charging keeps its original total budget, clipped above to the actual
 	 * owner/qualification deadline. Setup must not replace that 400ms budget
@@ -635,6 +694,7 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 		if (!ret) sampled = now;
 		break;
 	}
+inverse:
 	if (ret == -ETIMEDOUT)
 		dev_err_ratelimited(&p->client->dev,
 			"charge ADC timeout phase=%s elapsed_ns=%llu budget_ns=%llu reports=%u report_channel=%u enabled_age_ns=%llu\n",
@@ -643,6 +703,16 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 			(unsigned long long)(enabled ? ktime_get_boottime_ns() - enabled : 0));
 	inverse = supply_adc_inverse(p);
 	if (inverse) return inverse;
+	now = ktime_get_boottime_ns();
+	if (ret == -ETIMEDOUT && local_setup_timeout &&
+	    origin.session == p->charge.auto_session &&
+	    supply_adc_setup_recoverable(p, now)) {
+		origin.reason = TB132FU_ADC_LOCAL_SETUP_DEADLINE;
+		origin.error = ret;
+		origin.observed_ns = now;
+		origin.phase = phase;
+		p->charge.adc_failure = origin;
+	}
 	if (policy_stop) *policy_stop = voltage_policy_stop;
 	if (!ret) { p->lease.vbus_uV = voltage; p->lease.adc_finished_ns = sampled; }
 	return ret;

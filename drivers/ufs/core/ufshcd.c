@@ -10829,8 +10829,21 @@ static void ufshcd_wl_shutdown(struct device *dev)
 	 * Next, turn off the UFS controller and the UFS regulators. Disable
 	 * clocks.
 	 */
-	if (ufshcd_is_ufs_dev_poweroff(hba) && ufshcd_is_link_off(hba))
-		ufshcd_suspend(hba);
+	if (hba->tb132fu_rpm_link_idle &&
+	    (!ufshcd_is_ufs_dev_poweroff(hba) || !ufshcd_is_link_off(hba))) {
+		cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, -EIO);
+		dev_err(hba->dev, "shutdown: device/link not retired, power=%u link=%u\n",
+			hba->curr_dev_pwr_mode, hba->uic_link_state);
+		return;
+	}
+	if (ufshcd_is_ufs_dev_poweroff(hba) && ufshcd_is_link_off(hba)) {
+		ret = ufshcd_suspend(hba);
+		if (ret && hba->tb132fu_rpm_link_idle) {
+			cmpxchg(&hba->tb132fu_rpm_link_first_error, 0, ret);
+			dev_err(hba->dev, "shutdown: host retirement failed: %d\n", ret);
+			return;
+		}
+	}
 
 	hba->is_powered = false;
 }
