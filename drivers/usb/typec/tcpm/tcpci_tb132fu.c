@@ -53,7 +53,7 @@ struct fitted_tcpc {
  struct fwnode_handle *native_connector;
  bool dp_port, source_status_created;
  bool terminal_started, terminal_quiesced, terminal_io_closed;
- bool terminal_handoff_attempted, terminal_done, terminal_parked;
+ bool terminal_handoff_attempted, terminal_done, terminal_parked, terminal_hw_quiet;
  int terminal_result;
 };
 
@@ -949,15 +949,16 @@ static int fitted_shutdown_handoff(struct fitted_tcpc *m)
   { 0x8f, BIT(3), 0 },
   { 0x90, 0xff, 0x9e },
  };
- int ret, value;
+ int ret, value, raw_result = 0, observed = -1;
  unsigned int i;
- u8 reg = 0;
+ u8 reg = 0, wanted = 0, mask = 0;
  bool changed = false, final = false;
+ const char *phase = "bus-gate";
 
  lockdep_assert_held(&m->lifetime);
  ret = atomic_read(&m->first_error);
  if (ret) return ret;
- if (!m->stopping || m->ready || !m->terminal_quiesced || m->terminal_parked ||
+ if (!m->stopping || m->ready || !m->terminal_quiesced || !m->terminal_hw_quiet || m->terminal_parked ||
      atomic_read(&m->irq_active) || m->terminal_handoff_attempted)
   return -EBUSY;
  down(&m->io_gate);
@@ -966,20 +967,30 @@ static int fitted_shutdown_handoff(struct fitted_tcpc *m)
  for (i = 0; i < ARRAY_SIZE(sequence); i++) {
   reg = sequence[i].reg;
   value = sequence[i].value;
+  wanted = value; mask = sequence[i].mask; observed = -1;
   if (sequence[i].mask != 0xff) {
-   ret = i2c_smbus_read_byte_data(m->client, reg);
+   phase = "sequence-read";
+   ret = raw_result = i2c_smbus_read_byte_data(m->client, reg);
    if (ret < 0) goto end;
+   observed = ret;
    value |= ret & ~sequence[i].mask;
   }
-  ret = i2c_smbus_write_byte_data(m->client, reg, value);
+  wanted = value; mask = 0xff;
+  phase = "sequence-write";
+  ret = raw_result = i2c_smbus_write_byte_data(m->client, reg, value);
   if (ret) { ret = ret < 0 ? ret : -EIO; goto end; }
   changed = true;
  }
  for (i = 0; i < ARRAY_SIZE(checks); i++) {
   reg = checks[i].reg;
-  ret = i2c_smbus_read_byte_data(m->client, reg);
+  wanted = checks[i].value; mask = checks[i].mask;
+  observed = -1;
+  phase = "verify-read";
+  ret = raw_result = i2c_smbus_read_byte_data(m->client, reg);
   if (ret < 0) goto end;
+  observed = ret;
   if ((ret & checks[i].mask) != checks[i].value) {
+   phase = "verify-mismatch";
    ret = -EIO;
    goto end;
   }
@@ -988,15 +999,22 @@ static int fitted_shutdown_handoff(struct fitted_tcpc *m)
   * follow-up read, retry or private device-reset action after this write.
   */
  reg = MT6360_REG_I2CTORST;
+ wanted = 0x84; mask = 0xff;
+ phase = "final-timeout-write";
  final = true;
  m->terminal_handoff_attempted = true;
- ret = i2c_smbus_write_byte_data(m->client, reg, 0x84);
+ ret = raw_result = i2c_smbus_write_byte_data(m->client, reg, 0x84);
  if (ret > 0) ret = -EIO;
 end:
  tb132fu_charge_bus_end(ret);
 unlock:
  up(&m->io_gate);
- if (ret) poison(m, ret, reg, "shutdown-handoff");
+ if (ret) {
+  dev_err(&m->client->dev,
+   "terminal hardware first failure phase=%s reg=%02x expected=%02x mask=%02x observed=%d raw_result=%d result=%d\n",
+   phase, reg, wanted, mask, observed, raw_result, ret);
+  poison(m, ret, reg, "shutdown-handoff");
+ }
  /* A failed prefix must not leave new DRP intent behind. Re-admit the
   * existing quiet inverse through the same shared bus gate; a poisoned or
   * pump-owned bus still refuses it. Never access after attempting bf84.
@@ -1039,6 +1057,17 @@ static void fitted_shutdown(struct i2c_client *client)
  tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
   dev_name(&client->dev), "tcpc:fault-join", (unsigned long)cancel_work_sync);
  mutex_lock(&m->lifetime);
+ if (!ret && !m->terminal_parked) {
+  /* Retained software objects do not quiet the actual controller. Restore
+   * the previously selected checked hardware inverse only after all wire
+   * owners/IRQ/work are joined, before the handoff takes its own bus gate. */
+  tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+   dev_name(&client->dev), "tcpc:hw-quiet", (unsigned long)quiet_hardware);
+  ret = quiet_hardware(m);
+  tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+   dev_name(&client->dev), "tcpc:hw-quiet", (unsigned long)quiet_hardware);
+  if (!ret) m->terminal_hw_quiet = true;
+ }
  if (!ret) {
   tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
    dev_name(&client->dev), "tcpc:handoff", (unsigned long)fitted_shutdown_handoff);
