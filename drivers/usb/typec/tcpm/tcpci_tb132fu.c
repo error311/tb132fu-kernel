@@ -25,6 +25,7 @@
 #include <linux/semaphore.h>
 #include <linux/usb/tcpci.h>
 #include <linux/workqueue.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 
 static atomic64_t fitted_epochs = ATOMIC64_INIT(0);
 
@@ -51,6 +52,9 @@ struct fitted_tcpc {
  struct fitted_source *source;
  struct fwnode_handle *native_connector;
  bool dp_port, source_status_created;
+ bool terminal_started, terminal_quiesced, terminal_io_closed;
+ bool terminal_handoff_attempted, terminal_done, terminal_parked;
+ int terminal_result;
 };
 
 static const u32 fitted_sink_pdos[] = {
@@ -128,8 +132,10 @@ static int fitted_read(void *context, const void *reg_buf, size_t reg_size,
  int ret;
  if (reg_size != 1 || !val_size || val_size > I2C_SMBUS_BLOCK_MAX)
   return -EINVAL;
+ if (READ_ONCE(m->terminal_io_closed)) return -ESHUTDOWN;
  reg = *(const u8 *)reg_buf;
  down(&m->io_gate);
+ if (READ_ONCE(m->terminal_io_closed)) { up(&m->io_gate); return -ESHUTDOWN; }
  ret = atomic_read(&m->first_error);
  if (!ret) {
   ret = tb132fu_charge_bus_begin(true);
@@ -153,7 +159,9 @@ static int fitted_write(void *context, const void *buf, size_t count)
  int ret;
  if (count < 2 || count > I2C_SMBUS_BLOCK_MAX + 1)
   return -EINVAL;
+ if (READ_ONCE(m->terminal_io_closed)) return -ESHUTDOWN;
  down(&m->io_gate);
+ if (READ_ONCE(m->terminal_io_closed)) { up(&m->io_gate); return -ESHUTDOWN; }
  ret = atomic_read(&m->first_error);
  if (!ret) {
   ret = tb132fu_charge_bus_begin(true);
@@ -437,6 +445,10 @@ static int mt6360_tcpc_init(struct tcpci *tcpci, struct tcpci_data *tdata)
 static void fitted_error(struct tcpci *port, struct tcpci_data *data, int error)
 {
  struct fitted_tcpc *m = container_of(data, struct fitted_tcpc, data);
+ /* Deliberately unpublished software transfers never reached the bus. All
+  * actual regmap/I2C faults have already latched first_error in their owner. */
+ if (READ_ONCE(m->terminal_io_closed) && !atomic_read(&m->first_error) &&
+     (error == -ESHUTDOWN || error == -ECANCELED)) return;
  poison(m, error, 0xff, "core");
 }
 static int fitted_vbus(struct tcpci *port, struct tcpci_data *data, bool source, bool sink)
@@ -542,9 +554,51 @@ fail:
  return ret;
 }
 
+/* Retained terminal stop: close the native producers, then join the physical
+ * IRQ and actual worker. Class, connector and source-provider references stay
+ * alive until actual remove, including every failed incoming inverse. */
+static int fitted_terminal_quiesce(struct fitted_tcpc *m)
+{
+ int ret = 0;
+
+ lockdep_assert_held(&m->lifetime);
+ if (m->terminal_quiesced) return 0;
+ if (m->wake_armed) { disable_irq_wake(m->irq); m->wake_armed = false; }
+ if (m->suspended) {
+  /* A parked supplier must not receive a late hardware transfer. Open its
+   * semaphore only after publishing deliberate software I/O withdrawal. */
+  WRITE_ONCE(m->terminal_io_closed, true);
+  WRITE_ONCE(m->stopping, true);
+  m->terminal_parked = true;
+  quiesce_irq(m);
+  m->suspended = false;
+  up(&m->io_gate);
+ }
+ if (m->port) {
+  ret = tcpm_tb132fu_terminal_close(tcpci_get_tcpm_port(m->port));
+  if (ret == -EXDEV) {
+   ret = tcpm_tb132fu_terminal_begin(tcpci_get_tcpm_port(m->port));
+   if (!ret) ret = tcpm_tb132fu_terminal_close(tcpci_get_tcpm_port(m->port));
+  }
+ }
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+  dev_name(&m->client->dev), "tcpc:IRQ-join", (unsigned long)quiesce_irq);
+ quiesce_irq(m);
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+  dev_name(&m->client->dev), "tcpc:IRQ-join", (unsigned long)quiesce_irq);
+ WRITE_ONCE(m->stopping, true);
+ WRITE_ONCE(m->ready, false);
+ WRITE_ONCE(m->terminal_io_closed, true);
+ if (!ret && m->port)
+  ret = tcpm_tb132fu_terminal_quiesce(tcpci_get_tcpm_port(m->port));
+ if (!ret) m->terminal_quiesced = true;
+ return ret;
+}
+
 /* lifetime held; bus gate must be released before joining TCPM's worker. */
 static void stop_port(struct fitted_tcpc *m)
 {
+ if (m->terminal_started) { (void)fitted_terminal_quiesce(m); return; }
  tb132fu_usb_attachment_revoke(m->owner_epoch, true);
  WRITE_ONCE(m->stopping, true);
  if (m->wake_armed) { disable_irq_wake(m->irq); m->wake_armed = false; }
@@ -859,6 +913,10 @@ static void fitted_remove(struct i2c_client *client)
  (void)fitted_source_retire(m->source);
  mutex_lock(&m->lifetime);
  stop_port(m);
+ if (m->terminal_started && m->terminal_quiesced && m->port) {
+  tcpci_unregister_port(m->port);
+  m->port = NULL;
+ }
  mutex_unlock(&m->lifetime);
  cancel_work_sync(&m->fault_work);
  fitted_source_destroy(xchg(&m->source, NULL));
@@ -899,7 +957,8 @@ static int fitted_shutdown_handoff(struct fitted_tcpc *m)
  lockdep_assert_held(&m->lifetime);
  ret = atomic_read(&m->first_error);
  if (ret) return ret;
- if (!m->stopping || m->ready || m->port || atomic_read(&m->irq_active))
+ if (!m->stopping || m->ready || !m->terminal_quiesced || m->terminal_parked ||
+     atomic_read(&m->irq_active) || m->terminal_handoff_attempted)
   return -EBUSY;
  down(&m->io_gate);
  ret = tb132fu_charge_bus_begin(true);
@@ -930,6 +989,7 @@ static int fitted_shutdown_handoff(struct fitted_tcpc *m)
   */
  reg = MT6360_REG_I2CTORST;
  final = true;
+ m->terminal_handoff_attempted = true;
  ret = i2c_smbus_write_byte_data(m->client, reg, 0x84);
  if (ret > 0) ret = -EIO;
 end:
@@ -949,30 +1009,56 @@ unlock:
 static void fitted_shutdown(struct i2c_client *client)
 {
  struct fitted_tcpc *m = i2c_get_clientdata(client);
- int ret;
- if (m->source_status_created) device_remove_file(&client->dev, &dev_attr_source_status);
- ret = fitted_source_retire(m->source);
+ int ret, incoming, quiesced;
+ bool parked;
+
+ mutex_lock(&m->lifetime);
+ if (m->terminal_done) { mutex_unlock(&m->lifetime); return; }
+ m->terminal_started = true;
+ parked = m->suspended || m->terminal_parked;
+ if (parked) m->terminal_parked = true;
+ mutex_unlock(&m->lifetime);
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+  dev_name(&client->dev), "tcpc:source", (unsigned long)fitted_source_retire);
+ ret = parked ? -EBUSY : fitted_source_retire(m->source);
  if (!ret && m->source) {
-  ret = regulator_is_enabled(m->source->vbus);
-  if (ret > 0) ret = -EBUSY; /* A second vote must not conceal live OPA. */
+  int enabled = regulator_is_enabled(m->source->vbus);
+  ret = enabled < 0 ? enabled : enabled ? -EBUSY : 0;
  }
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+  dev_name(&client->dev), "tcpc:source", (unsigned long)fitted_source_retire);
+ incoming = tb132fu_primary_terminal_status();
+ if (!ret) ret = incoming;
  mutex_lock(&m->lifetime);
- stop_port(m);
+ quiesced = fitted_terminal_quiesce(m);
  mutex_unlock(&m->lifetime);
+ if (!ret) ret = quiesced;
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+  dev_name(&client->dev), "tcpc:fault-join", (unsigned long)cancel_work_sync);
  cancel_work_sync(&m->fault_work);
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+  dev_name(&client->dev), "tcpc:fault-join", (unsigned long)cancel_work_sync);
  mutex_lock(&m->lifetime);
- if (!ret) ret = fitted_shutdown_handoff(m);
+ if (!ret) {
+  tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+   dev_name(&client->dev), "tcpc:handoff", (unsigned long)fitted_shutdown_handoff);
+  ret = fitted_shutdown_handoff(m);
+  tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+   dev_name(&client->dev), "tcpc:handoff", (unsigned long)fitted_shutdown_handoff);
+ }
+ m->terminal_result = ret;
+ m->terminal_done = true;
  mutex_unlock(&m->lifetime);
- if (ret)
-  dev_err(&client->dev, "terminal CC handoff refused/failed: %d\n", ret);
- else
-  dev_info(&client->dev, "terminal DRP/OPEN handoff complete\n");
- fitted_source_destroy(xchg(&m->source, NULL));
+ if (ret) dev_err(&client->dev, "terminal retained result=%d incoming=%d quiesced=%d; no object/provider release\n",
+                  ret, incoming, quiesced);
+ else dev_info(&client->dev, "terminal DRP/OPEN handoff complete; objects retained until remove\n");
 }
+
 static int fitted_suspend(struct device *dev)
 {
  struct fitted_tcpc *m = dev_get_drvdata(dev);
  int ret;
+ if (READ_ONCE(m->terminal_started)) return -EBUSY;
  if (m->source && (READ_ONCE(m->source->wanted) || READ_ONCE(m->source->held) ||
      READ_ONCE(m->source->error) || work_busy(&m->source->work))) return -EBUSY;
  mutex_lock(&m->lifetime);
@@ -1018,6 +1104,7 @@ static int fitted_resume(struct device *dev)
   WRITE_ONCE(m->suspended, false);
   up(&m->io_gate);
  }
+ if (m->terminal_io_closed) { mutex_unlock(&m->lifetime); return -ESHUTDOWN; }
  ret = atomic_read(&m->first_error);
  if (!ret && !m->stopping && m->port) {
   atomic_set(&m->irq_active, 1); enable_irq(m->irq);
@@ -1036,6 +1123,7 @@ static const struct of_device_id fitted_match[] = {
 MODULE_DEVICE_TABLE(of, fitted_match);
 static struct i2c_driver fitted_driver = {
  .driver = { .name = "tb132fu-mt6360-sink", .of_match_table = fitted_match,
+             .suppress_bind_attrs = true,
              .pm = pm_sleep_ptr(&fitted_pm) },
  .probe = fitted_probe, .remove = fitted_remove, .shutdown = fitted_shutdown,
 };
@@ -1140,9 +1228,15 @@ static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
 unlock:
  if (ret) {
   int first = atomic_read(&m->first_error);
+  u64 completed_request = out->request_sequence;
+  unsigned int reply = out->reply;
   if (first) transport_error = first;
   memset(out, 0, sizeof(*out));
   out->transport_error = transport_error;
+  /* A response is historical wire evidence, never power authorization.
+   * Retain it while discarding every failed voltage/source observation. */
+  out->request_sequence = completed_request;
+  out->reply = reply;
  }
  mutex_unlock(&m->lifetime);
 done:
@@ -1153,3 +1247,43 @@ int tb132fu_fitted_pps_snapshot(struct tb132fu_pps_snapshot *out)
 int tb132fu_fitted_pps_request(const struct tb132fu_pps_snapshot *expected,
  bool enable, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out)
 { return fitted_pps_transaction(expected, true, enable, mv, ma, out); }
+
+/* The blocking reboot coordinator calls this before device_shutdown holds
+ * controller/provider device locks. No registry or regulator is removed. */
+int tb132fu_fitted_terminal_begin(void)
+{
+ struct device_node *node;
+ struct i2c_client *client;
+ struct fitted_tcpc *m;
+ int ret;
+
+ node = of_find_node_by_path(FITTED_NODE);
+ if (!node) return -ENODEV;
+ client = of_find_i2c_device_by_node(node);
+ of_node_put(node);
+ if (!client) return -EPROBE_DEFER;
+ /* Unlike ordinary admission, the pre-device-shutdown coordinator holds
+  * no PMU/FLED/regulator/lifetime lock while joining this actual device. */
+ device_lock(&client->dev);
+ if (!client->dev.driver || strcmp(client->dev.driver->name, "tb132fu-mt6360-sink")) {
+  ret = -EPROBE_DEFER;
+  goto done;
+ }
+ m = i2c_get_clientdata(client);
+ if (!m) { ret = -EPROBE_DEFER; goto done; }
+ mutex_lock(&m->lifetime);
+ m->terminal_started = true;
+ if (m->suspended) ret = -EBUSY;
+ else ret = m->port ? tcpm_tb132fu_terminal_begin(tcpci_get_tcpm_port(m->port)) : -ENODEV;
+ mutex_unlock(&m->lifetime);
+ if (!ret) ret = fitted_source_retire(m->source);
+ if (!ret && m->source) {
+  int enabled = regulator_is_enabled(m->source->vbus);
+  ret = enabled < 0 ? enabled : enabled ? -EBUSY : 0;
+ }
+ if (!ret && atomic_read(&m->first_error)) ret = atomic_read(&m->first_error);
+done:
+ device_unlock(&client->dev);
+ put_device(&client->dev);
+ return ret;
+}

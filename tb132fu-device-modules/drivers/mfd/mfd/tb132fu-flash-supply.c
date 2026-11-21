@@ -29,6 +29,9 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/power_supply.h>
+#include <linux/reboot.h>
+#include <linux/rwsem.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/regulator/driver.h>
 #include <linux/workqueue.h>
 #include <linux/hrtimer.h>
@@ -63,7 +66,7 @@ enum tb132fu_charge_owner { TB132FU_CHARGE_NONE, TB132FU_CHARGE_FINITE, TB132FU_
 enum tb132fu_charge_retirement { TB132FU_RETIRE_NONE, TB132FU_RETIRE_SOURCE,
                                 TB132FU_RETIRE_DETECTOR };
 enum tb132fu_cp_defer_reason { TB132FU_CP_DEFER_NONE, TB132FU_CP_DEFER_VBAT,
-                              TB132FU_CP_DEFER_WD_THERMAL };
+                              TB132FU_CP_DEFER_WD_THERMAL, TB132FU_CP_DEFER_PEER_WAIT };
 enum tb132fu_adc_failure_reason { TB132FU_ADC_FAILURE_NONE,
                                  TB132FU_ADC_LOCAL_SETUP_DEADLINE };
 struct tb132fu_adc_failure {
@@ -155,6 +158,20 @@ struct tb132fu_usb_source {
  int error, first_error, off_error;
  u64 starts, stops;
 };
+enum tb132fu_charge_terminal_phase {
+ TB132FU_TERMINAL_IDLE, TB132FU_TERMINAL_CLOSING,
+ TB132FU_TERMINAL_PD_OWNER, TB132FU_TERMINAL_PM_JOIN,
+ TB132FU_TERMINAL_AUTH_JOIN, TB132FU_TERMINAL_QUAL_JOIN,
+ TB132FU_TERMINAL_WORK_JOIN, TB132FU_TERMINAL_INVERSE,
+ TB132FU_TERMINAL_RETIRED, TB132FU_TERMINAL_RETAINED,
+};
+struct tb132fu_charge_terminal {
+ struct notifier_block notifier;
+ bool registered, closing, complete, canceled_actor;
+ enum tb132fu_charge_terminal_phase phase;
+ int first_operation, first_inverse, last_wait, pd_owner_result, flash_inverse_result, result;
+ u64 deadline_ns, finished_ns;
+};
 struct tb132fu_flash_supply {
 	struct kref refs;
 	struct i2c_client *client;
@@ -171,7 +188,32 @@ struct tb132fu_flash_supply {
  /* Appended private observations; all prior owner/ledger offsets stay fixed. */
  bool charge_presence_valid, charge_present, charge_detached_quiet;
  u64 charge_presence_generation;
+ bool charge_replay_pending;
+ bool charge_ready, cp_ever_owned, source_off_verified, source_ungranted;
+ struct tb132fu_charge_terminal terminal;
+ /* External authentication dispatch must not outlive its FLED context. */
+ struct rw_semaphore callback_gate;
+ bool charge_presence_recheck;
 };
+
+static atomic_t charge_reboot_closing = ATOMIC_INIT(0);
+
+static bool charge_system_stopping(void)
+{
+ return atomic_read(&charge_reboot_closing) ||
+        system_state == SYSTEM_RESTART || system_state == SYSTEM_POWER_OFF ||
+        system_state == SYSTEM_HALT;
+}
+
+static bool charge_terminal_closing(struct tb132fu_flash_supply *p)
+{
+ return READ_ONCE(p->terminal.closing) || charge_system_stopping();
+}
+
+static bool charge_admission_closed(struct tb132fu_flash_supply *p)
+{
+ return charge_terminal_closing(p) || READ_ONCE(p->charge_replay_pending);
+}
 
 /* Only these bytes are written; all unowned/reserved bits survive. */
 static const struct supply_field supply_fields[S_COUNT] = {
@@ -184,12 +226,19 @@ static const struct supply_field supply_fields[S_COUNT] = {
 
 static int tb_source_init(struct tb132fu_flash_supply *p);
 static void tb_source_shutdown(struct tb132fu_flash_supply *p);
+static int tb_source_stop(struct tb132fu_flash_supply *p);
 static int charge_init(struct tb132fu_flash_supply *p);
 static int charge_off(struct tb132fu_flash_supply *p);
 static void charge_error(struct tb132fu_flash_supply *p, int error);
 static void charge_shutdown(struct tb132fu_flash_supply *p);
 static int charge_flash_release(struct tb132fu_flash_supply *p);
 static int charge_flash_pause(struct tb132fu_flash_supply *p);
+static int charge_terminal_register(struct tb132fu_flash_supply *p);
+static void charge_terminal_unregister(struct tb132fu_flash_supply *p);
+static int charge_terminal_prepare(struct tb132fu_flash_supply *p);
+static bool charge_terminal_late(struct tb132fu_flash_supply *p);
+static bool charge_terminal_owned(struct tb132fu_flash_supply *p);
+static void charge_registry_remove(struct tb132fu_flash_supply *p);
 
 static int supply_auth(struct i2c_client *client)
 {
@@ -274,6 +323,7 @@ int tb132fu_flash_supply_create(struct i2c_client *client, struct regmap *map,
 	p = kzalloc(sizeof(*p), GFP_KERNEL);
 	if (!p) return -ENOMEM;
 	kref_init(&p->refs); mutex_init(&p->lock); init_completion(&p->adc_done);
+ init_rwsem(&p->callback_gate);
 	get_device(&client->dev); p->client = client; p->map = map;
 	p->ops = *ops; p->context = context; p->lease.supply = p;
  ret = charge_init(p);
@@ -977,24 +1027,38 @@ retired:
 	return 0;
 }
 
-void tb132fu_flash_supply_remove(struct tb132fu_flash_supply *p)
+bool tb132fu_flash_supply_remove(struct tb132fu_flash_supply *p)
 {
-	if (!p) return;
+ int inverse;
+	if (!p) return true;
  charge_shutdown(p);
+ /* No FLED/API lock is held here. Join an external dispatcher which may
+  * already have borrowed its context before invalidating that backing. */
+ down_write(&p->callback_gate);
+ inverse = tb_source_stop(p);
 	mutex_lock(&p->lock); p->dead = true;
 	if (p->lease.published) supply_poison(p, -ENODEV);
- if (p->charge.owned || p->charge.error || p->charge.off_error || p->charge.attachment_owned ||
+ if (inverse || charge_terminal_owned(p) || p->charge.error ||
+     p->charge.off_error || p->charge.attachment_owned ||
      p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.pps.pps_active ||
      p->charge.retirement != TB132FU_RETIRE_NONE ||
      p->source.owned || p->source.off_error) {
   /* Unverified OFF is terminal quarantine, never clean hardware retirement.
    * IRQ callback has been withdrawn/drained by caller. No dead-regmap I/O. */
   dev_err(&p->client->dev, "primary5v removal quarantined error=%d off=%d\n", p->charge.error, p->charge.off_error);
-  mutex_unlock(&p->lock); return;
+  mutex_unlock(&p->lock);
+  up_write(&p->callback_gate);
+  return false;
  }
  mutex_unlock(&p->lock);
+ tb_source_shutdown(p);
+ if (p->source.rdev) { up_write(&p->callback_gate); return false; }
+ charge_registry_remove(p);
+ up_write(&p->callback_gate);
  kref_put(&p->refs, supply_free);
+ return true;
 }
 
 #include "tb132fu-primary-charge.inc"
 #include "tb132fu-usb-source.inc"
+#include "tb132fu-terminal-charge.inc"

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* TB132FU PMU-only MT6360 owner: retained USB reporting + restricted FLED. */
 #include <linux/bits.h>
+#include <linux/atomic.h>
 #include <linux/device.h>
 #include <linux/i2c.h>
 #include <linux/jiffies.h>
@@ -18,6 +19,7 @@
 #include <linux/soc/mediatek/mtk_tb132fu_charge_bus.h>
 #include "tb132fu-charge-bus.inc"
 #include "tb132fu-mt6360-private.h"
+#include "tb132fu-flash-supply.h"
 
 #define TB132FU_MT6360_FOD_STAT 0xe7
 #define TB132FU_POLL_MS 2000
@@ -36,6 +38,8 @@ struct tb132fu_mt6360_usb {
  unsigned int charge_limit;
  bool charge_attrs;
  int last_status, last_type, last_current, last_voltage;
+ u64 last_presence_generation;
+ atomic_t report_pending;
 };
 
 static int tb132fu_mt6360_online(struct tb132fu_mt6360_usb *state)
@@ -58,16 +62,25 @@ static int tb132fu_usb_get_property(struct power_supply *psy,
 				    union power_supply_propval *value)
 {
 	struct tb132fu_mt6360_usb *state = power_supply_get_drvdata(psy);
-	int online;
+	int online, ret;
 
 	if (READ_ONCE(state->stopping)) return -ENODEV;
  /* A native source must not report its own boosted VBUS as input power.
   * The authenticated TCPM supply includes the actual sink/source direction. */
- if (state->fled || property != POWER_SUPPLY_PROP_ONLINE)
-  return tb132fu_mt6360_charge_property(state->fled, property, value);
+ if (state->fled || property != POWER_SUPPLY_PROP_ONLINE) {
+  ret = tb132fu_mt6360_charge_property(state->fled, property, value);
+  /* A single transient getter failure aborts the whole class uevent.
+   * Keep it pending for the existing poll; no cached success or fabricated
+   * unplug is substituted for the failed observation. */
+  if (ret && ret != -ENODEV && ret != -ENODATA)
+   atomic_set(&state->report_pending, 1);
+  return ret;
+ }
 	online = tb132fu_mt6360_online(state);
-	if (online < 0)
+	if (online < 0) {
+		atomic_set(&state->report_pending, 1);
 		return online;
+	}
 	value->intval = online;
 	return 0;
 }
@@ -92,27 +105,64 @@ static void tb132fu_usb_poll(struct work_struct *work)
 {
 	struct tb132fu_mt6360_usb *state =
 		container_of(to_delayed_work(work), struct tb132fu_mt6360_usb, poll);
-	int online, ret;
- union power_supply_propval status, type, current_prop, voltage;
+	int online, ret, retry;
+ struct tb132fu_charge_presence before = {}, after = {};
+ union power_supply_propval published, status, type, current_prop, voltage;
 
 	if (READ_ONCE(state->stopping))
 		return;
+ retry = atomic_xchg(&state->report_pending, 0);
+ if (state->fled) {
+  ret = tb132fu_mt6360_presence(state->fled, &before);
+  if (ret || (!before.valid && !before.outgoing)) goto pending;
+ }
 	online = tb132fu_mt6360_online(state);
- ret = tb132fu_mt6360_charge_property(state->fled, POWER_SUPPLY_PROP_STATUS, &status);
+ if (online < 0) goto pending;
+ ret = tb132fu_mt6360_charge_property(state->fled, POWER_SUPPLY_PROP_ONLINE, &published);
+ if (!ret) ret = tb132fu_mt6360_charge_property(state->fled, POWER_SUPPLY_PROP_STATUS, &status);
  if (!ret) ret = tb132fu_mt6360_charge_property(state->fled, POWER_SUPPLY_PROP_USB_TYPE, &type);
  if (!ret) ret = tb132fu_mt6360_charge_property(state->fled, POWER_SUPPLY_PROP_CURRENT_MAX, &current_prop);
  if (!ret) ret = tb132fu_mt6360_charge_property(state->fled, POWER_SUPPLY_PROP_VOLTAGE_MAX, &voltage);
 
+ if (state->fled) {
+  if (ret) goto pending;
+  ret = tb132fu_mt6360_presence(state->fled, &after);
+  if (!ret && before.valid && after.valid && !after.outgoing &&
+      !before.outgoing && before.generation == after.generation &&
+      before.pmu_present == after.pmu_present && !!online != after.pmu_present) {
+   /* Reading raw CHRDET may have consumed the only visible edge. Ask its
+    * actual owner to re-read/retire/commit; another poll alone cannot repair
+    * a valid but stale cache when no future interrupt arrives. */
+   (void)tb132fu_mt6360_presence_recheck(state->fled, &after);
+   goto pending;
+  }
+  if (ret || (!after.valid && !after.outgoing) || before.generation != after.generation ||
+      before.outgoing != after.outgoing || before.online != after.online ||
+      (!after.outgoing && (before.pmu_present != after.pmu_present ||
+                          !!online != after.pmu_present)) ||
+      !!published.intval != after.online)
+   goto pending;
+  online = after.online;
+ } else {
+  /* Preserve the original raw-ONLINE fallback when FLED is unavailable. */
+  memset(&after, 0, sizeof(after));
+ }
 	if (online >= 0) {
-		if (state->valid && (state->last_online != !!online || (!ret &&
+		if (!state->valid || retry || state->last_presence_generation != after.generation ||
+      state->last_online != !!online || (!ret &&
       (state->last_status != status.intval || state->last_type != type.intval ||
-       state->last_current != current_prop.intval || state->last_voltage != voltage.intval))))
+       state->last_current != current_prop.intval || state->last_voltage != voltage.intval)))
    power_supply_changed(state->usb);
   if (!ret) { state->last_status = status.intval; state->last_type = type.intval;
    state->last_current = current_prop.intval; state->last_voltage = voltage.intval; }
 		state->last_online = !!online;
+		state->last_presence_generation = after.generation;
 		state->valid = true;
 	}
+ goto again;
+pending:
+ atomic_set(&state->report_pending, 1);
+again:
 	if (!READ_ONCE(state->stopping))
 		schedule_delayed_work(&state->poll,
 				      msecs_to_jiffies(TB132FU_POLL_MS));
@@ -293,6 +343,7 @@ static int tb132fu_mt6360_usb_probe(struct i2c_client *client)
 	if (!state)
 		return -ENOMEM;
 	state->client = client;
+ atomic_set(&state->report_pending, 1);
 	state->charger_dev = bus_find_device_by_name(&platform_bus_type,
 						    NULL, "charger");
 	if (!state->charger_dev)
@@ -462,7 +513,29 @@ static struct i2c_driver tb132fu_mt6360_usb_driver = {
 	.remove = tb132fu_mt6360_usb_remove,
 	.shutdown = tb132fu_mt6360_usb_shutdown,
 };
-module_i2c_driver(tb132fu_mt6360_usb_driver);
+static int __init tb132fu_mt6360_usb_init(void)
+{
+ int ret;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_MT6360_TORCH)
+ ret = tb132fu_primary_transition_init();
+ if (ret) return ret;
+#endif
+ ret = i2c_add_driver(&tb132fu_mt6360_usb_driver);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_MT6360_TORCH)
+ if (ret) tb132fu_primary_transition_exit();
+#endif
+ return ret;
+}
+module_init(tb132fu_mt6360_usb_init);
+
+static void __exit tb132fu_mt6360_usb_exit(void)
+{
+ i2c_del_driver(&tb132fu_mt6360_usb_driver);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_MT6360_TORCH)
+ tb132fu_primary_transition_exit();
+#endif
+}
+module_exit(tb132fu_mt6360_usb_exit);
 
 MODULE_DESCRIPTION("PMU-only MT6360 USB and restricted torch for TB132FU");
 MODULE_LICENSE("GPL");

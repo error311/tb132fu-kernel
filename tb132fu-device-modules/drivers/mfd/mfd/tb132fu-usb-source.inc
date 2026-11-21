@@ -34,9 +34,12 @@ static int tb_source_off_locked(struct tb132fu_flash_supply *p)
 	unsigned int value;
 	int ret, first = 0;
 	lockdep_assert_held(&p->lock);
+	if (p->dead || p->charge.pm_preparing) return p->dead ? -ENODEV : -EBUSY;
 	if (!s->owned) {
 		ret = regmap_read(p->map, 0x11, &value);
-		return ret ?: ((value & BIT(0)) ? -EBUSY : 0);
+		ret = ret ?: ((value & BIT(0)) ? -EBUSY : 0);
+  if (!ret && !s->reserved) p->source_off_verified = true;
+  return ret;
 	}
 	/* OPA must be demonstrably OFF before restoring the other source fields.
  	 * Never replay an old enable or drop an uncertain inverse/owner. */
@@ -53,11 +56,14 @@ static int tb_source_off_locked(struct tb132fu_flash_supply *p)
 	if (first) { ret = first; goto failed; }
 	s->owned = s->reserved = false;
 	s->off_error = 0;
+ p->source_off_verified = true;
+ p->source_ungranted = false;
 	s->stops++;
 	__pm_relax(s->wake);
 	return 0;
 failed:
 	s->off_error = ret;
+ p->source_off_verified = false;
 	if (!s->first_error)
 		s->first_error = ret;
 	supply_poison(p, ret);
@@ -71,8 +77,10 @@ static int tb_source_enable(struct regulator_dev *rdev)
 	unsigned int value, i;
 	int ret = 0, inverse;
 	mutex_lock(&p->lock);
-	if (p->dead || s->stopping || p->charge.stopping)
+	if (p->dead || s->stopping || p->charge.stopping || charge_terminal_closing(p))
 		ret = -ESHUTDOWN;
+	else if (!p->charge_ready) ret = -EPROBE_DEFER;
+ else if (p->charge.pm_preparing) ret = -EBUSY;
 	else if (p->poisoned || s->owned || s->reserved || s->off_error ||
 		 p->lease.owner || p->lease.prepared || p->lease.published ||
 		 p->charge.qualifying || p->charge.cp_qualifying ||
@@ -90,7 +98,8 @@ static int tb_source_enable(struct regulator_dev *rdev)
  	 * is held while draining work or while a PPS callback needs TCPM. */
 	cancel_delayed_work_sync(&p->charge.work);
 	mutex_lock(&p->lock);
-	if (p->dead || s->stopping || p->charge.stopping) { ret = -ESHUTDOWN; goto out; }
+	if (p->dead || s->stopping || p->charge.stopping || charge_terminal_closing(p)) { ret = -ESHUTDOWN; goto out; }
+ if (p->charge.pm_preparing) { ret = -EBUSY; goto out; }
 	if (p->poisoned || p->lease.owner || p->lease.prepared || p->lease.published ||
 	    p->charge.auto_pending || p->charge.adc_sampling || p->charge.bc12_running ||
 	    (p->charge.owned && p->charge.owner != TB132FU_CHARGE_AUTO)) {
@@ -104,6 +113,19 @@ static int tb_source_enable(struct regulator_dev *rdev)
 	    p->charge.pps.pps_active || tb132fu_charge_bus_quarantine_since()) {
 		ret = ret ?: -EBUSY; goto out;
 	}
+ /* This reserved source owner has joined the old policy worker. Complete
+  * its deferred IRQ observation before enabling outgoing VBUS; no new
+  * charging/flash owner can borrow the unfinished supplier transition. */
+ if (p->charge_replay_pending) {
+  u64 generation;
+  unsigned int events;
+  ret = charge_replay_attachment(p);
+  if (ret) goto out;
+  events = charge_attachment_take(&p->charge, &generation);
+  if (events || generation != p->charge.attachment_seen)
+   ret = charge_attachment_reconcile(p, events, generation);
+  if (ret) goto out;
+ }
  /* Never drive boost into an existing external supply. TCPM owns CC/role
   * negotiation; this independent fitted PMU VBUS-present read remains a
   * physical source-enable prerequisite after the real charging inverse. */
@@ -140,6 +162,8 @@ static int tb_source_enable(struct regulator_dev *rdev)
 	if (s->fields[0].before) { ret = -EBUSY; goto out; }
 	/* Own the complete bank before the first possibly partial write. */
 	s->owned = true;
+ p->source_ungranted = true;
+ p->source_off_verified = false;
 	__pm_stay_awake(s->wake);
 	ret = tb_source_field(p, 1, 23 << 2); /* 4425mV +23*25mV =5000mV */
 	if (!ret) ret = tb_source_field(p, 2, 0); /* K52v1 selector0 =500mA */
@@ -152,6 +176,7 @@ static int tb_source_enable(struct regulator_dev *rdev)
 		s->active = true;
 		s->error = 0;
 		s->starts++;
+  p->source_ungranted = false;
 	}
 out:
 	if (ret) {
@@ -189,9 +214,14 @@ static int tb_source_is_enabled(struct regulator_dev *rdev)
 	int ret;
 	mutex_lock(&p->lock);
 	if (p->dead) { ret = -ENODEV; goto out; }
+ if (p->charge.pm_preparing) { ret = -EBUSY; goto out; }
 	if (p->source.off_error) { ret = p->source.off_error; goto out; }
 	ret = regmap_read(p->map, 0x11, &value);
-	if (ret || !(value & BIT(0))) goto out;
+ if (ret) goto out;
+ if (!(value & BIT(0))) {
+  if (!p->source.owned && !p->source.reserved) p->source_off_verified = true;
+  goto out;
+ }
 	if (!p->source.owned) { ret = -EUCLEAN; goto out; }
 	for (i = 1; i < ARRAY_SIZE(p->source.fields); i++) {
 		struct supply_field *f = &p->source.fields[i];
@@ -269,19 +299,35 @@ static int tb_source_init(struct tb132fu_flash_supply *p)
 	return 0;
 }
 
-static void tb_source_shutdown(struct tb132fu_flash_supply *p)
+static int tb_source_stop(struct tb132fu_flash_supply *p)
 {
-	struct regulator_dev *rdev = p->source.rdev;
-	int ret;
-	if (!rdev) return;
+ int ret = 0;
+ if (!p->source.rdev) return p->source.owned || p->source.reserved ? -EUCLEAN : 0;
 	mutex_lock(&p->lock);
 	p->source.stopping = true;
-	ret = tb_source_off_locked(p);
-	if (ret) {
+ if (p->source_off_verified && !p->source.owned && !p->source.reserved) goto out;
+ if (p->dead || p->charge.pm_preparing) { ret = p->dead ? -ENODEV : -EBUSY; goto out; }
+ if (p->source.reserved || (p->source.owned && !p->source_ungranted)) {
+  ret = -EBUSY; /* The actual regulator consumer still owns this vote. */
+  goto out;
+ }
+ ret = tb_source_off_locked(p);
+ if (ret && ret != -EBUSY) {
 		p->source.off_error = ret;
 		supply_poison(p, ret);
 	}
+out:
 	mutex_unlock(&p->lock);
+ return ret;
+}
+
+static void tb_source_shutdown(struct tb132fu_flash_supply *p)
+{
+ struct regulator_dev *rdev = p->source.rdev;
+ int ret;
+ if (!rdev) return;
+ ret = tb_source_stop(p);
+ if (ret) return; /* Retain the real provider and backing on uncertain OFF. */
 	/* The fitted TCPCI consumer has a managed link to this real PMU parent
  	 * and drains its source worker before supplier teardown. No p->lock
  	 * spans regulator-core callback retirement. */

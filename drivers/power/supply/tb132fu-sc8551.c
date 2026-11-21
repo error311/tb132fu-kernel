@@ -738,12 +738,21 @@ static void pump_shutdown(struct i2c_client *client)
 {
  struct tb132fu_sc8551 *p=i2c_get_clientdata(client);
  int ret;
- mutex_lock(&pump_lock); p->stopping=true; mutex_unlock(&pump_lock);
  ret=tb132fu_primary_pump_shutdown();
- if (ret) dev_err(&client->dev,"primary retirement before shutdown: %d\n",ret);
- mutex_lock(&pump_lock); ret=p->authenticated ? pump_off(p) : 0;
+ if (ret) {
+  WRITE_ONCE(p->stopping,true);
+  dev_err(&client->dev,"primary retirement retained before shutdown: %d\n",ret);
+  /* A failed join leaves its real supplier and completion/ADC state with
+   * that owner. Never take its bank away or report a missing provider as OFF. */
+  if (!mutex_trylock(&pump_lock)) return;
+  if (p->prepared || p->watchdog_testing) { mutex_unlock(&pump_lock); return; }
+ } else {
+  mutex_lock(&pump_lock);
+  p->stopping=true;
+ }
+ ret=p->authenticated ? pump_off(p) : 0;
  if (ret) dev_err(&client->dev,"shutdown OFF unproved error=%d\n",ret);
- p->watchdog_qualified=false;
+ else p->watchdog_qualified=false;
  mutex_unlock(&pump_lock);
 }
 static int pump_suspend(struct device *dev)

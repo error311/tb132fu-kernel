@@ -2,6 +2,25 @@
 #ifndef _LINUX_USB_TB132FU_CHARGE_PD_H
 #define _LINUX_USB_TB132FU_CHARGE_PD_H
 #include <linux/usb/tb132fu_bc12.h>
+#include <linux/errno.h>
+
+enum tb132fu_pps_reply {
+ TB132FU_PPS_REPLY_NONE,
+ TB132FU_PPS_REPLY_ACCEPTED,
+ TB132FU_PPS_REPLY_WAIT,
+ TB132FU_PPS_REPLY_REJECT,
+ TB132FU_PPS_REPLY_NOT_SUPPORTED,
+};
+
+/* The errno alone cannot distinguish a real completed partner refusal from
+ * a local timeout, an unavailable observer, or a failed controller transfer. */
+static inline bool tb132fu_pps_peer_refusal(unsigned int reply, int result, int transport_error)
+{
+ return !transport_error &&
+  ((reply == TB132FU_PPS_REPLY_WAIT && result == -EAGAIN) ||
+   ((reply == TB132FU_PPS_REPLY_REJECT || reply == TB132FU_PPS_REPLY_NOT_SUPPORTED) &&
+    result == -EOPNOTSUPP));
+}
 /* Negotiated power is observed separately from the immutable attachment.
  * boundary changes for CC/VBUS/reset; ordinary PPS updates change generation.
  * All APIs are sleepable and private to the fitted built-in charging owner. */
@@ -18,6 +37,10 @@ struct tb132fu_pps_snapshot {
  /* On a failed observation, distinguish a retained provider/transport fault
   * from ordinary attachment publication. Never authorizes source use. */
  int transport_error;
+ /* Actual response to this serialized wire operation; NONE is not a grant.
+  * Read-only observations do not inherit an earlier request's outcome. */
+ u64 request_sequence;
+ unsigned int reply;
 };
 int tcpm_tb132fu_pps_snapshot(struct tcpm_port *, struct tb132fu_pps_snapshot *);
 int tcpm_tb132fu_pps_request(struct tcpm_port *,
@@ -29,4 +52,12 @@ int tb132fu_fitted_pps_request(const struct tb132fu_pps_snapshot *,
 /* Returns only an authenticated, currently enumerated peripheral connection.
  * It never suspends transport or obtains a BC1.2 detection lease. */
 int tb132fu_usb_configured_sink(const struct tb132fu_sink_snapshot *);
+/* Availability is not a charging grant. Terminal preparation closes local
+ * mutations while keeping wire completions and existing inverse providers. */
+bool tb132fu_primary_published(void);
+int tb132fu_primary_terminal_status(void);
+int tb132fu_fitted_terminal_begin(void);
+int tcpm_tb132fu_terminal_begin(struct tcpm_port *);
+int tcpm_tb132fu_terminal_close(struct tcpm_port *);
+int tcpm_tb132fu_terminal_quiesce(struct tcpm_port *);
 #endif

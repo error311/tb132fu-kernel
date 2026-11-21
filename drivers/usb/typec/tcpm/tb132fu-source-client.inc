@@ -62,9 +62,16 @@ static void fitted_source_work(struct work_struct *work)
 	closing = s->closing;
 	again = latest != generation || s->wanted != wanted || closing;
 	spin_unlock_irqrestore(&s->request, flags);
-	if ((again || ret) && s->held) {
+	if (((again || ret) && s->held) || closing) {
 		inverse = fitted_source_disable(s);
-		if (!ret) ret = inverse;
+  if (closing) {
+   /* The earlier enable may have been canceled before it acquired any
+    * vote. Preserve that operation's result, then independently prove the
+    * latest OFF target rather than leaving a canceled intent as live VBUS. */
+   if (ret && !s->first_error) s->first_error = ret;
+   if (ret) dev_info(s->dev, "VBUS closing operation=%d OFF_inverse=%d\n", ret, inverse);
+   ret = inverse;
+  } else if (!ret) ret = inverse;
 	}
 	if (ret) {
 		s->error = ret;
@@ -131,13 +138,18 @@ static int fitted_source_retire(struct fitted_source *s)
 {
 	unsigned long flags;
 	int ret;
+ bool complete;
 	if (!s) return 0;
 	spin_lock_irqsave(&s->request, flags);
-	s->closing = true;
-	s->wanted = false;
-	if (s->generation != U64_MAX) s->generation++;
-	__pm_stay_awake(s->wake);
-	queue_work(system_wq, &s->work);
+ complete = s->closing && !s->wanted && !READ_ONCE(s->held) &&
+            !READ_ONCE(s->error) && s->applied == s->generation;
+ if (!complete) {
+  s->closing = true;
+  s->wanted = false;
+  if (s->generation != U64_MAX) s->generation++;
+  __pm_stay_awake(s->wake);
+  queue_work(system_wq, &s->work);
+ }
 	spin_unlock_irqrestore(&s->request, flags);
 	/* Caller holds neither TCPM/lifetime nor the operation mutex. */
 	flush_work(&s->work);
@@ -193,6 +205,7 @@ static int fitted_source_create(struct fitted_tcpc *m)
 			       DL_FLAG_AUTOREMOVE_CONSUMER);
 	put_device(&supplier->dev);
 	if (!link) return -EINVAL;
+	if (!tb132fu_primary_published()) return -EPROBE_DEFER;
 	s = kzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s) return -ENOMEM;
 	s->vbus = regulator_get(&m->client->dev, "source-vbus");

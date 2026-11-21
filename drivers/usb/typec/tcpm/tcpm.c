@@ -20,6 +20,8 @@
 #include <linux/proc_fs.h>
 #include <linux/property.h>
 #include <linux/sched/clock.h>
+#include <linux/sched/task.h>
+#include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -597,7 +599,59 @@ struct tcpm_port {
 	 * Protected by port.lock and retained across ordinary protocol/PM resets.
 	 */
 	u64 fitted_physical_detach;
+	u64 fitted_request_sequence;
+	unsigned int fitted_request_reply;
+	bool fitted_request_active;
+	bool fitted_error_valid;
+	int fitted_error_result;
+	enum tcpm_state fitted_error_state;
+	const char *fitted_error_site;
+	bool fitted_terminal_closing, fitted_terminal_quiesced;
+	struct task_struct *fitted_terminal_owner;
 };
+
+static bool fitted_local_mutation_allowed(struct tcpm_port *port, bool inverse)
+{
+ lockdep_assert_held(&port->lock);
+ if (!port->fitted_terminal_closing) return true;
+ return inverse && !port->fitted_terminal_quiesced &&
+        port->fitted_terminal_owner == current;
+}
+
+/* First rejection in an unchanged episode, in the normal kernel log rather
+ * than the short per-packet debug ring. All values are already cached under
+ * the native state lock; this never reads hardware or grants power. */
+static void fitted_pps_rejection(struct tcpm_port *port, const char *site, int result)
+{
+ u32 events;
+ u64 generation, boundary;
+
+ lockdep_assert_held(&port->lock);
+ if (!port->fitted_epoch || !result) return;
+ if (port->fitted_error_valid && port->fitted_error_result == result &&
+     port->fitted_error_state == port->state && port->fitted_error_site == site)
+  return;
+ port->fitted_error_valid = true;
+ port->fitted_error_result = result;
+ port->fitted_error_state = port->state;
+ port->fitted_error_site = site;
+ spin_lock(&port->pd_event_lock);
+ events = port->pd_events; generation = port->source_generation;
+ boundary = port->fitted_boundary;
+ spin_unlock(&port->pd_event_lock);
+ dev_info(port->dev,
+  "PPS rejection site=%s result=%d request=%llu reply=%u state=%u previous=%u AMS=%u pending=%u registered=%u attached=%u connected=%u vbus=%u sink=%u source=%u contract=%u pps=%u roles=%u/%u cc=%u/%u io_failed=%u events=%#x epoch=%llu generation=%llu boundary=%llu caps=%llu detach=%llu actual_mV=%u actual_mA=%u requested_mV=%u requested_mA=%u\n",
+  site, result, port->fitted_request_sequence, port->fitted_request_reply,
+  (unsigned int)port->state, (unsigned int)port->prev_state, (unsigned int)port->ams,
+  port->pps_pending, port->registered, port->attached, port->connected,
+  port->vbus_present, port->vbus_charge, port->vbus_source,
+  port->explicit_contract, port->pps_data.active, (unsigned int)port->pwr_role,
+  (unsigned int)port->data_role, (unsigned int)port->cc1, (unsigned int)port->cc2,
+  port->io_failed, events, port->fitted_epoch, generation, boundary,
+  port->fitted_caps_generation, port->fitted_physical_detach,
+  port->supply_voltage, port->current_limit,
+  port->pps_data.req_out_volt, port->pps_data.req_op_curr);
+}
 
 struct pd_rx_event {
 	struct kthread_work work;
@@ -1171,6 +1225,8 @@ static bool tcpm_tb132fu_usb_safe_sink_state(enum tcpm_state state)
  case SNK_TRANSITION_SINK:
  case SNK_TRANSITION_SINK_VBUS:
  case SNK_READY:
+ case GET_STATUS_SEND:
+ case GET_PPS_STATUS_SEND:
  case SOFT_RESET:
  case SNK_SOFT_RESET:
  case SOFT_RESET_SEND:
@@ -1704,6 +1760,7 @@ static void tcpm_queue_vdm_work(struct kthread_work *work)
 	struct tcpm_port *port = event->port;
 
 	mutex_lock(&port->lock);
+	if (port->fitted_terminal_quiesced) goto port_unlock;
 	if (port->state != SRC_READY && port->state != SNK_READY &&
 	    port->state != SRC_VDM_IDENTITY_REQUEST) {
 		tcpm_log_force(port, "dropping altmode_vdm_event");
@@ -1741,7 +1798,14 @@ static int tcpm_queue_vdm_unlocked(struct tcpm_port *port, const u32 header,
 	event->cnt = cnt;
 	event->tx_sop_type = tx_sop_type;
 
+	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) {
+		ret = -ECANCELED;
+		mutex_unlock(&port->lock);
+		goto err_queue;
+	}
 	ret = kthread_queue_work(port->wq, &event->work);
+	mutex_unlock(&port->lock);
 	if (!ret) {
 		ret = -EBUSY;
 		goto err_queue;
@@ -2817,6 +2881,7 @@ static void vdm_state_machine_work(struct kthread_work *work)
 	enum vdm_states prev_state;
 
 	mutex_lock(&port->lock);
+	if (port->fitted_terminal_quiesced) { mutex_unlock(&port->lock); return; }
 
 	/*
 	 * Continue running as long as the port is not busy and there was
@@ -3316,6 +3381,10 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 		}
 		break;
 	case PD_DATA_REQUEST:
+		if (port->fitted_terminal_closing && port->pwr_role == TYPEC_SOURCE) {
+			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
+			break;
+		}
 		/*
 		 * Adjust revision in subsequent message headers, as required,
 		 * to comply with 6.2.1.1.5 of the USB PD 3.0 spec. We don't
@@ -3464,6 +3533,8 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_PS_RDY:
 		switch (port->state) {
 		case SNK_TRANSITION_SINK:
+			if (port->fitted_request_active && port->pps_pending)
+				port->fitted_request_reply = TB132FU_PPS_REPLY_ACCEPTED;
 			if (port->vbus_present) {
 				tcpm_set_current_limit(port,
 						       port->req_current_limit,
@@ -3509,6 +3580,11 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 	case PD_CTRL_NOT_SUPP:
 		switch (port->state) {
 		case SNK_NEGOTIATE_CAPABILITIES:
+			if (port->fitted_request_active && port->pps_pending) {
+				port->fitted_request_reply = type == PD_CTRL_WAIT ? TB132FU_PPS_REPLY_WAIT :
+				 type == PD_CTRL_REJECT ? TB132FU_PPS_REPLY_REJECT : TB132FU_PPS_REPLY_NOT_SUPPORTED;
+				port->pps_status = type == PD_CTRL_WAIT ? -EAGAIN : -EOPNOTSUPP;
+			}
 			/* USB PD specification, Figure 8-43 */
 			if (port->explicit_contract)
 				next_state = SNK_READY;
@@ -3523,6 +3599,9 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 			break;
 		case SNK_NEGOTIATE_PPS_CAPABILITIES:
 			/* Revert data back from any requested PPS updates */
+			if (port->fitted_request_active && port->pps_pending)
+				port->fitted_request_reply = type == PD_CTRL_WAIT ? TB132FU_PPS_REPLY_WAIT :
+				 type == PD_CTRL_REJECT ? TB132FU_PPS_REPLY_REJECT : TB132FU_PPS_REPLY_NOT_SUPPORTED;
 			port->pps_data.req_out_volt = port->supply_voltage;
 			port->pps_data.req_op_curr = port->current_limit;
 			port->pps_status = (type == PD_CTRL_WAIT ?
@@ -3645,6 +3724,10 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		tcpm_set_state(port, SOFT_RESET, 0);
 		break;
 	case PD_CTRL_DR_SWAP:
+		if (port->fitted_terminal_closing) {
+			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
+			break;
+		}
 		/*
 		 * XXX
 		 * 6.3.9: If an alternate mode is active, a request to swap
@@ -3666,6 +3749,10 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		}
 		break;
 	case PD_CTRL_PR_SWAP:
+		if (port->fitted_terminal_closing) {
+			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
+			break;
+		}
 		if (port->port_type != TYPEC_PORT_DRP) {
 			tcpm_pd_handle_msg(port,
 					   port->negotiated_rev < PD_REV30 ?
@@ -3682,6 +3769,10 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		}
 		break;
 	case PD_CTRL_VCONN_SWAP:
+		if (port->fitted_terminal_closing) {
+			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
+			break;
+		}
 		if (port->send_discover && port->negotiated_rev < PD_REV30) {
 			tcpm_queue_message(port, PD_MSG_CTRL_WAIT);
 			break;
@@ -3792,6 +3883,7 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 	enum tcpm_transmit_type rx_sop_type = event->rx_sop_type;
 
 	mutex_lock(&port->lock);
+	if (port->fitted_terminal_quiesced) goto done;
 
 	tcpm_log(port, "PD RX, header: %#x [%d]", le16_to_cpu(msg->header),
 		 port->attached);
@@ -3868,7 +3960,18 @@ void tcpm_pd_receive(struct tcpm_port *port, const struct pd_message *msg,
 	event->port = port;
 	event->rx_sop_type = rx_sop_type;
 	memcpy(&event->msg, msg, sizeof(*msg));
-	kthread_queue_work(port->wq, &event->work);
+	if (READ_ONCE(port->fitted_epoch)) {
+		spin_lock(&port->pd_event_lock);
+		if (port->fitted_terminal_quiesced) {
+			spin_unlock(&port->pd_event_lock);
+			kfree(event);
+			return;
+		}
+		kthread_queue_work(port->wq, &event->work);
+		spin_unlock(&port->pd_event_lock);
+	} else {
+		kthread_queue_work(port->wq, &event->work);
+	}
 }
 EXPORT_SYMBOL_GPL(tcpm_pd_receive);
 
@@ -4579,12 +4682,12 @@ static void tcpm_set_partner_usb_comm_capable(struct tcpm_port *port, bool capab
 		port->tcpc->set_partner_usb_comm_capable(port->tcpc, capable);
 }
 
-static int tcpm_reset_port(struct tcpm_port *port)
+static int tcpm_reset_port_mode(struct tcpm_port *port, bool software_only)
 {
 	int ret, first_error = 0;
 
 #define RESET_STEP(call) do { \
-	ret = port->io_failed ? 0 : (call); \
+	ret = software_only || port->io_failed ? 0 : (call); \
 	if (ret < 0 && !first_error) { \
 		first_error = ret; \
 		if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true); \
@@ -4601,7 +4704,7 @@ static int tcpm_reset_port(struct tcpm_port *port)
 	port->attached = false;
 	port->pd_capable = false;
 	port->pps_data.supported = false;
-	if (!port->io_failed)
+	if (!software_only && !port->io_failed)
 		tcpm_set_partner_usb_comm_capable(port, false);
 
 	/*
@@ -4614,7 +4717,7 @@ static int tcpm_reset_port(struct tcpm_port *port)
 	RESET_STEP(port->tcpc->set_pd_rx(port->tcpc, false));
 	RESET_STEP(tcpm_init_vbus(port));	/* also disables charging */
 	RESET_STEP(tcpm_init_vconn(port));
-	if (port->io_failed) {
+	if (software_only || port->io_failed) {
 		port->supply_voltage = 0;
 		port->current_limit = 0;
 		ret = 0;
@@ -4634,7 +4737,7 @@ static int tcpm_reset_port(struct tcpm_port *port)
 	port->try_src_count = 0;
 	port->try_snk_count = 0;
 	port->usb_type = POWER_SUPPLY_USB_TYPE_C;
-	if (port->io_failed) {
+	if (software_only || port->io_failed) {
 		/* Retained psy must not advertise a stopped owner as charging. */
 		port->vbus_source = false;
 		port->vbus_charge = false;
@@ -4655,6 +4758,11 @@ static int tcpm_reset_port(struct tcpm_port *port)
 	port->partner_pd = NULL;
 #undef RESET_STEP
 	return first_error;
+}
+
+static int tcpm_reset_port(struct tcpm_port *port)
+{
+ return tcpm_reset_port_mode(port, false);
 }
 
 static void tcpm_detach(struct tcpm_port *port)
@@ -6238,6 +6346,12 @@ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
 
 	switch (port->state) {
 	case SNK_TRANSITION_SINK_VBUS:
+		/* PS_RDY arrived before VBUS. A private combined request still
+		 * requires the same applied contract before its fresh snapshot. */
+		if (port->fitted_request_active && port->pps_pending &&
+		    port->fitted_request_reply == TB132FU_PPS_REPLY_ACCEPTED)
+			tcpm_set_current_limit(port, port->req_current_limit,
+					       port->req_supply_voltage);
 		port->explicit_contract = true;
 		tcpm_set_state(port, SNK_READY, 0);
 		break;
@@ -6607,63 +6721,69 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 void tcpm_cc_change(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->source_generation++;
 	port->fitted_boundary++;
 	port->pd_events |= TCPM_CC_EVENT;
 	tb132fu_usb_attachment_revoke(port->fitted_epoch, false);
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_cc_change);
 
 void tcpm_vbus_change(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->source_generation++;
 	port->fitted_boundary++;
 	port->pd_events |= TCPM_VBUS_EVENT;
 	tb132fu_usb_attachment_revoke(port->fitted_epoch, false);
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_vbus_change);
 
 void tcpm_pd_hard_reset(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->source_generation++;
 	port->fitted_boundary++;
 	port->pd_events = TCPM_RESET_EVENT;
 	tb132fu_usb_attachment_revoke(port->fitted_epoch, false);
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_pd_hard_reset);
 
 void tcpm_sink_frs(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->pd_events |= TCPM_FRS_EVENT;
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_sink_frs);
 
 void tcpm_sourcing_vbus(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->pd_events |= TCPM_SOURCING_VBUS;
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_sourcing_vbus);
 
 void tcpm_port_clean(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->pd_events |= TCPM_PORT_CLEAN;
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_port_clean);
 
@@ -6676,10 +6796,11 @@ EXPORT_SYMBOL_GPL(tcpm_port_is_toggling);
 void tcpm_port_error_recovery(struct tcpm_port *port)
 {
 	spin_lock(&port->pd_event_lock);
+	if (port->fitted_terminal_quiesced) { spin_unlock(&port->pd_event_lock); return; }
 	port->pd_events |= TCPM_PORT_ERROR;
 	tb132fu_usb_attachment_revoke(port->fitted_epoch, true);
-	spin_unlock(&port->pd_event_lock);
 	kthread_queue_work(port->wq, &port->event_work);
+	spin_unlock(&port->pd_event_lock);
 }
 EXPORT_SYMBOL_GPL(tcpm_port_error_recovery);
 
@@ -6689,6 +6810,7 @@ static void tcpm_enable_frs_work(struct kthread_work *work)
 	int ret;
 
 	mutex_lock(&port->lock);
+	if (port->fitted_terminal_quiesced) goto unlock;
 	/* Not FRS capable */
 	if (!port->connected || port->port_type != TYPEC_PORT_DRP ||
 	    port->pwr_opmode != TYPEC_PWR_MODE_PD ||
@@ -6721,6 +6843,7 @@ static void tcpm_send_discover_work(struct kthread_work *work)
 	struct tcpm_port *port = container_of(work, struct tcpm_port, send_discover_work);
 
 	mutex_lock(&port->lock);
+	if (port->fitted_terminal_quiesced) goto unlock;
 	/* No need to send DISCOVER_IDENTITY anymore */
 	if (!port->send_discover && !port->send_discover_prime)
 		goto unlock;
@@ -6751,6 +6874,7 @@ static int tcpm_dr_set(struct typec_port *p, enum typec_data_role data)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto port_unlock; }
 
 	if (port->typec_caps.data != TYPEC_PORT_DRD) {
 		ret = -EINVAL;
@@ -6823,6 +6947,7 @@ static int tcpm_pr_set(struct typec_port *p, enum typec_role role)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto port_unlock; }
 
 	if (port->port_type != TYPEC_PORT_DRP) {
 		ret = -EINVAL;
@@ -6872,6 +6997,7 @@ static int tcpm_vconn_set(struct typec_port *p, enum typec_role role)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto port_unlock; }
 
 	if (port->state != SRC_READY && port->state != SNK_READY) {
 		ret = -EAGAIN;
@@ -6935,6 +7061,7 @@ static int tcpm_pps_set_op_curr(struct tcpm_port *port, u16 req_op_curr)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto port_unlock; }
 
 	if (!port->pps_data.active) {
 		ret = -EOPNOTSUPP;
@@ -6996,6 +7123,7 @@ static int tcpm_pps_set_out_volt(struct tcpm_port *port, u16 req_out_volt)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto port_unlock; }
 
 	if (!port->pps_data.active) {
 		ret = -EOPNOTSUPP;
@@ -7051,6 +7179,7 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto port_unlock; }
 
 	if (!port->pps_data.supported) {
 		ret = -EOPNOTSUPP;
@@ -7165,6 +7294,7 @@ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
 	struct tcpm_port *port = typec_get_drvdata(p);
 
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { mutex_unlock(&port->lock); return -ECANCELED; }
 	if (type == port->port_type)
 		goto port_unlock;
 
@@ -7213,6 +7343,7 @@ static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
 	int i, ret = 0;
 
 	mutex_lock(&port->lock);
+	if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto unlock; }
 
 	if (port->selected_pd == pd)
 		goto unlock;
@@ -7303,6 +7434,13 @@ void tcpm_tcpc_reset(struct tcpm_port *port)
 {
 	int ret;
 	mutex_lock(&port->lock);
+	/* An in-flight POWER_STATUS interrupt may carry the reset mask while
+	 * terminal close joins the IRQ. It must not restart a closed controller. */
+	if (port->fitted_terminal_quiesced) {
+		fitted_pps_rejection(port, "closed-reset", -ESHUTDOWN);
+		mutex_unlock(&port->lock);
+		return;
+	}
 	/* XXX: Maintain PD connection if possible? */
 	ret = tcpm_init(port);
 	if (ret < 0) {
@@ -7760,6 +7898,7 @@ static int tcpm_psy_get_prop(struct power_supply *psy,
 {
 	struct tcpm_port *port = power_supply_get_drvdata(psy);
 	int ret = 0;
+	if (READ_ONCE(port->fitted_terminal_quiesced)) return -ESHUTDOWN;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_USB_TYPE:
@@ -8088,7 +8227,7 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	hrtimer_cancel(&port->vdm_state_machine_timer);
 	hrtimer_cancel(&port->state_machine_timer);
 
-	tcpm_reset_port(port);
+	tcpm_reset_port_mode(port, port->fitted_terminal_quiesced);
 
 	tcpm_port_unregister_pd(port);
 
@@ -8097,6 +8236,10 @@ void tcpm_unregister_port(struct tcpm_port *port)
 	typec_unregister_port(port->typec_port);
 	usb_role_switch_put(port->role_sw);
 	tcpm_debugfs_exit(port);
+	if (port->fitted_terminal_owner) {
+		put_task_struct(port->fitted_terminal_owner);
+		port->fitted_terminal_owner = NULL;
+	}
 }
 EXPORT_SYMBOL_GPL(tcpm_unregister_port);
 
@@ -8192,10 +8335,13 @@ static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot
  memset(out, 0, sizeof(*out));
  out->transport_error = port->io_failed ? -EIO : 0;
  if (!port->registered || port->io_failed || !port->fitted_epoch || !port->fitted_enabled ||
-     !tcpm_tb132fu_sink_role(port) || port->state != SNK_READY || !port->attached ||
+     !tcpm_tb132fu_sink_role(port) || !port->attached ||
      !port->vbus_present || !port->vbus_charge || port->vbus_source ||
      port->pwr_role != TYPEC_SINK)
   return -ENOLINK;
+ /* A non-ready protocol observation is not proof of physical withdrawal.
+  * It grants nothing; callers must await actual readiness or retire safely. */
+ if (port->state != SNK_READY) return -EAGAIN;
  spin_lock(&port->pd_event_lock);
  gen = port->source_generation; boundary = port->fitted_boundary;
  ret = port->pd_events ? -EAGAIN : 0;
@@ -8239,7 +8385,10 @@ int tcpm_tb132fu_pps_snapshot(struct tcpm_port *port, struct tb132fu_pps_snapsho
 {
  int ret;
  if (!port || !out) return -EINVAL;
- mutex_lock(&port->lock); ret = fitted_pps_locked(port, out); mutex_unlock(&port->lock);
+ mutex_lock(&port->lock);
+ ret = fitted_pps_locked(port, out);
+ if (ret) fitted_pps_rejection(port, "snapshot", ret);
+ mutex_unlock(&port->lock);
  return ret;
 }
 int tcpm_tb132fu_pps_request(struct tcpm_port *port,
@@ -8248,10 +8397,13 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
 {
  struct tb132fu_pps_snapshot before;
  int ret;
+ bool started = false;
+ const char *stage = "before";
  if (!port || !expected || !out) return -EINVAL;
  memset(out, 0, sizeof(*out));
  mutex_lock(&port->swap_lock);
  mutex_lock(&port->lock);
+ if (!fitted_local_mutation_allowed(port, !enable)) { ret = -ECANCELED; goto unlock; }
  ret = fitted_pps_locked(port, &before);
  if (ret) { out->transport_error = before.transport_error; goto unlock; }
  if (before.source.owner_epoch != expected->source.owner_epoch ||
@@ -8269,10 +8421,15 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
   if (!ret) *out = before;
   goto unlock;
  }
+ if (port->fitted_request_active || port->pps_pending) { ret = -EBUSY; goto unlock; }
+ if (port->fitted_request_sequence == U64_MAX) { ret = -EOVERFLOW; goto unlock; }
  port->upcoming_state = enable ? SNK_NEGOTIATE_PPS_CAPABILITIES : SNK_NEGOTIATE_CAPABILITIES;
  ret = tcpm_ams_start(port, POWER_NEGOTIATION);
  if (ret) { port->upcoming_state = INVALID_STATE; goto unlock; }
  reinit_completion(&port->pps_complete);
+ port->fitted_request_sequence++;
+ port->fitted_request_reply = TB132FU_PPS_REPLY_NONE;
+ port->fitted_request_active = started = true;
  port->pps_status = 0; port->pps_pending = true;
  if (enable) { port->pps_data.req_out_volt = mv; port->pps_data.req_op_curr = ma; }
  mutex_unlock(&port->lock);
@@ -8281,6 +8438,11 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
  if (!wait_for_completion_timeout(&port->pps_complete, msecs_to_jiffies(2000))) ret = -ETIMEDOUT;
  else ret = port->pps_status;
  mutex_lock(&port->lock);
+ stage = "completion";
+ /* SNK_READY can also be reached by an interrupted AMS. An unchanged
+  * keepalive snapshot is not evidence of this request's wire completion. */
+ if (!ret && port->fitted_request_reply != TB132FU_PPS_REPLY_ACCEPTED)
+  ret = -EPROTO;
  if (ret) {
   port->pps_pending = false;
   /* SNK_UNATTACHED completed this fitted request with -ENOTCONN. It is
@@ -8289,11 +8451,14 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
   if (ret == -ENOTCONN) {
    tcpm_log(port, "fitted PPS source withdrew: completion=%d", ret);
    ret = -ENOLINK;
-  } else {
+  } else if (!port->fitted_terminal_closing &&
+             !tb132fu_pps_peer_refusal(port->fitted_request_reply, ret,
+                                     port->io_failed ? -EIO : 0)) {
    tcpm_set_state(port, ERROR_RECOVERY, 0);
   }
   goto unlock;
  }
+ stage = "after";
  ret = fitted_pps_locked(port, out);
  if (!ret && (out->source.owner_epoch != before.source.owner_epoch ||
      out->physical_detach != before.physical_detach ||
@@ -8307,7 +8472,76 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
  }
 unlock:
  if (ret && port->io_failed && !out->transport_error) out->transport_error = -EIO;
+ if (started) {
+  out->request_sequence = port->fitted_request_sequence;
+  out->reply = port->fitted_request_reply;
+  port->fitted_request_active = false;
+ }
+ if (ret) fitted_pps_rejection(port, stage, ret);
+ else port->fitted_error_valid = false;
  mutex_unlock(&port->lock);
  mutex_unlock(&port->swap_lock);
  return ret;
+}
+
+int tcpm_tb132fu_terminal_begin(struct tcpm_port *port)
+{
+ int ret = 0;
+ if (!port) return -EINVAL;
+ mutex_lock(&port->lock);
+ if (!port->fitted_epoch || !port->registered || port->fitted_terminal_quiesced)
+  ret = -ESHUTDOWN;
+ else if (port->fitted_terminal_closing && port->fitted_terminal_owner != current)
+  ret = -EBUSY;
+ else if (!port->fitted_terminal_closing) {
+  get_task_struct(current);
+  port->fitted_terminal_owner = current;
+  port->fitted_terminal_closing = true;
+ }
+ mutex_unlock(&port->lock);
+ if (ret) return ret;
+ /* New local producers recheck under their normal locks. Let an earlier
+  * wire transaction finish while IRQ/state-machine completion still works. */
+ mutex_lock(&port->swap_lock);
+ mutex_unlock(&port->swap_lock);
+ return 0;
+}
+
+int tcpm_tb132fu_terminal_close(struct tcpm_port *port)
+{
+ int ret = 0;
+ if (!port) return -EINVAL;
+ mutex_lock(&port->lock);
+ if (!port->fitted_epoch || !port->fitted_terminal_closing) { ret = -EXDEV; goto out; }
+ if (port->fitted_terminal_quiesced) goto out;
+ /* TX completion may temporarily drop port.lock. Close IRQ/event enqueue
+  * here; the provider must still join its real IRQ and worker afterwards. */
+ spin_lock(&port->pd_event_lock);
+ WRITE_ONCE(port->registered, false);
+ WRITE_ONCE(port->fitted_terminal_quiesced, true);
+ spin_unlock(&port->pd_event_lock);
+ tcpm_tb132fu_publish(port, true);
+ tcpm_pps_complete(port, -ESHUTDOWN);
+ tcpm_swap_complete(port, -ESHUTDOWN);
+out:
+ mutex_unlock(&port->lock);
+ return ret;
+}
+
+int tcpm_tb132fu_terminal_quiesce(struct tcpm_port *port)
+{
+ if (!port || !READ_ONCE(port->fitted_terminal_quiesced)) return -EINVAL;
+ hrtimer_cancel(&port->send_discover_timer);
+ hrtimer_cancel(&port->enable_frs_timer);
+ hrtimer_cancel(&port->vdm_state_machine_timer);
+ hrtimer_cancel(&port->state_machine_timer);
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, true,
+  dev_name(port->dev), "tcpc:work-join", (unsigned long)kthread_flush_worker);
+ kthread_flush_worker(port->wq);
+ tb132fu_aee_shutdown_progress(TB_SD_DRIVER_CALLBACK, false,
+  dev_name(port->dev), "tcpc:work-join", (unsigned long)kthread_flush_worker);
+ /* Keep the worker and class/device backing until actual removal. Closed
+  * producers cannot enqueue after this real barrier. No fake TX completion,
+  * source voltage, port->io_failed shortcut or hardware reset is used. */
+ return 0;
 }

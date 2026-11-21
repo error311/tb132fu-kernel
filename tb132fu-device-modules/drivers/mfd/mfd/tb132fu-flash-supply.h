@@ -12,6 +12,13 @@ struct tb132fu_camera_guard_ticket;
 struct tb132fu_flash_supply;
 struct tb132fu_flash_supply_lease;
 
+/* Software-only committed PMU observation. An invalid snapshot is unknown,
+ * not an unplug. Generation zero can be a valid observation. */
+struct tb132fu_charge_presence {
+ u64 generation;
+ bool valid, pmu_present, online, outgoing;
+};
+
 #define TB132FU_FLASH_SUPPLY_ADC_IRQ 44
 #define TB132FU_FLASH_SUPPLY_ADC_MASK BIT(4) /* PMU f5/d5, not FAULTB. */
 /* Exclusive parent IRQ owner only. No FLED mutex may be acquired here.
@@ -30,6 +37,8 @@ struct tb132fu_flash_supply_adc_ops {
  int (*bc12_irqs)(void *context, bool enable);
  int (*auto_acquire)(void *context, u64 session);
  int (*pump_auth_reserve)(void *context);
+ int (*attachment_replay)(void *context);
+ int (*terminal_flash_off)(void *context);
 };
 /* create requires the one authenticated PMU regmap and exclusive callback.
  * Compiled parent selection must exclude other ADC/charger/TCPC writers.
@@ -81,10 +90,13 @@ int tb132fu_flash_supply_release(struct tb132fu_flash_supply_lease **,
 	bool physical_off_verified);
 /* Caller drains all API entrants first. Active leases become dead/terminal;
  * no access to the invalidated regmap and no fabricated inverse or put. */
-void tb132fu_flash_supply_remove(struct tb132fu_flash_supply *);
+/* False retains the supplier AND its caller-owned callback backing. */
+bool tb132fu_flash_supply_remove(struct tb132fu_flash_supply *);
 /* Finite primary-5V policy shares this exact supplier/ADC/charger lock. */
 /* Caller publishes the supplier to its physical IRQ owner before start. */
 int tb132fu_primary_charge_start(struct tb132fu_flash_supply *);
+int tb132fu_primary_transition_init(void);
+void tb132fu_primary_transition_exit(void);
 int tb132fu_primary_charge_control(struct tb132fu_flash_supply *, unsigned int seconds);
 int tb132fu_primary_charge_limit(struct tb132fu_flash_supply *, unsigned int limit);
 ssize_t tb132fu_primary_charge_show(struct tb132fu_flash_supply *, char *buf);
@@ -114,5 +126,7 @@ ssize_t tb132fu_primary_pps_show(struct tb132fu_flash_supply *, char *);
 bool tb132fu_primary_auto_enabled(struct tb132fu_flash_supply *);
 
 int tb132fu_primary_charge_property(struct tb132fu_flash_supply *, enum power_supply_property, union power_supply_propval *);
+int tb132fu_primary_presence(struct tb132fu_flash_supply *, struct tb132fu_charge_presence *);
+int tb132fu_primary_presence_recheck(struct tb132fu_flash_supply *, const struct tb132fu_charge_presence *);
 
 int tb132fu_primary_pump_auth_reserve(struct tb132fu_flash_supply *);
