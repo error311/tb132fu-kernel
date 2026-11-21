@@ -513,7 +513,7 @@ static struct i2c_driver tb132fu_mt6360_usb_driver = {
 	.remove = tb132fu_mt6360_usb_remove,
 	.shutdown = tb132fu_mt6360_usb_shutdown,
 };
-static int __init tb132fu_mt6360_usb_init(void)
+static int __init tb132fu_mt6360_usb_driver_init(void)
 {
  int ret;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_MT6360_TORCH)
@@ -526,16 +526,16 @@ static int __init tb132fu_mt6360_usb_init(void)
 #endif
  return ret;
 }
-module_init(tb132fu_mt6360_usb_init);
+module_init(tb132fu_mt6360_usb_driver_init);
 
-static void __exit tb132fu_mt6360_usb_exit(void)
+static void __exit tb132fu_mt6360_usb_driver_exit(void)
 {
  i2c_del_driver(&tb132fu_mt6360_usb_driver);
 #if IS_ENABLED(CONFIG_MTK_TB132FU_MT6360_TORCH)
  tb132fu_primary_transition_exit();
 #endif
 }
-module_exit(tb132fu_mt6360_usb_exit);
+module_exit(tb132fu_mt6360_usb_driver_exit);
 
 MODULE_DESCRIPTION("PMU-only MT6360 USB and restricted torch for TB132FU");
 MODULE_LICENSE("GPL");
