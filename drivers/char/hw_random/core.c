@@ -24,7 +24,9 @@
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
 #include <linux/string.h>
+#include <linux/threads.h>
 #include <linux/uaccess.h>
+#include <linux/wait.h>
 
 #define RNG_MODULE_NAME		"hw_random"
 
@@ -44,6 +46,40 @@ static int data_avail;
 static u8 *rng_buffer, *rng_fillbuf;
 static unsigned short current_quality;
 static unsigned short default_quality = 1024; /* default to maximum */
+
+/* The fitted legacy MT67xx SIP feeder was qualified with K52's fixed
+ * post-initialization interval. Keep that compatibility policy out of .read(),
+ * so ordinary userspace reads and all other providers retain their behavior.
+ */
+static DECLARE_WAIT_QUEUE_HEAD(legacy_rng_wait);
+static u64 legacy_feed_state;
+static long legacy_feed_read_result;
+
+static void legacy_feed_mark(u32 sequence, u8 phase)
+{
+	/* PID_MAX_LIMIT is below 2^24 on this kernel; phase occupies the low byte.
+	 * One atomic word is publishable even if the next operation never returns.
+	 */
+	BUILD_BUG_ON(PID_MAX_LIMIT >= (1U << 24));
+	smp_store_release(&legacy_feed_state, (u64)sequence << 32 |
+		(u64)(u32)task_pid_nr(current) << 8 | phase);
+}
+
+static int legacy_feed_progress_get(char *buf, const struct kernel_param *kp)
+{
+	u64 state = smp_load_acquire(&legacy_feed_state);
+
+	(void)kp;
+	return scnprintf(buf, PAGE_SIZE,
+		"version=1 seq=%u pid=%u phase=%u read_result=%ld phase_names=idle,read_or_lock,read_returned,pool_enter,pool_returned,legacy_wait,native_pool_and_backoff,error_backoff\n",
+		(u32)(state >> 32), (u32)(state >> 8) & 0xffffff,
+		(u32)state & 0xff, READ_ONCE(legacy_feed_read_result));
+}
+
+static const struct kernel_param_ops legacy_feed_progress_ops = {
+	.get = legacy_feed_progress_get,
+};
+module_param_cb(legacy_feed_progress, &legacy_feed_progress_ops, NULL, 0444);
 
 module_param(current_quality, ushort, 0644);
 MODULE_PARM_DESC(current_quality,
@@ -85,7 +121,8 @@ static int set_current_rng(struct hwrng *rng)
 		return err;
 
 	drop_current_rng();
-	current_rng = rng;
+	WRITE_ONCE(current_rng, rng);
+	wake_up_all(&legacy_rng_wait);
 
 	/* if necessary, start hwrng thread */
 	if (!hwrng_fill) {
@@ -107,7 +144,8 @@ static void drop_current_rng(void)
 
 	/* decrease last reference for triggering the cleanup */
 	kref_put(&current_rng->ref, cleanup_rng);
-	current_rng = NULL;
+	WRITE_ONCE(current_rng, NULL);
+	wake_up_all(&legacy_rng_wait);
 }
 
 /* Returns ERR_PTR(), NULL or refcounted hwrng */
@@ -473,29 +511,40 @@ static int hwrng_fillfn(void *unused)
 {
 	size_t entropy, entropy_credit = 0; /* in 1/1024 of a bit */
 	long rc;
+	u32 legacy_sequence = 0;
 
 	while (!kthread_should_stop()) {
 		unsigned short quality;
 		struct hwrng *rng;
+		bool legacy;
 
 		rng = get_current_rng();
 		if (IS_ERR(rng) || !rng)
 			break;
+		legacy = rng->name && !strcmp(rng->name, "mt67xx_rng");
+		if (legacy)
+			legacy_feed_mark(++legacy_sequence, 1);
 		mutex_lock(&reading_mutex);
 		rc = rng_get_data(rng, rng_fillbuf,
 				  rng_buffer_size(), 1);
+		if (legacy) {
+			WRITE_ONCE(legacy_feed_read_result, rc);
+			legacy_feed_mark(legacy_sequence, 2);
+		}
 		if (current_quality != rng->quality)
 			rng->quality = current_quality; /* obsolete */
 		quality = rng->quality;
 		mutex_unlock(&reading_mutex);
 
-		if (rc <= 0)
+		if (rc <= 0) {
+			if (legacy)
+				legacy_feed_mark(legacy_sequence, 7);
 			hwrng_msleep(rng, 10000);
-
-		put_rng(rng);
-
-		if (rc <= 0)
+			if (legacy)
+				legacy_feed_mark(legacy_sequence, 0);
+			put_rng(rng);
 			continue;
+		}
 
 		/* If we cannot credit at least one bit of entropy,
 		 * keep track of the remainder for the next iteration
@@ -505,8 +554,38 @@ static int hwrng_fillfn(void *unused)
 			entropy_credit = entropy;
 
 		/* Outside lock, sure, but y'know: randomness. */
-		add_hwgenerator_randomness((void *)rng_fillbuf, rc,
-					   entropy >> 10, true);
+		if (legacy && (rng_is_initialized() || (entropy >> 10))) {
+			/* Mix and credit exactly once, outside reading_mutex. Test
+			 * readiness afterwards, including the first seeding batch.
+			 */
+			legacy_feed_mark(legacy_sequence, 3);
+			add_hwgenerator_randomness((void *)rng_fillbuf, rc,
+						   entropy >> 10, false);
+			legacy_feed_mark(legacy_sequence, 4);
+			if (rng_is_initialized()) {
+				legacy_feed_mark(legacy_sequence, 5);
+				/* Keep the provider reference until the wait ends.
+				 * Removal, selection changes and stop all wake it.
+				 */
+				wait_event_interruptible_timeout(legacy_rng_wait,
+					kthread_should_stop() ||
+					READ_ONCE(current_rng) != rng ||
+					completion_done(&rng->dying), 60 * HZ);
+			}
+			legacy_feed_mark(legacy_sequence, 0);
+			put_rng(rng);
+		} else {
+			/* Preserve native adaptive throttling for other providers
+			 * and uninitialized, zero-credit legacy batches.
+			 */
+			if (legacy)
+				legacy_feed_mark(legacy_sequence, 6);
+			put_rng(rng);
+			add_hwgenerator_randomness((void *)rng_fillbuf, rc,
+						   entropy >> 10, true);
+			if (legacy)
+				legacy_feed_mark(legacy_sequence, 0);
+		}
 	}
 	hwrng_fill = NULL;
 	return 0;
