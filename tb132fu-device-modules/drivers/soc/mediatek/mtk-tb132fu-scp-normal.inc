@@ -62,7 +62,7 @@ struct tb_normal {
 	u16 bank_failure_offset;
 	const char *bank_failure_phase;
 	bool bank_failure_floor;
-	bool qos_enabled, table_complete, shared_bw1_observed;
+	bool qos_enabled, table_complete, policy_started, shared_bw1_observed;
 	bool registered, rx_registered, rx_stop, started, floor_owned, ready;
 };
 
@@ -106,6 +106,17 @@ static bool scp_normal_shared_bw_accepted(struct tb_ddr *d,
 			contribution <= mask - (base & mask) &&
 			(observed & mask) == (base & mask) + contribution;
 	}
+
+	/* K52 BW4/OTHER is a live request, including while the authenticated
+	 * 74-packet policy is being programmed and read back under our floor.
+	 * Preserve the original snapshot and every reserved bit. APU/GPU and
+	 * private MM/ISP retain their existing, stricter readiness contracts.
+	 */
+	if (off == SCP_NORMAL_SHARED_OTHER_BW && floor && n && !n->ready &&
+	    n->policy_started && scp_normal_table_ready(d, b) &&
+	    (expected & ~SCP_NORMAL_SHARED_CLIENT_BW_MASK) ==
+	    (observed & ~SCP_NORMAL_SHARED_CLIENT_BW_MASK))
+		return true;
 
 	/* K52 V3 APU/GPU/OTHER clients own these low-byte bandwidth votes.
 	 * Observe them only after authenticated normal readiness; retain all
@@ -634,6 +645,7 @@ static int scp_normal_ensure(struct tb_ddr *d)
 		ret = -ESTALE;
 		goto uncertain;
 	}
+	n->policy_started = true;
 	scp_normal_phase(d, n, "policy");
 	writel(b->rsrv4 & BIT(28) ? 0xe : 6, d->regs + BOOT_BASIC3);
 	scp_normal_bank_snapshot(d, n, "basic3");
@@ -684,6 +696,7 @@ static int scp_normal_ensure(struct tb_ddr *d)
 		goto uncertain;
 	reserved = false;
 	scp_normal_phase(d, n, "ready");
+	n->policy_started = false;
 	n->ready = true;
 	d->scp_normal_ready = true;
 	__pm_relax(d->wake);

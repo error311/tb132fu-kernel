@@ -187,8 +187,10 @@ enum scp_startup_phase {
 struct scp_device_lifetime {
 	struct platform_device *pdev;
 	bool irq_requested[2];
+	bool irq_enabled[2];
 	bool irq_wake[2];
 	unsigned long mbox_requested;
+	unsigned long mbox_disabled;
 	unsigned long mbox_wake;
 	bool ipi_registered;
 	bool reserve_mapped;
@@ -198,6 +200,8 @@ struct scp_device_lifetime {
 	bool activation_started;
 	bool activated;
 	bool stopping;
+	bool quiesced;
+	bool stop_wake_held;
 	bool controlled_failure_queued;
 	bool controlled_failure_finished;
 	bool startup_reset_resource_held;
@@ -229,6 +233,8 @@ static void scp_capture_reset_snapshot(struct scp_reset_snapshot *snapshot);
 static int scp_assert_powered_resets(struct scp_reset_snapshot *before,
 		struct scp_reset_snapshot *after);
 static int scp_release_core0_reset(void);
+static int scp_device_quiesce(bool notify_clients);
+static int scp_sensor_autostart_stop(int first_error);
 
 static bool scp_startup_ipi_owner_is_current(void)
 {
@@ -825,7 +831,12 @@ EXPORT_SYMBOL_GPL(scp_A_unregister_notify);
 
 void scp_schedule_work(struct scp_work_struct *scp_ws)
 {
-	queue_work(scp_workqueue, &scp_ws->work);
+	unsigned long flags;
+
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	if (!scp_lifetime.stopping)
+		queue_work(scp_workqueue, &scp_ws->work);
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
 }
 
 void scp_schedule_reset_work(struct scp_work_struct *scp_ws)
@@ -861,7 +872,8 @@ static void scp_A_notify_ws(struct work_struct *ws)
 
 	if (scp_notify_flag) {
 		spin_lock_irqsave(&scp_reset_spinlock, reset_flags);
-		if (scp_lifetime.controlled_failure_queued ||
+		if (scp_lifetime.stopping ||
+		    scp_lifetime.controlled_failure_queued ||
 		    scp_lifetime.activated || READ_ONCE(scp_ready[SCP_A_ID])) {
 			spin_unlock_irqrestore(&scp_reset_spinlock, reset_flags);
 			return;
@@ -1566,6 +1578,10 @@ static int create_files(void)
 		pr_notice("[SCP] misc register failed\n");
 		return ret;
 	}
+	/* Every later attribute failure must unwind the already published misc
+	 * device and the successful prefix of sysfs registrations.
+	 */
+	scp_files_registered = true;
 
 #if SCP_LOGGER_ENABLE
 	ret = device_create_file(scp_device.this_device
@@ -2372,78 +2388,27 @@ static int scp_retire_reset_clock_owner(bool *resource_held,
  * and should not be called in interrupt context
  * @param ws:   work struct
  */
-static void scp_controlled_failure_stop(unsigned int scp_reset_type)
+static void scp_controlled_failure_stop(void)
 {
 	unsigned long flags;
-	int ret = 0, inverse = 0;
-	struct scp_reset_snapshot before, after;
-	bool resource_held = false, pll_held = false;
+	int ret;
 
 	mutex_lock(&scp_startup_mutex);
-#if SCP_BOOT_TIME_OUT_MONITOR
-	del_timer_sync(&scp_ready_timer[SCP_A_ID].tl);
-#endif
-	/* A queued READY must not republish clients after STOP. */
-	cancel_work_sync(&scp_A_notify_work.work);
-	scp_extern_notify(SCP_EVENT_STOP);
-	if (scp_reset_type == RESET_TYPE_WDT)
-		scp_show_last_regs();
-	wait_scp_ready_to_reboot();
-	WRITE_ONCE(scp_ready[SCP_A_ID], 0);
-	WRITE_ONCE(scp_dvfs_cali_ready, 0);
-	WRITE_ONCE(driver_init_done, false);
-	__pm_stay_awake(scp_reset_lock);
-	print_clk_registers();
-	scp_aed(scp_reset_type, SCP_A_ID);
-	scp_logger_init_set(0);
-
-	/* Transfer any continuous startup ownership before acquiring a missing
-	 * prerequisite.  The resource request is a shared hardware state, not a
-	 * refcounted per-caller lease, so it must have one retirement ledger.
+	/* One serialized inverse owns failed activation. Before power admission
+	 * it closes software ingress only; no SCP register, PLL, WFI or AED
+	 * operation is authorized by a provider failure. Runtime backing is
+	 * retired only after the same checked reset inverse used by removal.
 	 */
-	ret = scp_dvfs_startup_take_clocks(&resource_held, &pll_held);
-	if (!ret) {
-		scp_lifetime.startup_reset_resource_held = false;
-		scp_lifetime.startup_reset_pll_held = false;
-		scp_lifetime.controlled_stop_resource_held = resource_held;
-		scp_lifetime.controlled_stop_pll_held = pll_held;
-	}
-	if (!ret && !resource_held) {
-		ret = scp_resource_req(SCP_REQ_26M);
-		if (!ret) {
-			resource_held = true;
-			scp_lifetime.controlled_stop_resource_held = true;
-		}
-	}
-	if (!ret && !pll_held) {
-		ret = scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
-		if (!ret) {
-			pll_held = true;
-			scp_lifetime.controlled_stop_pll_held = true;
-		}
-	}
-	if (!ret) {
-		ret = scp_assert_powered_resets(&before, &after);
-		if (!ret)
-			scp_startup_ipi_scope_reset_retire();
-	}
-	/* If reset cannot be proved, retain every acquired prerequisite.  Releasing
-	 * 26 MHz or its PLL while firmware may still run would turn a diagnosed
-	 * stop failure into an unowned hardware transition.
-	 */
-	if (scp_lifetime.reset_held)
-		scp_retire_reset_clock_owner(
-			&scp_lifetime.controlled_stop_resource_held,
-			&scp_lifetime.controlled_stop_pll_held, &inverse);
+	ret = scp_device_quiesce(true);
 	scp_lifetime.activation_stop_error = ret;
-	scp_lifetime.activation_inverse_error = inverse;
 	spin_lock_irqsave(&scp_reset_spinlock, flags);
 	scp_lifetime.controlled_failure_finished = true;
 	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
 	dev_err(&scp_lifetime.pdev->dev,
-		"SCP controlled failure stopped=%u cause=%d stop=%d inverse=%d; automatic restart disabled\n",
-		scp_lifetime.reset_held,
-		scp_lifetime.activation_error, ret, inverse);
+		"SCP controlled failure cause=%d stop=%d inverse=%d phase=%u reset_held=%u; automatic restart disabled\n",
+		scp_lifetime.activation_error, ret,
+		scp_lifetime.activation_inverse_error,
+		scp_lifetime.activation_phase, scp_lifetime.reset_held);
 	mutex_unlock(&scp_startup_mutex);
 	wake_up_all(&scp_startup_terminal_wait);
 }
@@ -2463,7 +2428,7 @@ void scp_sys_reset_ws(struct work_struct *ws)
 		scp_reset_type != RESET_TYPE_CMD;
 	spin_unlock_irqrestore(&scp_reset_spinlock, spin_flags);
 	if (controlled_failure) {
-		scp_controlled_failure_stop(scp_reset_type);
+		scp_controlled_failure_stop();
 		return;
 	}
 
@@ -2599,6 +2564,10 @@ void scp_send_reset_wq(enum SCP_RESET_TYPE type)
 	int cause;
 
 	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	if (scp_lifetime.stopping) {
+		spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+		return;
+	}
 	if (type == RESET_TYPE_CMD && scp_lifetime.pdev) {
 		spin_unlock_irqrestore(&scp_reset_spinlock, flags);
 		pr_notice("[SCP] fitted owner refuses legacy command reset\n");
@@ -2625,6 +2594,8 @@ void scp_send_reset_wq(enum SCP_RESET_TYPE type)
 	if (schedule) {
 		scp_sys_reset_work.flags = (unsigned int)type;
 		scp_sys_reset_work.id = SCP_A_ID;
+		/* Queue before removal can close admission and flush this owner. */
+		scp_schedule_reset_work(&scp_sys_reset_work);
 	}
 	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
 	if (!schedule)
@@ -2632,7 +2603,6 @@ void scp_send_reset_wq(enum SCP_RESET_TYPE type)
 	if (controlled)
 		pr_notice("[SCP] queue one controlled failure stop type=%u cause=%d\n",
 			type, scp_lifetime.activation_error);
-	scp_schedule_reset_work(&scp_sys_reset_work);
 }
 #endif
 
@@ -3079,27 +3049,47 @@ static int scp_internal_ipi_register(unsigned int id, mbox_pin_cb_t cb,
 	return 0;
 }
 
-static void scp_internal_ipis_uninit(void)
+static int scp_internal_ipis_uninit(void)
 {
 	unsigned int id;
+	int first = 0, ret;
 
 	for (id = 0; id < BITS_PER_LONG; id++) {
 		if (!(scp_internal_ipis & BIT(id)))
 			continue;
-		mtk_ipi_unregister(&scp_ipidev, id);
+		ret = mtk_ipi_unregister(&scp_ipidev, id);
+		if (ret) {
+			if (!first)
+				first = ret;
+		} else {
+			scp_internal_ipis &= ~BIT(id);
+		}
 	}
-	scp_internal_ipis = 0;
+	if (first)
+		return first;
 	if (scp_legacy_ipi_started) {
 		scp_legacy_ipi_uninit();
 		scp_legacy_ipi_started = false;
 	}
+	return 0;
 }
 
-static void scp_runtime_close_ingress(void)
+static int scp_runtime_close_ingress(void)
 {
+	int ret;
+
+	/* Sysfs removal drains active diagnostic callbacks. Existing misc file
+	 * descriptors are gated by the logger's own reader/retirement mutex.
+	 */
+	if (scp_files_registered) {
+		remove_files();
+		scp_files_registered = false;
+	}
 #if SCP_LOGGER_ENABLE
 	if (scp_logger_started) {
-		scp_logger_uninit();
+		ret = scp_logger_uninit();
+		if (ret)
+			return ret;
 		scp_logger_started = false;
 	}
 	if (scp_logger_workqueue) {
@@ -3107,15 +3097,11 @@ static void scp_runtime_close_ingress(void)
 		scp_logger_workqueue = NULL;
 	}
 #endif
-	if (scp_files_registered) {
-		remove_files();
-		scp_files_registered = false;
-	}
 	if (scp_pm_registered) {
 		unregister_pm_notifier(&scp_pm_notifier_block);
 		scp_pm_registered = false;
 	}
-	scp_internal_ipis_uninit();
+	return scp_internal_ipis_uninit();
 }
 
 static void scp_runtime_release(void)
@@ -3174,10 +3160,6 @@ static int scp_runtime_start(void)
 	if (ret)
 		goto fail;
 	scp_pm_registered = true;
-	ret = create_files();
-	if (ret)
-		goto fail;
-	scp_files_registered = true;
 	if (scp_hwvoter_support) {
 		ret = scp_hw_voter_dbg_init();
 		if (ret)
@@ -3210,6 +3192,25 @@ static int scp_runtime_start(void)
 		if (ret)
 			goto fail;
 	}
+	/* Publish misc/sysfs only after their waitqueues, logger buffers and
+	 * exception backing are initialized. create_files owns partial unwind.
+	 */
+	ret = create_files();
+	if (ret)
+		goto fail;
+	/* Direct WDT tasklets may inspect exception state. Admit them only
+	 * after complete initialization, under the continuous startup clocks.
+	 */
+	if (!scp_excep_started ||
+	    !scp_lifetime.startup_reset_resource_held ||
+	    !scp_lifetime.startup_reset_pll_held) {
+		ret = -ESTALE;
+		goto fail;
+	}
+	scp_lifetime.irq_enabled[0] = true;
+	enable_irq(scpreg.irq0);
+	scp_lifetime.irq_enabled[1] = true;
+	enable_irq(scpreg.irq1);
 	WRITE_ONCE(driver_init_done, true);
 	dev_info(&scp_lifetime.pdev->dev,
 		 "SCP power/runtime prepared; releasing core0 reset\n");
@@ -3226,27 +3227,36 @@ fail:
 	return ret ?: -EIO;
 }
 
-static int scp_device_quiesce(bool notify_clients)
+static int scp_device_quiesce_locked(bool notify_clients)
 {
 	struct platform_device *pdev = scp_lifetime.pdev;
 	struct scp_reset_snapshot before, after;
 	int i, ret = 0, inverse = 0;
 
-	if (!pdev || scp_lifetime.stopping)
+	lockdep_assert_held(&scp_startup_mutex);
+	if (!pdev || scp_lifetime.quiesced)
 		return 0;
-	scp_lifetime.stopping = true;
 
 	/* Finish any queued READY publication before publishing STOP.  Client
 	 * STOP callbacks close their send threads and unregister legacy handlers.
 	 */
 	cancel_work_sync(&scp_A_notify_work.work);
-#if SCP_RECOVERY_SUPPORT
-	cancel_work_sync(&scp_sys_reset_work.work);
+#if SCP_BOOT_TIME_OUT_MONITOR
+	del_timer_sync(&scp_ready_timer[SCP_A_ID].tl);
 #endif
+	/* READY can relax this shared wake source. Its owner is joined before
+	 * the STOP hold is taken; wakeup sources are not nested references.
+	 */
+	if (scp_lifetime.activation_phase >= SCP_STARTUP_POWER_ACQUIRED &&
+	    !scp_lifetime.stop_wake_held) {
+		__pm_stay_awake(scp_reset_lock);
+		scp_lifetime.stop_wake_held = true;
+	}
 	if (notify_clients &&
 	    atomic_read(&scp_A_notifier_status) == SCP_EVENT_READY)
 		scp_extern_notify(SCP_EVENT_STOP);
 	WRITE_ONCE(driver_init_done, false);
+	WRITE_ONCE(scp_dvfs_cali_ready, 0);
 	for (i = 0; i < SCP_CORE_TOTAL; i++)
 		WRITE_ONCE(scp_ready[i], 0);
 	/* Close DVFS/proc ingress and join any frequency/calibration actor while
@@ -3255,7 +3265,6 @@ static int scp_device_quiesce(bool notify_clients)
 	 */
 	ret = scp_dvfs_runtime_stop();
 	if (ret) {
-		scp_lifetime.stopping = false;
 		return ret;
 	}
 
@@ -3269,15 +3278,21 @@ static int scp_device_quiesce(bool notify_clients)
 			disable_irq_wake(i ? scpreg.irq1 : scpreg.irq0);
 			scp_lifetime.irq_wake[i] = false;
 		}
-		if (scp_lifetime.irq_requested[i])
+		if (scp_lifetime.irq_enabled[i]) {
 			disable_irq_nosync(i ? scpreg.irq1 : scpreg.irq0);
+			scp_lifetime.irq_enabled[i] = false;
+		}
 	}
 	for (i = 0; i < scp_mboxdev.count; i++) {
-		if (!(scp_lifetime.mbox_requested & BIT(i)))
+		if (!(scp_lifetime.mbox_requested & BIT(i)) ||
+		    (scp_lifetime.mbox_disabled & BIT(i)))
 			continue;
-		if (scp_lifetime.mbox_wake & BIT(i))
+		if (scp_lifetime.mbox_wake & BIT(i)) {
 			disable_irq_wake(scp_mbox_info[i].irq_num);
+			scp_lifetime.mbox_wake &= ~BIT(i);
+		}
 		disable_irq_nosync(scp_mbox_info[i].irq_num);
+		scp_lifetime.mbox_disabled |= BIT(i);
 	}
 	for (i = 0; i < 2; i++)
 		if (scp_lifetime.irq_requested[i])
@@ -3287,7 +3302,17 @@ static int scp_device_quiesce(bool notify_clients)
 			synchronize_irq(scp_mbox_info[i].irq_num);
 	tasklet_kill(&scp_A_irq0_tasklet);
 	tasklet_kill(&scp_A_irq1_tasklet);
-	scp_runtime_close_ingress();
+	ret = scp_runtime_close_ingress();
+	if (ret)
+		return ret;
+	/* Preparation can have retained a dirty PMIC or a partial clock hold.
+	 * Without a verified reset, none of that ownership may be claimed clean.
+	 * Pre-acquisition failures have no SCP power handle or published backing;
+	 * their independently quarantined DDR supplier remains untouched.
+	 */
+	if (!scp_lifetime.activation_started && !scp_lifetime.reset_held &&
+	    scp_lifetime.activation_phase >= SCP_STARTUP_POWER_ACQUIRED)
+		return -EUCLEAN;
 	/* A prior controlled STOP may have proved reset but retained a partial
 	 * clock inverse.  Finish that exact ledger before any teardown.
 	 */
@@ -3299,7 +3324,6 @@ static int scp_device_quiesce(bool notify_clients)
 			&scp_lifetime.controlled_stop_pll_held, &inverse);
 		if (ret) {
 			scp_lifetime.activation_inverse_error = inverse;
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 	}
@@ -3311,7 +3335,6 @@ static int scp_device_quiesce(bool notify_clients)
 			&scp_lifetime.quiesce_pll_held, &inverse);
 		if (ret) {
 			scp_lifetime.activation_inverse_error = inverse;
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 	}
@@ -3325,17 +3348,20 @@ static int scp_device_quiesce(bool notify_clients)
 
 		ret = scp_dvfs_startup_take_clocks(&resource_held, &pll_held);
 		if (ret) {
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 		scp_lifetime.startup_reset_resource_held = false;
 		scp_lifetime.startup_reset_pll_held = false;
-		scp_lifetime.quiesce_resource_held = resource_held;
-		scp_lifetime.quiesce_pll_held = pll_held;
+		/* A prior failed reset/clock inverse can already own prerequisites.
+		 * Merging an empty startup transfer must not erase that ownership.
+		 */
+		scp_lifetime.quiesce_resource_held |= resource_held;
+		scp_lifetime.quiesce_pll_held |= pll_held;
+		resource_held = scp_lifetime.quiesce_resource_held;
+		pll_held = scp_lifetime.quiesce_pll_held;
 		if (!resource_held) {
 			ret = scp_resource_req(SCP_REQ_26M);
 			if (ret) {
-				scp_lifetime.stopping = false;
 				return ret;
 			}
 			resource_held = true;
@@ -3344,7 +3370,6 @@ static int scp_device_quiesce(bool notify_clients)
 		if (!pll_held) {
 			ret = scp_pll_ctrl_set(PLL_ENABLE, CLK_26M);
 			if (ret) {
-				scp_lifetime.stopping = false;
 				return ret;
 			}
 			pll_held = true;
@@ -3352,7 +3377,6 @@ static int scp_device_quiesce(bool notify_clients)
 		}
 		ret = scp_assert_powered_resets(&before, &after);
 		if (ret) {
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 		scp_startup_ipi_scope_reset_retire();
@@ -3361,7 +3385,6 @@ static int scp_device_quiesce(bool notify_clients)
 			&scp_lifetime.quiesce_pll_held, &inverse);
 		if (ret) {
 			scp_lifetime.activation_inverse_error = inverse;
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 	}
@@ -3372,13 +3395,13 @@ static int scp_device_quiesce(bool notify_clients)
 	if (scp_lifetime.reset_held &&
 	    (scp_lifetime.startup_reset_resource_held ||
 	     scp_lifetime.startup_reset_pll_held)) {
-		ret = scp_dvfs_startup_take_clocks(
-			&scp_lifetime.quiesce_resource_held,
-			&scp_lifetime.quiesce_pll_held);
-		if (ret) {
-			scp_lifetime.stopping = false;
+		bool resource_held = false, pll_held = false;
+
+		ret = scp_dvfs_startup_take_clocks(&resource_held, &pll_held);
+		if (ret)
 			return ret;
-		}
+		scp_lifetime.quiesce_resource_held |= resource_held;
+		scp_lifetime.quiesce_pll_held |= pll_held;
 		scp_lifetime.startup_reset_resource_held = false;
 		scp_lifetime.startup_reset_pll_held = false;
 		ret = scp_retire_reset_clock_owner(
@@ -3386,7 +3409,6 @@ static int scp_device_quiesce(bool notify_clients)
 			&scp_lifetime.quiesce_pll_held, &inverse);
 		if (ret) {
 			scp_lifetime.activation_inverse_error = inverse;
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 	}
@@ -3395,7 +3417,6 @@ static int scp_device_quiesce(bool notify_clients)
 		ret = mtk_ipi_scp_device_unregister(&scp_ipidev, pdev,
 						    &scp_mboxdev);
 		if (ret) {
-			scp_lifetime.stopping = false;
 			return ret;
 		}
 		scp_lifetime.ipi_registered = false;
@@ -3406,7 +3427,51 @@ static int scp_device_quiesce(bool notify_clients)
 		scp_reserve_memory_unmap();
 		scp_lifetime.reserve_mapped = false;
 	}
+	scp_lifetime.quiesced = true;
 	return 0;
+}
+
+static int scp_device_quiesce(bool notify_clients)
+{
+	unsigned long flags;
+	bool reset_owner = current_work() == &scp_sys_reset_work.work;
+	int ret;
+
+	if (!READ_ONCE(scp_lifetime.pdev))
+		return 0;
+	/* Close new READY/reset submissions before joining producers. Never
+	 * join a reset worker while holding the mutex that worker needs.
+	 */
+	spin_lock_irqsave(&scp_reset_spinlock, flags);
+	scp_lifetime.stopping = true;
+	spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+	if (!reset_owner) {
+		lockdep_assert_not_held(&scp_startup_mutex);
+#if SCP_RECOVERY_SUPPORT
+		flush_work(&scp_sys_reset_work.work);
+#endif
+		mutex_lock(&scp_startup_mutex);
+	} else {
+		lockdep_assert_held(&scp_startup_mutex);
+	}
+	ret = scp_device_quiesce_locked(notify_clients);
+	if (!ret && scp_lifetime.stop_wake_held) {
+		__pm_relax(scp_reset_lock);
+		scp_lifetime.stop_wake_held = false;
+	}
+	if (!reset_owner) {
+		/* A manual failed startup can race removal before submitting its
+		 * worker. The completed removal is its terminal owner too; do not
+		 * wait for work that closed admission correctly refused to queue.
+		 */
+		spin_lock_irqsave(&scp_reset_spinlock, flags);
+		scp_lifetime.activation_stop_error = ret;
+		scp_lifetime.controlled_failure_finished = true;
+		spin_unlock_irqrestore(&scp_reset_spinlock, flags);
+		mutex_unlock(&scp_startup_mutex);
+		wake_up_all(&scp_startup_terminal_wait);
+	}
+	return ret;
 }
 
 static int scp_device_activate(struct platform_device *pdev);
@@ -3426,6 +3491,8 @@ static void scp_capture_reset_snapshot(struct scp_reset_snapshot *snapshot)
 static int scp_assert_powered_resets(struct scp_reset_snapshot *before,
 		struct scp_reset_snapshot *after)
 {
+	/* A failed fresh readback must not reuse an earlier reset proof. */
+	scp_lifetime.reset_held = false;
 	scp_capture_reset_snapshot(before);
 	writel(1, R_CORE0_SW_RSTN_SET);
 	writel(1, R_CORE1_SW_RSTN_SET);
@@ -3590,6 +3657,7 @@ static ssize_t scp_startup_once_store(struct device *dev,
 {
 	struct platform_device *pdev = to_platform_device(dev);
 	int ret;
+	bool attempted_here = false;
 
 	if (!capable(CAP_SYS_RAWIO))
 		return -EPERM;
@@ -3598,9 +3666,16 @@ static ssize_t scp_startup_once_store(struct device *dev,
 	mutex_lock(&scp_startup_mutex);
 	if (scp_sensor_autostart_selected && scp_sensor_autostart_evaluated)
 		ret = -EALREADY;
-	else
+	else {
+		bool already_attempted = scp_lifetime.activation_attempted;
+
 		ret = scp_startup_once_locked(pdev);
+		attempted_here = !already_attempted &&
+			scp_lifetime.activation_attempted;
+	}
 	mutex_unlock(&scp_startup_mutex);
+	if (ret && attempted_here)
+		scp_sensor_autostart_stop(ret);
 	return ret ?: count;
 }
 static DEVICE_ATTR_WO(scp_startup_once);
@@ -3702,8 +3777,7 @@ static int scp_sensor_autostart_stop(int first_error)
 		scp_sensor_autostart_stop_done(),
 		msecs_to_jiffies(SCP_SENSOR_STOP_RETIRE_MS));
 	if (!waited) {
-		dev_err(&scp_lifetime.pdev->dev,
-			"SCP automatic startup STOP retirement timed out; publication remains closed\n");
+		pr_err("[SCP] startup STOP retirement timed out; publication remains closed\n");
 		return -ETIMEDOUT;
 	}
 	return first_error;
@@ -3794,7 +3868,7 @@ static int __init scp_sensor_autostart_init(void)
 static int scp_device_activate(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	int ret = 0, cleanup_ret, i = 0;
+	int ret = 0, i = 0;
 
 	scp_lifetime.activation_started = true;
 
@@ -3803,12 +3877,12 @@ static int scp_device_activate(struct platform_device *pdev)
 		ret = scpreg.irq0;
 		goto fail;
 	}
+	scp_A_irq0_tasklet.data = scpreg.irq0;
 	ret = devm_request_irq(dev, scpreg.irq0, scp_A_irq_handler,
-			       IRQF_TRIGGER_NONE, "SCP IPC0", NULL);
+			       IRQF_TRIGGER_NONE | IRQF_NO_AUTOEN, "SCP IPC0", NULL);
 	if (ret)
 		goto fail;
 	scp_lifetime.irq_requested[0] = true;
-	scp_A_irq0_tasklet.data = scpreg.irq0;
 	ret = enable_irq_wake(scpreg.irq0);
 	if (ret)
 		goto fail;
@@ -3819,12 +3893,12 @@ static int scp_device_activate(struct platform_device *pdev)
 		ret = scpreg.irq1;
 		goto fail;
 	}
+	scp_A_irq1_tasklet.data = scpreg.irq1;
 	ret = devm_request_irq(dev, scpreg.irq1, scp_A_irq_handler,
-			       IRQF_TRIGGER_NONE, "SCP IPC1", NULL);
+			       IRQF_TRIGGER_NONE | IRQF_NO_AUTOEN, "SCP IPC1", NULL);
 	if (ret)
 		goto fail;
 	scp_lifetime.irq_requested[1] = true;
-	scp_A_irq1_tasklet.data = scpreg.irq1;
 	ret = enable_irq_wake(scpreg.irq1);
 	if (ret)
 		goto fail;
@@ -3907,8 +3981,10 @@ static int scp_device_activate(struct platform_device *pdev)
 	return 0;
 
 fail:
-	cleanup_ret = scp_device_quiesce(false);
-	return cleanup_ret ? cleanup_ret : ret;
+	/* The caller drops startup_mutex before scheduling its sole STOP owner.
+	 * Keep the first allocation/registration error and all retained backing.
+	 */
+	return ret;
 }
 
 static int scp_device_probe(struct platform_device *pdev)

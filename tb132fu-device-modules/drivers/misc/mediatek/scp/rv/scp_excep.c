@@ -157,6 +157,13 @@ void scp_dump_last_regs(void)
 
 void scp_show_last_regs(void)
 {
+	if (!READ_ONCE(scp_ee_enable) || !c0_m ||
+	    (scpreg.twohart && !c0_t1_m) ||
+	    (scpreg.core_nums == 2 && !c1_m) ||
+	    (scpreg.core_nums == 2 && scpreg.twohart && !c1_t1_m)) {
+		pr_notice("[SCP] cached exception registers unavailable\n");
+		return;
+	}
 	pr_notice("[SCP] c0h0_status = %08x\n", c0_m->status);
 	pr_notice("[SCP] c0h0_pc = %08x\n", c0_m->pc);
 	pr_notice("[SCP] c0h0_lr = %08x\n", c0_m->lr);
@@ -891,6 +898,8 @@ void scp_ram_dump_init(void)
  */
 void scp_excep_cleanup(void)
 {
+	/* IRQs/tasklets and diagnostic ingress have been drained by the owner. */
+	WRITE_ONCE(scp_ee_enable, 0);
 	vfree(scp_dump.detail_buff);
 	scp_dump.detail_buff = NULL;
 #if SCP_RESERVED_MEM && IS_ENABLED(CONFIG_OF_RESERVED_MEM)

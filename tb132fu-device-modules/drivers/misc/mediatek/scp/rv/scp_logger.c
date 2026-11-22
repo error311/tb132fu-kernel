@@ -87,6 +87,8 @@ struct scp_logger_ctrl_msg {
 #define SCP_LOGGER_IPI_SET_FILTER 0x4C4F4704
 
 static unsigned int scp_A_logger_inited;
+static bool scp_logger_ipi_owned;
+static bool scp_logger_notify_owned;
 static unsigned int scp_A_logger_wakeup_ap;
 
 static struct log_ctrl_s *SCP_A_log_ctl;
@@ -224,12 +226,13 @@ ssize_t scp_A_log_read(char __user *data, size_t len)
 	unsigned int w_pos, r_pos, datalen;
 	char *buf;
 
-	if (!scp_A_logger_inited)
-		return 0;
-
 	datalen = 0;
-
 	mutex_lock(&scp_A_log_mutex);
+	/* Open misc descriptors survive deregistration. Recheck liveness under
+	 * the same mutex that retires the backing pointers.
+	 */
+	if (!scp_A_logger_inited || !SCP_A_buf_info || !SCP_A_log_ctl)
+		goto error;
 
 	r_pos = SCP_A_buf_info->r_pos;
 	w_pos = SCP_A_buf_info->w_pos;
@@ -276,17 +279,16 @@ error:
 
 unsigned int scp_A_log_poll(void)
 {
-	if (!scp_A_logger_inited)
-		return 0;
+	unsigned int events = 0;
 
-	if (SCP_A_buf_info->r_pos != SCP_A_buf_info->w_pos)
-		return POLLIN | POLLRDNORM;
-
-	/*scp_log_timer_add();*/
-
-	return 0;
+	mutex_lock(&scp_A_log_mutex);
+	if (!scp_A_logger_inited || !SCP_A_buf_info)
+		events = POLLHUP;
+	else if (SCP_A_buf_info->r_pos != SCP_A_buf_info->w_pos)
+		events = POLLIN | POLLRDNORM;
+	mutex_unlock(&scp_A_log_mutex);
+	return events;
 }
-
 
 static ssize_t scp_A_log_if_read(struct file *file,
 		char __user *data, size_t len, loff_t *ppos)
@@ -314,13 +316,10 @@ static unsigned int scp_A_log_if_poll(struct file *file, poll_table *wait)
 	unsigned int ret = 0;
 
 	/* pr_debug("[SCP A] scp_A_log_if_poll\n"); */
-	if (!scp_A_logger_inited)
-		return 0;
-
 	if (!(file->f_mode & FMODE_READ))
 		return ret;
 
-	/*poll_wait(file, &scp_A_logwait, wait);*/
+	poll_wait(file, &scp_A_logwait, wait);
 
 	ret = scp_A_log_poll();
 
@@ -742,7 +741,7 @@ static struct notifier_block scp_logger_notify = {
  *****************************************************************************/
 int scp_logger_init(phys_addr_t start, phys_addr_t limit)
 {
-	int last_ofs, ret;
+	int last_ofs, ret = -ENOMEM;
 
 	/*init wait queue*/
 	init_waitqueue_head(&scp_A_logwait);
@@ -781,6 +780,7 @@ int scp_logger_init(phys_addr_t start, phys_addr_t limit)
 	if (last_ofs >= limit) {
 		pr_notice("[SCP]:%s() initial fail, last_ofs=%u, limit=%u\n",
 			__func__, last_ofs, (unsigned int) limit);
+		ret = -EINVAL;
 		goto error;
 	}
 
@@ -797,10 +797,13 @@ int scp_logger_init(phys_addr_t start, phys_addr_t limit)
 	ret = mtk_ipi_register(&scp_ipidev, IPI_IN_LOGGER_CTRL,
 			(void *)scp_logger_ctrl_handler, NULL,
 			&msg_scp_logger_ctrl);
-	if (ret != IPI_ACTION_DONE)
+	if (ret != IPI_ACTION_DONE) {
+		ret = ret < 0 ? ret : -EIO;
 		goto error;
-
+	}
+	scp_logger_ipi_owned = true;
 	scp_A_register_notify(&scp_logger_notify);
+	scp_logger_notify_owned = true;
 	scp_A_logger_inited = 1;
 
 	return last_ofs;
@@ -811,24 +814,38 @@ error:
 	scp_A_last_log = NULL;
 	SCP_A_log_ctl = NULL;
 	SCP_A_buf_info = NULL;
-	return -1;
+	return ret;
 }
 
-void scp_logger_uninit(void)
+int scp_logger_uninit(void)
 {
-	char *tmp = scp_A_last_log;
+	char *tmp;
+	int ret;
 
-	if (scp_A_logger_inited) {
+	/* Registration ownership is independent of runtime log enablement. */
+	if (scp_logger_notify_owned) {
 		scp_A_unregister_notify(&scp_logger_notify);
-		mtk_ipi_unregister(&scp_ipidev, IPI_IN_LOGGER_CTRL);
-		cancel_work_sync(&scp_logger_notify_work[SCP_A_ID].work);
+		scp_logger_notify_owned = false;
 	}
+	if (scp_logger_ipi_owned) {
+		ret = mtk_ipi_unregister(&scp_ipidev, IPI_IN_LOGGER_CTRL);
+		if (ret)
+			return ret;
+		scp_logger_ipi_owned = false;
+	}
+	cancel_work_sync(&scp_logger_notify_work[SCP_A_ID].work);
+	mutex_lock(&scp_logger_mutex);
+	mutex_lock(&scp_A_log_mutex);
+	tmp = scp_A_last_log;
 	scp_A_logger_inited = 0;
 	scp_A_last_log = NULL;
 	SCP_A_log_ctl = NULL;
 	SCP_A_buf_info = NULL;
-	if (tmp)
-		vfree(tmp);
+	mutex_unlock(&scp_A_log_mutex);
+	mutex_unlock(&scp_logger_mutex);
+	wake_up_interruptible(&scp_A_logwait);
+	vfree(tmp);
+	return 0;
 }
 
 const struct file_operations scp_A_log_file_ops = {
