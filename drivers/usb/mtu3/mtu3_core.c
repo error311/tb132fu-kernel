@@ -1257,10 +1257,17 @@ int ssusb_gadget_suspend(struct ssusb_mtk *ssusb, pm_message_t msg)
 		return 0;
 	}
 
-	if (mtu->connected) {
+	/* Fitted attachments retain their checked restoration owner. */
+	if (mtu->connected &&
+	    (PMSG_IS_AUTO(msg) || ssusb->attachment_managed)) {
 		spin_unlock_irqrestore(&mtu->lock, flags);
 		return -EBUSY;
 	}
+
+	/* Perform soft disconnect for ordinary system suspend. */
+	if (!ssusb->attachment_managed && mtu->is_active &&
+	    mtu->softconnect && !PMSG_IS_AUTO(msg))
+		mtu3_dev_on_off(mtu, 0);
 
 	mtu3_dev_suspend(mtu);
 	spin_unlock_irqrestore(&mtu->lock, flags);
@@ -1275,8 +1282,13 @@ int ssusb_gadget_resume(struct ssusb_mtk *ssusb, pm_message_t msg)
 	unsigned long flags;
 
 	spin_lock_irqsave(&mtu->lock, flags);
-	if (mtu->gadget_driver)
+	if (mtu->gadget_driver && mtu3_io_ready(mtu)) {
 		mtu3_dev_resume(mtu);
+		/* Fitted pullup is restored only by the attachment owner. */
+		if (!ssusb->attachment_managed && mtu->is_active &&
+		    mtu->softconnect && !PMSG_IS_AUTO(msg))
+			mtu3_dev_on_off(mtu, 1);
+	}
 	spin_unlock_irqrestore(&mtu->lock, flags);
 
 	return 0;

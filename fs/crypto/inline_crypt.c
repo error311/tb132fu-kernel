@@ -128,7 +128,6 @@ int fscrypt_select_encryption_impl(struct fscrypt_inode_info *ci,
 		BLK_CRYPTO_KEY_TYPE_STANDARD;
 
 	num_devs = fscrypt_get_devices(sb, devs);
-
 	for (i = 0; i < num_devs; i++) {
 		if (!blk_crypto_config_supported(devs[i], &crypto_cfg))
 			return 0;
@@ -200,10 +199,14 @@ void fscrypt_destroy_inline_crypt_key(struct super_block *sb,
 	if (!blk_key)
 		return;
 
-	/* Evict on every backing device before releasing the key. */
+	/*
+	 * Evict the key from all the filesystem's block devices.
+	 * This *must* be done before the key is freed.
+	 */
 	num_devs = fscrypt_get_devices(sb, devs);
 	for (i = 0; i < num_devs; i++)
 		blk_crypto_evict_key(devs[i], blk_key);
+
 	kfree_sensitive(blk_key);
 }
 
@@ -312,8 +315,7 @@ static bool bh_get_inode_and_lblk_num(const struct buffer_head *bh,
 	inode = mapping->host;
 
 	*inode_ret = inode;
-	*lblk_num_ret = ((u64)folio->index << (PAGE_SHIFT - inode->i_blkbits)) +
-			(bh_offset(bh) >> inode->i_blkbits);
+	*lblk_num_ret = (folio_pos(folio) + bh_offset(bh)) >> inode->i_blkbits;
 	return true;
 }
 

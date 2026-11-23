@@ -58,7 +58,7 @@ struct fscrypt_name {
 /* Maximum value for the third parameter of fscrypt_operations.set_context(). */
 #define FSCRYPT_SET_CONTEXT_MAX_SIZE	40
 
-/* Maximum supported number of encrypted backing devices per filesystem. */
+/* Maximum supported number of block devices per filesystem */
 #define FSCRYPT_MAX_DEVICES	8
 
 #ifdef CONFIG_FS_ENCRYPTION
@@ -179,9 +179,16 @@ struct fscrypt_operations {
 	bool (*has_stable_inodes)(struct super_block *sb);
 
 	/*
-	 * Fill the caller-owned device array and return a count in [1, 8].
-	 * Multi-device filesystems supporting inline crypto must implement it.
-	 * Enumeration must not allocate, including during key eviction.
+	 * Retrieve the list of block devices to which the filesystem may write
+	 * encrypted file contents.
+	 *
+	 * This writes the block_device pointers to @devs and returns the count
+	 * (between 1 and FSCRYPT_MAX_DEVICES inclusively).
+	 *
+	 * If the filesystem can use multiple block devices (other than block
+	 * devices that aren't used for encrypted file contents, such as
+	 * external journal devices), and wants to support inline encryption,
+	 * then it must implement this function.  Otherwise it's not needed.
 	 */
 	unsigned int (*get_devices)(
 		struct super_block *sb,
