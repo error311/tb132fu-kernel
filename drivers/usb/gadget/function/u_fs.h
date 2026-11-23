@@ -123,7 +123,15 @@ enum ffs_state {
 	 * also closed but ep0 file exists and so open(2) on ep0 must
 	 * fail).
 	 */
-	FFS_CLOSING
+	FFS_CLOSING,
+
+	/*
+	 * The last closer is retiring the old endpoint dentries and setup
+	 * request. Opens remain busy until it publishes FFS_DEACTIVATED.
+	 * A USB callback can request reset by changing this to FFS_CLOSING;
+	 * the last closer then queues that reset after retirement completes.
+	 */
+	FFS_DEACTIVATING
 };
 
 enum ffs_setup_state {
@@ -176,7 +184,7 @@ struct ffs_data {
 	/* reference counter */
 	refcount_t			ref;
 	/* how many files are opened (EP0 and others) */
-	atomic_t			opened;
+	int				opened;
 
 	/* EP0 state */
 	enum ffs_state			state;
