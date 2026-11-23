@@ -2237,6 +2237,12 @@ retry:
 
 	/* find_lock_lowest_rq locks the rq if found */
 	lowest_rq = find_lock_lowest_rq(next_task, rq);
+	/* Revalidate this push after rq->lock may have been dropped. Named
+	 * stopper/proxy-chain migrations keep their independent helper checks. */
+	if (lowest_rq && next_task != pick_next_pushable_task(rq)) {
+		double_unlock_balance(rq, lowest_rq);
+		lowest_rq = NULL;
+	}
 	if (!lowest_rq) {
 		struct task_struct *task;
 		/*
@@ -2333,6 +2339,7 @@ static void push_rt_tasks(struct rq *rq)
  */
 static int rto_next_cpu(struct root_domain *rd)
 {
+	int this_cpu = smp_processor_id();
 	int next;
 	int cpu;
 
@@ -2358,6 +2365,10 @@ static int rto_next_cpu(struct root_domain *rd)
 		trace_android_rvh_rto_next_cpu(rd->rto_cpu, rd->rto_mask, &cpu);
 
 		rd->rto_cpu = cpu;
+
+		/* Do not send IPI to self */
+		if (cpu == this_cpu)
+			continue;
 
 		if (cpu < nr_cpu_ids)
 			return cpu;

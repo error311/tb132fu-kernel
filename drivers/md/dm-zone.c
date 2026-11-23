@@ -56,24 +56,29 @@ int dm_blk_report_zones(struct gendisk *disk, sector_t sector,
 {
 	struct mapped_device *md = disk->private_data;
 	struct dm_table *map;
-	int srcu_idx, ret;
+	struct dm_table *zone_revalidate_map = READ_ONCE(md->zone_revalidate_map);
+	int srcu_idx, ret = -EIO;
+	bool put_table = false;
 
-	if (!md->zone_revalidate_map) {
-		/* Regular user context */
-		if (dm_suspended_md(md))
-			return -EAGAIN;
-
+	if (!zone_revalidate_map) {
+		/* Regular user context; snapshot the revalidation map once. */
 		map = dm_get_live_table(md, &srcu_idx);
+		put_table = true;
 		if (!map)
-			return -EIO;
+			goto do_put_table;
+		if (dm_suspended_md(md)) {
+			ret = -EAGAIN;
+			goto do_put_table;
+		}
 	} else {
 		/* Zone revalidation during __bind() */
-		map = md->zone_revalidate_map;
+		map = zone_revalidate_map;
 	}
 
 	ret = dm_blk_do_report_zones(md, map, sector, nr_zones, cb, data);
 
-	if (!md->zone_revalidate_map)
+do_put_table:
+	if (put_table)
 		dm_put_live_table(md, srcu_idx);
 
 	return ret;

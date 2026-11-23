@@ -2195,11 +2195,14 @@ decay_va_pool_node(struct vmap_node *vn, bool full_decay)
 	reclaim_list_global(&decay_list);
 }
 
+#define KASAN_RELEASE_BATCH_SIZE 32
+
 static void
 kasan_release_vmalloc_node(struct vmap_node *vn)
 {
 	struct vmap_area *va;
 	unsigned long start, end;
+	unsigned int batch_count = 0;
 
 	start = list_first_entry(&vn->purge_list, struct vmap_area, list)->va_start;
 	end = list_last_entry(&vn->purge_list, struct vmap_area, list)->va_end;
@@ -2209,6 +2212,11 @@ kasan_release_vmalloc_node(struct vmap_node *vn)
 			kasan_release_vmalloc(va->va_start, va->va_end,
 				va->va_start, va->va_end,
 				KASAN_VMALLOC_PAGE_RANGE);
+
+		if (need_resched() || (++batch_count >= KASAN_RELEASE_BATCH_SIZE)) {
+			cond_resched();
+			batch_count = 0;
+		}
 	}
 
 	kasan_release_vmalloc(start, end, start, end, KASAN_VMALLOC_TLB_FLUSH);
@@ -3791,6 +3799,7 @@ void *__vmalloc_node_range_noprof(unsigned long size, unsigned long align,
 	kasan_vmalloc_flags_t kasan_flags = KASAN_VMALLOC_NONE;
 	unsigned long real_size = size;
 	unsigned long real_align = align;
+	unsigned long kasan_size;
 	unsigned int shift = PAGE_SHIFT;
 
 	if (WARN_ON_ONCE(!size))
@@ -3883,7 +3892,17 @@ again:
 	    (gfp_mask & __GFP_SKIP_ZERO))
 		kasan_flags |= KASAN_VMALLOC_INIT;
 	/* KASAN_VMALLOC_PROT_NORMAL already set if required. */
-	area->addr = kasan_unpoison_vmalloc(area->addr, real_size, kasan_flags);
+	kasan_size = get_vm_area_size(area);
+	if ((kasan_flags & KASAN_VMALLOC_INIT) &&
+	    kasan_size > PAGE_ALIGN(real_size)) {
+		/* Later page-rounded vrealloc may expose huge-page padding. */
+		area->addr = kasan_unpoison_vmalloc(area->addr, kasan_size,
+						  kasan_flags);
+		kasan_vrealloc(area->addr, kasan_size, real_size);
+	} else {
+		area->addr = kasan_unpoison_vmalloc(area->addr, real_size,
+						  kasan_flags);
+	}
 
 	/*
 	 * In this function, newly allocated vm_struct has VM_UNINITIALIZED
@@ -4121,11 +4140,14 @@ void *vrealloc_noprof(const void *p, size_t size, gfp_t flags)
 	 * would be a good heuristic for when to shrink the vm_area?
 	 */
 	if (size <= old_size) {
+		/* The donor tracks the owned extent, not the last logical size.
+		 * Regrowth and zeroing may touch an earlier poisoned tail. */
+		kasan_unpoison_vmalloc(p, old_size, KASAN_VMALLOC_PROT_NORMAL |
+				      KASAN_VMALLOC_VM_ALLOC | KASAN_VMALLOC_KEEP_TAG);
 		/* Zero out spare memory. */
 		if (want_init_on_alloc(flags))
 			memset((void *)p + size, 0, old_size - size);
-		kasan_poison_vmalloc(p + size, old_size - size);
-		kasan_unpoison_vmalloc(p, size, KASAN_VMALLOC_PROT_NORMAL);
+		kasan_vrealloc(p, old_size, size);
 		return (void *)p;
 	}
 
@@ -4135,6 +4157,9 @@ void *vrealloc_noprof(const void *p, size_t size, gfp_t flags)
 		return NULL;
 
 	if (p) {
+		/* Allocate first: failure must preserve the old data and tags. */
+		kasan_unpoison_vmalloc(p, old_size, KASAN_VMALLOC_PROT_NORMAL |
+				      KASAN_VMALLOC_VM_ALLOC | KASAN_VMALLOC_KEEP_TAG);
 		memcpy(n, p, old_size);
 		vfree(p);
 	}
@@ -4811,9 +4836,7 @@ retry:
 	 * With hardware tag-based KASAN, marking is skipped for
 	 * non-VM_ALLOC mappings, see __kasan_unpoison_vmalloc().
 	 */
-	for (area = 0; area < nr_vms; area++)
-		vms[area]->addr = kasan_unpoison_vmalloc(vms[area]->addr,
-				vms[area]->size, KASAN_VMALLOC_PROT_NORMAL);
+	kasan_unpoison_vmap_areas(vms, nr_vms, KASAN_VMALLOC_PROT_NORMAL);
 
 	kfree(vas);
 	return vms;
