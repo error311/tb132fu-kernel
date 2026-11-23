@@ -62,6 +62,8 @@ static inline void hyp_reqs_smccc_encode(unsigned long ret, struct kvm_cpu_conte
 	WARN_ON((req->type != KVM_HYP_REQ_TYPE_MEM) && ((req->type != KVM_HYP_LAST_REQ)));
 	req->type = KVM_HYP_LAST_REQ;
 }
+/* Number of implemented GICv3 LRs. Used by flush_hyp_vcpu(). */
+unsigned int hyp_gicv3_nr_lr;
 
 void __kvm_hyp_host_forward_smc(struct kvm_cpu_context *host_ctxt);
 
@@ -563,7 +565,7 @@ static void flush_hyp_vgic_state(struct pkvm_hyp_vcpu *hyp_vcpu)
 	host_cpu_if	= &host_vcpu->arch.vgic_cpu.vgic_v3;
 	hyp_cpu_if	= &hyp_vcpu->vcpu.arch.vgic_cpu.vgic_v3;
 
-	max_lrs		= (read_gicreg(ICH_VTR_EL2) & 0xf) + 1;
+	max_lrs		= hyp_gicv3_nr_lr;
 	used_lrs	= READ_ONCE(host_cpu_if->used_lrs);
 	used_lrs	= min(used_lrs, max_lrs);
 
@@ -796,6 +798,9 @@ static void flush_hyp_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
 	u8 esr_ec;
 
 	fpsimd_sve_flush();
+
+	/* A guest context must not be mistaken for a running host context. */
+	hyp_vcpu->vcpu.arch.ctxt.__hyp_running_vcpu = NULL;
 
 	/*
 	 * If we deal with a non-protected guest and the state is potentially
