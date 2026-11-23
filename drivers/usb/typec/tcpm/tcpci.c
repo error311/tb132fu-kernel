@@ -817,8 +817,8 @@ process_status:
 		}
 
 		ret = regmap_read(tcpci->regmap, TCPC_RX_BUF_FRAME_TYPE, &rx_type);
-		if (ret)
-			return ret;
+		if (ret < 0)
+			goto fault;
 
 		/* Read complete, clear RX status alert bit */
 		ret = tcpci_write16(tcpci, TCPC_ALERT, TCPC_ALERT_RX_STATUS);
