@@ -94,9 +94,8 @@ static int tb132fu_ccu_route_add(struct tb132fu_ccu_routes *routes,
 	pdev->platform_dma_mask = DMA_BIT_MASK(34);
 	pdev->dev.dma_mask = &pdev->platform_dma_mask;
 	pdev->dev.coherent_dma_mask = DMA_BIT_MASK(34);
-	pdev->driver_override = kstrdup("tb132fu-ccu-route", GFP_KERNEL);
-	if (!pdev->driver_override) {
-		ret = -ENOMEM;
+	ret = device_set_driver_override(&pdev->dev, "tb132fu-ccu-route");
+	if (ret) {
 		goto fail_put;
 	}
 	ret = mtk_iommu_tb132fu_ccu_route_authorize(&pdev->dev,
