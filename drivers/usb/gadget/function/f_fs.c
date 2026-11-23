@@ -730,6 +730,7 @@ static __poll_t ffs_ep0_poll(struct file *file, poll_table *wait)
 		break;
 
 	case FFS_CLOSING:
+	case FFS_DEACTIVATING:
 		break;
 	case FFS_DEACTIVATED:
 		break;
