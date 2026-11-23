@@ -1565,20 +1565,24 @@ static inline void gic_cpu_pm_init(void) { }
 #endif /* CONFIG_CPU_PM */
 
 #ifdef CONFIG_PM
-static int gic_v3_suspend(void)
+static int gic_v3_suspend(void *data)
 {
 	int ret = 0;
 	trace_android_vh_gic_v3_suspend(&gic_data, &ret);
 	return ret;
 }
 
-static struct syscore_ops gic_syscore_ops = {
+static const struct syscore_ops gic_syscore_ops = {
 	.suspend = gic_v3_suspend,
+};
+
+static struct syscore gic_syscore = {
+	.ops = &gic_syscore_ops,
 };
 
 static void gic_syscore_init(void)
 {
-	register_syscore_ops(&gic_syscore_ops);
+	register_syscore(&gic_syscore);
 }
 
 #else
