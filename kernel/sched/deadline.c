@@ -2685,7 +2685,7 @@ static struct task_struct *pick_next_pushable_dl_task(struct rq *rq)
 		next_node = rb_next(next_node);
 	}
 
-	if (!p)
+	if (!next_node)
 		return NULL;
 
 	WARN_ON_ONCE(rq->cpu != task_cpu(p));
@@ -2830,6 +2830,15 @@ retry:
 
 	/* Will lock the rq it'll find */
 	later_rq = find_lock_later_rq(next_task, rq);
+	/*
+	 * Finding the destination may drop rq->lock. Recheck the pushable
+	 * head while both runqueues are locked, without imposing this test
+	 * on the named stopper or offline-migration users of that helper.
+	 */
+	if (later_rq && next_task != pick_next_pushable_dl_task(rq)) {
+		double_unlock_balance(rq, later_rq);
+		later_rq = NULL;
+	}
 	if (!later_rq) {
 		struct task_struct *task;
 
@@ -3323,6 +3332,9 @@ void sched_dl_do_global(void)
 	if (global_rt_runtime() != RUNTIME_INF)
 		new_bw = to_ratio(global_rt_period(), global_rt_runtime());
 
+	for_each_possible_cpu(cpu)
+		init_dl_rq_bw_ratio(&cpu_rq(cpu)->dl);
+
 	for_each_possible_cpu(cpu) {
 		rcu_read_lock_sched();
 
@@ -3338,7 +3350,6 @@ void sched_dl_do_global(void)
 		raw_spin_unlock_irqrestore(&dl_b->lock, flags);
 
 		rcu_read_unlock_sched();
-		init_dl_rq_bw_ratio(&cpu_rq(cpu)->dl);
 	}
 }
 
