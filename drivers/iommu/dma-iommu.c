@@ -1701,7 +1701,7 @@ int iommu_dma_free_checked(struct device *dev, size_t size, void *cpu_addr,
 				       sync, owner);
 	if (ret)
 		return ret;
-	trace_dma_free(dev, cpu_addr, handle, size, attrs);
+	trace_dma_free(dev, cpu_addr, handle, size, DMA_BIDIRECTIONAL, attrs);
 	debug_dma_free_coherent(dev, size, cpu_addr, handle);
 	__iommu_dma_free(dev, size, cpu_addr);
 	return 0;
