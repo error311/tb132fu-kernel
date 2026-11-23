@@ -2399,7 +2399,7 @@ static int charge_source_event(struct notifier_block *notifier,
  struct power_supply *psy = data;
 
  if (event != PSY_EVENT_PROP_CHANGED || !psy ||
-     psy->of_node != c->source_node || READ_ONCE(c->stopping) || READ_ONCE(p->dead))
+     psy->dev.of_node != c->source_node || READ_ONCE(c->stopping) || READ_ONCE(p->dead))
   return NOTIFY_DONE;
  atomic64_inc(&c->source_events);
  if (!READ_ONCE(c->auto_enabled) && READ_ONCE(c->retirement) == TB132FU_RETIRE_NONE)
