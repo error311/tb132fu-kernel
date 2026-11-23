@@ -3407,7 +3407,7 @@ static struct its_device *its_create_device(struct its_node *its, u32 dev_id,
 	 * Also honor the ITS's own EID limit.
 	 */
 	id_bits = FIELD_GET(GITS_TYPER_IDBITS, its->typer) + 1;
-	nvecs = min_t(unsigned int, nvecs, BIT(id_bits));
+	nvecs = min_t(u64, nvecs, BIT_ULL(id_bits));
 	nr_ites = max(2, nvecs);
 	sz = nr_ites * (FIELD_GET(GITS_TYPER_ITT_ENTRY_SIZE, its->typer) + 1);
 	sz = max(sz, ITS_ITT_ALIGN) + ITS_ITT_ALIGN - 1;
@@ -4992,9 +4992,23 @@ void its_restore_enable(void)
 }
 EXPORT_SYMBOL_GPL(its_restore_enable);
 
-static struct syscore_ops its_syscore_ops = {
-	.suspend = its_save_disable,
-	.resume = its_restore_enable,
+static int its_syscore_suspend(void *data)
+{
+	return its_save_disable();
+}
+
+static void its_syscore_resume(void *data)
+{
+	its_restore_enable();
+}
+
+static const struct syscore_ops its_syscore_ops = {
+	.suspend = its_syscore_suspend,
+	.resume = its_syscore_resume,
+};
+
+static struct syscore its_syscore = {
+	.ops = &its_syscore_ops,
 };
 
 static void __init __iomem *its_map_one(struct resource *res, int *err)
@@ -5774,7 +5788,7 @@ int __init its_init(struct fwnode_handle *handle, struct rdists *rdists,
 		}
 	}
 
-	register_syscore_ops(&its_syscore_ops);
+	register_syscore(&its_syscore);
 
 	return 0;
 }

@@ -21,6 +21,7 @@
 
 struct kvm_ptdump_guest_state {
 	struct kvm		*kvm;
+	pkvm_handle_t		handle;
 	struct ptdump_pg_state	parser_state;
 	struct addr_marker	ipa_marker[MARKERS_LEN];
 	struct ptdump_pg_level	level[KVM_PGTABLE_MAX_LEVELS];
@@ -106,28 +107,68 @@ static int kvm_ptdump_build_levels(struct ptdump_pg_level *level, u32 start_lvl)
 	return 0;
 }
 
-#define PKVM_HANDLE(kvm) ((kvm) != NULL ? (kvm)->arch.pkvm.handle : 0)
-
-static u32 ptdump_get_ranges(struct kvm *kvm)
+/* NULL deliberately selects the protected host. A guest's unpublished zero
+ * handle must never be interpreted as that host context. */
+static int ptdump_get_config(struct kvm *kvm, u32 *ia_bits, s8 *start_level,
+			     pkvm_handle_t *handle)
 {
-	if (!is_protected_kvm_enabled())
-		return kvm->arch.mmu.pgt->ia_bits;
-	return kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm), PKVM_PTDUMP_GET_RANGE);
-}
+	long ranges, level;
 
-static s8 ptdump_get_level(struct kvm *kvm)
-{
-	if (!is_protected_kvm_enabled())
-		return kvm->arch.mmu.pgt->start_level;
-	return kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm), PKVM_PTDUMP_GET_LEVEL);
+	*handle = 0;
+	if (is_protected_kvm_enabled()) {
+		if (kvm) {
+			*handle = READ_ONCE(kvm->arch.pkvm.handle);
+			if (!*handle)
+				return -ENOENT;
+		}
+		/* EL2 holds its VM reference for each immutable config query. */
+		ranges = kvm_call_hyp_nvhe(__pkvm_ptdump, *handle,
+					 PKVM_PTDUMP_GET_RANGE);
+		if (ranges < 0)
+			return ranges == -EINVAL ? -ENOENT :
+			       (ranges >= -MAX_ERRNO ? (int)ranges : -EINVAL);
+		level = kvm_call_hyp_nvhe(__pkvm_ptdump, *handle,
+					PKVM_PTDUMP_GET_LEVEL);
+		if (level < KVM_PGTABLE_FIRST_LEVEL)
+			return level == -EINVAL ? -ENOENT :
+			       (level >= -MAX_ERRNO ? (int)level : -EINVAL);
+	} else {
+		struct kvm_s2_mmu *mmu;
+
+		if (!kvm)
+			return -EINVAL;
+		mmu = &kvm->arch.mmu;
+		guard(read_lock)(&kvm->mmu_lock);
+		if (!mmu->pgt)
+			return -ENOENT;
+		ranges = mmu->pgt->ia_bits;
+		level = mmu->pgt->start_level;
+	}
+
+	/* Check full-width HVC results before narrowing or computing BIT(). */
+	if (ranges <= 0 || ranges >= BITS_PER_LONG ||
+	    level < KVM_PGTABLE_FIRST_LEVEL || level > KVM_PGTABLE_LAST_LEVEL)
+		return -EINVAL;
+	*ia_bits = ranges;
+	*start_level = level;
+	return 0;
 }
 
 static struct kvm_ptdump_guest_state *kvm_ptdump_parser_create(struct kvm *kvm)
 {
 	struct kvm_ptdump_guest_state *st;
+	u32 ia_bits;
+	s8 start_level;
+	pkvm_handle_t handle;
 	int ret;
-	u32 ia_bits = ptdump_get_ranges(kvm);
-	s8 start_level = ptdump_get_level(kvm);
+	/* Snapshot ordinary PGT metadata under mmu_lock, or use the protected
+	 * EL2 owner. The actual dump rechecks backing/handle lifetime. */
+	ret = ptdump_get_config(kvm, &ia_bits, &start_level, &handle);
+	if (ret)
+		return ERR_PTR(ret);
+	/* This existing formatter has entries only for nonnegative levels. */
+	if (start_level < 0 || start_level >= KVM_PGTABLE_LAST_LEVEL)
+		return ERR_PTR(-EINVAL);
 
 	st = kzalloc(sizeof(struct kvm_ptdump_guest_state), GFP_KERNEL_ACCOUNT);
 	if (!st)
@@ -144,6 +185,7 @@ static struct kvm_ptdump_guest_state *kvm_ptdump_parser_create(struct kvm *kvm)
 	st->range[0].end		= BIT(ia_bits);
 
 	st->kvm				= kvm;
+	st->handle			= handle;
 	st->parser_state = (struct ptdump_pg_state) {
 		.marker		= &st->ipa_marker[0],
 		.level		= -1,
@@ -170,9 +212,11 @@ static int kvm_ptdump_guest_show(struct seq_file *m, void *unused)
 
 	parser_state->seq = m;
 
-	write_lock(&kvm->mmu_lock);
+	guard(write_lock)(&kvm->mmu_lock);
+	if (!mmu->pgt)
+		return 0;
+
 	ret = kvm_pgtable_walk(mmu->pgt, 0, BIT(mmu->pgt->ia_bits), &walker);
-	write_unlock(&kvm->mmu_lock);
 
 	return ret;
 }
@@ -223,7 +267,16 @@ static const struct file_operations kvm_ptdump_guest_fops = {
 static int kvm_pgtable_range_show(struct seq_file *m, void *unused)
 {
 	struct kvm *kvm = m->private;
-	u32 ia_bits = ptdump_get_ranges(kvm);
+	u32 ia_bits;
+	s8 start_level;
+	pkvm_handle_t handle;
+	int ret;
+
+	ret = ptdump_get_config(kvm, &ia_bits, &start_level, &handle);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return ret;
 
 	seq_printf(m, "%2u\n", ia_bits);
 	return 0;
@@ -232,7 +285,16 @@ static int kvm_pgtable_range_show(struct seq_file *m, void *unused)
 static int kvm_pgtable_levels_show(struct seq_file *m, void *unused)
 {
 	struct kvm *kvm = m->private;
-	s8 start_level = ptdump_get_level(kvm);
+	u32 ia_bits;
+	s8 start_level;
+	pkvm_handle_t handle;
+	int ret;
+
+	ret = ptdump_get_config(kvm, &ia_bits, &start_level, &handle);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return ret;
 
 	seq_printf(m, "%1d\n", KVM_PGTABLE_MAX_LEVELS - start_level);
 	return 0;
@@ -354,8 +416,11 @@ static int pkvm_ptdump_show(struct seq_file *m, void *unused)
 	parser_state->level = -1;
 	parser_state->start_address = 0;
 
+	if (kvm && !st->handle)
+		return -ENOENT;
+
 retry_dump:
-	ret = kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm),
+	ret = kvm_call_hyp_nvhe(__pkvm_ptdump, st->handle,
 				PKVM_PTDUMP_WALK_RANGE, st->log_pages);
 	if (ret == -ENOMEM) {
 		ret = pkvm_ptdump_alloc_page(&st->log_pages, &num_pages);
@@ -403,12 +468,15 @@ static int pkvm_ptdump_guest_open(struct inode *m, struct file *file)
 		goto err_with_kvm_ref;
 	}
 
-	pkvm_ptdump_alloc_page(&st->log_pages, NULL);
+	ret = pkvm_ptdump_alloc_page(&st->log_pages, NULL);
+	if (ret)
+		goto err_with_state;
 
 	ret = single_open(file, pkvm_ptdump_show, st);
 	if (!ret)
 		return 0;
 
+err_with_state:
 	pkvm_ptdump_free_pages(st->log_pages);
 	kfree(st);
 err_with_kvm_ref:
@@ -476,13 +544,19 @@ static int kvm_ptdump_host_open(struct inode *m, struct file *file)
 	if (IS_ERR(st))
 		return PTR_ERR(st);
 
-	for (int i = 0; i < MAX_LOG_PAGES; i++)
-		pkvm_ptdump_alloc_page(&st->log_pages, NULL);
+	ret = pkvm_ptdump_alloc_page(&st->log_pages, NULL);
+	if (ret)
+		goto err_with_state;
+	/* Further preallocation is optional; the read path can grow the list. */
+	for (int i = 1; i < MAX_LOG_PAGES; i++)
+		if (pkvm_ptdump_alloc_page(&st->log_pages, NULL))
+			break;
 
 	ret = single_open(file, pkvm_ptdump_show, st);
 	if (!ret)
 		return 0;
 
+err_with_state:
 	pkvm_ptdump_free_pages(st->log_pages);
 	kfree(st);
 	return ret;
