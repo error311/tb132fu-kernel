@@ -649,7 +649,7 @@ struct hci_dev {
 				     __u8 **vnd_data);
 	u8 (*classify_pkt_type)(struct hci_dev *hdev, struct sk_buff *skb);
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, struct mutex *mgmt_pending_lock);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);

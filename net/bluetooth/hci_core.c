@@ -30,6 +30,7 @@
 #include <linux/debugfs.h>
 #include <linux/crypto.h>
 #include <linux/kcov.h>
+#include <linux/overflow.h>
 #include <linux/property.h>
 #include <linux/suspend.h>
 #include <linux/wait.h>
@@ -2427,17 +2428,23 @@ static int hci_suspend_notifier(struct notifier_block *nb, unsigned long action,
 struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
 {
 	struct hci_dev *hdev;
-	unsigned int alloc_size;
+	size_t alloc_size, mutex_offset;
 
-	alloc_size = sizeof(*hdev);
-	if (sizeof_priv) {
-		/* Fixme: May need ALIGN-ment? */
-		alloc_size += sizeof_priv;
-	}
+	if (sizeof_priv < 0 ||
+	    check_add_overflow(sizeof(*hdev), (size_t)sizeof_priv, &alloc_size))
+		return NULL;
+	mutex_offset = ALIGN(alloc_size, __alignof__(struct mutex));
+	if (mutex_offset < alloc_size ||
+	    check_add_overflow(mutex_offset, sizeof(struct mutex), &alloc_size))
+		return NULL;
 
 	hdev = kzalloc(alloc_size, GFP_KERNEL);
 	if (!hdev)
 		return NULL;
+
+	/* Preserve hci_get_priv() and own the lock in the same allocation. */
+	hdev->mgmt_pending_lock = (void *)((char *)hdev + mutex_offset);
+	mutex_init(hdev->mgmt_pending_lock);
 
 	hdev->pkt_type  = (HCI_DM1 | HCI_DH1 | HCI_HV1);
 	hdev->esco_type = (ESCO_HV1);
