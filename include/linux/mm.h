@@ -27,6 +27,7 @@
 #include <linux/overflow.h>
 #include <linux/sizes.h>
 #include <linux/sched.h>
+#include <linux/sched/mm.h>
 #include <linux/pgtable.h>
 #include <linux/pgsize_migration_inline.h>
 #include <linux/kasan.h>
@@ -752,6 +753,9 @@ static inline bool vma_seqcount_is_write_locked(unsigned int vma_seq,
  * different mm before we lock it.
  * Returns the vma on success, NULL on failure to lock and EAGAIN if vma got
  * detached.
+ *
+ * The VMA cannot be reused after a failed lock: the foreign-mm path drops
+ * and reacquires RCU before returning, so the old VMA can have been freed.
  */
 static inline struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 						    struct vm_area_struct *vma)
@@ -785,6 +789,20 @@ static inline struct vm_area_struct *vma_start_read(struct mm_struct *mm,
 	}
 
 	rwsem_acquire_read(&vma->vmlock_dep_map, 0, 1, _RET_IP_);
+
+	/* Pin a recycled VMA's actual owner through the last-reference wakeup. */
+	if (unlikely(vma->vm_mm != mm)) {
+		struct mm_struct *other_mm = vma->vm_mm;
+
+		/* The VMA reference keeps other_mm alive until mmgrab(). */
+		rcu_read_unlock();
+		mmgrab(other_mm);
+		vma_refcount_put(vma);
+		mmdrop(other_mm);
+		rcu_read_lock();
+		return NULL;
+	}
+
 	/*
 	 * False unlocked result is impossible because a write lock sets
 	 * vma->vm_lock_seq under vma->vm_refcnt protection and mm->mm_lock_seq
