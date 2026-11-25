@@ -9787,13 +9787,18 @@ static int tb132fu_dip_sample_detail(struct mtk_smi_larb **larb,
 		void __iomem *spm, struct tb132fu_dip_idle_result *r, bool *lock_busy)
 {
 	unsigned int i, j, locked = 0;
-	u32 first, second;
+	u32 first = 0, second = 0;
+	const char *refusal = NULL;
+	unsigned int detail = 0;
+	int observed = 0, expected = 0;
 	int ret = -EBUSY;
 
 	if (lock_busy)
 		*lock_busy = false;
 	for (j = 0; j < 2; j++) {
 		if (!mutex_trylock(&larb[j]->smi.pd_lock)) {
+			refusal = "larb-lock";
+			detail = j;
 			if (lock_busy)
 				*lock_busy = true;
 			goto out;
@@ -9803,20 +9808,34 @@ static int tb132fu_dip_sample_detail(struct mtk_smi_larb **larb,
 	first = readl(spm + 0x16c);
 	second = readl(spm + 0x170);
 	if ((first & second & (TB132FU_DIP_POWER | TB132FU_DIP_FLOORS)) !=
-	    (TB132FU_DIP_POWER | TB132FU_DIP_FLOORS))
+	    (TB132FU_DIP_POWER | TB132FU_DIP_FLOORS)) {
+		refusal = "power-mask";
 		goto out;
-	for (i = 0; i < 8; i++)
-		if (atomic_read(&smi[i]->ref_count) != r->refs[0][i] + 1)
+	}
+	for (i = 0; i < 8; i++) {
+		observed = atomic_read(&smi[i]->ref_count);
+		expected = r->refs[0][i] + 1;
+		if (observed != expected) {
+			refusal = "reference-snapshot";
+			detail = i;
 			goto out;
+		}
+	}
 	for (j = 0; j < 2; j++) {
-		if (!tb132fu_l11_cache_matches(state[j], true))
+		if (!tb132fu_l11_cache_matches(state[j], true)) {
+			refusal = "bank-cache";
+			detail = j;
 			goto out;
+		}
 		/* Both real power gates and each larb's SCP/dummy clocks are held. */
 		for (i = 0; i < 2; i++) {
 			struct clk_hw *hw = __clk_get_hw(larb[j]->smi.clks[i]);
 
-			if (!hw || !clk_hw_is_prepared(hw) || !clk_hw_is_enabled(hw))
+			if (!hw || !clk_hw_is_prepared(hw) || !clk_hw_is_enabled(hw)) {
+				refusal = "required-clock";
+				detail = j * 2 + i;
 				goto out;
+			}
 		}
 	}
 	ret = 0;
@@ -9842,6 +9861,13 @@ static int tb132fu_dip_sample_detail(struct mtk_smi_larb **larb,
 out:
 	while (locked)
 		mutex_unlock(&larb[--locked]->smi.pd_lock);
+	/* Report only values read by the admitted path above. In particular,
+	 * a lock or power refusal must not cause new larb/register reads.
+	 */
+	if (refusal)
+		dev_notice_ratelimited(larb[0]->smi.dev,
+			"DIP idle refusal stage=%s node=%u observed=%d expected=%d power=%x/%x ret=%d\n",
+			refusal, detail, observed, expected, first, second, ret);
 	return ret;
 }
 
@@ -11946,11 +11972,17 @@ preflight:
 unwind:
 	while (h->acquired) {
 		rc = mtk_smi_bus_enable(owner[4 * --h->acquired], false);
+		dev_notice(img, "IMG startup inverse branch=%u result=%d first_error=%d\n",
+			h->acquired, rc, ret);
 		if (rc && !ret) ret = rc;
 	}
 	for (i = 0; i < 8; i++) {
 		before = atomic_read(&h->smi[i]->ref_count);
-		if (before != baseline[i]) uncertain = true;
+		if (before != baseline[i]) {
+			dev_notice(img, "IMG startup inverse count node=%u observed=%d baseline=%d\n",
+				i, before, baseline[i]);
+			uncertain = true;
+		}
 	}
 	if (uncertain) { h->poisoned = true; *out = tb132fu_img_active = h; goto retain; }
 	tb132fu_img_active = NULL;
