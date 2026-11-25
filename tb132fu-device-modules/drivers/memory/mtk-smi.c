@@ -9720,6 +9720,19 @@ EXPORT_SYMBOL_GPL(mtk_smi_tb132fu_camera_larb_disable);
 #define TB132FU_DIP_POWER (BIT(12) | BIT(13))
 #define TB132FU_DIP_FLOORS (BIT(19) | BIT(20))
 #define TB132FU_DIP_PORTS 29
+#define TB132FU_IMG_COMMON_FLOOR 2
+
+/* Each MM provider owns two recursive bootstrap larb gets. IMG's two
+ * IOMMU pins exclude provider PM preparation/parking until retirement.
+ * Other clients may change the excess shared references; their snapshot
+ * is not an ownership ledger for this IMG handle.
+ */
+static bool tb132fu_img_ref_valid(unsigned int node, int refs, bool held)
+{
+	if (node == 0 || node == 4)
+		return refs == (held ? 1 : 0);
+	return refs >= TB132FU_IMG_COMMON_FLOOR + (held ? 1 : 0);
+}
 
 struct tb132fu_dip_idle_result {
 	bool used;
@@ -9784,7 +9797,8 @@ ssize_t mtk_smi_tb132fu_dip_idle_show(struct device *dev, char *buf)
 /* Caller retains every device owner. No acquired pd_lock leaves this helper. */
 static int tb132fu_dip_sample_detail(struct mtk_smi_larb **larb,
 		struct mtk_smi_larb_iommu **state, struct mtk_smi **smi,
-		void __iomem *spm, struct tb132fu_dip_idle_result *r, bool *lock_busy)
+		void __iomem *spm, struct tb132fu_dip_idle_result *r,
+		bool runtime_img, bool *lock_busy)
 {
 	unsigned int i, j, locked = 0;
 	u32 first = 0, second = 0;
@@ -9814,9 +9828,11 @@ static int tb132fu_dip_sample_detail(struct mtk_smi_larb **larb,
 	}
 	for (i = 0; i < 8; i++) {
 		observed = atomic_read(&smi[i]->ref_count);
-		expected = r->refs[0][i] + 1;
-		if (observed != expected) {
-			refusal = "reference-snapshot";
+		expected = runtime_img ? (i == 0 || i == 4 ? 1 :
+			TB132FU_IMG_COMMON_FLOOR + 1) : r->refs[0][i] + 1;
+		if (runtime_img ? !tb132fu_img_ref_valid(i, observed, true) :
+		    observed != expected) {
+			refusal = runtime_img ? "reference-floor" : "reference-snapshot";
 			detail = i;
 			goto out;
 		}
@@ -9875,7 +9891,7 @@ static int tb132fu_dip_sample(struct mtk_smi_larb **larb,
 		struct mtk_smi_larb_iommu **state, struct mtk_smi **smi,
 		void __iomem *spm, struct tb132fu_dip_idle_result *r)
 {
-	return tb132fu_dip_sample_detail(larb, state, smi, spm, r, NULL);
+	return tb132fu_dip_sample_detail(larb, state, smi, spm, r, false, NULL);
 }
 
 /* Read-only validation of the exact enabled MM1 client paired with larb9. */
@@ -11732,10 +11748,13 @@ static int tb132fu_img_check_full(struct device *img,
 		return -ESTALE;
 	for (i = 0; i < 8; i++) {
 		refs = atomic_read(&h->smi[i]->ref_count);
-		if (i == 0 || i == 4 ? refs != 1 : refs < 2)
+		if (!tb132fu_img_ref_valid(i, refs, true)) {
+			dev_notice_ratelimited(img, "IMG reference admission node=%u observed=%d held=1\n",
+				i, refs);
 			return -EBUSY;
-		/* Main common floors may be shared with an independently held CAM
-		 * lifetime. The diagnostic's expected +1 is this handle's own hold.
+		}
+		/* Keep the observation for reports. Other clients' shared excess
+		 * is not part of this handle's acquired/retired reference ledger.
 		 */
 		h->sample.refs[0][i] = refs - 1;
 	}
@@ -11746,7 +11765,7 @@ static int tb132fu_img_check_full(struct device *img,
 	}
 	if (idle) {
 		ret = tb132fu_dip_sample_detail(h->larb, h->state, h->smi, h->spm,
-				&h->sample, lock_busy);
+				&h->sample, true, lock_busy);
 		if (stat_busy && ret == -EIO)
 			*stat_busy = tb132fu_dip_stat_only_busy(&h->sample);
 		/* -EBUSY exits before the sampler refreshes these counters. */
@@ -11945,7 +11964,7 @@ int mtk_smi_tb132fu_img_hold(struct device *img, struct mtk_smi_tb132fu_img_hand
 		pd_locked++;
 		baseline[i] = atomic_read(&h->smi[i]->ref_count);
 		if (baseline[i] < 0 || baseline[i] >= INT_MAX - 2 ||
-		    (i == 0 || i == 4 ? baseline[i] != 0 : baseline[i] <= 0)) goto preflight;
+		    !tb132fu_img_ref_valid(i, baseline[i], false)) goto preflight;
 	}
 	ret = -ESTALE;
 	for (j = 0; j < 2; j++)
@@ -11971,13 +11990,36 @@ preflight:
 		if (ret) goto unwind;
 		h->acquired++;
 	}
-	for (i = 0; i < 8; i++)
-		if (atomic_read(&h->smi[i]->ref_count) != baseline[i] + 1) {
-			ret = -EBUSY; goto unwind;
+	for (i = 0; i < 8; i++) {
+		before = atomic_read(&h->smi[i]->ref_count);
+		if (!tb132fu_img_ref_valid(i, before, true)) {
+			dev_err(img, "IMG startup reference node=%u observed=%d; suppliers retained\n",
+				i, before);
+			ret = -EBUSY;
+			h->poisoned = true;
+			*out = tb132fu_img_active = h;
+			goto retain;
 		}
+	}
 	tb132fu_img_active = h;
-	ret = tb132fu_img_check(img, h, true);
-	if (ret) goto unwind;
+	for (i = 0; i < 8; i++) {
+		bool lock_busy = false;
+
+		ret = tb132fu_img_check_full(img, h, true, NULL, &lock_busy);
+		if (!ret || ret != -EBUSY || !lock_busy || i == 7)
+			break;
+		/* Observe the same powered lease again; never repeat its gets. */
+		usleep_range(1000, 2000);
+	}
+	if (ret) {
+		/* Neither contention nor a failed hardware sample proves idle.
+		 * Retain all suppliers/backing rather than gate uncertain DMA.
+		 */
+		h->poisoned = true;
+		*out = h;
+		dev_err(img, "IMG startup idle unproved result=%d; suppliers retained\n", ret);
+		goto retain;
+	}
 	while (locked) device_unlock(owner[--locked]);
 	*out = h;
 	goto done;
@@ -11996,9 +12038,9 @@ unwind:
 	}
 	for (i = 0; i < 8; i++) {
 		before = atomic_read(&h->smi[i]->ref_count);
-		if (before != baseline[i]) {
-			dev_notice(img, "IMG startup inverse count node=%u observed=%d baseline=%d\n",
-				i, before, baseline[i]);
+		if (!tb132fu_img_ref_valid(i, before, false)) {
+			dev_notice(img, "IMG startup inverse count node=%u observed=%d held=0\n",
+				i, before);
 			uncertain = true;
 		}
 	}
@@ -12007,7 +12049,14 @@ unwind:
 fail:
 	while (h->pins) {
 		rc = mtk_iommu_tb132fu_camera_put(owner[10 + h->pins - 1]);
-		if (rc) { ret = rc; h->poisoned = true; *out = tb132fu_img_active = h; goto retain; }
+		if (rc) {
+			dev_err(img, "IMG startup pin inverse index=%u first_error=%d inverse_error=%d\n",
+				h->pins - 1, ret, rc);
+			ret = ret ?: rc;
+			h->poisoned = true;
+			*out = tb132fu_img_active = h;
+			goto retain;
+		}
 		h->pins--;
 	}
 	if (h->spm) iounmap(h->spm);
@@ -12016,7 +12065,7 @@ fail:
 	goto done;
 retain:
 	while (locked) device_unlock(owner[--locked]);
-	dev_err(img, "IMG supplier rollback uncertain; retained owners/pins\n");
+	dev_err(img, "IMG lifetime uncertain; retained owners/pins\n");
 done:
 	mutex_unlock(&tb132fu_l9_power_lock);
 	return ret;
@@ -12118,7 +12167,7 @@ int mtk_smi_tb132fu_img_put_classified(struct device *img,
 {
 	struct mtk_smi_tb132fu_img_handle *h;
 	unsigned int i, locked = 0;
-	int before[8], ret = -ESTALE, rc;
+	int ret = -ESTALE, rc;
 
 	if (retryable) *retryable = false;
 	if (!handle || !*handle) return -EINVAL;
@@ -12142,7 +12191,6 @@ int mtk_smi_tb132fu_img_put_classified(struct device *img,
 	}
 	ret = tb132fu_img_check_full(img, h, true, NULL, retryable);
 	if (ret) goto out;
-	for (i = 0; i < 8; i++) before[i] = atomic_read(&h->smi[i]->ref_count);
 	while (h->acquired) {
 		/* A failing inverse may already have changed supplier refs. Never
 		 * retry it, drop its tracking, or continue dropping other owners. */
@@ -12151,7 +12199,8 @@ int mtk_smi_tb132fu_img_put_classified(struct device *img,
 		h->acquired--;
 	}
 	for (i = 0; i < 8; i++)
-		if (atomic_read(&h->smi[i]->ref_count) != before[i] - 1) h->poisoned = true;
+		if (!tb132fu_img_ref_valid(i, atomic_read(&h->smi[i]->ref_count), false))
+			h->poisoned = true;
 	if (h->poisoned) { ret = -EIO; goto out; }
 	while (h->pins) {
 		rc = mtk_iommu_tb132fu_camera_put(h->owner[10 + h->pins - 1]);
