@@ -11955,7 +11955,19 @@ preflight:
 	while (pd_locked) mutex_unlock(&h->smi[--pd_locked]->pd_lock);
 	if (ret) goto fail;
 	for (j = 0; j < 2; j++) {
-		ret = mtk_smi_bus_enable(owner[4 * j], true);
+		ret = mtk_smi_tb132fu_larb_enable_checked(owner[4 * j], &rc);
+		if (rc) {
+			/* A failed get may have retained part of its supplier tree.
+			 * Keep prior successful branches and all pins too: another
+			 * inverse cannot establish what the failed branch still owns.
+			 */
+			dev_err(img, "IMG startup get branch=%u first_error=%d inverse_error=%d; suppliers retained\n",
+				j, ret, rc);
+			ret = ret ?: rc;
+			h->poisoned = true;
+			*out = tb132fu_img_active = h;
+			goto retain;
+		}
 		if (ret) goto unwind;
 		h->acquired++;
 	}
@@ -11971,10 +11983,16 @@ preflight:
 	goto done;
 unwind:
 	while (h->acquired) {
-		rc = mtk_smi_bus_enable(owner[4 * --h->acquired], false);
+		rc = mtk_smi_bus_enable(owner[4 * (h->acquired - 1)], false);
 		dev_notice(img, "IMG startup inverse branch=%u result=%d first_error=%d\n",
-			h->acquired, rc, ret);
-		if (rc && !ret) ret = rc;
+			h->acquired - 1, rc, ret);
+		if (rc) {
+			ret = ret ?: rc;
+			h->poisoned = true;
+			*out = tb132fu_img_active = h;
+			goto retain;
+		}
+		h->acquired--;
 	}
 	for (i = 0; i < 8; i++) {
 		before = atomic_read(&h->smi[i]->ref_count);
