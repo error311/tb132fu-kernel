@@ -168,6 +168,13 @@ int mtk_vidle_force_power_ctrl_by_cpu(bool power_on)
 {
 	int ret = 0;
 
+	/* Platforms without DPC need no extra vote before normal DRM shutdown.
+	 * A partial provider is still an error; preserve real keep failures below.
+	 */
+	if (disp_dpc_driver.dpc_vidle_power_keep == NULL &&
+		disp_dpc_driver.dpc_vidle_power_release == NULL)
+		return 0;
+
 	if (disp_dpc_driver.dpc_vidle_power_keep == NULL ||
 		disp_dpc_driver.dpc_vidle_power_release == NULL) {
 		return -1;
