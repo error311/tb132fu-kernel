@@ -10350,6 +10350,21 @@ static bool tb132fu_camera_idle_used;
 static const int tb132fu_camera_increments[] = {
 	1, 1, 1, 1, 1, 5, 1, 1, 9, 9, 9, 1, 1, 1, 0,
 };
+/* Camera larbs and subcommons are exclusive to this handle. The MM
+ * providers retain two recursive bootstrap references on shared commons,
+ * and one on SYSRAM. Camera's IOMMU pins exclude provider PM parking;
+ * display/MDP clients may still change their own excess references. A global
+ * before/after snapshot is not this handle's ownership ledger.
+ */
+static bool tb132fu_camera_ref_valid(unsigned int node, int refs, bool held)
+{
+	if (node >= ARRAY_SIZE(tb132fu_camera_increments))
+		return false;
+	if (node < 8)
+		return refs == (held ? tb132fu_camera_increments[node] : 0);
+	return refs >= (node == 14 ? 1 : 2) +
+		(held ? tb132fu_camera_increments[node] : 0);
+}
 int mtk_iommu_tb132fu_camera_idle_ready(struct device *dev, u32 *faults);
 int mtk_iommu_tb132fu_camera_pinned_ready(struct device *dev, u32 *faults);
 int mtk_iommu_tb132fu_camera_get(struct device *dev, u32 *faults);
@@ -10401,8 +10416,7 @@ static int tb132fu_camera_sample_locked(struct device *camsys,
 	for (i = 0; i < 15; i++) {
 		int refs = atomic_read(&smi[i]->ref_count);
 
-		if (i < 8 ? refs != tb132fu_camera_increments[i] :
-		    refs < 1 + tb132fu_camera_increments[i])
+		if (!tb132fu_camera_ref_valid(i, refs, true))
 			return -EBUSY;
 	}
 	for (sample = 0; sample < 3; sample++) {
@@ -10662,7 +10676,7 @@ static int tb132fu_camera_acquire(struct device *camsys,
 		pd_locked++;
 		baseline[i] = atomic_read(&smi[i]->ref_count);
 		if (baseline[i] < 0 || baseline[i] >= INT_MAX - 16 ||
-		    (i < 8 ? baseline[i] != 0 : baseline[i] <= 0))
+		    !tb132fu_camera_ref_valid(i, baseline[i], false))
 			goto preflight;
 	}
 	ret = -ESTALE;
@@ -10685,22 +10699,41 @@ preflight:
 	if (ret)
 		goto out;
 	for (i = 0; i < 5; i++) {
-		ret = mtk_smi_bus_enable(owner[i], true);
+		ret = mtk_smi_tb132fu_larb_enable_checked(owner[i], &release_ret);
+		if (release_ret) {
+			/* A failed get can retain part of its supplier tree. Do not
+			 * put prior branches or pins over that uncertain inverse.
+			 */
+			dev_err(camsys, "camera startup get branch=%u first_error=%d inverse_error=%d; suppliers retained\n",
+				i, ret, release_ret);
+			ret = ret ?: release_ret;
+			goto retain;
+		}
 		if (ret)
 			goto release;
 		acquired++;
 		h->acquired = acquired;
 	}
-	for (i = 0; i < 15; i++)
-		if (atomic_read(&smi[i]->ref_count) != baseline[i] + tb132fu_camera_increments[i]) {
+	for (i = 0; i < 15; i++) {
+		int refs = atomic_read(&smi[i]->ref_count);
+
+		if (!tb132fu_camera_ref_valid(i, refs, true)) {
+			dev_err(camsys, "camera startup reference node=%u observed=%d; suppliers retained\n",
+				i, refs);
 			ret = -EBUSY;
-			goto release;
+			goto retain;
 		}
+	}
 	h->acquired = acquired;
 	ret = prepare ? tb132fu_camera_prepare_check_locked(camsys, h, "acquire") :
 		tb132fu_camera_sample_locked(camsys, h);
-	if (ret)
-		goto release;
+	if (ret) {
+		/* No producer was admitted, but failed hardware/route/idle
+		 * observation does not prove the inherited bus safe to gate.
+		 */
+		dev_err(camsys, "camera startup idle unproved result=%d; suppliers retained\n", ret);
+		goto retain;
+	}
 	h->committed = !prepare;
 	/* Device references/managed links/client pins own the inter-call lifetime.
 	 * No device or pd mutex is carried to another process or VMA callback.
@@ -10745,7 +10778,7 @@ release:
 		}
 	}
 	for (i = 0; i < 15; i++)
-		if (atomic_read(&smi[i]->ref_count) != baseline[i]) {
+		if (!tb132fu_camera_ref_valid(i, atomic_read(&smi[i]->ref_count), false)) {
 			h->poisoned = true;
 			if (!ret)
 				ret = -EIO;
@@ -10769,7 +10802,9 @@ out:
 					device_unlock(owner[--locked]);
 				tb132fu_camera_active = h;
 				*result = h;
-				ret = release_ret;
+				dev_err(camsys, "camera startup pin inverse index=%u first_error=%d inverse_error=%d\n",
+					h->pins - 1, ret, release_ret);
+				ret = ret ?: release_ret;
 				goto done;
 			}
 			h->pins--;
@@ -10787,6 +10822,14 @@ out:
 done:
 	mutex_unlock(&tb132fu_l9_power_lock);
 	return ret;
+
+retain:
+	h->poisoned = true;
+	while (locked)
+		device_unlock(owner[--locked]);
+	tb132fu_camera_active = h;
+	*result = h;
+	goto done;
 }
 
 
@@ -10810,8 +10853,7 @@ static int tb132fu_camera_live_locked(struct mtk_smi_tb132fu_camera_handle *h)
 		goto out;
 	for (i = 0; i < 15; i++) {
 		refs = atomic_read(&h->smi[i]->ref_count);
-		if (i < 8 ? refs != tb132fu_camera_increments[i] :
-		    refs < 1 + tb132fu_camera_increments[i])
+		if (!tb132fu_camera_ref_valid(i, refs, true))
 			goto out;
 	}
 	for (i = 0; i < 5; i++) {
@@ -11576,7 +11618,7 @@ int mtk_smi_tb132fu_camera_put(struct device *camsys,
 {
 	struct mtk_smi_tb132fu_camera_handle *h;
 	unsigned int i, locked = 0;
-	int before[15], ret = 0, rc;
+	int ret = 0, rc;
 	bool restored = true;
 
 	if (!handle || !*handle)
@@ -11605,8 +11647,6 @@ int mtk_smi_tb132fu_camera_put(struct device *camsys,
 	ret = tb132fu_camera_sample_locked(camsys, h);
 	if (ret)
 		goto out;
-	for (i = 0; i < 15; i++)
-		before[i] = atomic_read(&h->smi[i]->ref_count);
 	while (h->acquired) {
 		rc = mtk_smi_bus_enable(h->owner[h->acquired - 1], false);
 		if (rc) {
@@ -11628,7 +11668,7 @@ int mtk_smi_tb132fu_camera_put(struct device *camsys,
 		}
 	}
 	for (i = 0; i < 15; i++)
-		if (atomic_read(&h->smi[i]->ref_count) != before[i] - tb132fu_camera_increments[i])
+		if (!tb132fu_camera_ref_valid(i, atomic_read(&h->smi[i]->ref_count), false))
 			restored = false;
 	if (!restored) {
 		h->poisoned = true;
