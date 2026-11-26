@@ -583,7 +583,7 @@ static void tb132fu_v79_gem_log(const char *phase, atomic_t *count,
 		last = sg_dma_address(entry);
 		last_len = sg_dma_len(entry);
 	}
-	pr_info("tb132fu_v79_display gem_%s seq=%d iova=%pad size=%zu nents=%u orig_nents=%u sg_first=%pad+%u sg_last=%pad+%u\n",
+	pr_debug("tb132fu_v79_display gem_%s seq=%d iova=%pad size=%zu nents=%u orig_nents=%u sg_first=%pad+%u sg_last=%pad+%u\n",
 		phase, seq, &mtk_gem->dma_addr, mtk_gem->size,
 		sgt->nents, sgt->orig_nents,
 		&first, first_len, &last, last_len);

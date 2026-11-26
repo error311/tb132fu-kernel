@@ -2360,7 +2360,7 @@ static void tb132fu_v79_ovl_addr_log(struct mtk_ddp_comp *comp,
 		return;
 	seq = atomic_inc_return(count);
 	if (seq <= 64)
-		pr_info("tb132fu_v79_display ovl_%s seq=%d comp=%d %s_layer=%d addr=%pad\n",
+		pr_debug("tb132fu_v79_display ovl_%s seq=%d comp=%d %s_layer=%d addr=%pad\n",
 			header ? "header" : "body", seq, comp->id,
 			ext ? "ext" : "phy", id, &addr);
 }
@@ -2835,7 +2835,7 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 		int seq = atomic_inc_return(&tb132fu_v79_ovl_config_count);
 
 		if (seq <= 64)
-			pr_info("tb132fu_v79_display ovl_config seq=%d comp=%d idx=%u phy=%u ext=%u base=%pad w=%u h=%u src_x=%u src_y=%u pitch=0x%x fmt=0x%08x compress=%llu pkt=%px\n",
+			pr_debug("tb132fu_v79_display ovl_config seq=%d comp=%d idx=%u phy=%u ext=%u base=%pad w=%u h=%u src_x=%u src_y=%u pitch=0x%x fmt=0x%08x compress=%llu pkt=%px\n",
 				seq, comp->id, idx, state->comp_state.lye_id,
 				state->comp_state.ext_lye_id, &pending->addr,
 				pending->width, pending->height,

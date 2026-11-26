@@ -382,7 +382,7 @@ static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 			int v79_sof = atomic_inc_return(&v79_rdma0_sof);
 
 			if (v79_sof <= 8 || !(v79_sof & 127))
-				pr_info("tb132fu_v79_drm rdma0_sof count=%d irq=0x%x crtc=%d\n",
+				pr_debug("tb132fu_v79_drm rdma0_sof count=%d irq=0x%x crtc=%d\n",
 					v79_sof, val, !!mtk_crtc);
 			/* V89: compare both OVL scan positions before the first
 			 * right-port IOMMU fault. No display register is written.
@@ -443,7 +443,7 @@ static irqreturn_t mtk_disp_rdma_irq_handler(int irq, void *dev_id)
 					DISP_SLOT_PRESENT_FENCE(crtc_idx)));
 				if (atomic_read(&v79_rdma0_sof) <= 8 ||
 				    !(atomic_read(&v79_rdma0_sof) & 127))
-					pr_info("tb132fu_v79_drm pf_irq crtc=%u index=%u\n",
+					pr_debug("tb132fu_v79_drm pf_irq crtc=%u index=%u\n",
 						crtc_idx, pf_idx);
 				atomic_set(&drm_priv->crtc_rel_present[crtc_idx], pf_idx);
 				atomic_set(&mtk_crtc->pf_event, 1);

@@ -544,10 +544,13 @@ static struct cmdq_client *cmdq_mbox_create_internal(struct device *dev, int ind
 	client->client.knows_txdone = true;
 	client->chan = mbox_request_channel(&client->client, index);
 	if (IS_ERR(client->chan)) {
-  long error = PTR_ERR(client->chan);
-		cmdq_err("channel request fail:%ld idx:%d",
-			PTR_ERR(client->chan), index);
-		dump_stack();
+		long error = PTR_ERR(client->chan);
+
+		/* A supplier that has not probed yet is a normal retry, not a fault. */
+		if (error != -EPROBE_DEFER) {
+			cmdq_err("channel request fail:%ld idx:%d", error, index);
+			dump_stack();
+		}
 		kfree(client);
 		return preserve_error ? ERR_PTR(error) : NULL;
 	}
