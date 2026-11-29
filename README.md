@@ -8,6 +8,22 @@ at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 The device drivers and GPU sources retain their original copyright and license
 notices. See [COPYING](COPYING) and the individual source files.
 
+## Branch history
+
+`tb132fu-6.12.y` is the maintained kernel source and the base for new pull
+requests.
+
+`tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
+brings together the verified kernel core, device-module, and GPU source
+checkpoints from the November 5 handoff. The maintained branch continues
+through the November integration and upstream Linux stable merges.
+
+The `tb132fu-6.12-archive-september-*` and `tb132fu-6.12-archive-r431-*` branches
+are unsupported historical source references. They preserve selected source
+changes and the forks we could verify. The history review excluded temporary
+experiments, internal investigation records, and material with unclear
+redistribution provenance.
+
 ## Build the kernel
 
 Use the AOSP Clang r536225 toolchain, its LLVM tools, and compatible Rust and
