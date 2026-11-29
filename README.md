@@ -15,8 +15,8 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 ## Release information
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
-for release announcements and installation instructions. The planned source
-tag for R7/K1 is `purepixel17-r7-k1`.
+for release announcements and installation instructions. The R7/K1 release source is tagged
+[`purepixel17-r7-k1`](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r7-k1).
 
 ## Branch history
 
