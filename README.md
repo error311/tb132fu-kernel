@@ -8,6 +8,16 @@ at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 The device drivers and GPU sources retain their original copyright and license
 notices. See [COPYING](COPYING) and the individual source files.
 
+## Supported hardware
+
+Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** variants.
+
+## Release information
+
+See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
+for release announcements and installation instructions. The planned source
+tag for R7/K1 is `purepixel17-r7-k1`.
+
 ## Branch history
 
 `tb132fu-6.12.y` is the maintained kernel source and the base for new pull
@@ -44,6 +54,31 @@ Keep kernel modules paired with the image and configuration used to build
 them. Prepared Android images require the device build, the fitted Lenovo
 device-tree inputs, and the appropriate locally obtained firmware. The kernel
 configuration refers to a local module-signing key path.
+
+## Module signing for local builds
+
+The supplied configuration uses the default
+`CONFIG_MODULE_SIG_KEY="certs/signing_key.pem"`. With OpenSSL available, Kbuild
+generates a local key and certificate in `out/certs/signing_key.pem` during the
+kernel build if that file is absent. The kernel embeds the public certificate.
+With `CONFIG_MODULE_SIG_ALL=y`, the `modules_install` target signs modules
+with the corresponding key.
+
+For a persistent developer key, keep your PEM-encoded private key and matching
+X.509 certificate together in a file outside the checkout. After copying the
+configuration into `out/.config`, set the key path before running
+`olddefconfig`.
+
+```sh
+scripts/config --file out/.config --set-str MODULE_SIG_KEY \
+  /absolute/path/to/local-module-signing.pem
+```
+
+Build the kernel and its modules together with that configuration. Keep the
+private key out of Git. Kernel module signing is separate from Android OTA
+package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin-guide/module-signing.html)
+
+## Related projects
 
 - [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu)
 - [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform)
