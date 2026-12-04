@@ -928,6 +928,14 @@ static int ion_mm_heap_phys(struct ion_heap *heap, struct ion_buffer *buffer,
 	int ret = 0;
 	int domain_idx = 0;
 	bool new_mapping = false;
+#if defined(CONFIG_MTK_IOMMU_PGTABLE_EXT) && \
+	(CONFIG_MTK_IOMMU_PGTABLE_EXT > 32)
+	struct sg_table *previous_table = NULL;
+	bool allocated_domain_table = false;
+#endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct mtk_tb132fu_mm_peak *map_peak = NULL;
+#endif
 #ifdef MTK_ION_MAPPING_PERF_DEBUG
 	unsigned long long start = 0, end = 0;
 
@@ -937,6 +945,14 @@ static int ion_mm_heap_phys(struct ion_heap *heap, struct ion_buffer *buffer,
 		IONMSG("[%s] Error. Invalid buffer.\n", __func__);
 		return -EFAULT;	/* Invalid buffer */
 	}
+
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	lockdep_assert_held(&buffer->lock);
+	if (buffer_info->release_error) {
+		*addr = 0;
+		return buffer_info->release_error;
+	}
+#endif
 
 #ifdef TB132FU_ION_CAMERA_OWNED
 	/* Every camera port must use the session-owned attachment route. This
@@ -1023,11 +1039,27 @@ static int ion_mm_heap_phys(struct ion_heap *heap, struct ion_buffer *buffer,
 	if ((buffer_info->MVA[domain_idx] == 0 && port_info.flags == 0) ||
 	    (buffer_info->FIXED_MVA[domain_idx] == 0 &&
 	    port_info.flags > 0)) {
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		/*
+		 * The shared table flush can touch MM0 and MM1. Hold the same
+		 * DDR and translator reservation used by IOVA retirement until
+		 * the DMA map and its success or failure bookkeeping finish.
+		 */
+		ret = mtk_tb132fu_mm_peak_get(TB132FU_MM_MDP, &map_peak);
+		if (ret) {
+			*addr = 0;
+			goto out;
+		}
+#endif
 #if defined(CONFIG_MTK_IOMMU_PGTABLE_EXT) && \
 	(CONFIG_MTK_IOMMU_PGTABLE_EXT > 32)
-		ret = ion_mm_heap_init_domain(buffer_info, domain_idx);
-		if (ret)
-			goto out;
+		previous_table = buffer->sg_table;
+		if (!buffer_info->table[domain_idx].sgl) {
+			ret = ion_mm_heap_init_domain(buffer_info, domain_idx);
+			if (ret)
+				goto out;
+			allocated_domain_table = true;
+		}
 		buffer->sg_table = &buffer_info->table[domain_idx];
 #endif
 
@@ -1135,6 +1167,29 @@ static int ion_mm_heap_phys(struct ion_heap *heap, struct ion_buffer *buffer,
 			  buffer->size, buffer_info->mva_cnt);
 
 out:
+#if defined(CONFIG_MTK_IOMMU_PGTABLE_EXT) && \
+	(CONFIG_MTK_IOMMU_PGTABLE_EXT > 32)
+	if (ret && previous_table && !new_mapping) {
+		buffer->sg_table = previous_table;
+		if (allocated_domain_table)
+			sg_free_table(&buffer_info->table[domain_idx]);
+	}
+#endif
+#if IS_BUILTIN(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (map_peak) {
+		int put_ret = mtk_tb132fu_mm_peak_put(&map_peak);
+
+		if (put_ret) {
+			/* Preserve the handle with the quarantined backing. */
+			buffer_info->retire_peak = map_peak;
+			buffer_info->release_error = put_ret;
+			*addr = 0;
+			*len = 0;
+			if (!ret)
+				ret = put_ret;
+		}
+	}
+#endif
 	if (ret < 0 && buffer->size == 0xf00000 &&
 	    port_info.emoduleid == 0x42 &&
 	    atomic_inc_return(&tb132fu_v96_iova_logs) <= 64)

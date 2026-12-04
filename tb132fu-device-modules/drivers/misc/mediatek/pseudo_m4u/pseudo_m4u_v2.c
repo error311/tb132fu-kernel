@@ -1622,14 +1622,14 @@ int __pseudo_alloc_mva(struct m4u_client_t *client,
 {
 	struct mva_sglist *mva_sg = NULL;
 	struct sg_table *table = NULL;
-	int ret;
+	int ret, nents;
 	struct device *dev = pseudo_get_larbdev(port);
 	dma_addr_t dma_addr = ARM_MAPPING_ERROR;
 	dma_addr_t paddr;
 	unsigned int i;
 	struct scatterlist *s;
 	dma_addr_t offset = 0;
-	struct m4u_buf_info_t *pbuf_info;
+	struct m4u_buf_info_t *pbuf_info = NULL;
 	unsigned long long current_ts = 0;
 	struct task_struct *task;
 	bool free_table = true;
@@ -1716,14 +1716,29 @@ int __pseudo_alloc_mva(struct m4u_client_t *client,
 			__func__, __LINE__, flags);
 	}
 #endif
-	dma_map_sg_attrs(dev, table->sgl,
-			sg_table ? table->nents : table->orig_nents,
-			DMA_BIDIRECTIONAL,
-			DMA_ATTR_SKIP_CPU_SYNC);
-	dma_addr = sg_dma_address(table->sgl);
+	/* No allocation may fail after publishing a DMA mapping. */
+	mva_sg = kzalloc(sizeof(*mva_sg), GFP_KERNEL);
+	if (!mva_sg) {
+		ret = -ENOMEM;
+		goto ERR_FREE;
+	}
+	pbuf_info = pseudo_alloc_buf_info();
+	if (!pbuf_info) {
+		ret = -ENOMEM;
+		goto ERR_FREE;
+	}
+
+	nents = sg_table ? table->nents : table->orig_nents;
+	ret = dma_map_sg_attrs(dev, table->sgl, nents, DMA_BIDIRECTIONAL,
+			       DMA_ATTR_SKIP_CPU_SYNC);
+	if (ret > 0)
+		dma_addr = sg_dma_address(table->sgl);
 	current_ts = sched_clock();
 
 	if (!dma_addr || dma_addr == ARM_MAPPING_ERROR) {
+		if (ret > 0)
+			dma_unmap_sg_attrs(dev, table->sgl, nents, DMA_BIDIRECTIONAL,
+					   DMA_ATTR_SKIP_CPU_SYNC);
 		paddr = sg_phys(table->sgl);
 		M4U_ERR(
 			"err %s, iova:0x%pad+0x%lx, pa=0x%pad, f:0x%x, n:%d-%d, sg_tab:0x%llx\n",
@@ -1742,12 +1757,6 @@ int __pseudo_alloc_mva(struct m4u_client_t *client,
 	}
 	*retmva = dma_addr;
 
-	mva_sg = kzalloc(sizeof(*mva_sg), GFP_KERNEL);
-	if (!mva_sg) {
-		M4U_ERR("alloc mva_sg fail\n");
-		goto ERR_EXIT;
-	}
-
 	mva_sg->table = table;
 	mva_sg->mva = *retmva;
 
@@ -1762,12 +1771,6 @@ int __pseudo_alloc_mva(struct m4u_client_t *client,
 		 *retmva, size, table->nents);
 
 	/* pbuf_info for userspace compatible */
-	pbuf_info = pseudo_alloc_buf_info();
-	if (!pbuf_info) {
-		M4U_ERR("alloc pbuf_info fail\n");
-		goto ERR_EXIT;
-	}
-
 	pbuf_info->va = va;
 	pbuf_info->port = port;
 	pbuf_info->size = size;
@@ -1799,6 +1802,7 @@ ERR_EXIT:
 	else
 		ret = -EINVAL;
 
+ERR_FREE:
 	if (table && free_table) {
 		M4U_ERR("nent:%u--%u, len:0x%lx\n",
 			table->nents, table->orig_nents,
@@ -1807,6 +1811,7 @@ ERR_EXIT:
 		kfree(table);
 	}
 
+	kfree(pbuf_info);
 	kfree(mva_sg);
 
 	*retmva = 0;

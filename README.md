@@ -1,7 +1,7 @@
-# Pure Pixel 17 R7 (K1) for Lenovo TB132FU
+# Pure Pixel 17.2 R8 (K2) for Lenovo TB132FU
 
 This branch contains the Linux 6.12 kernel shared by Android and the Arch
-Linux preview on the Lenovo Tab P11 Pro Gen 2. The R7 kernel is based on
+Linux preview on the Lenovo Tab P11 Pro Gen 2. The R8/K2 kernel is based on
 [Linux 6.12.119](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tag/?h=v6.12.119)
 at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 
@@ -15,13 +15,19 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 ## Release information
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
-for release announcements and installation instructions. The R7/K1 release source is tagged
-[`purepixel17-r7-k1`](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r7-k1).
+for release announcements and installation instructions. The R8/K2 release source is tagged
+[`purepixel17-r8-k2`](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r8-k2).
+
+## Changes in K2
+
+K2 updates USB-C Power Delivery recovery, SMI resume ordering, and multimedia
+buffer mapping. It also brings the BPF namespace helpers required by the
+Android 17.2 platform. Android and the Arch preview share this kernel.
 
 ## Branch history
 
-`tb132fu-6.12.y` is the maintained kernel source and the base for new pull
-requests.
+`tb132fu-6.12.y` preserves the R7 kernel history. The R8 branch builds on the R7 source and
+uses the same qualified kernel configuration.
 
 `tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
 brings together the verified kernel core, device-module, and GPU source
@@ -80,6 +86,7 @@ package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin
 
 ## Related projects
 
+- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch)
 - [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu)
 - [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform)
 - [R6/K52 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)

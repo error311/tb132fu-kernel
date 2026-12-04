@@ -3971,6 +3971,12 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
 			tcpm_log(port,
 				 "Data role mismatch, initiating error recovery");
+			if (port->fitted_epoch)
+				dev_warn_ratelimited(port->dev,
+					"PD role mismatch: state=%s local=%s power_role=%u\n",
+					tcpm_states[port->state],
+					port->data_role == TYPEC_HOST ? "host" : "device",
+					port->pwr_role);
 			tcpm_set_state(port, ERROR_RECOVERY, 0);
 		} else {
 			if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
@@ -5805,7 +5811,15 @@ static void run_state_machine(struct tcpm_port *port)
 				    PD_T_SENDER_RESPONSE);
 		break;
 	case DR_SWAP_ACCEPT:
-		tcpm_pd_send_control(port, PD_CTRL_ACCEPT, TCPC_TX_SOP);
+		ret = tcpm_pd_send_control(port, PD_CTRL_ACCEPT, TCPC_TX_SOP);
+		if (ret) {
+			tcpm_log(port, "Data role swap: Accept transmit failed: %d", ret);
+			if (port->fitted_epoch)
+				dev_warn_ratelimited(port->dev,
+					"PD data-role swap Accept failed: %d\n", ret);
+			tcpm_set_state_cond(port, ERROR_RECOVERY, 0);
+			break;
+		}
 		if (port->data_role == TYPEC_DEVICE || port->negotiated_rev > PD_REV20) {
 			port->send_discover = true;
 			port->send_discover_prime = false;
@@ -5821,12 +5835,17 @@ static void run_state_machine(struct tcpm_port *port)
 		break;
 	case DR_SWAP_CHANGE_DR:
 		tcpm_unregister_altmodes(port);
-		if (port->data_role == TYPEC_HOST)
-			tcpm_set_roles(port, true, TYPEC_STATE_USB, port->pwr_role,
-				       TYPEC_DEVICE);
-		else
-			tcpm_set_roles(port, true, TYPEC_STATE_USB, port->pwr_role,
-				       TYPEC_HOST);
+		ret = tcpm_set_roles(port, true, TYPEC_STATE_USB, port->pwr_role,
+				     port->data_role == TYPEC_HOST ? TYPEC_DEVICE : TYPEC_HOST);
+		if (ret) {
+			tcpm_log(port, "Data role swap: role programming failed: %d", ret);
+			if (port->fitted_epoch)
+				dev_warn_ratelimited(port->dev,
+					"PD data-role swap programming failed: %d\n", ret);
+			tcpm_swap_complete(port, ret);
+			tcpm_set_state(port, ERROR_RECOVERY, 0);
+			break;
+		}
 		tcpm_ams_finish(port);
 		tcpm_set_state(port, ready_state(port), 0);
 		break;

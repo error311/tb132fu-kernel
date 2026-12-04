@@ -547,20 +547,21 @@ static void power_reset_imp(struct mtk_smi_pd *smi_pd)
 	}
 }
 
+/* Snapshot closes admission and drains in-flight QoS writes before replay. */
 void mtk_smi_common_bw_set(struct device *dev, const u32 port, const u32 val)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	struct mtk_smi *common = dev_get_drvdata(larb->smi_common);
+	struct tb132fu_smi_admission admission;
 	u32 orig_val, write_val;
-
-	if (READ_ONCE(common->tb132fu_pm_blocked))
-		return;
 
 	if (port >= SMI_COMMON_LARB_NR_MAX) { /* max: 8 input larbs. */
 		dev_notice(dev, "%s port invalid:%d, val:%u.\n", __func__,
 			port, val);
 		return;
 	}
+	if (tb132fu_smi_admission_enter(larb->smi_common, &admission))
+		return;
 
 	orig_val = common->plat->bwl[common->commid * SMI_COMMON_LARB_NR_MAX + port];
 	write_val = orig_val;
@@ -577,6 +578,7 @@ void mtk_smi_common_bw_set(struct device *dev, const u32 port, const u32 val)
 		common->plat->bwl[port] = write_val;
 	if (atomic_read(&common->ref_count))
 		writel(write_val, common->base + SMI_L1ARB(port));
+	tb132fu_smi_admission_leave(&admission);
 }
 EXPORT_SYMBOL_GPL(mtk_smi_common_bw_set);
 
@@ -595,10 +597,8 @@ void mtk_smi_common_ostdl_set(struct device *dev, const u32 port, bool is_write,
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
 	struct mtk_smi *common = dev_get_drvdata(larb->smi_common);
+	struct tb132fu_smi_admission admission;
 	u32 orig_val, write_val;
-
-	if (READ_ONCE(common->tb132fu_pm_blocked))
-		return;
 
 	if (port >= SMI_COMMON_LARB_NR_MAX) { /* max: 8 input larbs. */
 		dev_notice(dev, "%s port invalid:%d, val:%u.\n", __func__,
@@ -607,6 +607,8 @@ void mtk_smi_common_ostdl_set(struct device *dev, const u32 port, bool is_write,
 	}
 
 	if (!common->plat->has_p2_ostdl)
+		return;
+	if (tb132fu_smi_admission_enter(larb->smi_common, &admission))
 		return;
 
 	orig_val = common->plat->bwl[common->commid * SMI_COMMON_LARB_NR_MAX + port];
@@ -626,7 +628,7 @@ void mtk_smi_common_ostdl_set(struct device *dev, const u32 port, bool is_write,
 	if (log_level & 1 << log_config_bit)
 		pr_info("[SMI]%s orig_val:%#x write_val:%#x\n",
 			__func__, orig_val, write_val);
-
+	tb132fu_smi_admission_leave(&admission);
 }
 EXPORT_SYMBOL_GPL(mtk_smi_common_ostdl_set);
 
@@ -644,15 +646,15 @@ static void __mtk_smi_larb_bw_set(struct device *dev, const u32 port, const u32 
 void mtk_smi_larb_bw_set(struct device *dev, const u32 port, const u32 val)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
-
-	if (READ_ONCE(larb->smi.tb132fu_pm_blocked))
-		return;
+	struct tb132fu_smi_admission admission;
 
 	if (port >= SMI_LARB_PORT_NR_MAX) { /* max: 32 ports for a larb */
 		dev_notice(dev, "%s port invalid:%d, val:%u.\n", __func__,
 			port, val);
 		return;
 	}
+	if (tb132fu_smi_admission_enter(dev, &admission))
+		return;
 	if (log_level & 1 << log_set_ostdl)
 		dev_notice(dev, "%s is_def: %d larb%d port%d, val:%u.\n",
 			__func__, larb->is_default_ostdl, larb->larbid, port, val);
@@ -666,16 +668,25 @@ void mtk_smi_larb_bw_set(struct device *dev, const u32 port, const u32 val)
 	else
 		dev_notice(dev, "%s: skip! ref_cnt is 0, larb%d port%d val:%u\n", __func__,
 							larb->larbid, port, val);
-
+	tb132fu_smi_admission_leave(&admission);
 }
 EXPORT_SYMBOL_GPL(mtk_smi_larb_bw_set);
+
+/* The caller owns an admission or the provider's powered restore path. */
+static void __mtk_smi_larb_port_dis_ultra(struct mtk_smi_larb *larb, u32 port,
+					 bool is_dis_ultra)
+{
+	writel_relaxed(larb->real_time_type, larb->base + SMI_LARB_DISABLE_ULTRA);
+	if (log_level & 1 << log_disable_ultra)
+		dev_notice(larb->smi.dev, "larb%d port%d is_dis_ultra:%d vlue:%#x\n",
+			   larb->larbid, port, is_dis_ultra,
+			   readl_relaxed(larb->base + SMI_LARB_DISABLE_ULTRA));
+}
 
 void mtk_smi_larb_port_dis_ultra(struct device *dev, const u32 port, bool is_dis_ultra)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
-
-	if (READ_ONCE(larb->smi.tb132fu_pm_blocked))
-		return;
+	struct tb132fu_smi_admission admission;
 
 	if (port >= SMI_LARB_PORT_NR_MAX) { /* max: 32 ports for a larb */
 		dev_notice(dev, "%s port invalid:%d\n", __func__,
@@ -683,35 +694,47 @@ void mtk_smi_larb_port_dis_ultra(struct device *dev, const u32 port, bool is_dis
 		return;
 	}
 
-	writel_relaxed(larb->real_time_type, larb->base + SMI_LARB_DISABLE_ULTRA);
-	if (log_level & 1 << log_disable_ultra)
-		dev_notice(dev, "larb%d port%d is_dis_ultra:%d vlue:%#x\n",
-			larb->larbid, port, is_dis_ultra, readl_relaxed(larb->base + SMI_LARB_DISABLE_ULTRA));
+	if (tb132fu_smi_admission_enter(dev, &admission))
+		return;
+	__mtk_smi_larb_port_dis_ultra(larb, port, is_dis_ultra);
+	tb132fu_smi_admission_leave(&admission);
 }
 EXPORT_SYMBOL_GPL(mtk_smi_larb_port_dis_ultra);
+
+static void __mtk_smi_larb_bw_thr(struct mtk_smi_larb *larb, u32 port, bool is_bw_thr)
+{
+	void __iomem *reg = larb->base + SMI_LARB_NONSEC_CON(port);
+	u32 value = readl_relaxed(reg);
+
+	if (is_bw_thr)
+		value |= BIT(3);
+	else
+		value &= ~BIT(3);
+	writel_relaxed(value, reg);
+
+	if (log_level & 1 << log_disable_ultra)
+		dev_notice(larb->smi.dev, "larb%d port%d is_bw_thr:%d vlue:%#x\n",
+			larb->larbid, port, is_bw_thr, readl_relaxed(reg));
+}
 
 int mtk_smi_larb_bw_thr(struct device *larbdev, const u32 port, bool is_bw_thr)
 {
 	struct mtk_smi_larb *larb;
+	struct tb132fu_smi_admission admission;
+	int ret;
 
-	if (unlikely(!larbdev))
+	if (unlikely(!larbdev) || port >= SMI_LARB_PORT_NR_MAX)
 		return -EINVAL;
 	larb = dev_get_drvdata(larbdev);
 
 	if (unlikely(!larb))
 		return -ENODEV;
 
-	if (is_bw_thr)
-		writel_relaxed(readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(port)) | 0x8,
-			larb->base + SMI_LARB_NONSEC_CON(port));
-	else
-		writel_relaxed(readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(port)) & ~(1 << 3),
-			larb->base + SMI_LARB_NONSEC_CON(port));
-
-	if (log_level & 1 << log_disable_ultra)
-		dev_notice(larbdev, "larb%d port%d is_bw_thr:%d vlue:%#x\n",
-			larb->larbid, port, is_bw_thr, readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(port)));
-
+	ret = tb132fu_smi_admission_enter(larbdev, &admission);
+	if (ret)
+		return ret;
+	__mtk_smi_larb_bw_thr(larb, port, is_bw_thr);
+	tb132fu_smi_admission_leave(&admission);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_smi_larb_bw_thr);
@@ -739,44 +762,36 @@ static inline bool is_larb_port_can_be_hrt(struct device *dev, const u32 port)
 void mtk_smi_set_hrt_perm(struct device *dev, const u32 port, bool is_hrt)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(dev);
-
-	if (READ_ONCE(larb->smi.tb132fu_pm_blocked))
-		return;
+	struct tb132fu_smi_admission admission;
 
 	if (port >= SMI_LARB_PORT_NR_MAX) { /* max: 32 ports for a larb */
 		dev_notice(dev, "%s port invalid:%d\n", __func__,
 			port);
 		return;
 	}
+	if (tb132fu_smi_admission_enter(dev, &admission))
+		return;
 	if (log_level & 1 << log_disable_ultra)
 		dev_notice(dev, "larb%d port%d set hrt:%d\n", larb->larbid, port, is_hrt);
-	if (is_hrt) {
-		if (!is_larb_port_can_be_hrt(dev, port) && enable_perm_aee) {
-			aee_kernel_exception("smi",
-				"larb%u port%u is SRT or cannot modify in APMCU, reports HRT BW\n",
-				larb->larbid, port);
-			return;
-		}
-		larb->real_time_type = larb->real_time_type & ~(1 << port);
-		if (atomic_read(&larb->smi.ref_count)) {
-			//disable dis_ultra
-			mtk_smi_larb_port_dis_ultra(larb->smi.dev, port, false);
-			//disable bw thr
-			mtk_smi_larb_bw_thr(larb->smi.dev, port, false);
-		} else
-			dev_notice(dev, "%s: skip! ref_cnt is 0, larb%d port%d real_time_type:%u\n",
-				__func__, larb->larbid, port, larb->real_time_type);
+	if (is_hrt && !is_larb_port_can_be_hrt(dev, port) && enable_perm_aee) {
+		tb132fu_smi_admission_leave(&admission);
+		aee_kernel_exception("smi",
+			"larb%u port%u is SRT or cannot modify in APMCU, reports HRT BW\n",
+			larb->larbid, port);
+		return;
+	}
+	if (is_hrt)
+		larb->real_time_type &= ~BIT(port);
+	else
+		larb->real_time_type |= BIT(port);
+	if (atomic_read(&larb->smi.ref_count)) {
+		__mtk_smi_larb_port_dis_ultra(larb, port, !is_hrt);
+		__mtk_smi_larb_bw_thr(larb, port, !is_hrt);
 	} else {
-		larb->real_time_type = larb->real_time_type | (1 << port);
-		if (atomic_read(&larb->smi.ref_count)) {
-			//enable dis_ultra
-			mtk_smi_larb_port_dis_ultra(larb->smi.dev, port, true);
-			//enable bw thr
-			mtk_smi_larb_bw_thr(larb->smi.dev, port, true);
-		} else
-			dev_notice(dev, "%s: skip! ref_cnt is 0, larb%d port%d real_time_type:%u\n",
+		dev_notice(dev, "%s: skip! ref_cnt is 0, larb%d port%d real_time_type:%u\n",
 				__func__, larb->larbid, port, larb->real_time_type);
 	}
+	tb132fu_smi_admission_leave(&admission);
 }
 EXPORT_SYMBOL_GPL(mtk_smi_set_hrt_perm);
 
@@ -899,7 +914,9 @@ static void mtk_smi_clk_disable(const struct mtk_smi *smi, enum smi_ctrl_type ct
 int mtk_smi_larb_ultra_dis(struct device *larbdev, bool is_dis)
 {
 	struct mtk_smi_larb *larb;
+	struct tb132fu_smi_admission admission;
 	u32 val, i;
+	int ret;
 
 	if (unlikely(!larbdev))
 		return -EINVAL;
@@ -907,19 +924,17 @@ int mtk_smi_larb_ultra_dis(struct device *larbdev, bool is_dis)
 
 	if (unlikely(!larb))
 		return -ENODEV;
+	ret = tb132fu_smi_admission_enter(larbdev, &admission);
+	if (ret)
+		return ret;
 
 	val = is_dis ? 0xffffffff : 0x0;
 	writel(val, larb->base + SMI_LARB_DISABLE_ULTRA);
 
-	if (is_dis) {
-		for (i = 0; i < 32; i++)
-			mtk_smi_larb_bw_thr(larb->smi.dev, i, true);
-	} else {
-		for (i = 0; i < 32; i++)
-			mtk_smi_larb_bw_thr(larb->smi.dev, i, false);
-	}
+	for (i = 0; i < SMI_LARB_PORT_NR_MAX; i++)
+		__mtk_smi_larb_bw_thr(larb, i, is_dis);
 	pr_info("[SMI]larb:%d set dis_ultra:%d\n", larb->larbid, is_dis);
-
+	tb132fu_smi_admission_leave(&admission);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_smi_larb_ultra_dis);
@@ -928,16 +943,20 @@ s32 mtk_smi_sysram_set(struct device *larbdev, const u32 master_id,
 	u32 set_val, const char *user)
 {
 	struct mtk_smi_larb *larb = dev_get_drvdata(larbdev);
+	struct tb132fu_smi_admission admission;
 	u32 larbid = MTK_M4U_TO_LARB(master_id);
 	u32 port = MTK_M4U_TO_PORT(master_id);
 	u32 ostd[2], val;
+	int ret;
 
-	if (READ_ONCE(larb->smi.tb132fu_pm_blocked))
-		return -EBUSY;
+	ret = tb132fu_smi_admission_enter(larbdev, &admission);
+	if (ret)
+		return ret;
 
 	ostd[0] = readl_relaxed(larb->base + SMI_LARB_OSTD_MON_PORT(port));
 	ostd[1] = readl_relaxed(larb->base + INT_SMI_LARB_OSTD_MON_PORT(port));
 	if (ostd[0] || ostd[1]) {
+		tb132fu_smi_admission_leave(&admission);
 		aee_kernel_exception(user,
 			"%s set larb%u port%u set_value:%#x failed ostd:%u %u\n",
 			user, larbid, port, set_val, ostd[0], ostd[1]);
@@ -950,7 +969,7 @@ s32 mtk_smi_sysram_set(struct device *larbdev, const u32 master_id,
 
 	val = readl_relaxed(larb->base + SMI_LARB_NONSEC_CON(port)) & (~(u32)MASK_PATH_SEL);
 	writel(val | (set_val & MASK_PATH_SEL), larb->base + SMI_LARB_NONSEC_CON(port));
-
+	tb132fu_smi_admission_leave(&admission);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mtk_smi_sysram_set);
@@ -1076,11 +1095,11 @@ static void mtk_smi_larb_config_port_gen2_general(struct device *dev)
 		//enable larb bw thr
 		for (i = 0; i < larb->larb_gen->port_in_larb_gen2[larb->larbid]; i++)
 			if ((larb->real_time_type >> i) & 1)
-				mtk_smi_larb_bw_thr(larb->smi.dev, i, true);
+				__mtk_smi_larb_bw_thr(larb, i, true);
 	} else {
 		for (i = larb->larb_gen->bw_thrt_en[larb->larbid * 2];
 			i < larb->larb_gen->bw_thrt_en[larb->larbid * 2 + 1]; i++)
-			mtk_smi_larb_bw_thr(larb->smi.dev, i, true);
+			__mtk_smi_larb_bw_thr(larb, i, true);
 	}
 	if (DISABLED_GALS) {
 		if (!larb->larbid && smi_mmsys_base) { /* mm-infra gals DCM */
