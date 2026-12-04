@@ -13459,6 +13459,8 @@ static int tb132fu_smi_pm_save_reg(struct tb132fu_smi_pm_node *n,
 	bool rw;
 
 	if (n->smi->bus_type == SMI_LARB) {
+		struct mtk_smi_larb *larb = dev_get_drvdata(n->dev);
+
 		rw = offset == SMI_LARB_VC_PRI_MODE || offset == SMI_LARB_CMD_THRT_CON ||
 		     offset == SMI_LARB_SW_FLAG || offset == SMI_LARB_DISABLE_ULTRA ||
 		     offset == SMI_LARB_FORCE_ULTRA || offset == SMI_LARB_FORCE_PREULTRA ||
@@ -13466,7 +13468,9 @@ static int tb132fu_smi_pm_save_reg(struct tb132fu_smi_pm_node *n,
 		     offset == INT_SMI_LARB_DBG_CON || offset == INT_SMI_LARB_CMD_THRT_CON ||
 		     (offset >= SMI_LARB_WRR_PORTx(0) && offset < SMI_LARB_WRR_PORTx(n->ports)) ||
 		     (offset >= SMI_LARB_OSTDL_PORTx(0) && offset < SMI_LARB_OSTDL_PORTx(n->ports)) ||
-		     (offset >= INT_SMI_LARB_OSTDL_PORTx(0) && offset < INT_SMI_LARB_OSTDL_PORTx(n->ports)) ||
+		     (larb->is_two_dram_path_ostdl &&
+		      offset >= INT_SMI_LARB_OSTDL_PORTx(0) &&
+		      offset < INT_SMI_LARB_OSTDL_PORTx(n->ports)) ||
 		     (offset >= SMI_LARB_NONSEC_CON(0) && offset < SMI_LARB_NONSEC_CON(n->ports));
 	} else {
 		rw = offset == SMI_L1LEN || offset == SMI_BUS_SEL ||
@@ -13542,9 +13546,12 @@ static int tb132fu_smi_pm_save_node(struct tb132fu_smi_pm_node *n)
 			ret = tb132fu_smi_pm_save_reg(n, base, SMI_LARB_OSTDL_PORTx(i));
 			if (ret)
 				return ret;
-			ret = tb132fu_smi_pm_save_reg(n, base, INT_SMI_LARB_OSTDL_PORTx(i));
-			if (ret)
-				return ret;
+			/* Match the bandwidth path's fitted OSTD bank selection. */
+			if (larb->is_two_dram_path_ostdl) {
+				ret = tb132fu_smi_pm_save_reg(n, base, INT_SMI_LARB_OSTDL_PORTx(i));
+				if (ret)
+					return ret;
+			}
 			ret = tb132fu_smi_pm_save_reg(n, base, SMI_LARB_WRR_PORTx(i));
 			if (ret)
 				return ret;
