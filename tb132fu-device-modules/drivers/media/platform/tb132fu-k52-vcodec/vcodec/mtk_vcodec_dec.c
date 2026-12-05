@@ -673,9 +673,9 @@ unlock:
   o = owners[n];
   /* Map inverses can enter exporters/providers; the completion fence is
    * released, while this batch's counted owner references remain held. */
-  ret = tb132fu_vdec_buffer_reap_general(o);
+  ret = tb132fu_vdec_buffer_reap_capture(o);
   if (ret && !first) {
-   first = ret; stage = "general-retirement";
+   first = ret; stage = "capture-update-retirement";
    failure_type = o->type; failure_index = o->index;
    failure_generation = o->generation;
   }
@@ -3727,7 +3727,7 @@ unlock:
   struct vb2_v4l2_buffer *vbuf; int removed;
   unsigned int plane;
 
-  ret = tb132fu_vdec_buffer_reap_general(owners[n]);
+  ret = tb132fu_vdec_buffer_reap_capture(owners[n]);
   if (ret) {
    retired[n] = false;
    if (!first) first = ret;

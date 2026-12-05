@@ -15,7 +15,7 @@ enum tb132fu_vdec_buffer_state {
  TB_VDEC_BUFFER_BUILDING, TB_VDEC_BUFFER_READY, TB_VDEC_BUFFER_SUBMITTED,
  TB_VDEC_BUFFER_RETIRING, TB_VDEC_BUFFER_QUARANTINED,
 };
-struct tb132fu_vdec_general_update;
+struct tb132fu_vdec_capture_update;
 struct mtk_tb132fu_mm_peak;
 /* Independent allocation. Never container_of a returned descriptor to a vb2
  * object. vb stays valid only because queue/fops teardown is blocked while
@@ -61,9 +61,10 @@ struct tb132fu_vdec_buffer_owner {
  /* Kernel-only ordinal of the consumed firmware DISPLAY event. Never sort
   * presentation timestamps or expose this tag through the firmware ABI. */
  u64 display_sequence;
- /* Queued metadata can change while the plane remains a decoder reference.
-  * Active descriptor/map/FD stay immutable until checked backend retirement. */
- struct tb132fu_vdec_general_update *pending_general, *retired_general;
+ /* A queued CAPTURE use can supply new metadata or backing while the old
+  * frame remains referenced. The live descriptor and maps stay immutable
+  * until checked backend retirement. */
+ struct tb132fu_vdec_capture_update *pending_capture, *retired_capture;
  /* Import/map/VB2 or final inverse only; ordinary retained backing is passive.
   * A failed inverse keeps this counted operation demand with the owner. */
  struct mtk_tb132fu_mm_peak *operation_peak;
@@ -97,7 +98,7 @@ struct tb132fu_vdec_buffer_owner *tb132fu_vdec_buffer_by_descriptor(
  const struct vdec_fb *fb);
 void tb132fu_vdec_buffer_put(struct tb132fu_vdec_buffer_owner *owner);
 /* Caller holds a counted owner ref, outside the completion/provider fence. */
-int tb132fu_vdec_buffer_reap_general(struct tb132fu_vdec_buffer_owner *owner);
+int tb132fu_vdec_buffer_reap_capture(struct tb132fu_vdec_buffer_owner *owner);
 int tb132fu_vdec_buffer_prepare(struct tb132fu_vdec_buffer_owner *owner);
 /* Counted owner + worker_lock; caller already proved this frame's DISPLAY
  * writer completion. Validates maps even if the current image hint skips

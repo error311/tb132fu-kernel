@@ -1,7 +1,7 @@
-# Pure Pixel 17.2 R9 (K3) for Lenovo TB132FU
+# Pure Pixel 17.2 R10 (K3) for Lenovo TB132FU
 
 This branch contains the Linux 6.12 kernel shared by Android and the Arch
-Linux preview on the Lenovo Tab P11 Pro Gen 2. The R9/K3 kernel is based on
+Linux preview on the Lenovo Tab P11 Pro Gen 2. The R10/K4 kernel is based on
 [Linux 6.12.119](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tag/?h=v6.12.119)
 at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 
@@ -15,18 +15,16 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 ## Release information
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
-for release announcements and installation instructions. The R9/K3 source
-snapshot is tagged [purepixel17-r9-k3](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r9-k3).
+for release announcements and installation instructions. The R10/K4 source
+snapshot is tagged [purepixel17-r10-k4](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r10-k4).
 
-## Changes in K3
+## Changes in K4
 
-K3 corrects how MediaTek SMI restores outstanding-transaction limits on wake.
-The previous behavior could leave the display black after standby while
-Android continued running. Android and the Arch preview share this kernel.
+K4 fixes media buffer replacement when an AV1 decoder changes output surfaces. It retains the K3 standby fix. Android and the Arch preview share the same kernel.
 
 ## Branch history
 
-`purepixel17-tb132fu-r9` is the current source branch. R8 and R9 extend the
+`purepixel17-tb132fu-r10` is the current source branch. R8 through R10 extend the
 kernel history preserved in `tb132fu-6.12.y`.
 
 `tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
@@ -86,9 +84,9 @@ package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin
 
 ## Related projects
 
-- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r9-k3)
-- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r9-k3)
-- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r9-k3)
+- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r10-k4)
+- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r10-k4)
+- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r10-k4)
 - [R6/K52 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for kernel changes.

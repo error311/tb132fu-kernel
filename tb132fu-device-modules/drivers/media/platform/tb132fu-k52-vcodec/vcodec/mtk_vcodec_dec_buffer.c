@@ -18,10 +18,13 @@ struct tb_vdec_import {
  size_t length[VIDEO_MAX_PLANES], offset[VIDEO_MAX_PLANES];
  unsigned int planes;
 };
-struct tb132fu_vdec_general_update {
- struct tb132fu_vdec_general_update *next;
- struct tb132fu_vdec_dma_map map;
+struct tb132fu_vdec_capture_update {
+ struct tb132fu_vdec_capture_update *next;
  u64 generation;
+ struct tb132fu_vdec_dma_map general;
+ unsigned int planes;
+ bool replace_general;
+ struct tb132fu_vdec_dma_map plane[];
 };
 #define TB_VDEC_IMAGE_CACHE_FLAGS \
  (V4L2_BUF_FLAG_NO_CACHE_CLEAN | V4L2_BUF_FLAG_NO_CACHE_INVALIDATE)
@@ -227,50 +230,86 @@ static bool tb_vdec_shape_equal(const struct mtk_q_data *a,
       a->bytesperline[i] != b->bytesperline[i]) return false;
  return true;
 }
-static bool tb_vdec_import_equal(struct tb132fu_vdec_buffer_owner *o,
+static bool tb_vdec_import_layout_equal(struct tb132fu_vdec_buffer_owner *o,
  struct vb2_buffer *vb, const struct tb_vdec_import *in,
  const struct mtk_q_data *shape)
 {
  unsigned int i;
- /* Frame identity remains exact. General metadata is a separate queued
-  * cycle, admitted below without changing this submitted descriptor. */
  if (o->vb != vb || o->planes != in->planes || o->fourcc != shape->fmt->fourcc ||
      !tb_vdec_shape_equal(&o->shape, shape, in->planes))
   return false;
  for (i = 0; i < in->planes; i++)
-  if (o->plane[i].buffer != in->plane[i] || o->plane[i].offset != in->offset[i] ||
+  if (o->plane[i].offset != in->offset[i] ||
       o->plane[i].length != in->length[i] - in->offset[i]) return false;
  return true;
 }
-static int tb_vdec_general_updates_put(struct tb132fu_vdec_general_update **head)
+
+static bool tb_vdec_same_image(struct tb132fu_vdec_buffer_owner *o,
+ const struct tb_vdec_import *in)
 {
- struct tb132fu_vdec_general_update *u;
+ unsigned int i;
+
+ for (i = 0; i < in->planes; i++)
+  if (o->plane[i].buffer != in->plane[i]) return false;
+ return true;
+}
+
+static bool tb_vdec_can_replace_capture(struct tb132fu_vdec_buffer_owner *o)
+{
+ struct mtk_vcodec_ctx *ctx = o->ctx;
+ const struct mtk_video_fmt *source = ctx->q_data[MTK_Q_DATA_SRC].fmt;
+
+ lockdep_assert_held(&ctx->native_buffer_owner_lock);
+ /* The old frame was already delivered and this slot is being queued
+  * again. Its DPB reference remains tied to the old native maps. */
+ return source && source->fourcc == V4L2_PIX_FMT_AV1 &&
+  ctx->state == MTK_STATE_HEADER && o->displayed && o->display_delivered;
+}
+
+static void tb_vdec_capture_describe_plane(struct tb132fu_vdec_buffer_owner *o,
+ unsigned int i)
+{
+ o->frame.fb_base[i].dma_addr = o->plane[i].address;
+ o->frame.fb_base[i].dmabuf = o->plane[i].buffer;
+ o->frame.fb_base[i].length = o->plane[i].length;
+ o->frame.fb_base[i].size = o->shape.sizeimage[i];
+ o->frame.fb_base[i].buf_fd = -1;
+}
+
+static int tb_vdec_capture_updates_put(struct tb132fu_vdec_capture_update **head)
+{
+ struct tb132fu_vdec_capture_update *u;
+ unsigned int i;
  int ret;
  while ((u = *head)) {
-  ret = tb132fu_vdec_dma_map_put_after_retire(&u->map);
+  ret = tb132fu_vdec_dma_map_put_after_retire(&u->general);
   if (ret) return ret; /* Keep the failed map and every remaining node. */
+  for (i = 0; i < u->planes; i++) {
+   ret = tb132fu_vdec_dma_map_put_after_retire(&u->plane[i]);
+   if (ret) return ret;
+  }
   *head = u->next;
   kfree(u);
  }
  return 0;
 }
-int tb132fu_vdec_buffer_reap_general(struct tb132fu_vdec_buffer_owner *o)
+int tb132fu_vdec_buffer_reap_capture(struct tb132fu_vdec_buffer_owner *o)
 {
- struct tb132fu_vdec_general_update *u, *tail;
+ struct tb132fu_vdec_capture_update *u, *tail;
  struct mtk_vcodec_ctx *ctx;
  int ret;
  if (!o) return -EINVAL;
  ctx = o->ctx;
  mutex_lock(&ctx->native_buffer_owner_lock);
- u = o->retired_general;
- o->retired_general = NULL;
+ u = o->retired_capture;
+ o->retired_capture = NULL;
  mutex_unlock(&ctx->native_buffer_owner_lock);
- ret = tb_vdec_general_updates_put(&u);
+ ret = tb_vdec_capture_updates_put(&u);
  if (ret) {
   mutex_lock(&ctx->native_buffer_owner_lock);
   for (tail = u; tail->next; tail = tail->next) { }
-  tail->next = o->retired_general;
-  o->retired_general = u;
+  tail->next = o->retired_capture;
+  o->retired_capture = u;
   tb_vdec_poison_locked(ctx, o, ret);
   mutex_unlock(&ctx->native_buffer_owner_lock);
  }
@@ -284,7 +323,7 @@ static void tb_vdec_owner_release(struct kref *ref)
  unsigned int i;
  int ret, first = 0;
  bool needs_power = o->memory.native || o->general.buffer ||
-  o->pending_general || o->retired_general;
+  o->pending_capture || o->retired_capture;
  for (i = 0; i < o->planes; i++)
   needs_power |= !!o->plane[i].buffer;
  /* The last native hardware/FD reference is already retired. Wake the
@@ -304,9 +343,9 @@ static void tb_vdec_owner_release(struct kref *ref)
  if (ret && !first) first = ret;
  /* Pending maps were never submitted; retired maps passed the exact old
   * generation's fence. Drain both before dropping their provider backing. */
- ret = tb_vdec_general_updates_put(&o->pending_general);
+ ret = tb_vdec_capture_updates_put(&o->pending_capture);
  if (ret && !first) first = ret;
- ret = tb_vdec_general_updates_put(&o->retired_general);
+ ret = tb_vdec_capture_updates_put(&o->retired_capture);
  if (ret && !first) first = ret;
  if (!first && o->memory.native) {
   ret = tb132fu_vdec_native_memory_put(&o->memory);
@@ -361,20 +400,32 @@ static bool tb_vdec_picture_equal(const struct vdec_pic_info *a,
 }
 /* QBUF owns a counted reservation while exporter/provider work can wait.
  * The new map grants no DMA and never replaces the active general map here. */
-static int tb_vdec_stage_general(struct tb132fu_vdec_buffer_owner *o,
+static int tb_vdec_stage_capture(struct tb132fu_vdec_buffer_owner *o,
  struct vb2_buffer *vb, const struct tb_vdec_import *in,
- const struct mtk_q_data *shape, u64 generation)
+ const struct mtk_q_data *shape, u64 generation, bool replace_general,
+ bool replace_image)
 {
  struct mtk_vcodec_ctx *ctx = o->ctx;
- struct tb132fu_vdec_general_update *u;
+ struct tb132fu_vdec_capture_update *u;
+ unsigned int i;
  int ret = 0, inverse;
- u = kzalloc(sizeof(*u), GFP_KERNEL);
+ u = kzalloc(struct_size(u, plane, replace_image ? in->planes : 0), GFP_KERNEL);
  if (!u) return -ENOMEM;
  u->generation = generation;
- if (in->general) {
-  ret = tb132fu_vdec_dma_map_get(&u->map, in->general,
+ u->replace_general = replace_general;
+ if (replace_general && in->general) {
+  ret = tb132fu_vdec_dma_map_get(&u->general, in->general,
    &ctx->dev->plat_dev->dev, DMA_BIDIRECTIONAL, 0, in->general->size);
   if (ret) goto release;
+ }
+ if (replace_image) {
+  u->planes = in->planes;
+  for (i = 0; i < u->planes; i++) {
+   ret = tb132fu_vdec_dma_map_get(&u->plane[i], in->plane[i],
+    &ctx->dev->plat_dev->dev, DMA_BIDIRECTIONAL, in->offset[i],
+    in->length[i] - in->offset[i]);
+   if (ret) goto release;
+  }
  }
  mutex_lock(&ctx->native_buffer_owner_lock);
  if (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing) ||
@@ -382,22 +433,24 @@ static int tb_vdec_stage_general(struct tb132fu_vdec_buffer_owner *o,
   ret = -ESHUTDOWN;
  else if (!tb_vdec_member_locked(ctx, o) || o->generation != generation ||
           o->context_generation != ctx->native_context_generation ||
-          o->state != TB_VDEC_BUFFER_SUBMITTED || o->pending_general ||
-          !tb_vdec_import_equal(o, vb, in, shape) || !o->native_picture_valid ||
+          o->state != TB_VDEC_BUFFER_SUBMITTED || o->pending_capture ||
+          !tb_vdec_import_layout_equal(o, vb, in, shape) ||
+          (replace_image ? !tb_vdec_can_replace_capture(o) : !tb_vdec_same_image(o, in)) ||
+          !o->native_picture_valid ||
           !tb_vdec_picture_equal(&o->native_picture, &ctx->picinfo))
   ret = -EBUSY;
  else {
-  /* An empty wrapper represents an explicitly queued metadata removal. */
-  o->pending_general = u;
+  /* Neither this backing nor its metadata changes the live descriptor. */
+  o->pending_capture = u;
   u = NULL;
  }
  mutex_unlock(&ctx->native_buffer_owner_lock);
 release:
- inverse = tb_vdec_general_updates_put(&u); /* Never submitted/published. */
+ inverse = tb_vdec_capture_updates_put(&u); /* Never submitted/published. */
  if (inverse) {
   mutex_lock(&ctx->native_buffer_owner_lock);
-  u->next = o->retired_general;
-  o->retired_general = u;
+  u->next = o->retired_capture;
+  o->retired_capture = u;
   if (!o->first_error) o->first_error = ret ?: inverse;
   tb_vdec_poison_locked(ctx, o, inverse);
   mutex_unlock(&ctx->native_buffer_owner_lock);
@@ -411,7 +464,7 @@ int tb132fu_vdec_qbuf_begin(struct mtk_vcodec_ctx *ctx, struct vb2_buffer *vb,
  struct tb132fu_vdec_buffer_owner *o, *fresh;
  struct mtk_q_data *shape;
  unsigned int i;
- bool output, different_general, source_vb2;
+ bool output, different_general, different_image, source_vb2;
  u64 generation;
  int ret;
  if (!ctx || !vb || !b || !out || *out || b->index != vb->index ||
@@ -459,14 +512,19 @@ retry_reservation:
    if (!ret) goto retry_reservation;
    kfree(fresh); goto put_import;
   }
-  /* Identical CAPTURE requeue is bookkeeping even when FREE preceded the
-   * checked inverse. used keeps it off the ready queue until fenced rearm. */
-  if (output || o->state != TB_VDEC_BUFFER_SUBMITTED || o->pending_general ||
+  /* The old owner retains the firmware reference through requeue. used
+   * keeps the queued VB2 slot off the ready list until fenced rearm. */
+  if (output || o->state != TB_VDEC_BUFFER_SUBMITTED || o->pending_capture ||
       o->next_image_cache_generation ||
       o->context_generation != ctx->native_context_generation ||
-      !tb_vdec_import_equal(o, vb, &in, shape) ||
+      !tb_vdec_import_layout_equal(o, vb, &in, shape) ||
       !o->native_picture_valid ||
       !tb_vdec_picture_equal(&o->native_picture,&ctx->picinfo)) { ret = -EBUSY; goto unlock_free; }
+  different_image = !tb_vdec_same_image(o, &in);
+  if (different_image && !tb_vdec_can_replace_capture(o)) {
+   ret = -EBUSY;
+   goto unlock_free;
+  }
   kref_get(&o->refs);
   ctx->native_qbuf_inflight++;
   generation = o->generation;
@@ -474,8 +532,9 @@ retry_reservation:
   mutex_unlock(&ctx->native_buffer_owner_lock);
   kfree(fresh);
   ret = tb_vdec_operation_get(o);
-  if (!ret && different_general)
-   ret = tb_vdec_stage_general(o, vb, &in, shape, generation);
+  if (!ret && (different_general || different_image))
+   ret = tb_vdec_stage_capture(o, vb, &in, shape, generation,
+    different_general, different_image);
   if (!ret) {
    mutex_lock(&ctx->native_buffer_owner_lock);
    if (ctx->native_buffer_stopping || READ_ONCE(ctx->native_closing) ||
@@ -574,13 +633,8 @@ retry_reservation:
  } else {
   o->frame.index = b->index; o->frame.num_planes = o->planes;
   o->frame.general_buf_fd = -1;
-  for (i = 0; i < o->planes; i++) {
-   o->frame.fb_base[i].dma_addr = o->plane[i].address;
-   o->frame.fb_base[i].dmabuf = o->plane[i].buffer;
-   o->frame.fb_base[i].length = o->plane[i].length;
-   o->frame.fb_base[i].size = shape->sizeimage[i];
-   o->frame.fb_base[i].buf_fd = -1;
-  }
+  for (i = 0; i < o->planes; i++)
+   tb_vdec_capture_describe_plane(o, i);
   o->frame.dma_general_buf = o->general.buffer;
   o->frame.dma_general_addr = o->general.address;
  }
@@ -1199,20 +1253,26 @@ static int tb_vdec_owner_detach(struct tb132fu_vdec_buffer_owner *o,
   ctx->fb_list[o->index + 1] = 0;
  }
  if (rearm) {
-  struct tb132fu_vdec_general_update *u = o->pending_general;
+  struct tb132fu_vdec_capture_update *u = o->pending_capture;
   if (u) {
-   struct tb132fu_vdec_dma_map old;
-   if (u->generation != o->generation) {
+   if (u->generation != o->generation || (u->planes && u->planes != o->planes)) {
     ret = tb_vdec_poison_locked(ctx, o, -ESTALE); goto out;
    }
-   old = o->general;
-   o->general = u->map;
-   u->map = old;
-   o->pending_general = NULL;
-   u->next = o->retired_general;
-   o->retired_general = u;
-   o->frame.dma_general_buf = o->general.buffer;
-   o->frame.dma_general_addr = o->general.address;
+   /* FREE, completed START, detached GCE ownership and the old FD inverse
+    * all precede this promotion. Keep the replaced maps for CPU teardown
+    * after the caller releases its completion fence. */
+   if (u->replace_general) {
+    swap(o->general, u->general);
+    o->frame.dma_general_buf = o->general.buffer;
+    o->frame.dma_general_addr = o->general.address;
+   }
+   for (i = 0; i < u->planes; i++) {
+    swap(o->plane[i], u->plane[i]);
+    tb_vdec_capture_describe_plane(o, i);
+   }
+   o->pending_capture = NULL;
+   u->next = o->retired_capture;
+   o->retired_capture = u;
   }
   /* A queued SUBMITTED buffer skipped VB2 prepare. Only now, after the
    * actual old backend/GCE/FD retirement, transfer its maps to next DMA use.
