@@ -1,4 +1,4 @@
-# Pure Pixel 17.2 R10 (K3) for Lenovo TB132FU
+# Pure Pixel 17.2 R10 (K4) for Lenovo TB132FU
 
 This branch contains the Linux 6.12 kernel shared by Android and the Arch
 Linux preview on the Lenovo Tab P11 Pro Gen 2. The R10/K4 kernel is based on
