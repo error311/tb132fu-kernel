@@ -337,19 +337,19 @@ static int tb132fu_fled_charge_irqs(void *context, bool enable)
     if (ret) { error = ret; goto out; }
    }
    if (i > 0 && i < 4 && (v & masks[i])) {
-    unsigned int live = ~0U;
-    bool acked = false;
+    struct tb132fu_vbatov_trace trace;
 
-    ret = i == 1 ? tb132fu_charge_retire_vbatov(f->regmap,
-                   v & masks[i], &live, &acked) : -EHWPOISON;
+    ret = tb132fu_charge_retire_vbatov(f->regmap,
+                   i == 1 ? v & masks[i] : 0, &trace);
     if (ret) {
      dev_err(&f->client->dev,
-      "charge IRQ admission fault reg=0x%02x status=0x%02x mask=0x%02x live=0x%02x acked=%u error=%d\n",
-      regs[i] - 0x20, v, masks[i], live, acked, ret);
+      "charge IRQ admission fault reg=%02x raw=%02x mask=%02x live_before=%02x acked=%u live_after=%02x pending_after=%02x error=%d\n",
+      regs[i] - 0x20, v, masks[i], trace.live_before, trace.acked,
+      trace.live_after, trace.pending_after, ret);
      error = ret; goto out;
     }
     dev_info_ratelimited(&f->client->dev,
-     "charge IRQ retired inactive VBAT event raw=%02x live=%02x\n", v, live);
+     "charge IRQ retired inactive VBAT event raw=%02x live=%02x\n", v, trace.live_after);
    }
   }
   f->charge_masks_valid = true; /* Before any possibly uncertain write. */

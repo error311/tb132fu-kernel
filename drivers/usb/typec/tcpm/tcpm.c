@@ -603,6 +603,8 @@ struct tcpm_port {
 	u64 fitted_request_sequence;
 	unsigned int fitted_request_reply;
 	bool fitted_request_active;
+	bool fitted_request_fixed9;
+	u64 fitted_request_caps;
 	bool fitted_error_valid;
 	int fitted_error_result;
 	enum tcpm_state fitted_error_state;
@@ -617,6 +619,23 @@ static bool fitted_local_mutation_allowed(struct tcpm_port *port, bool inverse)
  if (!port->fitted_terminal_closing) return true;
  return inverse && !port->fitted_terminal_quiesced &&
         port->fitted_terminal_owner == current;
+}
+
+static __always_inline bool fitted_fixed9_live(struct tcpm_port *port)
+{
+	return port->fitted_epoch && port->pwr_role == TYPEC_SINK &&
+	       port->explicit_contract && !port->pps_data.active &&
+	       port->supply_voltage == 9000;
+}
+
+/* Hold USB host/power sink while a qualified powered dock can be above 5 V.
+ * The ordinary power inverse and physical disconnect remain available. */
+static __always_inline bool fitted_dock_fixed9_holds_role(struct tcpm_port *port)
+{
+	return port->fitted_epoch && port->pwr_role == TYPEC_SINK &&
+	       port->data_role == TYPEC_HOST &&
+	       (fitted_fixed9_live(port) ||
+		(port->fitted_request_active && port->fitted_request_fixed9));
 }
 
 /* First rejection in an unchanged episode, in the normal kernel log rather
@@ -1247,6 +1266,19 @@ static bool tcpm_tb132fu_usb_safe_sink(struct tcpm_port *port)
                                        port->upcoming_state : port->state);
 }
 
+static __always_inline bool tcpm_tb132fu_power_only_source(struct tcpm_port *port)
+{
+	u32 first;
+
+	if (!port->explicit_contract || !port->nr_source_caps)
+		return false;
+
+	first = port->source_caps[0];
+	return pdo_type(first) == PDO_TYPE_FIXED && pdo_fixed_voltage(first) == VSAFE5V &&
+	       (first & PDO_FIXED_EXTPOWER) &&
+	       !(first & (PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP));
+}
+
 /* Authenticated fitted sink only; all publications hold the TCPM state mutex. */
 static void tcpm_tb132fu_publish(struct tcpm_port *port, bool boundary)
 {
@@ -1259,7 +1291,7 @@ static void tcpm_tb132fu_publish(struct tcpm_port *port, bool boundary)
             tcpm_tb132fu_sink_role(port) && port->data_role == TYPEC_DEVICE &&
             port->attached && port->vbus_present && !port->vbus_source &&
             (port->cc1 != TYPEC_CC_OPEN || port->cc2 != TYPEC_CC_OPEN) &&
-            tcpm_tb132fu_usb_safe_sink(port);
+            tcpm_tb132fu_usb_safe_sink(port) && !tcpm_tb132fu_power_only_source(port);
  tb132fu_usb_attachment_publish(port->fitted_epoch, generation, attached, boundary);
  spin_unlock(&port->pd_event_lock);
 }
@@ -3344,7 +3376,7 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 	unsigned int rev = pd_header_rev_le(msg->header);
 	unsigned int i;
 	enum frs_typec_current partner_frs_current;
-	bool frs_enable;
+	bool frs_enable, same_offer, keep_fixed9;
 	int ret;
 
 	if (tcpm_vdm_ams(port) && type != PD_DATA_VENDOR_DEF) {
@@ -3355,10 +3387,18 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 
 	switch (type) {
 	case PD_DATA_SOURCE_CAP:
+		for (i = 0; i < cnt && i < port->nr_source_caps; i++)
+			if (port->source_caps[i] != le32_to_cpu(msg->payload[i]))
+				break;
+		same_offer = i == cnt && cnt == port->nr_source_caps;
+		keep_fixed9 = same_offer && fitted_fixed9_live(port) &&
+			      !port->fitted_request_active && !port->pps_pending &&
+			      port->fitted_request_caps == port->fitted_caps_generation;
 		for (i = 0; i < cnt; i++)
 			port->source_caps[i] = le32_to_cpu(msg->payload[i]);
 
-		port->fitted_caps_generation++;
+		if (!keep_fixed9)
+			port->fitted_caps_generation++;
 		port->nr_source_caps = cnt;
 
 		tcpm_log_source_caps(port);
@@ -3383,6 +3423,16 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 			port->negotiated_rev = rev;
 			if (port->negotiated_rev_prime > port->negotiated_rev)
 				port->negotiated_rev_prime = port->negotiated_rev;
+		}
+
+		/* Keep a wire-identical 9 V contract. A changed offer first wakes
+		 * the fitted charger owner, which verifies standby and uses the
+		 * explicit fitted return path. Never wait on that owner here. */
+		if (fitted_fixed9_live(port) && !port->fitted_request_active && !keep_fixed9) {
+			if (port->ams == GET_SOURCE_CAPABILITIES)
+				tcpm_ams_finish(port);
+			power_supply_changed(port->psy);
+			break;
 		}
 
 		if (port->pwr_role == TYPEC_SOURCE) {
@@ -3764,7 +3814,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		tcpm_set_state(port, SOFT_RESET, 0);
 		break;
 	case PD_CTRL_DR_SWAP:
-		if (port->fitted_terminal_closing) {
+		if (port->fitted_terminal_closing || fitted_dock_fixed9_holds_role(port)) {
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
 			break;
 		}
@@ -3789,7 +3839,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		}
 		break;
 	case PD_CTRL_PR_SWAP:
-		if (port->fitted_terminal_closing) {
+		if (port->fitted_terminal_closing || fitted_dock_fixed9_holds_role(port)) {
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
 			break;
 		}
@@ -4333,6 +4383,61 @@ static unsigned int tcpm_pd_select_pps_apdo(struct tcpm_port *port)
 	return src_pdo;
 }
 
+/* A single, explicit 9 V request for a fixed-only power adapter. Leave the
+ * default sink PDOs alone, including the fixed 5 V reset and PPS fallback.
+ */
+static int fitted_fixed9_pdo(struct tcpm_port *port, unsigned int *ma)
+{
+	const u32 dock_flags = PDO_FIXED_DUAL_ROLE | PDO_FIXED_EXTPOWER |
+			       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP;
+	unsigned int i, best = 0, fixed5;
+	int index = -EOPNOTSUPP;
+	u32 first;
+
+	*ma = 0;
+	if (!port->nr_source_caps)
+		return index;
+
+	first = port->source_caps[0];
+	/* The fitted dock may vary its extended-message format capability.
+	 * Match the power profiles and roles independently of that flag. */
+	if (port->pwr_role == TYPEC_SINK && port->data_role == TYPEC_HOST &&
+	    port->nr_source_caps == 4 &&
+	    (first & ~PDO_FIXED_UNCHUNK_EXT) == PDO_FIXED(5000, 900, dock_flags) &&
+	    port->source_caps[1] == PDO_FIXED(9000, 2230, 0) &&
+	    port->source_caps[2] == PDO_FIXED(15000, 2540, 0) &&
+	    port->source_caps[3] == PDO_FIXED(20000, 2650, 0)) {
+		*ma = min(pdo_max_current(port->source_caps[1]), TB132FU_FIXED_PD_INPUT_MAX_MA);
+		return 1;
+	}
+	if (port->data_role != TYPEC_DEVICE)
+		return index;
+	if (pdo_type(first) != PDO_TYPE_FIXED || pdo_fixed_voltage(first) != 5000 ||
+	    (first & (PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)))
+		return index;
+
+	fixed5 = min(pdo_max_current(first), TB132FU_FIXED_PD_INPUT_MAX_MA);
+	for (i = 1; i < port->nr_source_caps; i++) {
+		u32 pdo = port->source_caps[i];
+		unsigned int current_ma;
+
+		if (pdo_type(pdo) != PDO_TYPE_FIXED)
+			return -EOPNOTSUPP;
+		if (pdo_fixed_voltage(pdo) != 9000)
+			continue;
+		current_ma = min(pdo_max_current(pdo), TB132FU_FIXED_PD_INPUT_MAX_MA);
+		if (current_ma > best) {
+			index = i;
+			best = current_ma;
+		}
+	}
+	if (best < 1000 || best * 9 <= fixed5 * 5)
+		return -EOPNOTSUPP;
+
+	*ma = best;
+	return index;
+}
+
 static int tcpm_pd_build_request(struct tcpm_port *port, u32 *rdo)
 {
 	unsigned int mv, ma, mw, flags;
@@ -4342,6 +4447,23 @@ static int tcpm_pd_build_request(struct tcpm_port *port, u32 *rdo)
 	int src_pdo_index = 0;
 	int snk_pdo_index = 0;
 	int ret;
+	bool keep_fixed9 = !port->fitted_request_active && fitted_fixed9_live(port);
+
+	if (keep_fixed9 || (port->fitted_request_active && port->pps_pending &&
+			    port->fitted_request_fixed9)) {
+		if (port->fitted_request_caps != port->fitted_caps_generation)
+			return keep_fixed9 ? -EAGAIN : -ESTALE;
+		ret = fitted_fixed9_pdo(port, &ma);
+		if (keep_fixed9 && (ret < 0 || ma != port->current_limit))
+			return -EAGAIN;
+		if (ret < 0)
+			return ret;
+		*rdo = RDO_FIXED(ret + 1, ma, ma, RDO_USB_COMM | RDO_NO_SUSPEND);
+		port->req_current_limit = ma;
+		port->req_supply_voltage = 9000;
+		tcpm_log(port, "Requesting fixed 9 V PDO %d: %u mA", ret + 1, ma);
+		return 0;
+	}
 
 	ret = tcpm_pd_select_pdo(port, &snk_pdo_index, &src_pdo_index);
 	if (ret < 0)
@@ -4505,6 +4627,9 @@ static int tcpm_pd_send_pps_request(struct tcpm_port *port)
 	struct pd_message msg;
 	int ret;
 	u32 rdo;
+
+	if (fitted_fixed9_live(port))
+		return -EBUSY;
 
 	ret = tcpm_pd_build_pps_request(port, &rdo);
 	if (ret < 0)
@@ -5500,6 +5625,12 @@ static void run_state_machine(struct tcpm_port *port)
 						  !!(port->source_caps[0] & PDO_FIXED_USB_COMM));
 		port->hard_reset_count = 0;
 		ret = tcpm_pd_send_request(port);
+		if (ret == -EAGAIN && fitted_fixed9_live(port) && !port->fitted_request_active) {
+			tcpm_ams_finish(port);
+			power_supply_changed(port->psy);
+			tcpm_set_state(port, SNK_READY, 0);
+			break;
+		}
 		if (ret < 0) {
 			/* Restore back to the original state */
 			tcpm_set_auto_vbus_discharge_threshold(port, TYPEC_PWR_MODE_PD,
@@ -6980,6 +7111,10 @@ static int tcpm_dr_set(struct typec_port *p, enum typec_data_role data)
 		ret = 0;
 		goto port_unlock;
 	}
+	if (fitted_dock_fixed9_holds_role(port)) {
+		ret = -EBUSY;
+		goto port_unlock;
+	}
 
 	/*
 	 * XXX
@@ -7051,6 +7186,10 @@ static int tcpm_pr_set(struct typec_port *p, enum typec_role role)
 
 	if (role == port->pwr_role) {
 		ret = 0;
+		goto port_unlock;
+	}
+	if (fitted_dock_fixed9_holds_role(port)) {
+		ret = -EBUSY;
 		goto port_unlock;
 	}
 
@@ -7388,6 +7527,10 @@ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
 	if (!fitted_local_mutation_allowed(port, false)) { mutex_unlock(&port->lock); return -ECANCELED; }
 	if (type == port->port_type)
 		goto port_unlock;
+	if (fitted_dock_fixed9_holds_role(port)) {
+		mutex_unlock(&port->lock);
+		return -EBUSY;
+	}
 
 	port->port_type = type;
 
@@ -7438,6 +7581,10 @@ static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
 
 	if (port->selected_pd == pd)
 		goto unlock;
+	if (fitted_dock_fixed9_holds_role(port)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
 
 	data = tcpm_find_pd_data(port, pd);
 	if (IS_ERR(data)) {
@@ -8458,6 +8605,8 @@ static int fitted_pps_locked(struct tcpm_port *port, struct tb132fu_pps_snapshot
  out->pd = port->explicit_contract;
  out->pps_active = port->pps_data.active;
  out->physical_detach = port->fitted_physical_detach;
+ if (out->pd && !out->pps_active)
+  fitted_fixed9_pdo(port, &out->fixed9_mA);
  for (i = 1; i < port->nr_source_caps; i++) {
   u32 pdo = port->source_caps[i];
   if (pdo_type(pdo) != PDO_TYPE_APDO || pdo_apdo_type(pdo) != APDO_TYPE_PPS ||
@@ -8482,19 +8631,20 @@ int tcpm_tb132fu_pps_snapshot(struct tcpm_port *port, struct tb132fu_pps_snapsho
  mutex_unlock(&port->lock);
  return ret;
 }
-int tcpm_tb132fu_pps_request(struct tcpm_port *port,
- const struct tb132fu_pps_snapshot *expected, bool enable, u32 mv, u32 ma,
+int tcpm_tb132fu_pd_request(struct tcpm_port *port,
+ const struct tb132fu_pps_snapshot *expected, enum tb132fu_pd_request mode, u32 mv, u32 ma,
  struct tb132fu_pps_snapshot *out)
 {
  struct tb132fu_pps_snapshot before;
  int ret;
  bool started = false;
+ bool pps = mode == TB132FU_PD_PPS, fixed9 = mode == TB132FU_PD_FIXED9;
  const char *stage = "before";
  if (!port || !expected || !out) return -EINVAL;
  memset(out, 0, sizeof(*out));
  mutex_lock(&port->swap_lock);
  mutex_lock(&port->lock);
- if (!fitted_local_mutation_allowed(port, !enable)) { ret = -ECANCELED; goto unlock; }
+ if (!fitted_local_mutation_allowed(port, mode == TB132FU_PD_RETURN5)) { ret = -ECANCELED; goto unlock; }
  ret = fitted_pps_locked(port, &before);
  if (ret) { out->transport_error = before.transport_error; goto unlock; }
  if (before.source.owner_epoch != expected->source.owner_epoch ||
@@ -8503,26 +8653,40 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
      before.boundary != expected->boundary || before.caps_generation != expected->caps_generation) {
   ret = -ESTALE; goto unlock;
  }
- if (enable && (!before.pd || !before.pps_supported || mv < before.min_mV ||
+ if (pps && fitted_fixed9_live(port)) { ret = -EBUSY; goto unlock; }
+ if (pps && (!before.pd || !before.pps_supported || mv < before.min_mV ||
      mv > before.max_mV || !ma || ma > before.max_mA || mv % 20 || ma % 50 || mv * ma < 2500000)) {
   ret = -EINVAL; goto unlock;
  }
- if (!enable && !before.pps_active) {
+ if (fixed9 && (!before.pd || before.pps_active || before.voltage_mV != 5000 ||
+                mv != 9000 || !ma || ma != before.fixed9_mA)) {
+  ret = -EINVAL; goto unlock;
+ }
+ if (mode == TB132FU_PD_RETURN5 && !before.pps_active && before.voltage_mV != 9000) {
   ret = before.voltage_mV == 5000 ? 0 : -ERANGE;
   if (!ret) *out = before;
   goto unlock;
  }
  if (port->fitted_request_active || port->pps_pending) { ret = -EBUSY; goto unlock; }
  if (port->fitted_request_sequence == U64_MAX) { ret = -EOVERFLOW; goto unlock; }
- port->upcoming_state = enable ? SNK_NEGOTIATE_PPS_CAPABILITIES : SNK_NEGOTIATE_CAPABILITIES;
- ret = tcpm_ams_start(port, POWER_NEGOTIATION);
- if (ret) { port->upcoming_state = INVALID_STATE; goto unlock; }
+ port->upcoming_state = pps ? SNK_NEGOTIATE_PPS_CAPABILITIES : SNK_NEGOTIATE_CAPABILITIES;
+ if (mode == TB132FU_PD_RETURN5 && fitted_fixed9_live(port) &&
+     before.caps_generation != port->fitted_request_caps) {
+  /* Answer the new Source_Capabilities after verified charger standby. */
+  port->upcoming_state = INVALID_STATE;
+  tcpm_pd_handle_state(port, SNK_NEGOTIATE_CAPABILITIES, POWER_NEGOTIATION, 0);
+ } else {
+  ret = tcpm_ams_start(port, POWER_NEGOTIATION);
+  if (ret) { port->upcoming_state = INVALID_STATE; goto unlock; }
+ }
  reinit_completion(&port->pps_complete);
  port->fitted_request_sequence++;
  port->fitted_request_reply = TB132FU_PPS_REPLY_NONE;
  port->fitted_request_active = started = true;
+ port->fitted_request_fixed9 = fixed9;
+ port->fitted_request_caps = before.caps_generation;
  port->pps_status = 0; port->pps_pending = true;
- if (enable) { port->pps_data.req_out_volt = mv; port->pps_data.req_op_curr = ma; }
+ if (pps) { port->pps_data.req_out_volt = mv; port->pps_data.req_op_curr = ma; }
  mutex_unlock(&port->lock);
  /* Shorter than the six-second policy health lease; a timeout never grants
   * charging or falls through into an unverified five-volt fallback. */
@@ -8554,8 +8718,11 @@ int tcpm_tb132fu_pps_request(struct tcpm_port *port,
  if (!ret && (out->source.owner_epoch != before.source.owner_epoch ||
      out->physical_detach != before.physical_detach ||
      out->boundary != before.boundary || out->caps_generation != before.caps_generation)) ret = -ESTALE;
- if (!ret && ((enable && (!out->pps_active || out->voltage_mV != mv || out->current_mA != ma)) ||
-              (!enable && (out->pps_active || out->voltage_mV != 5000)))) ret = -EIO;
+ if (!ret && (out->pps_active != pps ||
+              out->voltage_mV != (pps || fixed9 ? mv : 5000) ||
+              ((pps || fixed9) && out->current_mA != ma))) ret = -EIO;
+ if (!ret && fixed9 && out->fixed9_mA != ma)
+  ret = -ESTALE;
  if (ret) {
   int transport_error = out->transport_error;
   memset(out, 0, sizeof(*out));
@@ -8567,6 +8734,7 @@ unlock:
   out->request_sequence = port->fitted_request_sequence;
   out->reply = port->fitted_request_reply;
   port->fitted_request_active = false;
+  port->fitted_request_fixed9 = false;
  }
  if (ret) fitted_pps_rejection(port, stage, ret);
  else port->fitted_error_valid = false;

@@ -54,8 +54,11 @@ static int charge_same_source(struct tb132fu_flash_supply *p)
       !charge_source_equal(&p->charge.source, &pd.source) ||
       !charge_source_equal(&accepted->source, &pd.source) ||
       pd.boundary != accepted->boundary || pd.caps_generation != accepted->caps_generation ||
+      (p->charge.fixed9_owned && pd.physical_detach != accepted->physical_detach) ||
       pd.pps_active != accepted->pps_active || pd.pps_supported != accepted->pps_supported ||
       pd.voltage_mV != accepted->voltage_mV || pd.current_mA != accepted->current_mA ||
+      (p->charge.fixed9_owned && pd.voltage_mV == 9000 &&
+       pd.fixed9_mA != pd.current_mA) ||
       pd.min_mV != accepted->min_mV || pd.max_mV != accepted->max_mV ||
       pd.max_mA != accepted->max_mA) return -ESTALE;
   return 0;

@@ -4,6 +4,9 @@
 #include <linux/usb/tb132fu_bc12.h>
 #include <linux/errno.h>
 
+/* Fitted primary charger input budget for fixed PD. */
+#define TB132FU_FIXED_PD_INPUT_MAX_MA 3000U
+
 enum tb132fu_pps_reply {
  TB132FU_PPS_REPLY_NONE,
  TB132FU_PPS_REPLY_ACCEPTED,
@@ -28,6 +31,7 @@ struct tb132fu_pps_snapshot {
  struct tb132fu_sink_snapshot source;
  u64 boundary, caps_generation;
  u32 voltage_mV, current_mA, min_mV, max_mV, max_mA;
+ u32 fixed9_mA;
  bool pd, pps_supported, pps_active;
  /* Physical CC-connected -> both-open sequence, distinct from the more
   * conservative operation boundary. Zero is valid before the first detach.
@@ -42,13 +46,20 @@ struct tb132fu_pps_snapshot {
  u64 request_sequence;
  unsigned int reply;
 };
+enum tb132fu_pd_request {
+ TB132FU_PD_RETURN5,
+ TB132FU_PD_PPS,
+ TB132FU_PD_FIXED9,
+};
 int tcpm_tb132fu_pps_snapshot(struct tcpm_port *, struct tb132fu_pps_snapshot *);
-int tcpm_tb132fu_pps_request(struct tcpm_port *,
- const struct tb132fu_pps_snapshot *, bool, u32, u32,
+int tcpm_tb132fu_pd_request(struct tcpm_port *,
+ const struct tb132fu_pps_snapshot *, enum tb132fu_pd_request, u32, u32,
  struct tb132fu_pps_snapshot *);
 int tb132fu_fitted_pps_snapshot(struct tb132fu_pps_snapshot *);
 int tb132fu_fitted_pps_request(const struct tb132fu_pps_snapshot *,
  bool, u32, u32, struct tb132fu_pps_snapshot *);
+int tb132fu_fitted_fixed_request(const struct tb132fu_pps_snapshot *, bool,
+ struct tb132fu_pps_snapshot *);
 /* Returns only an authenticated, currently enumerated peripheral connection.
  * It never suspends transport or obtains a BC1.2 detection lease. */
 int tb132fu_usb_configured_sink(const struct tb132fu_sink_snapshot *);

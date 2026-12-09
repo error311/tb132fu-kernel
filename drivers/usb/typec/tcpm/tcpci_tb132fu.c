@@ -1213,14 +1213,15 @@ done:
 EXPORT_SYMBOL_GPL(tb132fu_fitted_sink_snapshot);
 
 static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
- bool request, bool enable, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out)
+ enum tb132fu_pd_request mode, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out)
 {
  struct device_node *node;
  struct i2c_client *client;
  struct fitted_tcpc *m;
  u64 irq;
  int ret = -ENODEV, level, transport_error = 0;
- if (!out || (request && !expected)) return -EINVAL;
+ bool request = expected != NULL;
+ if (!out) return -EINVAL;
  memset(out, 0, sizeof(*out));
  node = of_find_node_by_path(FITTED_NODE);
  if (!node) return -ENODEV;
@@ -1246,7 +1247,7 @@ static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
   goto unlock;
  }
  if (request)
-  ret = tcpm_tb132fu_pps_request(tcpci_get_tcpm_port(m->port), expected, enable, mv, ma, out);
+  ret = tcpm_tb132fu_pd_request(tcpci_get_tcpm_port(m->port), expected, mode, mv, ma, out);
  else ret = tcpm_tb132fu_pps_snapshot(tcpci_get_tcpm_port(m->port), out);
  transport_error = out->transport_error;
  level = gpiod_get_value_cansleep(m->alert_gpio);
@@ -1272,10 +1273,21 @@ done:
  device_unlock(&client->dev); put_device(&client->dev); return ret;
 }
 int tb132fu_fitted_pps_snapshot(struct tb132fu_pps_snapshot *out)
-{ return fitted_pps_transaction(NULL, false, false, 0, 0, out); }
+{ return fitted_pps_transaction(NULL, TB132FU_PD_RETURN5, 0, 0, out); }
 int tb132fu_fitted_pps_request(const struct tb132fu_pps_snapshot *expected,
  bool enable, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out)
-{ return fitted_pps_transaction(expected, true, enable, mv, ma, out); }
+{
+ if (!expected) return -EINVAL;
+ return fitted_pps_transaction(expected, enable ? TB132FU_PD_PPS : TB132FU_PD_RETURN5,
+                               mv, ma, out);
+}
+int tb132fu_fitted_fixed_request(const struct tb132fu_pps_snapshot *expected,
+ bool enable, struct tb132fu_pps_snapshot *out)
+{
+ if (!expected) return -EINVAL;
+ return fitted_pps_transaction(expected, enable ? TB132FU_PD_FIXED9 : TB132FU_PD_RETURN5,
+                               enable ? 9000 : 5000, enable ? expected->fixed9_mA : 0, out);
+}
 
 /* The blocking reboot coordinator calls this before device_shutdown holds
  * controller/provider device locks. No registry or regulator is removed. */
