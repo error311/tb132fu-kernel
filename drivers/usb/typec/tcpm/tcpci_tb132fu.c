@@ -1285,8 +1285,9 @@ int tb132fu_fitted_fixed_request(const struct tb132fu_pps_snapshot *expected,
  bool enable, struct tb132fu_pps_snapshot *out)
 {
  if (!expected) return -EINVAL;
- return fitted_pps_transaction(expected, enable ? TB132FU_PD_FIXED9 : TB132FU_PD_RETURN5,
-                               enable ? 9000 : 5000, enable ? expected->fixed9_mA : 0, out);
+ return fitted_pps_transaction(expected, enable ? TB132FU_PD_FIXED : TB132FU_PD_RETURN5,
+                               enable ? expected->fixed_pd_mV : 5000,
+                               enable ? expected->fixed_pd_mA : 0, out);
 }
 
 /* The blocking reboot coordinator calls this before device_shutdown holds

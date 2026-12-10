@@ -13236,11 +13236,15 @@ out_device:
  */
 #define TB132FU_SMI_PM_NODES 6
 #define TB132FU_SMI_PM_REGS 128
+/* MT6893 SPM2MM_CON request and acknowledgement for double OSTD. */
+#define TB132FU_SMI_SPM2MM_CON 0x424
+#define TB132FU_SMI_SPM2MM_DBL_OSTD (BIT(1) | BIT(17))
 struct tb132fu_smi_pm_node {
 	/* Authenticated MM0 display caches permitted, not active, ports. */
 	bool display_ports;
 	struct device *dev;
 	struct mtk_smi *smi;
+	void __iomem *spm;
 	unsigned int owned, removed, ports, nr_regs;
 	u32 mmu;
 	u8 bank[SMI_LARB_PORT_NR_MAX];
@@ -13256,7 +13260,7 @@ struct tb132fu_smi_pm {
 };
 struct tb132fu_smi_pm *mtk_smi_tb132fu_pm_create(struct device *owner,
 		unsigned int physical, struct device *larb0, struct device *larb1,
-		struct device *sysram);
+		struct device *sysram, void __iomem *spm);
 int mtk_smi_tb132fu_pm_begin(struct tb132fu_smi_pm *pm);
 int mtk_smi_tb132fu_pm_snapshot(struct tb132fu_smi_pm *pm);
 int mtk_smi_tb132fu_pm_suspend(struct tb132fu_smi_pm *pm);
@@ -13324,7 +13328,7 @@ static int tb132fu_smi_pm_auth(struct tb132fu_smi_pm_node *n,
 
 struct tb132fu_smi_pm *mtk_smi_tb132fu_pm_create(struct device *owner,
 		unsigned int physical, struct device *larb0, struct device *larb1,
-		struct device *sysram)
+		struct device *sysram, void __iomem *spm)
 {
 	static const char * const paths[2][TB132FU_SMI_PM_NODES] = {
 		{ "/smi_larb0@14118000", "/smi_larb1@14119000", "/smi_common@1411f000",
@@ -13346,7 +13350,9 @@ struct tb132fu_smi_pm *mtk_smi_tb132fu_pm_create(struct device *owner,
 	int ret;
 
 	if (IS_ERR_OR_NULL(owner) || physical > 1 || IS_ERR_OR_NULL(larb0) ||
-	    IS_ERR_OR_NULL(larb1) || (physical ? IS_ERR_OR_NULL(sysram) : !!sysram))
+	    IS_ERR_OR_NULL(larb1) ||
+	    (physical && (IS_ERR_OR_NULL(sysram) || IS_ERR_OR_NULL(spm))) ||
+	    (!physical && (sysram || spm)))
 		return ERR_PTR(-EINVAL);
 	if (in_atomic() || irqs_disabled())
 		return ERR_PTR(-EWOULDBLOCK);
@@ -13381,6 +13387,8 @@ struct tb132fu_smi_pm *mtk_smi_tb132fu_pm_create(struct device *owner,
 			goto fail;
 		pm->node[i].owned = i < 2 || i == 5 ? 1 : 2;
 		pm->node[i].display_ports = !physical && i < 2;
+		if (physical && i < 2)
+			pm->node[i].spm = spm;
 	}
 	larb = dev_get_drvdata(larb1);
 	if (larb->smi.smi_common_dev[0] != pm->node[2].dev ||
@@ -13455,12 +13463,14 @@ static int tb132fu_smi_pm_idle(struct tb132fu_smi_pm_node *n)
 static int tb132fu_smi_pm_save_reg(struct tb132fu_smi_pm_node *n,
 		void __iomem *base, unsigned int offset)
 {
+	struct mtk_smi_larb *larb = NULL;
+	void __iomem *ostd_mode = NULL;
 	unsigned int i;
+	u32 value, mode_before = 0;
 	bool rw;
 
 	if (n->smi->bus_type == SMI_LARB) {
-		struct mtk_smi_larb *larb = dev_get_drvdata(n->dev);
-
+		larb = dev_get_drvdata(n->dev);
 		rw = offset == SMI_LARB_VC_PRI_MODE || offset == SMI_LARB_CMD_THRT_CON ||
 		     offset == SMI_LARB_SW_FLAG || offset == SMI_LARB_DISABLE_ULTRA ||
 		     offset == SMI_LARB_FORCE_ULTRA || offset == SMI_LARB_FORCE_PREULTRA ||
@@ -13493,8 +13503,36 @@ static int tb132fu_smi_pm_save_reg(struct tb132fu_smi_pm_node *n,
 			return 0;
 	if (n->nr_regs >= TB132FU_SMI_PM_REGS)
 		return -E2BIG;
+	if (n->spm && larb && !larb->is_two_dram_path_ostdl &&
+	    offset == SMI_LARB_OSTDL_PORTx(0)) {
+		ostd_mode = n->spm + TB132FU_SMI_SPM2MM_CON;
+		mode_before = readl(ostd_mode) & TB132FU_SMI_SPM2MM_DBL_OSTD;
+	}
+	value = readl(base + offset);
+	/*
+	 * On the fitted MDP larbs, port 0 has repeatedly returned 0x0505
+	 * after a power cycle from a 0x0a05 snapshot. Wait briefly for the
+	 * known steady readback while the floors and IRQs are still held.
+	 * A persistent mismatch aborts this suspend before any state is lost.
+	 */
+	if (ostd_mode && value == 0x0a05) {
+		u32 mode_after = readl(ostd_mode) & TB132FU_SMI_SPM2MM_DBL_OSTD;
+		int ret = readl_poll_timeout_atomic(base + offset, value,
+						    value == 0x0505, 2, 20);
+		u32 mode_final = readl(ostd_mode) & TB132FU_SMI_SPM2MM_DBL_OSTD;
+
+		if (ret) {
+			dev_warn_ratelimited(n->dev,
+				"cyclic SMI suspend deferred offset=%#x first=0xa05 latest=%#x double_ostd=%#x/%#x/%#x\n",
+				offset, value, mode_before, mode_after, mode_final);
+			return -EAGAIN;
+		}
+		dev_info_ratelimited(n->dev,
+			"cyclic SMI snapshot settled offset=%#x first=0xa05 actual=%#x double_ostd=%#x/%#x/%#x\n",
+			offset, value, mode_before, mode_after, mode_final);
+	}
 	n->regs[n->nr_regs].offset = offset;
-	n->regs[n->nr_regs++].value = readl(base + offset);
+	n->regs[n->nr_regs++].value = value;
 	return 0;
 }
 static int tb132fu_smi_pm_save_node(struct tb132fu_smi_pm_node *n)

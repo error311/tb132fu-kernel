@@ -11845,7 +11845,7 @@ static int tb132fu_mm1_mdp_probe(struct platform_device *pdev)
 struct tb132fu_smi_pm;
 struct tb132fu_smi_pm *mtk_smi_tb132fu_pm_create(struct device *owner,
 		unsigned int physical, struct device *larb0,
-		struct device *larb1, struct device *sysram);
+		struct device *larb1, struct device *sysram, void __iomem *spm);
 int mtk_smi_tb132fu_pm_begin(struct tb132fu_smi_pm *pm);
 int mtk_smi_tb132fu_pm_snapshot(struct tb132fu_smi_pm *pm);
 int mtk_smi_tb132fu_pm_suspend(struct tb132fu_smi_pm *pm);
@@ -12266,18 +12266,21 @@ static int tb132fu_mm0_first_panel_pm_prepare(struct device *dev)
 		return ret;
 	pm = stage->pm;
 	if (!pm) {
+		void __iomem *spm = NULL;
+
 		pm = devm_kzalloc(dev, sizeof(*pm), GFP_KERNEL);
 		if (!pm) { ret = -ENOMEM; goto release_admission; }
 		if (id) {
 			struct tb132fu_mm1_first_mdp *boot =
 				container_of(data, struct tb132fu_mm1_first_mdp, data);
 			larb0 = boot->larb[0]; larb1 = boot->larb[1]; sysram = boot->sysram;
+			spm = boot->spm;
 		} else {
 			struct tb132fu_mm0_first_panel *boot =
 				container_of(data, struct tb132fu_mm0_first_panel, data);
 			larb0 = boot->larb[0]; larb1 = boot->larb[1];
 		}
-		pm->smi = mtk_smi_tb132fu_pm_create(dev, id, larb0, larb1, sysram);
+		pm->smi = mtk_smi_tb132fu_pm_create(dev, id, larb0, larb1, sysram, spm);
 		if (IS_ERR(pm->smi)) { ret = PTR_ERR(pm->smi); devm_kfree(dev, pm); goto release_admission; }
 		if (!pm->smi) { ret = -EINVAL; devm_kfree(dev, pm); goto release_admission; }
 		stage->pm = pm;

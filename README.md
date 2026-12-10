@@ -1,7 +1,7 @@
-# Pure Pixel 17.2 R11 (K5) for Lenovo TB132FU
+# Pure Pixel 17.2 R12 (K6) for Lenovo TB132FU
 
 This branch contains the Linux 6.12 kernel shared by Android and the Arch
-Linux preview on the Lenovo Tab P11 Pro Gen 2. The R11/K5 kernel is based on
+Linux preview on the Lenovo Tab P11 Pro Gen 2. The R12/K6 kernel is based on
 [Linux 6.12.119](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tag/?h=v6.12.119)
 at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 
@@ -15,18 +15,25 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 ## Release information
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
-for release announcements and installation instructions. The R11/K5 source
-snapshot is tagged [purepixel17-r11-k5](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r11-k5).
+for release announcements and installation instructions. The R12/K6 source
+snapshot is tagged [purepixel17-r12-k6](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r12-k6).
 
-## Changes in K5
+## Changes in K6
 
-K5 adds support for compatible fixed 9 V USB Power Delivery profiles alongside PPS. It improves charging recovery when a powered USB-C hub changes power source while USB devices are attached. The charging driver adjusts input current to what the power source and link can sustain.
+K6 checks the MDP outstanding-request snapshot before powering down in standby.
+For the observed register mismatch, it saves a verified settled value or defers
+that suspend attempt. The kernel still verifies the complete register on resume
+before reopening DMA admission.
 
-Testing covered an Apple 70 W fixed-PD adapter, the Lenovo 30 W PPS adapter, and a powered Cable Matters DisplayPort dock with USB input. Available charging profiles depend on the charger, dock, and cable. Android and the Arch preview share the same kernel.
+USB-C charging supports usable direct fixed-PD offers through 11 V and retains
+priority for compatible PPS. The Apple A2743 held its 9 V contract through
+suspend, wake, and the earlier pack-voltage cutoff during bench testing.
+The Lenovo 30 W and powered Cable Matters dock also passed the tested charging
+and USB input checks. Available profiles vary with the charger, dock, and cable.
 
 ## Branch history
 
-`purepixel17-tb132fu-r11` is the current source branch. R8 through R11 extend the
+`purepixel17-tb132fu-r12` is the current source branch. R8 through R12 extend the
 kernel history preserved in `tb132fu-6.12.y`.
 
 `tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
@@ -86,9 +93,9 @@ package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin
 
 ## Related projects
 
-- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r11-k5)
-- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r11-k5)
-- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r11-k5)
-- [R6/K52 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
+- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r12-k6)
+- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r12-k6)
+- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r12-k6)
+- [R6/K62 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for kernel changes.

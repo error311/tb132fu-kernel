@@ -49,8 +49,18 @@
 #define SUPPLY_ADC_SETTLE_NS (75 * NSEC_PER_MSEC)
 #define SUPPLY_VBUS_MIN 4500000
 #define SUPPLY_VBUS_MAX 5500000
-#define SUPPLY_FIXED9_MIN 8200000
-#define SUPPLY_FIXED9_MAX 9500000
+/* Keep the checked 9 V margins relative to the accepted fixed contract. */
+static u32 supply_fixed_pd_vbus_min(u32 contract_mV)
+{
+	return max_t(u32, SUPPLY_VBUS_MIN, contract_mV * 1000 - 800000);
+}
+
+static bool supply_fixed_pd_vbus_valid(u32 voltage_uV, u32 contract_mV)
+{
+	return tb132fu_fixed_pd_high_mv(contract_mV) &&
+	       voltage_uV >= supply_fixed_pd_vbus_min(contract_mV) &&
+	       voltage_uV <= contract_mV * 1000 + 500000;
+}
 enum supply_slot { S_CHG, S_ICHG, S_ADC, S_CHANNELS, S_REPORT, S_COUNT };
 struct supply_field {
 	u8 reg, mask, before, expected, previous;
@@ -84,7 +94,7 @@ struct tb132fu_charge_policy {
  u64 auto_session, auto_expires_ns, health_deadline_ns, health_cycles, auto_suppress_generation;
  int auto_wait_error;
  bool auto_persistent, startup_qualifying, complete, recharge, thermal_hold, jeita_initialized;
- bool pm_preparing, pm_servicing, pm_registered, source_registered;
+ bool pm_preparing, pm_servicing, pm_registered, source_registered, pm_holding_fixed_pd;
  unsigned int jeita, policy_cv_uV, policy_aicr_uA, policy_ichg_uA, ieoc_uA;
  int thermal_max_mC, battery_uV, battery_current_mA, completion_cv_uV;
  u64 completions, recharges;
@@ -95,11 +105,11 @@ struct tb132fu_charge_policy {
  atomic64_t source_events;
  struct tb132fu_sink_snapshot source;
  struct tb132fu_pps_snapshot pps;
- bool fixed9_owned;
+ bool fixed_pd_owned;
  /* The entry window and abort publication use attachment_lock. */
- bool fixed9_entry_open, fixed9_irq_abort, fixed9_battery_recheck;
- u64 fixed9_fault_epoch, fixed9_fault_detach;
- u64 fixed9_tried_epoch, fixed9_tried_detach;
+ bool fixed_pd_entry_open, fixed_pd_irq_abort, fixed_pd_battery_recheck;
+ u64 fixed_pd_fault_epoch, fixed_pd_fault_detach;
+ u64 fixed_pd_tried_epoch, fixed_pd_tried_detach;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
  bool cp_hz_owned, cp_regulation_blocked, cp_entry_deferred;
  u64 cp_entry_retry_after_ns;
@@ -383,9 +393,9 @@ static int supply_usb(struct tb132fu_flash_supply *p)
 static int supply_route(struct tb132fu_flash_supply *p, bool quiet)
 {
 	const struct tb132fu_charge_policy *c = &p->charge;
-	bool fixed9_buck = !quiet && c->owned && c->requested && c->fixed9_owned &&
+	bool fixed_pd_buck = !quiet && c->owned && c->requested && c->fixed_pd_owned &&
 		c->owner == TB132FU_CHARGE_AUTO && c->pd_source && c->pps.pd &&
-		!c->pps.pps_active && c->pps.voltage_mV == 9000 &&
+		!c->pps.pps_active && tb132fu_fixed_pd_high_mv(c->pps.voltage_mV) &&
 		!p->lease.published;
 	unsigned int value;
 	int ret = regmap_read(p->map, 0x11, &value);
@@ -401,13 +411,13 @@ static int supply_route(struct tb132fu_flash_supply *p, bool quiet)
 	if (!ret && (value & BIT(7))) ret = -EBUSY;
 	if (!ret) ret = regmap_read(p->map, 0xe1, &value);
 	/* CHG_STAT2 bit 3 is the flash LED's 5.6 V input limit. Keep it
-	 * enforced for flash and 5 V. The owned 9 V buck path must prove the
+	 * enforced for flash and 5 V. The owned high-voltage buck path must prove the
 	 * flash outputs off and its independent charger VINOVP limit intact.
 	 * The caller checks measured VBUS before each charger enable.
 	 */
-	if (!ret && (value & (fixed9_buck ? 0xf2 : BIT(3))))
+	if (!ret && (value & (fixed_pd_buck ? 0xf2 : BIT(3))))
 		ret = -EHWPOISON;
-	if (!ret && fixed9_buck) {
+	if (!ret && fixed_pd_buck) {
 		ret = regmap_read(p->map, 0x7e, &value);
 		if (!ret && (value & GENMASK(3, 0)))
 			ret = -EHWPOISON;
@@ -750,14 +760,15 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
     charge_pps_vbus_reject(p, "PMU_VBUS", voltage, report);
     ret = -ERANGE;
    }
-  } else if (charging && p->charge.fixed9_owned && !p->lease.published &&
+  } else if (charging && p->charge.fixed_pd_owned && !p->lease.published &&
              p->charge.pps.pd && !p->charge.pps.pps_active &&
-             p->charge.pps.voltage_mV == 9000) {
-   if (voltage < SUPPLY_FIXED9_MIN || voltage > SUPPLY_FIXED9_MAX) {
+             tb132fu_fixed_pd_high_mv(p->charge.pps.voltage_mV)) {
+   if (!supply_fixed_pd_vbus_valid(voltage, p->charge.pps.voltage_mV)) {
     dev_warn(&p->client->dev,
-             "fixed 9 V PMU range reject: uV=%u raw=%02x:%02x:%02x input_uA=%u contract_mA=%u\n",
+             "fixed PD PMU range reject: uV=%u raw=%02x:%02x:%02x input_uA=%u contract_mV=%u contract_mA=%u\n",
              voltage, report[0], report[1], report[2],
              100000U + (p->charge.fields[1].expected >> 2) * 50000U,
+             p->charge.pps.voltage_mV,
              p->charge.pps.current_mA);
     ret = -ERANGE;
    }

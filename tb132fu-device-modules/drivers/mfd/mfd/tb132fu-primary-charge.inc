@@ -85,7 +85,13 @@ enum charge_jeita_state { CHARGE_JEITA_LOW, CHARGE_JEITA_COLD, CHARGE_JEITA_COOL
  * restoring the exact original bits through the existing slot5 inverse. */
 #define CHARGE_AUTO_MIVR_BITS 0x0e
 /* MT6360 3.9 V + 100 mV steps, 7.8 V minimum input for the 9 V buck trial. */
-#define CHARGE_FIXED9_MIVR_BITS (39 << 1)
+/* MT6360 MIVR uses 100 mV selectors from 3.9 V. Apply K52's 1.2 V
+ * drop allowance against the accepted PDO and keep the 4.6 V floor.
+ */
+static unsigned int charge_fixed_pd_mivr_bits(u32 contract_mV)
+{
+ return ((max(contract_mV, 5800U) - 1200 - 3900) / 100) << 1;
+}
 
 static const struct supply_field charge_fields[] = {
  { .reg = 0x12, .mask = 0x0d }, /* CHG_EN and IINLMTSEL */
@@ -271,12 +277,13 @@ static int charge_environment_range_reject(struct tb132fu_flash_supply *p,
   sample->battery_uV,sample->temp,sample->soc,sample->model_cv_uV);
  return -ERANGE;
 }
-static __always_inline bool charge_fixed9_same_contract(const struct tb132fu_pps_snapshot *old,
+static __always_inline bool charge_fixed_pd_same_contract(const struct tb132fu_pps_snapshot *old,
  const struct tb132fu_pps_snapshot *new)
 {
  return old->pd && new->pd && !old->pps_active && !new->pps_active &&
-  old->voltage_mV == 9000 && new->voltage_mV == 9000 &&
-  old->current_mA == new->current_mA && new->fixed9_mA == new->current_mA &&
+  tb132fu_fixed_pd_high_mv(old->voltage_mV) && new->voltage_mV == old->voltage_mV &&
+  new->fixed_pd_mV == new->voltage_mV &&
+  old->current_mA == new->current_mA && new->fixed_pd_mA == new->current_mA &&
   old->source.owner_epoch && old->source.owner_epoch == new->source.owner_epoch &&
   old->physical_detach == new->physical_detach &&
   old->caps_generation == new->caps_generation;
@@ -287,28 +294,28 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
  struct tb132fu_pps_snapshot source, expected;
  struct tb132fu_flash_battery_sample b;
  struct tb132fu_camera_thermal_snapshot thermal;
- bool pump, fixed9;
+ bool pump, fixed_pd;
  u64 now;
  int ret;
  /* MAX properties describe the APDO ceiling, not the accepted PPS request.
   * The fitted snapshot atomically authenticates the operating contract and
   * real CC/VBUS, including its owner, generation and physical boundary. */
  mutex_lock(&p->lock);
- pump = p->charge.cp_owned; fixed9 = p->charge.fixed9_owned;
+ pump = p->charge.cp_owned; fixed_pd = p->charge.fixed_pd_owned;
  expected = p->charge.pps;
  mutex_unlock(&p->lock);
  ret = tb132fu_fitted_pps_snapshot(&source);
  if (ret) return ret;
  sample->source = source;
- if (fixed9 && source.voltage_mV == 9000 &&
-     source.fixed9_mA != source.current_mA)
+ if (fixed_pd && tb132fu_fixed_pd_high_mv(source.voltage_mV) &&
+     (source.fixed_pd_mV != source.voltage_mV || source.fixed_pd_mA != source.current_mA))
   return -ESTALE;
- if ((pump || fixed9) && (source.source.owner_epoch != expected.source.owner_epoch ||
+ if ((pump || fixed_pd) && (source.source.owner_epoch != expected.source.owner_epoch ||
      source.physical_detach != expected.physical_detach ||
      source.source.generation != expected.source.generation || source.boundary != expected.boundary ||
      source.caps_generation != expected.caps_generation || source.pps_active != expected.pps_active ||
      source.voltage_mV != expected.voltage_mV || source.current_mA != expected.current_mA) &&
-     !(fixed9 && !pump && charge_fixed9_same_contract(&expected,&source)))
+     !(fixed_pd && !pump && charge_fixed_pd_same_contract(&expected,&source)))
   return -ESTALE;
  if (source.pps_active) {
   if (!pump || !source.pd || !source.pps_supported) return -EOPNOTSUPP;
@@ -317,13 +324,14 @@ static int charge_auto_environment(struct tb132fu_flash_supply *p, struct charge
       source.current_mA > 3000) return charge_environment_range_reject(p,"PPS_CONTRACT",sample,active);
  } else {
   if (source.voltage_mV != 5000 &&
-      !(fixed9 && source.pd && source.voltage_mV == 9000)) return -EOPNOTSUPP;
+      !(fixed_pd && source.pd && tb132fu_fixed_pd_high_mv(source.voltage_mV))) return -EOPNOTSUPP;
   /* A negotiated fixed-PD current is not an Rp enumeration. A real 5V
    * 1A/2A contract is valid even though it is not a 1.5A/3A CC level.
    * Keep non-PD advertisement handling and the PC policy unchanged.
    */
   if (source.pd) {
-   if (source.current_mA < 500 || source.current_mA > TB132FU_FIXED_PD_INPUT_MAX_MA ||
+   if (source.current_mA < TB132FU_FIXED_PD_INPUT_MIN_MA ||
+       source.current_mA > TB132FU_FIXED_PD_INPUT_MAX_MA ||
        source.current_mA % 10) return charge_environment_range_reject(p,"FIXED_PD_CURRENT",sample,active);
   } else {
    /* Zero is the fitted TCPM's authenticated default-Rp/no-PD state,
@@ -499,7 +507,8 @@ static unsigned int charge_fixed_input_budget(const struct tb132fu_charge_policy
  if (c->pc_limited) return charge_pc_input_cap(c);
  if (!c->classified_mode || !c->classified || c->bc12_type != 4) return 500000;
  if (!c->pd_source || !c->pps.pd || c->pps.pps_active ||
-     (c->pps.voltage_mV != 5000 && !(c->fixed9_owned && c->pps.voltage_mV == 9000)))
+     (c->pps.voltage_mV != 5000 &&
+      !(c->fixed_pd_owned && tb132fu_fixed_pd_high_mv(c->pps.voltage_mV))))
   return 1000000;
  return min(TB132FU_FIXED_PD_INPUT_MAX_MA, min(c->pps.current_mA, c->source.current_mA)) * 1000;
 }
@@ -521,30 +530,32 @@ static int charge_buck_policy(struct tb132fu_flash_supply *p)
  if (c->cp_owned || c->cp_active || c->cp_hz_owned || c->pps.pps_active ||
      !c->pps.pd || c->battery_uV > 4500000)
   return -EUCLEAN;
- if (c->fixed9_owned) {
-  if (c->pps.voltage_mV != 9000 || c->pps.current_mA > TB132FU_FIXED_PD_INPUT_MAX_MA ||
-      c->vbus_uV < SUPPLY_FIXED9_MIN || c->vbus_uV > SUPPLY_FIXED9_MAX)
+ if (c->fixed_pd_owned) {
+  if (c->pps.current_mA > TB132FU_FIXED_PD_INPUT_MAX_MA ||
+      !supply_fixed_pd_vbus_valid(c->vbus_uV, c->pps.voltage_mV))
    return -EUCLEAN;
  } else if (c->pps.voltage_mV != 5000 ||
             c->vbus_uV < SUPPLY_VBUS_MIN || c->vbus_uV > SUPPLY_VBUS_MAX) {
   return -EUCLEAN;
  }
  input_uA = charge_fixed_input_budget(c);
- if (input_uA < 500000 || input_uA > TB132FU_FIXED_PD_INPUT_MAX_MA * 1000)
+ if (input_uA < TB132FU_FIXED_PD_INPUT_MIN_MA * 1000 ||
+     input_uA > TB132FU_FIXED_PD_INPUT_MAX_MA * 1000)
   return -ERANGE;
  /* First enable uses the checked 100 mA transition limit. A later
   * healthy cycle follows the measured input headroom within that contract. */
- if (c->fixed9_entry_open) input_uA = 100000;
- else if (c->fixed9_owned) {
+ if (c->fixed_pd_entry_open) input_uA = 100000;
+ else if (c->fixed_pd_owned) {
   unsigned int applied_uA = 100000 + (c->fields[1].expected >> 2) * 50000U;
+  u32 floor_uV = supply_fixed_pd_vbus_min(c->pps.voltage_mV);
 
   /* The offer sets the ceiling. Near the hard VBUS floor, hold or
    * lower actual demand while the source still qualifies at 9 V. */
-  if (c->vbus_uV < SUPPLY_FIXED9_MIN + 200000)
+  if (c->vbus_uV < floor_uV + 200000)
    applied_uA -= min(applied_uA - 100000, 150000U);
-  else if (c->vbus_uV >= SUPPLY_FIXED9_MIN + 600000)
+  else if (!c->pm_preparing && c->vbus_uV >= floor_uV + 600000)
    applied_uA += 250000;
-  else if (c->vbus_uV >= SUPPLY_FIXED9_MIN + 400000)
+  else if (!c->pm_preparing && c->vbus_uV >= floor_uV + 400000)
    applied_uA += 50000;
   input_uA = min(input_uA, applied_uA);
  }
@@ -552,6 +563,8 @@ static int charge_buck_policy(struct tb132fu_flash_supply *p)
  voltage_uV = min(c->vbus_uV, c->pps.voltage_mV * 1000);
  power = (u64)input_uA * voltage_uV * 9;
  charge_uA = min_t(u64, 3700000, power / ((u64)c->battery_uV * 10));
+ if (c->fixed_pd_owned && c->pm_preparing)
+  charge_uA = min(charge_uA, 100000 + (c->fields[3].expected >> 2) * 100000U);
  if (charge_uA < 100000) return -ERANGE;
  charge_uA = 100000 + (charge_uA - 100000) / 100000 * 100000;
  c->policy_aicr_uA = input_uA; c->policy_ichg_uA = charge_uA;
@@ -755,7 +768,7 @@ static int charge_hz_acquire(struct tb132fu_flash_supply *p)
  unsigned int v;
  int ret;
  if (c->cp_hz_owned || c->cp_owned || p->lease.published || c->pps.pps_active ||
-     (c->pps.voltage_mV != 5000 && !c->fixed9_owned)) return -EBUSY;
+     (c->pps.voltage_mV != 5000 && !c->fixed_pd_owned)) return -EBUSY;
  ret = regmap_read(p->map,0x11,&v);
  if (ret) return ret;
  if (v & (BIT(3) | BIT(2) | BIT(0))) return -EBUSY;
@@ -788,7 +801,7 @@ static bool charge_pps_origin_equal(const struct tb132fu_pps_snapshot *a,
         a->physical_detach == b->physical_detach;
 }
 
-static __always_inline int charge_fixed9_standby(struct tb132fu_flash_supply *p,
+static __always_inline int charge_fixed_pd_standby(struct tb132fu_flash_supply *p,
  bool inverse);
 
 static int charge_hz_clear(struct tb132fu_flash_supply *p)
@@ -913,15 +926,16 @@ static int charge_source_exit(struct tb132fu_flash_supply *p,
   }
   *changed = !charge_pps_origin_equal(&before,initial) ||
              before.source.generation != expected->source.generation;
-  /* An applied fixed 9 V contract can be retired on the same physical
+  /* An applied high fixed contract can be retired on the same physical
    * attachment after a fresh offer. Use the accepted contract or the
    * original attempted current if PS_RDY raced its software observation. */
   if (!charge_pps_origin_equal(&before,initial) &&
-      !(p->charge.fixed9_owned && before.pd && !before.pps_active &&
-        before.voltage_mV == 9000 &&
+      !(p->charge.fixed_pd_owned && before.pd && !before.pps_active &&
+        tb132fu_fixed_pd_high_mv(before.voltage_mV) &&
         initial->pd && !initial->pps_active &&
-        ((initial->voltage_mV == 9000 && initial->current_mA == before.current_mA) ||
-         (initial->voltage_mV == 5000 && initial->fixed9_mA == before.current_mA)) &&
+        ((initial->voltage_mV == before.voltage_mV && initial->current_mA == before.current_mA) ||
+         (initial->voltage_mV == 5000 && initial->fixed_pd_mV == before.voltage_mV &&
+          initial->fixed_pd_mA == before.current_mA)) &&
         before.source.owner_epoch == initial->source.owner_epoch &&
         before.physical_detach == initial->physical_detach) &&
       (before.pps_active || before.voltage_mV != 5000)) {
@@ -929,9 +943,10 @@ static int charge_source_exit(struct tb132fu_flash_supply *p,
     * Keep the checked OFF inverse serviceable for a later 5V or detach. */
    return charge_inverse_source_wait(p,"exit-changed-origin",initial,&before,pending);
   }
-  if (before.pps_active || (p->charge.fixed9_owned && before.voltage_mV == 9000)) {
+  if (before.pps_active ||
+      (p->charge.fixed_pd_owned && tb132fu_fixed_pd_high_mv(before.voltage_mV))) {
    if (!before.pps_active) {
-    ret = connected ? charge_fixed9_standby(p,true) : charge_hz_check(p);
+    ret = connected ? charge_fixed_pd_standby(p,true) : charge_hz_check(p);
     if (ret) return ret;
    }
    ret = before.pps_active ? tb132fu_fitted_pps_request(&before,false,5000,3000,&after) :
@@ -952,7 +967,7 @@ static int charge_source_exit(struct tb132fu_flash_supply *p,
   p->charge.pps = before;
  }
  if (connected && present) {
-  ret = charge_fixed9_standby(p,true);
+  ret = charge_fixed_pd_standby(p,true);
   if (!ret) {
    p->charge.adc_retiring = true;
    ret = charge_adc(p);
@@ -969,14 +984,14 @@ static int charge_source_exit(struct tb132fu_flash_supply *p,
   if (after.pps_active || after.voltage_mV != 5000 ||
       !charge_pps_origin_equal(&after,&before) ||
       after.source.generation != before.source.generation)
-   return charge_inverse_source_wait(p,"fixed9-connected-return",&before,&after,pending);
+   return charge_inverse_source_wait(p,"fixed_pd-connected-return",&before,&after,pending);
   dev_dbg(&p->client->dev,"fixed PD return verified 5 V with connected input, PMU %d uV\n",
            p->charge.vbus_uV);
  } else {
   ret = charge_hz_restore(p,pending,changed,&present);
  }
  if (!ret) {
-  p->charge.fixed9_owned = false;
+  p->charge.fixed_pd_owned = false;
   *returned = present;
   if (!present) memset(&p->charge.pps,0,sizeof(p->charge.pps));
  }
@@ -989,6 +1004,7 @@ static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_pps_snapshot old = c->pps;
  bool pending = false, returned = false, changed = false, connected;
+ bool was_fixed_pd = c->fixed_pd_owned;
  bool resume = c->requested && c->auto_enabled && c->owned &&
                c->owner == TB132FU_CHARGE_AUTO;
  u64 now, until;
@@ -996,7 +1012,7 @@ static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
 
  if (returned_out) *returned_out = false;
  if (changed_out) *changed_out = false;
- if (!c->cp_owned && !c->cp_hz_owned && !c->pps.pps_active && !c->fixed9_owned) {
+ if (!c->cp_owned && !c->cp_hz_owned && !c->pps.pps_active && !c->fixed_pd_owned) {
   ret = retire_bank ? charge_buck_restore(p) : 0;
   if (!ret) charge_retirement_complete(c);
   return ret;
@@ -1013,7 +1029,7 @@ static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
  }
  now = ktime_get_boottime_ns();
  until = c->owner == TB132FU_CHARGE_AUTO ? c->health_deadline_ns : c->deadline_ns;
- connected = c->fixed9_owned && !c->cp_hz_owned && !c->pps.pps_active &&
+ connected = c->fixed_pd_owned && !c->cp_hz_owned && !c->pps.pps_active &&
              c->owned && c->watchdog_owned && c->irq_owned && !c->stopping &&
              !p->lease.published &&
              until > now && until-now >= 4*NSEC_PER_SEC &&
@@ -1030,9 +1046,9 @@ static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
   ret = tb132fu_charge_pump_check_off();
   if (!ret) ret = p->ops.attachment_replay(p->context);
   if (!ret) ret = atomic_read(&c->irq_error);
-  if (!ret) ret = charge_fixed9_standby(p,true);
+  if (!ret) ret = charge_fixed_pd_standby(p,true);
   if (ret) goto fault;
- } else if (c->fixed9_owned && !c->cp_hz_owned) {
+ } else if (c->fixed_pd_owned && !c->cp_hz_owned) {
   ret = charge_hz_acquire(p);
   if (ret) goto fault;
  }
@@ -1050,7 +1066,7 @@ static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
    if (ret) goto fault;
    memset(&c->pps,0,sizeof(c->pps));
   }
-  c->fixed9_owned = false;
+  c->fixed_pd_owned = false;
   charge_retirement_complete(c);
   return 0;
  }
@@ -1087,7 +1103,7 @@ static int charge_joint_stop_mode(struct tb132fu_flash_supply *p,
   ret = charge_buck_restore(p);
   if (ret) goto fault;
  }
- if (c->owned && c->fields[5].expected == CHARGE_FIXED9_MIVR_BITS) {
+ if (c->owned && was_fixed_pd && c->fields[5].expected != CHARGE_AUTO_MIVR_BITS) {
   ret = charge_update(p,5,CHARGE_AUTO_MIVR_BITS);
   if (ret) goto fault;
  }
@@ -1109,7 +1125,7 @@ static int charge_joint_stop(struct tb132fu_flash_supply *p)
  return charge_joint_stop_mode(p,false,NULL,NULL,NULL,NULL);
 }
 
-static int charge_fixed9_flash_off(struct tb132fu_flash_supply *p)
+static int charge_fixed_pd_flash_off(struct tb132fu_flash_supply *p)
 {
  unsigned int enabled;
  int ret = regmap_read(p->map,0x7e,&enabled);
@@ -1121,7 +1137,7 @@ static int charge_fixed9_flash_off(struct tb132fu_flash_supply *p)
  * joins the whole shared IRQ, including ADC/FLED faults after primary IRQ
  * service. Failure to prove OFF or join the IRQ retains hard protection.
  */
-static int charge_fixed9_abort(struct tb132fu_flash_supply *p)
+static int charge_fixed_pd_abort(struct tb132fu_flash_supply *p)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  unsigned int control;
@@ -1131,7 +1147,7 @@ static int charge_fixed9_abort(struct tb132fu_flash_supply *p)
  if (!ret) ret = atomic_read(&c->irq_error);
  if (!ret) ret = regmap_read(p->map,0x12,&control);
  if (!ret && (control & BIT(0))) ret = -EUCLEAN;
- if (!ret) ret = charge_fixed9_flash_off(p);
+ if (!ret) ret = charge_fixed_pd_flash_off(p);
  if (!ret) ret = tb132fu_charge_pump_check_off();
  if (ret) {
   tb132fu_charge_bus_fault(ret);
@@ -1143,28 +1159,28 @@ static int charge_fixed9_abort(struct tb132fu_flash_supply *p)
  return ret ?: 1;
 }
 
-static int charge_fixed9_recheck_battery(struct tb132fu_flash_supply *p,
+static int charge_fixed_pd_recheck_battery(struct tb132fu_flash_supply *p,
  const struct tb132fu_pps_snapshot *source, int battery_uV)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  unsigned int live;
  int ret;
 
- if (!c->fixed9_battery_recheck) return 0;
+ if (!c->fixed_pd_battery_recheck) return 0;
  /* The fault hold survives AUTO STOP/START and PD soft resets. Only
   * the same observer's new physical detach can retire the old attachment.
   */
- if (source->source.owner_epoch != c->fixed9_fault_epoch ||
-     source->physical_detach <= c->fixed9_fault_detach)
+ if (source->source.owner_epoch != c->fixed_pd_fault_epoch ||
+     source->physical_detach <= c->fixed_pd_fault_detach)
   return -EAGAIN;
  ret = regmap_read(p->map,0xe1,&live);
  if (ret) return ret;
  if ((live & 0xf2) || battery_uV >= c->policy_cv_uV) return -EAGAIN;
- c->fixed9_battery_recheck = false;
+ c->fixed_pd_battery_recheck = false;
  return 0;
 }
 
-static __always_inline int charge_fixed9_finish_entry(struct tb132fu_flash_supply *p, int error,
+static __always_inline int charge_fixed_pd_finish_entry(struct tb132fu_flash_supply *p, int error,
  bool allow_inverse)
 {
  struct tb132fu_charge_policy *c = &p->charge;
@@ -1172,19 +1188,19 @@ static __always_inline int charge_fixed9_finish_entry(struct tb132fu_flash_suppl
  bool aborted;
 
  spin_lock_irqsave(&c->attachment_lock,flags);
- c->fixed9_entry_open = false;
- aborted = c->fixed9_irq_abort;
- c->fixed9_irq_abort = false;
+ c->fixed_pd_entry_open = false;
+ aborted = c->fixed_pd_irq_abort;
+ c->fixed_pd_irq_abort = false;
  spin_unlock_irqrestore(&c->attachment_lock,flags);
  if (!aborted) return error;
 
  c->auto_suppressed = c->auto_suppress_physical = true;
- c->auto_suppress_epoch = c->fixed9_fault_epoch = c->fixed9_tried_epoch;
- c->auto_suppress_detach = c->fixed9_fault_detach = c->fixed9_tried_detach;
- c->fixed9_battery_recheck = true;
+ c->auto_suppress_epoch = c->fixed_pd_fault_epoch = c->fixed_pd_tried_epoch;
+ c->auto_suppress_detach = c->fixed_pd_fault_detach = c->fixed_pd_tried_detach;
+ c->fixed_pd_battery_recheck = true;
  if (allow_inverse && (!error || error == -ECANCELED || error == -ESTALE ||
                         error == -EAGAIN))
-  return charge_fixed9_abort(p);
+  return charge_fixed_pd_abort(p);
  return error ?: -ECANCELED;
 }
 
@@ -1192,7 +1208,7 @@ static __always_inline int charge_fixed9_finish_entry(struct tb132fu_flash_suppl
  * IRQ and live-status banks without clearing any bits. The full handler
  * drains them after the parent is unmasked.
  */
-static __always_inline int charge_fixed9_entry_latches(struct tb132fu_flash_supply *p)
+static __always_inline int charge_fixed_pd_entry_latches(struct tb132fu_flash_supply *p)
 {
  const u8 regs[] = {0xd0,0xd1,0xd3,0xd4,0xd5,0xd7,0xd9,0xe1};
  const u8 masks[] = {0x80,0xf2,0x08,0x08,0xe0,0x10,0xc8,0xf2};
@@ -1214,7 +1230,7 @@ static __always_inline int charge_fixed9_entry_latches(struct tb132fu_flash_supp
  * pump entry. Keep that path connected at the minimum AICR with all charge
  * and flash outputs OFF. The separate charger VINOVP remains programmed.
  */
-static __always_inline int charge_fixed9_standby(struct tb132fu_flash_supply *p,
+static __always_inline int charge_fixed_pd_standby(struct tb132fu_flash_supply *p,
  bool inverse)
 {
  struct tb132fu_charge_policy *c = &p->charge;
@@ -1239,11 +1255,32 @@ static __always_inline int charge_fixed9_standby(struct tb132fu_flash_supply *p,
  return 0;
 }
 
-static __always_inline bool charge_fixed9_eligible(const struct tb132fu_charge_policy *c)
+/* Retain only a verified, already active buck session on a direct
+ * power-only source. Powered docks and PPS keep the existing inverse.
+ */
+static __always_inline bool charge_fixed_pd_suspend_ready(const struct tb132fu_charge_policy *c)
 {
+ return c->fixed_pd_owned && c->active && !c->fixed_pd_entry_open &&
+  !c->fixed_pd_battery_recheck &&
+  c->pps.direct_power_only && c->pps.pd && !c->pps.pps_active &&
+  tb132fu_fixed_pd_high_mv(c->pps.voltage_mV) && c->pps.current_mA &&
+  c->pps.fixed_pd_mV == c->pps.voltage_mV &&
+  c->pps.fixed_pd_mA == c->pps.current_mA &&
+  c->watchdog_owned && c->irq_owned && !c->cp_active && !c->cp_owned &&
+  !c->cp_hz_owned;
+}
+
+static __always_inline bool charge_fixed_pd_eligible(const struct tb132fu_charge_policy *c)
+{
+ /* Reserve transition headroom before raising VBUS. An established buck
+  * contract can charge under the fitted CV limit as its current tapers.
+  */
+ int headroom_uV = c->fixed_pd_owned && !c->fixed_pd_entry_open ? 0 : 150000;
+
  return c->jeita == CHARGE_JEITA_NORMAL && !c->pc_limited &&
-  !c->pm_preparing && c->battery_uV >= 3500000 &&
-  c->battery_uV + 150000 < c->policy_cv_uV;
+  (!c->pm_preparing || (c->pm_holding_fixed_pd && charge_fixed_pd_suspend_ready(c))) &&
+  c->battery_uV >= 3500000 &&
+  c->battery_uV + headroom_uV < c->policy_cv_uV;
 }
 
 /* A notification can revoke the observation while leaving the exact fixed
@@ -1251,7 +1288,7 @@ static __always_inline bool charge_fixed9_eligible(const struct tb132fu_charge_p
  * only while physically drawing under the verified 100 mA input limit.
  * Publish fresh identity after ADC, and consume the one-shot request proof.
  */
-static __always_inline int charge_fixed9_refresh(struct tb132fu_flash_supply *p,
+static __always_inline int charge_fixed_pd_refresh(struct tb132fu_flash_supply *p,
  const struct tb132fu_pps_snapshot *source)
 {
  struct tb132fu_charge_policy *c = &p->charge;
@@ -1260,12 +1297,12 @@ static __always_inline int charge_fixed9_refresh(struct tb132fu_flash_supply *p,
  unsigned long flags;
  int ret;
 
- if (!charge_fixed9_eligible(c) ||
+ if (!charge_fixed_pd_eligible(c) ||
      3900000U + ((c->fields[2].expected & 0xfe) >> 1) * 10000U > c->policy_cv_uV ||
      !c->owned || !c->active || !c->requested || !c->watchdog_owned ||
-     !c->irq_owned || c->fixed9_entry_open || c->fields[1].expected ||
+     !c->irq_owned || c->fixed_pd_entry_open || c->fields[1].expected ||
      !c->pps.request_sequence || c->pps.reply != TB132FU_PPS_REPLY_ACCEPTED ||
-     !charge_fixed9_same_contract(&c->pps,source))
+     !charge_fixed_pd_same_contract(&c->pps,source))
   return -ESTALE;
  ret = supply_route(p,false);
  if (!ret) ret = regmap_read(p->map,0x12,&control);
@@ -1280,7 +1317,8 @@ static __always_inline int charge_fixed9_refresh(struct tb132fu_flash_supply *p,
  if (!ret) ret = charge_adc(p);
  if (!ret) ret = tb132fu_fitted_pps_snapshot(&verified);
  if (ret) return ret;
- if (!charge_fixed9_same_contract(source,&verified) || verified.request_sequence)
+ if (!charge_fixed_pd_same_contract(source,&verified) || verified.request_sequence ||
+     (c->pm_holding_fixed_pd && !verified.direct_power_only))
   return -ESTALE;
 
  spin_lock_irqsave(&c->attachment_lock,flags);
@@ -1308,8 +1346,8 @@ static __always_inline int charge_fixed9_refresh(struct tb132fu_flash_supply *p,
  c->pps = verified;
  c->source = verified.source;
  c->policy_aicr_uA = 100000;
- dev_dbg(&p->client->dev,"fixed PD 9 V contract reverified at 100 mA after source notification, PMU %d uV\n",
-          c->vbus_uV);
+ dev_dbg(&p->client->dev,"fixed PD %u mV contract reverified at 100 mA after source notification, PMU %d uV\n",
+          c->pps.voltage_mV,c->vbus_uV);
  return 0;
 }
 
@@ -1317,39 +1355,40 @@ static __always_inline int charge_fixed9_refresh(struct tb132fu_flash_supply *p,
  * The same source gets one attempt before physical CC detach. Existing
  * PPS/pump, USB host, flash and thermal policies keep their own admission.
  */
-static int charge_fixed9_cycle(struct tb132fu_flash_supply *p)
+static int charge_fixed_pd_cycle(struct tb132fu_flash_supply *p)
 {
  struct tb132fu_charge_policy *c = &p->charge;
  struct tb132fu_pps_snapshot before, after;
- bool eligible = charge_fixed9_eligible(c);
+ bool eligible = charge_fixed_pd_eligible(c);
  bool refused;
  unsigned long flags;
  u64 now = ktime_get_boottime_ns();
  int ret;
 
- if (c->fixed9_owned) {
+ if (c->fixed_pd_owned) {
   if (eligible) return 0;
-  dev_dbg(&p->client->dev,
+  dev_info_ratelimited(&p->client->dev,
            "fixed PD policy returning to 5 V: battery_uV=%d target_uV=%u temp=%d capacity=%d jeita=%d pc=%u suspend=%u\n",
            c->battery_uV,c->policy_cv_uV,c->temperature,c->capacity,c->jeita,
            c->pc_limited,c->pm_preparing);
   return charge_joint_stop(p) ?: 1;
  }
- if (!eligible || !c->active || !c->classified || !c->pd_source ||
-     c->cp_owned || c->cp_hz_owned || c->pps.pps_active || !c->pps.fixed9_mA ||
+ if (!eligible || c->pm_preparing || !c->active || !c->classified || !c->pd_source ||
+     c->cp_owned || c->cp_hz_owned || c->pps.pps_active ||
+     !tb132fu_fixed_pd_high_mv(c->pps.fixed_pd_mV) || !c->pps.fixed_pd_mA ||
      c->pps.voltage_mV != 5000 || !c->auto_persistent ||
      c->health_deadline_ns <= now + 4 * NSEC_PER_SEC ||
-     (c->fixed9_tried_epoch == c->pps.source.owner_epoch &&
-      c->fixed9_tried_detach == c->pps.physical_detach))
+     (c->fixed_pd_tried_epoch == c->pps.source.owner_epoch &&
+      c->fixed_pd_tried_detach == c->pps.physical_detach))
   return 0;
 
  ret = charge_same_source(p);
  if (!ret) ret = charge_adc(p);
  if (ret) return ret;
  before = c->pps;
- c->fixed9_tried_epoch = before.source.owner_epoch;
- c->fixed9_tried_detach = before.physical_detach;
- ret = charge_fixed9_flash_off(p);
+ c->fixed_pd_tried_epoch = before.source.owner_epoch;
+ c->fixed_pd_tried_detach = before.physical_detach;
+ ret = charge_fixed_pd_flash_off(p);
  if (!ret) ret = tb132fu_charge_pump_check_off();
  if (ret) return ret;
  ret = charge_off(p);
@@ -1358,23 +1397,23 @@ static int charge_fixed9_cycle(struct tb132fu_flash_supply *p)
   * request. Keep the input path connected and the battery charger off.
   */
  if (!ret) ret = charge_update(p,1,0);
- if (!ret) ret = charge_fixed9_standby(p,false);
+ if (!ret) ret = charge_fixed_pd_standby(p,false);
  if (ret) return ret;
  /* Buck and pump were checked OFF. Keep the OFF-only IRQ
   * window through admission, then close it before the first CHG_EN write.
   */
  spin_lock_irqsave(&c->attachment_lock,flags);
- c->fixed9_owned = true;
- c->fixed9_irq_abort = false;
- c->fixed9_entry_open = true;
+ c->fixed_pd_owned = true;
+ c->fixed_pd_irq_abort = false;
+ c->fixed_pd_entry_open = true;
  spin_unlock_irqrestore(&c->attachment_lock,flags);
  dev_dbg(&p->client->dev,"fixed PD request: input path connected with verified 100 mA limit, charging off\n");
  ret = tb132fu_fitted_fixed_request(&before,true,&after);
  refused = tb132fu_pps_peer_refusal(after.reply,ret,after.transport_error);
  if (after.transport_error)
-  return charge_fixed9_finish_entry(p,after.transport_error,false);
+  return charge_fixed_pd_finish_entry(p,after.transport_error,false);
  if (refused) {
-  ret = charge_fixed9_finish_entry(p,0,true);
+  ret = charge_fixed_pd_finish_entry(p,0,true);
   return ret ?: (charge_joint_stop(p) ?: 1);
  }
  if (!ret) {
@@ -1382,13 +1421,13 @@ static int charge_fixed9_cycle(struct tb132fu_flash_supply *p)
            after.voltage_mV,after.current_mA);
   ret = charge_pps_accept(p,&before,&after);
  }
- if (!ret) ret = charge_fixed9_standby(p,false);
+ if (!ret) ret = charge_fixed_pd_standby(p,false);
  if (!ret) ret = charge_adc(p);
  if (!ret) ret = charge_same_source(p);
- if (!ret) ret = charge_update(p,5,CHARGE_FIXED9_MIVR_BITS);
+ if (!ret) ret = charge_update(p,5,charge_fixed_pd_mivr_bits(c->pps.voltage_mV));
  if (!ret) ret = p->ops.attachment_replay(p->context);
- if (ret || READ_ONCE(c->fixed9_irq_abort))
-  return charge_fixed9_finish_entry(p,ret,true);
+ if (ret || READ_ONCE(c->fixed_pd_irq_abort))
+  return charge_fixed_pd_finish_entry(p,ret,true);
  dev_dbg(&p->client->dev,"fixed PD input verified %u mV %u mA, PMU %d uV at the 100 mA limit\n",
           after.voltage_mV,after.current_mA,c->vbus_uV);
  return 0;
@@ -1478,7 +1517,7 @@ static int charge_buck_restore(struct tb132fu_flash_supply *p)
   return c->watchdog_recovering ? 0 : -EHOSTDOWN;
  c->owned = false; c->owner = TB132FU_CHARGE_NONE;
  c->requested = false; c->health_deadline_ns = 0;
- if (!c->cp_hz_owned && !c->pps.pps_active && !c->fixed9_owned &&
+ if (!c->cp_hz_owned && !c->pps.pps_active && !c->fixed_pd_owned &&
      (!c->auto_enabled || c->auto_persistent) && !c->auto_pending)
   __pm_relax(c->wake);
  return 0;
@@ -1621,7 +1660,7 @@ static bool charge_detached_idle(struct tb132fu_flash_supply *p)
   c->owner == TB132FU_CHARGE_NONE && !c->owned && !c->active &&
   !c->requested && !c->auto_pending && !c->qualifying && !c->startup_qualifying &&
   !c->cp_owned && !c->cp_active && !c->cp_hz_owned && !c->cp_auth_reserved &&
-  !c->pps.pps_active && !c->fixed9_owned && !c->watchdog_owned && !c->irq_owned &&
+  !c->pps.pps_active && !c->fixed_pd_owned && !c->watchdog_owned && !c->irq_owned &&
   !c->bc12_running && !c->bc12_irq_owned &&
   !c->adc_sampling && !c->adc_retiring && !c->hz_adc_owner && !p->irq_owned &&
   !p->lease.published && !p->lease.prepared && !p->lease.owner &&
@@ -2421,7 +2460,7 @@ static void charge_work(struct work_struct *work)
  int temp = 0, soc = 0, environment = -EAGAIN, ret = 0, fault;
  unsigned int limit, events;
  u64 generation, now, acquire_session = 0;
- bool retire_attachment = false, automatic, fixed9_quiet = false;
+ bool retire_attachment = false, automatic, fixed_pd_quiet = false;
  /* PREPARE calls this synchronously after joining the queued worker. The
   * notifier already owns that work and must not report it as a wake event. */
  bool pm_sync = READ_ONCE(c->pm_servicing) && current_work() != work;
@@ -2602,26 +2641,28 @@ static void charge_work(struct work_struct *work)
  }
  if (automatic) {
   /* The dock can finish its data-role swap after the initial 5 V classify. */
-  if (!c->fixed9_owned && c->pps.voltage_mV == 5000 && sample.source.pd &&
+  if (!c->fixed_pd_owned && c->pps.voltage_mV == 5000 && sample.source.pd &&
       !sample.source.pps_active && sample.source.voltage_mV == 5000 &&
       charge_pps_origin_equal(&c->pps,&sample.source) &&
-      charge_source_equal(&c->pps.source,&sample.source.source))
-   c->pps.fixed9_mA = sample.source.fixed9_mA;
-  if (c->fixed9_owned && (sample.source.source.generation != c->pps.source.generation ||
+      charge_source_equal(&c->pps.source,&sample.source.source)) {
+    c->pps.fixed_pd_mV = sample.source.fixed_pd_mV;
+    c->pps.fixed_pd_mA = sample.source.fixed_pd_mA;
+   }
+  if (c->fixed_pd_owned && (sample.source.source.generation != c->pps.source.generation ||
                          sample.source.boundary != c->pps.boundary)) {
-   cycle_stage = "FIXED9_REFRESH";
-   ret = charge_fixed9_refresh(p,&sample.source);
+   cycle_stage = "FIXED_PD_REFRESH";
+   ret = charge_fixed_pd_refresh(p,&sample.source);
    if (ret > 0) goto rearm;
    if (!ret) ret = charge_auto_renew(p,NULL);
    if (ret) goto cycle_error;
    goto rearm;
   }
-  cycle_stage = "FIXED9_POLICY";
-  ret = charge_fixed9_cycle(p);
+  cycle_stage = "FIXED_PD_POLICY";
+  ret = charge_fixed_pd_cycle(p);
   if (ret > 0) { ret = 0; goto rearm; }
   if (ret < 0) goto cycle_error;
   cycle_stage = "PPS_POLICY";
-  ret = c->fixed9_owned ? 0 : charge_pump_cycle(p);
+  ret = c->fixed_pd_owned ? 0 : charge_pump_cycle(p);
   if (ret > 0) { ret = 0; goto rearm; }
   if (ret < 0) goto cycle_error;
   if (!c->owned || c->owner != TB132FU_CHARGE_AUTO) goto rearm;
@@ -2635,7 +2676,8 @@ static void charge_work(struct work_struct *work)
   ret = regmap_read(p->map, 0x16, &mivr);
   if (!ret && ((mivr & 0xfe) != c->fields[5].expected ||
       (automatic && c->fields[5].expected !=
-       (c->fixed9_owned ? CHARGE_FIXED9_MIVR_BITS : CHARGE_AUTO_MIVR_BITS)))) ret = -EUCLEAN;
+       (c->fixed_pd_owned ? charge_fixed_pd_mivr_bits(c->pps.voltage_mV) :
+        CHARGE_AUTO_MIVR_BITS)))) ret = -EUCLEAN;
  }
  if (!ret) { cycle_stage = "FIXED_ADC"; ret = charge_adc(p); }
  if (!ret && automatic) { cycle_stage = "BUCK_POLICY"; ret = charge_buck_policy(p); }
@@ -2654,17 +2696,17 @@ static void charge_work(struct work_struct *work)
  if (!ret && automatic) ret = charge_update(p, 6, ((c->ieoc_uA - 100000) / 50000) << 4);
  if (!ret && c->classified_mode) ret = charge_same_source(p);
  if (!ret && c->classified_mode) ret = charge_detach_latch(p);
- if (!ret && c->fixed9_entry_open) {
-  cycle_stage = "FIXED9_FIRST_ENABLE";
+ if (!ret && c->fixed_pd_entry_open) {
+  cycle_stage = "FIXED_PD_FIRST_ENABLE";
   ret = p->ops.attachment_replay(p->context);
-  if (!ret && READ_ONCE(c->fixed9_irq_abort)) ret = -ECANCELED;
+  if (!ret && READ_ONCE(c->fixed_pd_irq_abort)) ret = -ECANCELED;
   if (!ret) {
    ret = p->ops.charge_quiet(p->context,true);
-   fixed9_quiet = !ret;
+   fixed_pd_quiet = !ret;
   }
   if (!ret) ret = charge_same_source(p);
-  if (!ret) ret = charge_fixed9_entry_latches(p);
-  if (!ret) ret = charge_fixed9_finish_entry(p,0,false);
+  if (!ret) ret = charge_fixed_pd_entry_latches(p);
+  if (!ret) ret = charge_fixed_pd_finish_entry(p,0,false);
  }
  if (!ret && READ_ONCE(c->requested) && !READ_ONCE(c->stopping) &&
      !atomic_read(&c->irq_error) &&
@@ -2675,7 +2717,7 @@ static void charge_work(struct work_struct *work)
   ret = charge_update(p, 0, 9 | (automatic ? BIT(4) : 0));
  else if (!ret) ret = !READ_ONCE(c->requested) || READ_ONCE(c->stopping) ?
                       -ECANCELED : -ETIME;
- if (fixed9_quiet) {
+ if (fixed_pd_quiet) {
   int inverse = p->ops.charge_quiet(p->context,false);
   int drain = inverse ?: p->ops.attachment_replay(p->context);
 
@@ -2687,8 +2729,8 @@ static void charge_work(struct work_struct *work)
  if (!ret && !c->active) { c->active = true; c->starts++; }
  if (!ret && automatic) ret = charge_auto_renew(p,NULL);
 cycle_error:
- if (c->fixed9_entry_open) {
-  ret = charge_fixed9_finish_entry(p,ret,true);
+ if (c->fixed_pd_entry_open) {
+  ret = charge_fixed_pd_finish_entry(p,ret,true);
   if (ret > 0) goto rearm;
  }
  if (automatic && ret)
@@ -2714,7 +2756,7 @@ cycle_error:
    ret = charge_auto_retire(p, ret);
   else {
    charge_error(p, ret);
-   if (c->cp_owned || c->cp_hz_owned || c->pps.pps_active || c->fixed9_owned) {
+   if (c->cp_owned || c->cp_hz_owned || c->pps.pps_active || c->fixed_pd_owned) {
     int inverse = charge_joint_stop(p);
     if (inverse && !charge_inverse_pending(p,inverse)) {
      c->off_error = inverse; supply_poison(p, inverse);
@@ -2797,6 +2839,7 @@ static int charge_pm_event(struct notifier_block *notifier, unsigned long event,
  struct tb132fu_charge_policy *c = container_of(notifier, struct tb132fu_charge_policy, pm_notifier);
  struct tb132fu_flash_supply *p = container_of(c, struct tb132fu_flash_supply, charge);
  bool service;
+ u64 fixed_pd_health_before = 0;
  int ret = NOTIFY_OK;
  if (event == PM_SUSPEND_PREPARE || event == PM_HIBERNATION_PREPARE || event == PM_RESTORE_PREPARE) {
   WRITE_ONCE(c->pm_preparing, true);
@@ -2814,7 +2857,11 @@ static int charge_pm_event(struct notifier_block *notifier, unsigned long event,
   if (service && ret != NOTIFY_BAD) {
    mutex_lock(&p->lock);
    c->cp_suspend_pause = true;
-   if (c->cp_owned || c->cp_hz_owned || c->pps.pps_active || c->fixed9_owned) {
+   c->pm_holding_fixed_pd = event == PM_SUSPEND_PREPARE &&
+                         tb132fu_quiescent_pm_requested() && charge_fixed_pd_suspend_ready(c);
+   fixed_pd_health_before = c->health_cycles;
+   if (c->cp_owned || c->cp_hz_owned || c->pps.pps_active ||
+       (c->fixed_pd_owned && !c->pm_holding_fixed_pd)) {
     int inverse = charge_joint_stop(p);
     if (inverse && !charge_inverse_pending(p,inverse)) charge_error(p, inverse);
     if (inverse || !c->owned) ret = NOTIFY_BAD;
@@ -2827,6 +2874,16 @@ static int charge_pm_event(struct notifier_block *notifier, unsigned long event,
    }
   }
   mutex_lock(&p->lock);
+  /* The synchronous worker must refresh actual health before retaining 9 V.
+   * A pending source event or an unfinished observation aborts this attempt.
+   */
+  if (c->pm_holding_fixed_pd && c->fixed_pd_owned &&
+      (c->health_cycles == fixed_pd_health_before || !charge_fixed_pd_suspend_ready(c) ||
+       atomic_read(&c->irq_error) || atomic_read(&c->irq_running) ||
+       atomic_read(&c->attachment_events) ||
+       atomic64_read(&c->attachment_generation) != c->authorization_generation))
+   ret = NOTIFY_BAD;
+  c->pm_holding_fixed_pd = false;
   if (c->retirement != TB132FU_RETIRE_NONE || (service && !c->owned)) ret = NOTIFY_BAD;
   if (c->owned && ((!c->active && !c->cp_active) || !tb132fu_charge_bus_auto_active() || c->error)) ret = NOTIFY_BAD;
   if (!charge_detached_idle(p) && c->auto_persistent && c->auto_enabled && !c->error) {
@@ -3128,10 +3185,10 @@ retry_stop:
   if (!p->charge.auto_enabled || !p->charge.auto_pending || p->charge.pm_preparing || auto_session != p->charge.auto_session ||
       ktime_get_boottime_ns() >= charge_auto_until(&p->charge)) { ret = -ECANCELED; goto out; }
  } else if (p->charge.auto_enabled || p->charge.auto_pending ||
-            p->charge.fixed9_battery_recheck) { ret = -EBUSY; goto out; }
+            p->charge.fixed_pd_battery_recheck) { ret = -EBUSY; goto out; }
  if (!p->charge.watchdog_qualified || p->poisoned || p->charge.error || p->charge.owned ||
      p->charge.retirement != TB132FU_RETIRE_NONE ||
-     p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.fixed9_owned ||
+     p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.fixed_pd_owned ||
      p->lease.published) {
   ret = p->charge.error ?: -EBUSY; goto out;
  }
@@ -3245,7 +3302,7 @@ void tb132fu_primary_charge_irq_fault(struct tb132fu_flash_supply *p, int error)
 
 /* IRQ callback never takes the PMU policy lock: ADC inverse synchronizes this
  * same physical handler while holding it. Read/ACK only our selected cohort. */
-static bool charge_fixed9_vbatov_abort(struct tb132fu_charge_policy *c,
+static bool charge_fixed_pd_vbatov_abort(struct tb132fu_charge_policy *c,
  unsigned int pending, int latch_error, int status_error, unsigned int live,
  const struct tb132fu_vbatov_trace *trace)
 {
@@ -3258,9 +3315,9 @@ static bool charge_fixed9_vbatov_abort(struct tb132fu_charge_policy *c,
   return false;
 
  spin_lock_irqsave(&c->attachment_lock,flags);
- abort = c->fixed9_entry_open && !atomic_read(&c->irq_error);
+ abort = c->fixed_pd_entry_open && !atomic_read(&c->irq_error);
  if (abort) {
-  WRITE_ONCE(c->fixed9_irq_abort,true);
+  WRITE_ONCE(c->fixed_pd_irq_abort,true);
   WRITE_ONCE(c->requested,false);
  }
  spin_unlock_irqrestore(&c->attachment_lock,flags);
@@ -3271,13 +3328,13 @@ static bool charge_fixed9_vbatov_abort(struct tb132fu_charge_policy *c,
  * worker has not committed active. A new event then aborts that enable even
  * if live VBATOV has already cleared and the latch can be acknowledged.
  */
-static __always_inline int charge_fixed9_vbatov_after_enable(struct tb132fu_flash_supply *p)
+static __always_inline int charge_fixed_pd_vbatov_after_enable(struct tb132fu_flash_supply *p)
 {
  const struct tb132fu_charge_policy *c = &p->charge;
  unsigned int control;
  int ret;
 
- if (!READ_ONCE(c->fixed9_owned) || READ_ONCE(c->fixed9_entry_open) ||
+ if (!READ_ONCE(c->fixed_pd_owned) || READ_ONCE(c->fixed_pd_entry_open) ||
      READ_ONCE(c->active) || !READ_ONCE(c->requested))
   return 0;
  ret = regmap_read(p->map,0x12,&control);
@@ -3359,7 +3416,7 @@ int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
     */
    if (trace.acked) pending = 0;
    if (!latch_error) {
-    error = charge_fixed9_vbatov_after_enable(p);
+    error = charge_fixed_pd_vbatov_after_enable(p);
     if (error) {
      dev_err(&p->client->dev,
       "fixed PD first enable rejected after VBAT event raw=%02x before=%02x after=%02x result=%d\n",
@@ -3372,10 +3429,10 @@ int tb132fu_primary_charge_irq(struct tb132fu_flash_supply *p)
    }
    status_error = regmap_read(p->map, 0xe0, &stat0);
    if (!status_error) status_error = regmap_read(p->map, 0xe1, &stat1);
-   abort = i == 1 && charge_fixed9_vbatov_abort(&p->charge,pending,latch_error,
+   abort = i == 1 && charge_fixed_pd_vbatov_abort(&p->charge,pending,latch_error,
                                                status_error,stat1,&trace);
    dev_err(&p->client->dev,
-    "primary IRQ first fault reg=%02x raw=%02x mask=%02x pending=%02x live_before=%02x acked=%u live_after=%02x pending_after=%02x latch_error=%d fixed9_abort=%u status0=%02x status1=%02x status_error=%d session=%llu cp_phase=%u main_active=%u cp_active=%u time_ns=%llu\n",
+    "primary IRQ first fault reg=%02x raw=%02x mask=%02x pending=%02x live_before=%02x acked=%u live_after=%02x pending_after=%02x latch_error=%d fixed_pd_abort=%u status0=%02x status1=%02x status_error=%d session=%llu cp_phase=%u main_active=%u cp_active=%u time_ns=%llu\n",
     regs[i], v, mask, pending, trace.live_before, trace.acked,
     trace.live_after, trace.pending_after, latch_error, abort, stat0, stat1, status_error,
     READ_ONCE(p->charge.auto_session), READ_ONCE(p->charge.cp_phase),
@@ -3444,7 +3501,7 @@ static void charge_shutdown(struct tb132fu_flash_supply *p)
   if (p->lease.published) inverse = -EBUSY;
   else if (p->charge.watchdog_inverse_verified && !p->charge.owned &&
            !p->charge.cp_owned && !p->charge.cp_hz_owned &&
-           !p->charge.pps.pps_active && !p->charge.fixed9_owned) inverse = 0;
+           !p->charge.pps.pps_active && !p->charge.fixed_pd_owned) inverse = 0;
   else inverse = charge_restore(p);
   if (!charge_inverse_pending(p,inverse) || ktime_get_boottime_ns() >= until) break;
   mutex_unlock(&p->lock);
@@ -3468,7 +3525,7 @@ static void charge_shutdown(struct tb132fu_flash_supply *p)
   else p->charge.irq_owned = false;
  }
  if (!p->charge.owned && !p->charge.auto_pending && !p->charge.cp_owned &&
-     !p->charge.cp_hz_owned && !p->charge.pps.pps_active && !p->charge.fixed9_owned &&
+     !p->charge.cp_hz_owned && !p->charge.pps.pps_active && !p->charge.fixed_pd_owned &&
      p->charge.retirement == TB132FU_RETIRE_NONE) {
   p->charge.owner = TB132FU_CHARGE_NONE; p->charge.health_deadline_ns = 0;
   __pm_relax(p->charge.wake);
@@ -3514,7 +3571,7 @@ int tb132fu_primary_pump_shutdown(void)
   if (!ret && charge_terminal_owned(p)) ret = -EINPROGRESS;
  } else ret = p->charge.off_error ?: p->charge.error;
  if (!ret && (p->charge.owned || p->charge.cp_owned || p->charge.cp_hz_owned ||
-              p->charge.fixed9_owned ||
+              p->charge.fixed_pd_owned ||
               p->charge.retirement != TB132FU_RETIRE_NONE)) ret = -EINPROGRESS;
  mutex_unlock(&p->lock);
  kref_put(&p->refs,supply_free);
@@ -4007,7 +4064,7 @@ int tb132fu_primary_auto_acquire(struct tb132fu_flash_supply *p, u64 session)
  if (!charge_jeita_fitted(&p->charge,&sample)) {
   mutex_unlock(&p->lock); return -ERANGE;
  }
- ret = charge_fixed9_recheck_battery(p,&settled,sample.battery_uV);
+ ret = charge_fixed_pd_recheck_battery(p,&settled,sample.battery_uV);
  if (ret) { mutex_unlock(&p->lock); return ret; }
  p->charge.cp_unavailable = !fingerprint.authenticated || p->charge.cp_disabled;
  p->charge.cp_qualified = fingerprint.watchdog_qualified;
@@ -4049,7 +4106,7 @@ void tb132fu_primary_auto_unreserve(struct tb132fu_flash_supply *p, u64 session)
  if (session == p->charge.auto_session) p->charge.auto_pending = false;
  if (!p->charge.auto_enabled && !p->charge.auto_pending && !p->charge.owned &&
      !p->charge.cp_owned && !p->charge.cp_hz_owned && !p->charge.pps.pps_active &&
-     !p->charge.fixed9_owned &&
+     !p->charge.fixed_pd_owned &&
      p->charge.retirement == TB132FU_RETIRE_NONE) __pm_relax(p->charge.wake);
  mutex_unlock(&p->lock);
 }
@@ -4295,7 +4352,7 @@ int tb132fu_primary_pump_auth_reserve(struct tb132fu_flash_supply *p)
  if (p->dead || p->poisoned || p->charge.stopping || p->charge.error ||
      charge_admission_closed(p) || !p->charge_ready ||
      p->charge.auto_enabled || p->charge.auto_pending || p->charge.owned ||
-     p->charge.fixed9_battery_recheck ||
+     p->charge.fixed_pd_battery_recheck ||
      p->charge.testing || p->charge.pm_preparing || p->charge.cp_owned || p->charge.cp_hz_owned || p->charge.cp_auth_reserved || p->lease.published) ret = -EBUSY;
  else {
   p->charge.cp_auth_reserved = true;

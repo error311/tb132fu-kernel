@@ -52,7 +52,7 @@ static bool charge_terminal_owned(struct tb132fu_flash_supply *p)
  if (c->owned || c->active || c->watchdog_owned || c->irq_owned ||
      c->bc12_irq_owned || c->bc12_running || c->adc_sampling || c->adc_retiring ||
      c->cp_owned || c->cp_active || c->cp_hz_owned || c->pps.pps_active ||
-     c->fixed9_owned ||
+     c->fixed_pd_owned ||
      c->auto_pending || c->qualifying || c->cp_auth_reserved ||
      c->retirement != TB132FU_RETIRE_NONE || p->charge_replay_pending ||
      p->lease.published || p->lease.prepared || p->lease.owner ||
