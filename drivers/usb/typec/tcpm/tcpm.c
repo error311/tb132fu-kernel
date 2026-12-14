@@ -324,6 +324,25 @@ struct pd_revision_info {
 	u8 ver_minor;
 };
 
+enum fitted_pps_mode_phase {
+	FITTED_PPS_MODE_IDLE,
+	FITTED_PPS_MODE_ALERT,
+	FITTED_PPS_MODE_STATUS,
+	FITTED_PPS_MODE_INVALID,
+};
+
+/* Covered by port->lock. Raw events keep their independent IRQ fence. */
+struct fitted_pps_mode_exchange {
+	struct tb132fu_pps_snapshot accepted;
+	u64 generation, boundary, alert_generation, deadline_ns;
+	u64 previous_generation, previous_boundary, completed_ns;
+	enum fitted_pps_mode_phase phase;
+	enum typec_cc_polarity polarity;
+	unsigned int alert_id, status_count;
+	bool status_sent, status_received, tx_allowed, current_limited;
+	bool saw_current_limit;
+};
+
 /*
  * @sink_wait_cap_time: Deadline (in ms) for tTypeCSinkWaitCap timer
  * @ps_src_wait_off_time: Deadline (in ms) for tPSSourceOff timer
@@ -412,10 +431,17 @@ struct tcpm_port {
 
 	spinlock_t pd_event_lock;
 	u32 pd_events;
+	u32 fitted_rx_pending;
+	u64 fitted_alert_generation;
 	u64 fitted_epoch;
 	bool fitted_enabled;
 	u64 source_generation; /* pd_event_lock; invalidates classification */
 	u64 fitted_boundary, fitted_caps_generation;
+	u64 fitted_request_alert_generation;
+	bool fitted_request_rx_clear;
+	bool fitted_mode_request, fitted_mode_request_sent;
+	u64 fitted_mode_request_generation, fitted_mode_request_boundary;
+	struct fitted_pps_mode_exchange fitted_pps_mode;
 
 	struct kthread_work event_work;
 	struct hrtimer state_machine_timer;
@@ -629,12 +655,12 @@ static __always_inline bool fitted_fixed_pd_live(struct tcpm_port *port)
 	       tb132fu_fixed_pd_high_mv(port->supply_voltage);
 }
 
-/* Hold USB host/power sink while a qualified powered dock can be above 5 V.
- * The ordinary power inverse and physical disconnect remain available. */
-static __always_inline bool fitted_dock_fixed_pd_holds_role(struct tcpm_port *port)
+/* Preserve the negotiated roles across a fitted high fixed request
+ * and its live contract. Both the explicit 5 V inverse and a real
+ * physical disconnect remain available, including on a dual-role peer. */
+static __always_inline bool fitted_fixed_pd_holds_role(struct tcpm_port *port)
 {
 	return port->fitted_epoch && port->pwr_role == TYPEC_SINK &&
-	       port->data_role == TYPEC_HOST &&
 	       (fitted_fixed_pd_live(port) ||
 		(port->fitted_request_active && port->fitted_request_fixed_pd));
 }
@@ -679,7 +705,123 @@ struct pd_rx_event {
 	struct tcpm_port *port;
 	struct pd_message msg;
 	enum tcpm_transmit_type rx_sop_type;
+	unsigned int payload_bytes;
+	bool fitted_counted;
 };
+
+/* Only the PD3 5->4->5 transmit-permission sequence around one complete
+ * Operating Condition Change exchange can refresh an active PPS receipt.
+ * All raw IRQ counters, revokes and ordinary request checks remain in use. */
+#define FITTED_PPS_MODE_WINDOW_NS (100 * NSEC_PER_MSEC)
+#define FITTED_PPS_MODE_PROOF_NS (500 * NSEC_PER_MSEC)
+
+static void fitted_pps_mode_cc(struct tcpm_port *port, u32 events,
+			       u64 generation, u64 boundary,
+			       enum typec_cc_status cc1, enum typec_cc_status cc2)
+{
+	struct fitted_pps_mode_exchange *mode = &port->fitted_pps_mode;
+	bool cc2_active = port->polarity == TYPEC_POLARITY_CC2;
+	enum typec_cc_status old = cc2_active ? port->cc2 : port->cc1;
+	enum typec_cc_status new = cc2_active ? cc2 : cc1;
+	u64 now = ktime_get_boottime_ns();
+	bool stable, alert_queued;
+
+	if (!mode->accepted.request_sequence || mode->phase == FITTED_PPS_MODE_INVALID)
+		return;
+	spin_lock(&port->pd_event_lock);
+	stable = !port->pd_events && port->source_generation == generation &&
+		 port->fitted_boundary == boundary;
+	/* The controller can report CC and RX together. Its CC worker can
+	 * run before the queued Alert handler even though RX is accounted.
+	 * Record the edge only. The Alert, successful Get_Status and complete
+	 * response still have to validate before this receipt can be used.
+	 */
+	alert_queued = port->fitted_rx_pending == 1 &&
+		       port->fitted_alert_generation == mode->alert_generation + mode->status_count + 1;
+	spin_unlock(&port->pd_event_lock);
+	if (!stable || port->polarity != mode->polarity ||
+	    events != TCPM_CC_EVENT || generation != mode->generation + 1 ||
+	    boundary != mode->boundary + 1 || port->fitted_request_active ||
+	    port->pps_pending || port->negotiated_rev < PD_REV30 || !port->explicit_contract ||
+	    !port->pps_data.active || !port->attached || !port->vbus_present ||
+	    !port->vbus_charge || port->vbus_source || port->pwr_role != TYPEC_SINK ||
+	    port->data_role != TYPEC_DEVICE ||
+	    (cc2_active ? port->cc1 != TYPEC_CC_OPEN || cc1 != TYPEC_CC_OPEN :
+			  port->cc2 != TYPEC_CC_OPEN || cc2 != TYPEC_CC_OPEN)) {
+		mode->phase = FITTED_PPS_MODE_INVALID;
+		return;
+	}
+	if ((mode->phase == FITTED_PPS_MODE_IDLE ||
+	     (mode->phase == FITTED_PPS_MODE_STATUS && mode->status_count == 1 &&
+	      mode->status_received && mode->tx_allowed &&
+	      now - mode->completed_ns < FITTED_PPS_MODE_PROOF_NS)) && port->state == SNK_READY &&
+	    old == SINK_TX_OK && new == SINK_TX_NG) {
+		mode->previous_generation = mode->generation;
+		mode->previous_boundary = mode->boundary;
+		mode->phase = FITTED_PPS_MODE_ALERT;
+		mode->deadline_ns = now + FITTED_PPS_MODE_WINDOW_NS;
+		mode->status_sent = mode->status_received = mode->tx_allowed = false;
+	} else if (!mode->tx_allowed && now < mode->deadline_ns &&
+		   old == SINK_TX_NG && new == SINK_TX_OK &&
+		   ((mode->phase == FITTED_PPS_MODE_ALERT && alert_queued &&
+		     port->state == SNK_READY && port->ams == NONE_AMS && !port->in_ams) ||
+		    (mode->phase == FITTED_PPS_MODE_STATUS &&
+		     (port->state == GET_STATUS_SEND || port->state == GET_STATUS_SEND_TIMEOUT ||
+		      (mode->status_received && port->state == SNK_READY))))) {
+		mode->tx_allowed = true;
+		if (mode->status_received)
+			mode->completed_ns = now;
+	} else {
+		mode->phase = FITTED_PPS_MODE_INVALID;
+		return;
+	}
+	mode->generation = generation;
+	mode->boundary = boundary;
+}
+
+static void fitted_pps_mode_receive(struct tcpm_port *port, const struct pd_rx_event *event)
+{
+	struct fitted_pps_mode_exchange *mode = &port->fitted_pps_mode;
+	const struct pd_message *msg = &event->msg;
+	u16 header = le16_to_cpu(msg->header);
+	unsigned int type = pd_header_type(header);
+	unsigned int flags, temp;
+	u64 now = ktime_get_boottime_ns();
+
+	if (mode->phase != FITTED_PPS_MODE_ALERT && mode->phase != FITTED_PPS_MODE_STATUS)
+		return;
+	if (event->rx_sop_type != TCPC_TX_SOP || now >= mode->deadline_ns ||
+	    !(header & PD_HEADER_PWR_ROLE) || pd_header_rev(header) != PD_REV30)
+		goto invalid;
+	if (mode->phase == FITTED_PPS_MODE_ALERT && port->state == SNK_READY &&
+	    !(header & PD_HEADER_EXT_HDR) && type == PD_DATA_ALERT &&
+	    pd_header_cnt(header) == 1 && event->payload_bytes == sizeof(__le32) &&
+	    le32_to_cpu(msg->payload[0]) == (USB_PD_ADO_TYPE_OP_COND_CHANGE << USB_PD_ADO_TYPE_SHIFT)) {
+		mode->alert_id = pd_header_msgid(header);
+		mode->phase = FITTED_PPS_MODE_STATUS;
+		return;
+	}
+	if (mode->phase != FITTED_PPS_MODE_STATUS || !mode->status_sent || mode->status_received ||
+	    port->ams != GETTING_SOURCE_SINK_STATUS || !(header & PD_HEADER_EXT_HDR) ||
+	    type != PD_EXT_STATUS || pd_header_cnt(header) != 2 || event->payload_bytes != 8 ||
+	    pd_header_msgid(header) != ((mode->alert_id + 1) & PD_HEADER_ID_MASK) ||
+	    le16_to_cpu(msg->ext_msg.header) != PD_EXT_HDR(6, 0, 0, 1))
+		goto invalid;
+	flags = msg->ext_msg.data[USB_PD_EXT_SDB_EVENT_FLAGS];
+	temp = msg->ext_msg.data[USB_PD_EXT_SDB_TEMP_STATUS];
+	if ((flags & ~USB_PD_EXT_SDB_EVENT_CF_CV_MODE) || (temp && temp != BIT(1)))
+		goto invalid;
+	mode->current_limited = !!(flags & USB_PD_EXT_SDB_EVENT_CF_CV_MODE);
+	mode->saw_current_limit |= mode->current_limited;
+	mode->status_received = true;
+	mode->status_count++;
+	if (mode->tx_allowed)
+		mode->completed_ns = now;
+	return;
+
+invalid:
+	mode->phase = FITTED_PPS_MODE_INVALID;
+}
 
 struct altmode_vdm_event {
 	struct kthread_work work;
@@ -3402,6 +3544,13 @@ static void tcpm_pd_data_request(struct tcpm_port *port,
 			port->fitted_caps_generation++;
 		port->nr_source_caps = cnt;
 
+		/* One bounded record per changed partner offer. These are the
+		 * controller's source PDOs, not the local sink table. */
+		if (port->fitted_epoch && port->pwr_role == TYPEC_SINK && !same_offer)
+			dev_info(port->dev,
+				 "PD source caps=%llu data_role=%u count=%u pdo_le=%*phN\n",
+				 port->fitted_caps_generation, port->data_role, cnt,
+				 (int)(cnt * sizeof(u32)), port->source_caps);
 		tcpm_log_source_caps(port);
 
 		tcpm_validate_caps(port, port->source_caps,
@@ -3815,7 +3964,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		tcpm_set_state(port, SOFT_RESET, 0);
 		break;
 	case PD_CTRL_DR_SWAP:
-		if (port->fitted_terminal_closing || fitted_dock_fixed_pd_holds_role(port)) {
+		if (port->fitted_terminal_closing || fitted_fixed_pd_holds_role(port)) {
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
 			break;
 		}
@@ -3840,7 +3989,7 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		}
 		break;
 	case PD_CTRL_PR_SWAP:
-		if (port->fitted_terminal_closing || fitted_dock_fixed_pd_holds_role(port)) {
+		if (port->fitted_terminal_closing || fitted_fixed_pd_holds_role(port)) {
 			tcpm_pd_handle_msg(port, PD_MSG_CTRL_REJECT, NONE_AMS);
 			break;
 		}
@@ -4030,6 +4179,7 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 					port->pwr_role);
 			tcpm_set_state(port, ERROR_RECOVERY, 0);
 		} else {
+			fitted_pps_mode_receive(port, event);
 			if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
 				tcpm_pd_ext_msg_request(port, msg);
 			else if (cnt)
@@ -4040,35 +4190,67 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 	}
 
 done:
+	if (event->fitted_counted) {
+		spin_lock(&port->pd_event_lock);
+		port->fitted_rx_pending--;
+		spin_unlock(&port->pd_event_lock);
+	}
 	mutex_unlock(&port->lock);
 	kfree(event);
 }
 
-void tcpm_pd_receive(struct tcpm_port *port, const struct pd_message *msg,
-		     enum tcpm_transmit_type rx_sop_type)
+void tcpm_pd_receive_with_length(struct tcpm_port *port, const struct pd_message *msg,
+				enum tcpm_transmit_type rx_sop_type, unsigned int payload_bytes)
 {
 	struct pd_rx_event *event;
+	bool fitted = READ_ONCE(port->fitted_epoch) != 0;
+	u16 header = le16_to_cpu(msg->header);
+	bool alert = rx_sop_type == TCPC_TX_SOP && !(header & PD_HEADER_EXT_HDR) &&
+		     pd_header_cnt(header) && pd_header_type(header) == PD_DATA_ALERT;
 
 	event = kzalloc(sizeof(*event), GFP_ATOMIC);
-	if (!event)
+	if (!event) {
+		if (fitted) {
+			spin_lock(&port->pd_event_lock);
+			port->fitted_alert_generation++;
+			spin_unlock(&port->pd_event_lock);
+		}
 		return;
+	}
 
 	kthread_init_work(&event->work, tcpm_pd_rx_handler);
 	event->port = port;
 	event->rx_sop_type = rx_sop_type;
+	event->payload_bytes = payload_bytes;
+	event->fitted_counted = false;
 	memcpy(&event->msg, msg, sizeof(*msg));
-	if (READ_ONCE(port->fitted_epoch)) {
+	if (fitted) {
 		spin_lock(&port->pd_event_lock);
 		if (port->fitted_terminal_quiesced) {
 			spin_unlock(&port->pd_event_lock);
 			kfree(event);
 			return;
 		}
-		kthread_queue_work(port->wq, &event->work);
+		event->fitted_counted = true;
+		port->fitted_rx_pending++;
+		if (alert)
+			port->fitted_alert_generation++;
+		if (!kthread_queue_work(port->wq, &event->work)) {
+			port->fitted_rx_pending--;
+			port->fitted_alert_generation++;
+			kfree(event);
+		}
 		spin_unlock(&port->pd_event_lock);
 	} else {
 		kthread_queue_work(port->wq, &event->work);
 	}
+}
+EXPORT_SYMBOL_GPL(tcpm_pd_receive_with_length);
+
+void tcpm_pd_receive(struct tcpm_port *port, const struct pd_message *msg,
+		     enum tcpm_transmit_type rx_sop_type)
+{
+	tcpm_pd_receive_with_length(port, msg, rx_sop_type, 0);
 }
 EXPORT_SYMBOL_GPL(tcpm_pd_receive);
 
@@ -4392,40 +4574,47 @@ static bool fitted_pps_offer_supported(u32 pdo)
 	       pdo_pps_apdo_max_current(pdo) >= 2000;
 }
 
-/* Select an offered fixed profile in the fitted K52 voltage window when
- * the adapter offers no usable PPS range.
- * Keep the source's PDO indexes and the existing fixed 5 V return.
+/* Select an offered fixed profile in the fitted voltage window when there
+ * is no usable PPS offer. Use only 9 V in USB host mode. Preserve the
+ * source's PDO indexes and the existing fixed 5 V return.
  */
 static int fitted_fixed_pd_pdo(struct tcpm_port *port, unsigned int *mv, unsigned int *ma)
 {
-	const u32 dock_flags = PDO_FIXED_DUAL_ROLE | PDO_FIXED_EXTPOWER |
-			       PDO_FIXED_USB_COMM | PDO_FIXED_DATA_SWAP;
+	const u32 dock_flags = PDO_FIXED_EXTPOWER | PDO_FIXED_USB_COMM;
+	const bool dock = port->data_role == TYPEC_HOST;
 	unsigned int i, best_mw = 0, fixed5;
 	int index = -EOPNOTSUPP;
 	u32 first;
 
 	*mv = *ma = 0;
-	if (!port->nr_source_caps)
+	if (port->pwr_role != TYPEC_SINK || !port->nr_source_caps ||
+	    port->nr_source_caps > ARRAY_SIZE(port->source_caps))
 		return index;
 
 	first = port->source_caps[0];
-	/* The fitted dock may vary its extended-message format capability.
-	 * Match the power profiles and roles independently of that flag. */
-	if (port->pwr_role == TYPEC_SINK && port->data_role == TYPEC_HOST &&
-	    port->nr_source_caps == 4 &&
-	    (first & ~PDO_FIXED_UNCHUNK_EXT) == PDO_FIXED(5000, 900, dock_flags) &&
-	    port->source_caps[1] == PDO_FIXED(9000, 2230, 0) &&
-	    port->source_caps[2] == PDO_FIXED(15000, 2540, 0) &&
-	    port->source_caps[3] == PDO_FIXED(20000, 2650, 0)) {
-		*mv = 9000;
-		*ma = min(pdo_max_current(port->source_caps[1]), TB132FU_FIXED_PD_INPUT_MAX_MA);
-		return 1;
+	if (pdo_type(first) != PDO_TYPE_FIXED || pdo_fixed_voltage(first) != VSAFE5V)
+		return index;
+	if (dock) {
+		/* USB host and power sink are already established. Admit an
+		 * externally powered, data-capable offer with an ordered PDO list.
+		 */
+		if ((first & dock_flags) != dock_flags ||
+		    pdo_max_current(first) < TB132FU_FIXED_PD_INPUT_MIN_MA ||
+		    tcpm_caps_err(port, port->source_caps, port->nr_source_caps) != PDO_NO_ERR)
+			return index;
+	} else if (port->data_role != TYPEC_DEVICE ||
+		   /* Let a dual-role data partner finish its dock swap at 5 V. */
+		   (first & (PDO_FIXED_DATA_SWAP | PDO_FIXED_DUAL_ROLE)) ==
+			    (PDO_FIXED_DATA_SWAP | PDO_FIXED_DUAL_ROLE) ||
+		   pdo_max_current(first) < TB132FU_FIXED_PD_INPUT_MIN_MA ||
+		   tcpm_caps_err(port, port->source_caps, port->nr_source_caps) != PDO_NO_ERR) {
+		return index;
 	}
-	if (port->data_role != TYPEC_DEVICE)
-		return index;
-	if (pdo_type(first) != PDO_TYPE_FIXED || pdo_fixed_voltage(first) != 5000 ||
-	    (first & (PDO_FIXED_USB_COMM | PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP)))
-		return index;
+
+	/* K52 PDC selects from the actual source capabilities. A PDO flag
+	 * describes what the partner can do, not whether Android is already
+	 * connected to a PC. Keep data publication independent. The primary
+	 * owner checks real USB configuration before high-voltage entry. */
 
 	fixed5 = min(pdo_max_current(first), TB132FU_FIXED_PD_INPUT_MAX_MA);
 	for (i = 1; i < port->nr_source_caps; i++) {
@@ -4439,7 +4628,7 @@ static int fitted_fixed_pd_pdo(struct tcpm_port *port, unsigned int *mv, unsigne
 		if (pdo_type(pdo) != PDO_TYPE_FIXED)
 			continue;
 		candidate_mv = pdo_fixed_voltage(pdo);
-		if (!tb132fu_fixed_pd_high_mv(candidate_mv))
+		if (!tb132fu_fixed_pd_high_mv(candidate_mv) || (dock && candidate_mv != 9000))
 			continue;
 		candidate_ma = min(pdo_max_current(pdo), TB132FU_FIXED_PD_INPUT_MAX_MA);
 		candidate_mw = candidate_mv * candidate_ma / 1000;
@@ -5662,6 +5851,23 @@ static void run_state_machine(struct tcpm_port *port)
 		}
 		break;
 	case SNK_NEGOTIATE_PPS_CAPABILITIES:
+		if (port->fitted_mode_request) {
+			bool unchanged;
+
+			spin_lock(&port->pd_event_lock);
+			unchanged = !port->pd_events && !port->fitted_rx_pending &&
+				port->source_generation == port->fitted_mode_request_generation &&
+				port->fitted_boundary == port->fitted_mode_request_boundary &&
+				port->fitted_alert_generation == port->fitted_request_alert_generation;
+			spin_unlock(&port->pd_event_lock);
+			if (!unchanged) {
+				port->pps_status = -ESTALE;
+				tcpm_ams_finish(port);
+				tcpm_set_state(port, SNK_READY, 0);
+				break;
+			}
+			port->fitted_mode_request_sent = true;
+		}
 		ret = tcpm_pd_send_pps_request(port);
 		if (ret < 0) {
 			/* Restore back to the original state */
@@ -6215,7 +6421,15 @@ static void run_state_machine(struct tcpm_port *port)
 		}
 		break;
 	case GET_STATUS_SEND:
-		tcpm_pd_send_control(port, PD_CTRL_GET_STATUS, TCPC_TX_SOP);
+		ret = tcpm_pd_send_control(port, PD_CTRL_GET_STATUS, TCPC_TX_SOP);
+		if (port->fitted_pps_mode.phase == FITTED_PPS_MODE_STATUS) {
+			if (ret)
+				port->fitted_pps_mode.phase = FITTED_PPS_MODE_INVALID;
+			else
+				port->fitted_pps_mode.status_sent = true;
+		}
+		if (port->fitted_epoch && port->pps_data.active)
+			dev_info_ratelimited(port->dev, "PPS Get_Status TX result=%d\n", ret);
 		tcpm_set_state(port, GET_STATUS_SEND_TIMEOUT,
 			       PD_T_SENDER_RESPONSE);
 		break;
@@ -6841,6 +7055,7 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 {
 	struct tcpm_port *port = container_of(work, struct tcpm_port,
 					      event_work);
+	u64 boundary, generation;
 	u32 events;
 
 	mutex_lock(&port->lock);
@@ -6852,8 +7067,16 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 	spin_lock(&port->pd_event_lock);
 	while (port->pd_events) {
 		events = port->pd_events;
+		boundary = port->fitted_boundary;
+		generation = port->source_generation;
 		port->pd_events = 0;
 		spin_unlock(&port->pd_event_lock);
+		if (events != TCPM_CC_EVENT)
+			port->fitted_pps_mode.phase = FITTED_PPS_MODE_INVALID;
+		if ((events & TCPM_RESET_EVENT) && port->fitted_epoch && port->pps_data.active)
+			dev_info_ratelimited(port->dev,
+				"PPS hard reset boundary=%llu events=%#x state=%u\n",
+				boundary, events, port->state);
 		if (events & TCPM_RESET_EVENT)
 			_tcpm_pd_hard_reset(port);
 		if (events & TCPM_VBUS_EVENT) {
@@ -6867,6 +7090,10 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 				spin_lock(&port->pd_event_lock);
 				continue;
 			}
+			if (port->fitted_epoch && port->pps_data.active)
+				dev_info_ratelimited(port->dev,
+					"PPS VBUS boundary=%llu events=%#x state=%u present=%u->%u\n",
+					boundary, events, port->state, port->vbus_present, !!vbus);
 			if (vbus) {
 				_tcpm_pd_vbus_on(port);
 			} else {
@@ -6889,10 +7116,18 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
 			int ret = port->tcpc->get_cc(port->tcpc, &cc1, &cc2);
 
 			if (ret < 0) {
+				port->fitted_pps_mode.phase = FITTED_PPS_MODE_INVALID;
 				if (port->tcpc->io_error) WRITE_ONCE(port->io_failed, true);
 				if (port->tcpc->io_error)
 					port->tcpc->io_error(port->tcpc, ret);
 			} else {
+				fitted_pps_mode_cc(port, events, generation, boundary, cc1, cc2);
+				if (port->fitted_epoch && port->pps_data.active)
+					dev_info_ratelimited(port->dev,
+						"PPS CC boundary=%llu events=%#x state=%u polarity=%u pins=%u/%u->%u/%u mode=%u tx_ok=%u\n",
+						boundary, events, port->state, port->polarity,
+						port->cc1, port->cc2, cc1, cc2,
+						port->fitted_pps_mode.phase, port->fitted_pps_mode.tx_allowed);
 				_tcpm_cc_change(port, cc1, cc2);
 			}
 		}
@@ -7129,7 +7364,7 @@ static int tcpm_dr_set(struct typec_port *p, enum typec_data_role data)
 		ret = 0;
 		goto port_unlock;
 	}
-	if (fitted_dock_fixed_pd_holds_role(port)) {
+	if (fitted_fixed_pd_holds_role(port)) {
 		ret = -EBUSY;
 		goto port_unlock;
 	}
@@ -7206,7 +7441,7 @@ static int tcpm_pr_set(struct typec_port *p, enum typec_role role)
 		ret = 0;
 		goto port_unlock;
 	}
-	if (fitted_dock_fixed_pd_holds_role(port)) {
+	if (fitted_fixed_pd_holds_role(port)) {
 		ret = -EBUSY;
 		goto port_unlock;
 	}
@@ -7545,7 +7780,7 @@ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
 	if (!fitted_local_mutation_allowed(port, false)) { mutex_unlock(&port->lock); return -ECANCELED; }
 	if (type == port->port_type)
 		goto port_unlock;
-	if (fitted_dock_fixed_pd_holds_role(port)) {
+	if (fitted_fixed_pd_holds_role(port)) {
 		mutex_unlock(&port->lock);
 		return -EBUSY;
 	}
@@ -7599,7 +7834,7 @@ static int tcpm_pd_set(struct typec_port *p, struct usb_power_delivery *pd)
 
 	if (port->selected_pd == pd)
 		goto unlock;
-	if (fitted_dock_fixed_pd_holds_role(port)) {
+	if (fitted_fixed_pd_holds_role(port)) {
 		ret = -EBUSY;
 		goto unlock;
 	}
@@ -8649,6 +8884,183 @@ int tcpm_tb132fu_pps_snapshot(struct tcpm_port *port, struct tb132fu_pps_snapsho
  mutex_unlock(&port->lock);
  return ret;
 }
+
+/* A receipt from an accepted wire request is usable after an alert drains
+ * only if the entire observed contract and the request identity survived.
+ * This readback grants no new request and does not rebase an old lease. */
+int tcpm_tb132fu_confirm_accepted_pps(struct tcpm_port *port,
+ const struct tb132fu_pps_snapshot *accepted, int *transport_error, const char **stage)
+{
+ struct tb132fu_pps_snapshot fresh;
+ int ret;
+
+ *transport_error = 0;
+ *stage = "port-lock";
+ if (!mutex_trylock(&port->lock)) return -EAGAIN;
+ *stage = "stop";
+ if (!fitted_local_mutation_allowed(port, false)) { ret = -ECANCELED; goto done; }
+ *stage = "protocol";
+ if (port->fitted_request_active || port->pps_pending || port->in_ams ||
+     port->ams != NONE_AMS) { ret = -EAGAIN; goto done; }
+ *stage = "wire-receipt";
+ if (port->fitted_request_sequence != accepted->request_sequence ||
+     port->fitted_request_reply != TB132FU_PPS_REPLY_ACCEPTED) {
+  ret = -ESTALE; goto done;
+ }
+ *stage = "live-sink";
+ ret = fitted_pps_locked(port, &fresh);
+ if (ret) { *transport_error = fresh.transport_error; goto done; }
+ spin_lock(&port->pd_event_lock);
+ if (port->pd_events || port->fitted_rx_pending) {
+  *stage = "pending-rx";
+  ret = -EAGAIN;
+ } else if (!port->fitted_request_rx_clear) {
+  *stage = "initial-rx";
+  ret = -ESTALE;
+ } else if (port->fitted_request_alert_generation != port->fitted_alert_generation) {
+  *stage = "alert-generation";
+  ret = -ESTALE;
+ } else if (port->source_generation != fresh.source.generation ||
+            port->fitted_boundary != fresh.boundary) {
+  *stage = "link-event";
+  ret = -ESTALE;
+ }
+ spin_unlock(&port->pd_event_lock);
+ if (ret) goto done;
+ *stage = "contract";
+ if (fresh.source.owner_epoch != accepted->source.owner_epoch ||
+     fresh.source.generation != accepted->source.generation ||
+     fresh.source.current_mA != accepted->source.current_mA ||
+     fresh.boundary != accepted->boundary || fresh.caps_generation != accepted->caps_generation ||
+     fresh.physical_detach != accepted->physical_detach ||
+     !fresh.pd || !fresh.pps_active || !fresh.pps_supported ||
+     fresh.voltage_mV != accepted->voltage_mV || fresh.current_mA != accepted->current_mA ||
+     fresh.min_mV != accepted->min_mV || fresh.max_mV != accepted->max_mV ||
+     fresh.max_mA != accepted->max_mA || fresh.direct_power_only != accepted->direct_power_only)
+  ret = -ESTALE;
+done:
+ mutex_unlock(&port->lock);
+ return ret;
+}
+
+static bool fitted_pps_same_settings(const struct tb132fu_pps_snapshot *a,
+				     const struct tb132fu_pps_snapshot *b)
+{
+	return a->source.owner_epoch == b->source.owner_epoch &&
+	       a->physical_detach == b->physical_detach && a->caps_generation == b->caps_generation &&
+	       a->source.current_mA == b->source.current_mA && a->voltage_mV == b->voltage_mV &&
+	       a->current_mA == b->current_mA && a->min_mV == b->min_mV &&
+	       a->max_mV == b->max_mV && a->max_mA == b->max_mA &&
+	       a->pd && b->pd && a->pps_active && b->pps_active &&
+	       a->pps_supported && b->pps_supported && a->direct_power_only == b->direct_power_only;
+}
+
+/* This is a fresh observation of the accepted voltage and current. It
+ * never accepts a new request or alters the raw source generations. */
+int tcpm_tb132fu_pps_mode_refresh(struct tcpm_port *port,
+		const struct tb132fu_pps_snapshot *expected,
+		struct tb132fu_pps_snapshot *out, bool *current_limited)
+{
+	const struct fitted_pps_mode_exchange *mode = &port->fitted_pps_mode;
+	bool complete, old_receipt, current_receipt, next_exchange;
+	u64 now;
+	int ret = -ESTALE;
+
+	memset(out, 0, sizeof(*out));
+	if (!mutex_trylock(&port->lock))
+		return -EAGAIN;
+	now = ktime_get_boottime_ns();
+	complete = mode->status_received && mode->tx_allowed;
+	old_receipt = mode->accepted.source.generation == expected->source.generation &&
+		      mode->accepted.boundary == expected->boundary;
+	if (expected->mode_refreshed)
+		old_receipt = mode->previous_generation == expected->source.generation &&
+			      mode->previous_boundary == expected->boundary &&
+			      expected->boundary > mode->accepted.boundary;
+	/* A second permission pulse may start just after the first proof
+	 * was consumed. Until its CC worker runs the consumer's receipt
+	 * matches the current edge, not the previous one. Never republish
+	 * the same proof or infer a mode from a queued edge alone. */
+	current_receipt = expected->mode_refreshed && complete && mode->status_count == 1 &&
+			  expected->source.generation == mode->generation &&
+			  expected->boundary == mode->boundary;
+	next_exchange = mode->phase == FITTED_PPS_MODE_IDLE ||
+			(complete && mode->status_count == 1);
+	if (!fitted_local_mutation_allowed(port, false) ||
+	    mode->phase == FITTED_PPS_MODE_INVALID ||
+	    (mode->phase != FITTED_PPS_MODE_IDLE &&
+	     (complete ? now - mode->completed_ns >= FITTED_PPS_MODE_PROOF_NS : now >= mode->deadline_ns)) ||
+	    !expected->request_sequence || expected->reply != TB132FU_PPS_REPLY_ACCEPTED ||
+	    expected->request_sequence != mode->accepted.request_sequence ||
+	    expected->request_sequence != port->fitted_request_sequence ||
+	    (!old_receipt && !current_receipt) ||
+	    !fitted_pps_same_settings(&mode->accepted, expected) ||
+	    port->fitted_request_active || port->pps_pending || port->io_failed ||
+	    !port->attached || !port->vbus_present || !port->vbus_charge || port->vbus_source ||
+	    port->pwr_role != TYPEC_SINK || port->data_role != TYPEC_DEVICE ||
+	    port->polarity != mode->polarity ||
+	    !port->explicit_contract || !port->pps_data.active ||
+	    port->fitted_epoch != expected->source.owner_epoch ||
+	    port->fitted_physical_detach != expected->physical_detach ||
+	    port->fitted_caps_generation != expected->caps_generation)
+		goto done;
+
+	spin_lock(&port->pd_event_lock);
+	if (port->pd_events) {
+		/* One queued CC transition may still validate as the start or
+		 * return edge. Never wait out a reset, VBUS or collapsed pair. */
+		if (port->pd_events == TCPM_CC_EVENT &&
+		    port->fitted_boundary == mode->boundary + 1 &&
+		    port->source_generation == mode->generation + 1 &&
+		    ((next_exchange && port->state == SNK_READY &&
+		      port->fitted_alert_generation == mode->alert_generation + mode->status_count &&
+		      !port->fitted_rx_pending) ||
+		     (!mode->tx_allowed && !next_exchange &&
+		      port->fitted_alert_generation <= mode->alert_generation + mode->status_count +
+						     !mode->status_received)))
+			ret = -EINPROGRESS;
+		goto unlock_events;
+	}
+	if (!old_receipt || mode->phase == FITTED_PPS_MODE_IDLE ||
+	    port->fitted_alert_generation > mode->alert_generation + mode->status_count + !complete ||
+	    port->fitted_boundary != mode->boundary || port->source_generation != mode->generation)
+		goto unlock_events;
+	if (port->fitted_rx_pending || !complete) {
+		ret = -EINPROGRESS;
+		goto unlock_events;
+	}
+	if (port->fitted_alert_generation != mode->alert_generation + mode->status_count)
+		goto unlock_events;
+	spin_unlock(&port->pd_event_lock);
+	if (port->state != SNK_READY || port->ams != NONE_AMS || port->in_ams)
+		goto done;
+
+	ret = fitted_pps_locked(port, out);
+	if (ret)
+		goto done;
+	spin_lock(&port->pd_event_lock);
+	if (port->pd_events || port->fitted_rx_pending ||
+	    port->fitted_alert_generation != mode->alert_generation + mode->status_count ||
+	    port->fitted_boundary != mode->boundary || port->source_generation != mode->generation ||
+	    out->source.generation != mode->generation || out->boundary != mode->boundary ||
+	    !fitted_pps_same_settings(expected, out) ||
+	    ktime_get_boottime_ns() - mode->completed_ns >= FITTED_PPS_MODE_PROOF_NS) {
+		ret = -ESTALE;
+		goto unlock_events;
+	}
+	out->request_sequence = expected->request_sequence;
+	out->reply = expected->reply;
+	out->mode_refreshed = true;
+	out->mode_saw_current_limit = mode->saw_current_limit;
+	*current_limited = mode->current_limited;
+
+unlock_events:
+	spin_unlock(&port->pd_event_lock);
+done:
+	mutex_unlock(&port->lock);
+	return ret;
+}
+
 int tcpm_tb132fu_pd_request(struct tcpm_port *port,
  const struct tb132fu_pps_snapshot *expected, enum tb132fu_pd_request mode, u32 mv, u32 ma,
  struct tb132fu_pps_snapshot *out)
@@ -8657,6 +9069,8 @@ int tcpm_tb132fu_pd_request(struct tcpm_port *port,
  int ret;
  bool started = false;
  bool pps = mode == TB132FU_PD_PPS, fixed_pd = mode == TB132FU_PD_FIXED;
+ bool mode_request;
+ u64 alert_generation;
  const char *stage = "before";
  if (!port || !expected || !out) return -EINVAL;
  memset(out, 0, sizeof(*out));
@@ -8676,10 +9090,19 @@ int tcpm_tb132fu_pd_request(struct tcpm_port *port,
      mv > before.max_mV || !ma || ma > before.max_mA || mv % 20 || ma % 50 || mv * ma < 2500000)) {
   ret = -EINVAL; goto unlock;
  }
- if (fixed_pd && (!before.pd || before.pps_active || before.voltage_mV != 5000 ||
-                  !tb132fu_fixed_pd_high_mv(mv) || mv != before.fixed_pd_mV ||
-                  !ma || ma != before.fixed_pd_mA)) {
-  ret = -EINVAL; goto unlock;
+ if (fixed_pd) {
+  if (!expected->pd || expected->pps_active || expected->voltage_mV != 5000 ||
+      !tb132fu_fixed_pd_high_mv(mv) || mv != expected->fixed_pd_mV ||
+      !ma || ma != expected->fixed_pd_mA) {
+   ret = -EINVAL; goto unlock;
+  }
+  /* A completed dock role swap can change the eligible PDO without
+   * changing the present 5 V current. This is a stale observation before
+   * any AMS, distinct from a malformed caller request or peer rejection. */
+  if (!before.pd || before.pps_active || before.voltage_mV != 5000 ||
+      mv != before.fixed_pd_mV || ma != before.fixed_pd_mA) {
+   ret = -ESTALE; goto unlock;
+  }
  }
  if (mode == TB132FU_PD_RETURN5 && !before.pps_active &&
      !tb132fu_fixed_pd_high_mv(before.voltage_mV)) {
@@ -8689,6 +9112,20 @@ int tcpm_tb132fu_pd_request(struct tcpm_port *port,
  }
  if (port->fitted_request_active || port->pps_pending) { ret = -EBUSY; goto unlock; }
  if (port->fitted_request_sequence == U64_MAX) { ret = -EOVERFLOW; goto unlock; }
+ mode_request = pps && expected->mode_refreshed;
+ if (mode_request && (port->fitted_pps_mode.phase != FITTED_PPS_MODE_STATUS ||
+     !port->fitted_pps_mode.status_received || !port->fitted_pps_mode.tx_allowed ||
+     expected->request_sequence != port->fitted_pps_mode.accepted.request_sequence ||
+     expected->request_sequence != port->fitted_request_sequence ||
+     before.boundary != port->fitted_pps_mode.boundary ||
+     before.source.generation != port->fitted_pps_mode.generation)) { ret = -ESTALE; goto unlock; }
+ spin_lock(&port->pd_event_lock);
+ alert_generation = port->fitted_alert_generation;
+ if (mode_request && (port->pd_events || port->fitted_rx_pending ||
+     port->source_generation != before.source.generation || port->fitted_boundary != before.boundary ||
+     alert_generation != port->fitted_pps_mode.alert_generation + port->fitted_pps_mode.status_count)) ret = -ESTALE;
+ spin_unlock(&port->pd_event_lock);
+ if (ret) goto unlock;
  port->upcoming_state = pps ? SNK_NEGOTIATE_PPS_CAPABILITIES : SNK_NEGOTIATE_CAPABILITIES;
  if (mode == TB132FU_PD_RETURN5 && fitted_fixed_pd_live(port) &&
      before.caps_generation != port->fitted_request_caps) {
@@ -8700,7 +9137,16 @@ int tcpm_tb132fu_pd_request(struct tcpm_port *port,
   if (ret) { port->upcoming_state = INVALID_STATE; goto unlock; }
  }
  reinit_completion(&port->pps_complete);
+ spin_lock(&port->pd_event_lock);
+ port->fitted_request_rx_clear = !port->pd_events && !port->fitted_rx_pending;
+ port->fitted_request_alert_generation = alert_generation;
+ spin_unlock(&port->pd_event_lock);
+ port->fitted_mode_request = mode_request;
+ port->fitted_mode_request_sent = false;
+ port->fitted_mode_request_generation = before.source.generation;
+ port->fitted_mode_request_boundary = before.boundary;
  port->fitted_request_sequence++;
+ port->fitted_pps_mode.phase = FITTED_PPS_MODE_INVALID;
  port->fitted_request_reply = TB132FU_PPS_REPLY_NONE;
  port->fitted_request_active = started = true;
  port->fitted_request_fixed_pd = fixed_pd;
@@ -8728,7 +9174,8 @@ int tcpm_tb132fu_pd_request(struct tcpm_port *port,
   if (ret == -ENOTCONN) {
    tcpm_log(port, "fitted PPS source withdrew: completion=%d", ret);
    ret = -ENOLINK;
-  } else if (!port->fitted_terminal_closing &&
+  } else if (!(ret == -ESTALE && mode_request && !port->fitted_mode_request_sent) &&
+             !port->fitted_terminal_closing &&
              !tb132fu_pps_peer_refusal(port->fitted_request_reply, ret,
                                      port->io_failed ? -EIO : 0)) {
    tcpm_set_state(port, ERROR_RECOVERY, 0);
@@ -8745,6 +9192,14 @@ int tcpm_tb132fu_pd_request(struct tcpm_port *port,
               ((pps || fixed_pd) && out->current_mA != ma))) ret = -EIO;
  if (!ret && fixed_pd && (out->fixed_pd_mV != mv || out->fixed_pd_mA != ma))
   ret = -ESTALE;
+ if (!ret && mode_request) {
+  spin_lock(&port->pd_event_lock);
+  if (port->pd_events || port->fitted_rx_pending ||
+      port->fitted_alert_generation != alert_generation ||
+      port->source_generation != out->source.generation || port->fitted_boundary != out->boundary)
+   ret = -ESTALE;
+  spin_unlock(&port->pd_event_lock);
+ }
  if (ret) {
   int transport_error = out->transport_error;
   memset(out, 0, sizeof(*out));
@@ -8756,9 +9211,21 @@ unlock:
   out->request_sequence = port->fitted_request_sequence;
   out->reply = port->fitted_request_reply;
   port->fitted_request_active = false;
+  port->fitted_mode_request = false;
   port->fitted_request_fixed_pd = false;
   port->fitted_request_mv = 0;
   port->fitted_request_ma = 0;
+  if (!ret && pps && port->data_role == TYPEC_DEVICE) {
+   spin_lock(&port->pd_event_lock);
+   if (!port->pd_events && !port->fitted_rx_pending &&
+       port->fitted_request_alert_generation == port->fitted_alert_generation &&
+       port->source_generation == out->source.generation && port->fitted_boundary == out->boundary)
+    port->fitted_pps_mode = (struct fitted_pps_mode_exchange) {
+     .accepted = *out, .generation = out->source.generation, .boundary = out->boundary,
+     .alert_generation = port->fitted_alert_generation, .polarity = port->polarity,
+    };
+   spin_unlock(&port->pd_event_lock);
+  }
  }
  if (ret) fitted_pps_rejection(port, stage, ret);
  else port->fitted_error_valid = false;

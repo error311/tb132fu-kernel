@@ -73,6 +73,10 @@ inline struct mtk_disp_ccorr *comp_to_ccorr(struct mtk_ddp_comp *comp)
 	return container_of(comp, struct mtk_disp_ccorr, ddp_comp);
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+#include "tb132fu-vibrant.inc"
+#endif
+
 static void disp_ccorr_multiply_3x3(struct mtk_ddp_comp *comp,
 		unsigned int ccorrCoef[3][3], int color_matrix[3][3],
 		unsigned int resultCoef[3][3])
@@ -133,6 +137,9 @@ static int disp_ccorr_write_coef_reg(struct mtk_ddp_comp *comp,
 	struct mtk_disp_ccorr *ccorr_data = comp_to_ccorr(comp);
 	struct mtk_disp_ccorr_primary *primary_data = ccorr_data->primary_data;
 	struct DRM_DISP_CCORR_COEF_T *ccorr, *multiply_matrix;
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	struct DRM_DISP_CCORR_COEF_T tuned;
+#endif
 	int ret = 0;
 	unsigned int temp_matrix[3][3];
 	unsigned int cfg_val = 0, cfg_mask = 0;
@@ -178,6 +185,22 @@ static int disp_ccorr_write_coef_reg(struct mtk_ddp_comp *comp,
 		}
 	}
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Leave multiply_matrix_coef unchanged for future vendor updates, PM
+	 * restore and reset. The active mode is latched under this same lock.
+	 */
+	if (handle && READ_ONCE(vibrant_latched) && tb132fu_ccorr_fitted(comp)) {
+		int changed = tb132fu_vibrant_adjust(
+			READ_ONCE(vibrant_latched) & TB_VIBRANT_MASK, ccorr->coef, tuned.coef);
+
+		if (changed > 0) {
+			memcpy(tuned.offset, ccorr->offset, sizeof(tuned.offset));
+			ccorr = &tuned;
+		} else if (changed < 0) {
+			atomic_inc(&vibrant_overflows);
+		}
+	}
+#endif
 	if (handle) {
 		SET_VAL_MASK(cfg_val, cfg_mask, 1, CCORR_CFG_ENGINE_EN);
 		SET_VAL_MASK(cfg_val, cfg_mask, primary_data->disp_ccorr_without_gamma, CCORR_CFG_GAMMA_OFF);

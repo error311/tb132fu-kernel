@@ -34,8 +34,10 @@ int tb132fu_charge_pump_fingerprint(struct tb132fu_charge_pump_fingerprint *out)
  * the separate resetless initializer. Failed preparation retains ownership
  * until checked stop, including uncertain reset/configuration writes. */
 int tb132fu_charge_pump_prepare(u64 session, u64 owner_epoch, u64 generation);
+/* A nonzero step can accompany -ERANGE only for measured ratio drift
+ * while still OFF, before any watchdog or enable write. */
 int tb132fu_charge_pump_enable(u64 session, u64 owner_epoch, u64 generation,
-                              u32 voltage_mV, u32 current_mA);
+                              u32 voltage_mV, u32 current_mA, u32 cv_mV, int *step_mV);
 int tb132fu_charge_pump_sample(u64 session, u64 owner_epoch, u64 generation,
                              struct tb132fu_charge_pump_sample *sample);
 int tb132fu_charge_pump_stop(u64 session, u64 owner_epoch, u64 generation);

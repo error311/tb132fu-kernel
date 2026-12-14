@@ -41,7 +41,13 @@ struct tb132fu_vdec_guard_ops {
 int tb132fu_vdec_guard_begin(struct pid *codec, struct pid *daemon,
  u64 session_generation, u64 daemon_generation,
  const struct tb132fu_vdec_guard_ops *ops, void *cookie,
- struct tb132fu_vdec_guard_lease **out);
+ struct tb132fu_vdec_guard_lease **out, unsigned long observation_until);
+/* Do not wait for a decoder under the encoder's session locks. Only a
+ * counted GCE packet can retry after a clean, unpublished refusal. */
+int tb132fu_venc_guard_begin(struct pid *codec, struct pid *daemon,
+ u64 session_generation, u64 daemon_generation,
+ const struct tb132fu_vdec_guard_ops *ops, void *cookie,
+ struct tb132fu_vdec_guard_lease **out, bool packet);
 int tb132fu_vdec_guard_begin_retirement(struct pid *codec, struct pid *daemon,
  u64 session_generation, u64 daemon_generation,
  const struct tb132fu_vdec_guard_ops *ops, void *cookie,
@@ -86,7 +92,10 @@ bool tb132fu_vdec_guard_busy_healthy(void);
 #else
 static inline int tb132fu_vdec_guard_begin(struct pid *c, struct pid *d,
  u64 cg, u64 dg, const struct tb132fu_vdec_guard_ops *o, void *p,
- struct tb132fu_vdec_guard_lease **out) { return -EOPNOTSUPP; }
+ struct tb132fu_vdec_guard_lease **out, unsigned long until) { return -EOPNOTSUPP; }
+static inline int tb132fu_venc_guard_begin(struct pid *c, struct pid *d,
+ u64 cg, u64 dg, const struct tb132fu_vdec_guard_ops *o, void *p,
+ struct tb132fu_vdec_guard_lease **out, bool packet) { return -EOPNOTSUPP; }
 static inline int tb132fu_vdec_guard_begin_retirement(struct pid *c, struct pid *d,
  u64 cg, u64 dg, const struct tb132fu_vdec_guard_ops *o, void *p,
  struct tb132fu_vdec_guard_lease **out) { return -EOPNOTSUPP; }

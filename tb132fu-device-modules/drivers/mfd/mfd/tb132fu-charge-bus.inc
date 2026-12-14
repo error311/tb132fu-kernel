@@ -203,15 +203,35 @@ int tb132fu_charge_bus_test_abort(void)
  }
  mutex_unlock(&charge_bus_lock); wake_up_all(&charge_bus_wait); return ret;
 }
-void tb132fu_charge_bus_silence(void)
+/* A rail or explicit cancellation may race the last successful ARM read.
+ * Return the reason and the actual start of silence under the same lock.
+ * Missing silence alone is never evidence that a health deadline expired. */
+int tb132fu_charge_bus_silence(u64 *since)
 {
+ int ret = 0;
+ u64 now;
+
+ if (!since) return -EINVAL;
+ *since = 0;
  mutex_lock(&charge_bus_lock);
- if (charge_bus_testing && charge_bus_recovery_owner == current &&
-     !charge_bus_test_aborted && ktime_get_boottime_ns() < charge_bus_test_deadline) {
-  charge_bus_recovery_owner = NULL; charge_bus_quiet = true;
-  charge_bus_silent_since = ktime_get_boottime_ns();
+ now = ktime_get_boottime_ns();
+ if (!charge_bus_testing || charge_bus_test_owner != current ||
+     charge_bus_recovery_owner != current || charge_bus_test_cleanup)
+  ret = -EPERM;
+ else if (charge_bus_error || charge_bus_quiet || charge_bus_armed)
+  ret = charge_bus_error ?: -EUCLEAN;
+ else if (now >= charge_bus_test_deadline) {
+  charge_bus_test_stop_locked(-ETIME);
+  ret = -ETIME;
+ } else if (charge_bus_test_aborted)
+  ret = charge_bus_test_stop_reason ?: -ECANCELED;
+ else {
+  charge_bus_recovery_owner = NULL;
+  charge_bus_quiet = true;
+  *since = charge_bus_silent_since = now;
  }
  mutex_unlock(&charge_bus_lock);
+ return ret;
 }
 int tb132fu_charge_bus_recovery(void)
 {

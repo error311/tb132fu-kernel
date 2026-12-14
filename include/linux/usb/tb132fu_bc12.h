@@ -10,6 +10,8 @@ int tb132fu_usb_bc12_run(int (*detect)(void *, u64, bool *), void *context, u64 
 struct tb132fu_bc12_result {
  int operation_error, inverse_error;
  bool detector_off, inverse_complete;
+ /* The local detector window elapsed after the callback completed. */
+ bool window_expired;
 };
 int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
  void *context, u64 deadline, struct tb132fu_bc12_result *result);

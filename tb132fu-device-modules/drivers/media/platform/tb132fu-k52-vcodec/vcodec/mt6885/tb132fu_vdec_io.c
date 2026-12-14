@@ -168,12 +168,15 @@ out:mutex_unlock(&ctx->dev->ctx_mutex);mutex_unlock(&io->final_mutex);return ret
 int tb132fu_vdec_io_unbind_instance(struct mtk_vcodec_ctx *ctx,struct vdec_inst *inst)
 {
  struct tb132fu_vdec_io *io=ctx->native_io;struct io_ref *r;
- unsigned long f;int ret;
+ unsigned long f, until = jiffies + msecs_to_jiffies(TB_VDEC_RETIRE_OBSERVE_MS);
+ bool contention, waited = false;
+ int ret;
  if(!io) return -ENODEV;
  r=kzalloc(sizeof(*r),GFP_KERNEL);if(!r) return -ENOMEM;
  INIT_LIST_HEAD(&r->node);
  /* Caller sealed actual lookup and holds its own inst ref; NO outer locks. */
- if(!mutex_trylock(&io->final_mutex)) {kfree(r);return -EBUSY;}
+retry:
+ if (!mutex_trylock(&io->final_mutex)) goto contended;
  io->held=0;io->barrier_inst=NULL;
  spin_lock_irqsave(&io->state,f);
  if(!io->inst) {
@@ -183,7 +186,12 @@ int tb132fu_vdec_io_unbind_instance(struct mtk_vcodec_ctx *ctx,struct vdec_inst 
   spin_unlock_irqrestore(&io->state,f);goto out; /* no owned binding to drop */
  }
  spin_unlock_irqrestore(&io->state,f);
- ret=acquire_barriers(io,NULL);if(ret) goto out;
+ ret=acquire_barriers(io,&contention);
+ if (ret) {
+  if (ret != -EBUSY || !contention) goto out;
+  release_barriers(io);
+  goto contended;
+ }
  if(io->inst!=inst || !inst->native_sealed || inst->vcu.native_pending ||
     ctx->native_fw_used || ctx->native_ipi_readers || ctx->native_fw_buffers ||
     atomic_read(&ctx->native_packet_refs)) {ret=-EBUSY;goto out;}
@@ -197,7 +205,23 @@ int tb132fu_vdec_io_unbind_instance(struct mtk_vcodec_ctx *ctx,struct vdec_inst 
   io->inst=NULL;io->instance_id=0;io->outstanding++;defer_locked(io,r);ret=0;
  }
  spin_unlock_irqrestore(&io->state,f);
-out:release_barriers(io);if(ret) kfree(r);return ret;
+out:
+ release_barriers(io);
+ if (ret) kfree(r);
+ else if (waited)
+  printk_deferred_once(KERN_INFO "TB132FU_VDEC_OBSERVED instance unbound after contention\n");
+ return ret;
+contended:
+ /* No publication or reference transfer has happened. A failed INIT
+  * outside sealed close keeps the original immediate refusal. */
+ if (!READ_ONCE(ctx->native_closing) || !READ_ONCE(ctx->native_ipi_draining) ||
+     !READ_ONCE(ctx->native_buffer_stopping) || time_after_eq(jiffies, until)) {
+  kfree(r);
+  return -EBUSY;
+ }
+ waited = true;
+ usleep_range(500, 1000);
+ goto retry;
 }
 
 int tb132fu_vdec_io_reserve_epoch(struct mtk_vcodec_ctx *ctx,u64 context,u64 epoch)
@@ -621,17 +645,27 @@ out:
  return ret;
 }
 
-static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 context, bool stopped)
+static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 epoch, bool stopped)
 {
  struct tb132fu_vdec_io *io = ctx->native_io;
  struct vdec_inst *inst;
+ u64 context = ctx->native_context_generation;
  unsigned long flags;
  unsigned int h;
  bool pending, unknown;
  int ret = -EBUSY, first;
- if (!io || !mutex_trylock(&io->final_mutex)) return -EBUSY;
- ret = acquire_barriers(io,NULL);
- if (ret) goto out;
+ if (epoch) {
+  /* Same complete drain required for power-down: sealed IO jobs, no
+   * callbacks, GCE packets, MMIO access, sender or CPU operation. Keep
+   * the freeze from that very observation. No unlock/relock interval. */
+  if (stopped || !io || io->ctx != ctx) return -ESTALE;
+  ret = tb132fu_vdec_io_epoch_lock_drained(ctx, context, epoch);
+  if (ret) return ret;
+ } else {
+  if (!io || !mutex_trylock(&io->final_mutex)) return -EBUSY;
+  ret = acquire_barriers(io,NULL);
+  if (ret) goto out;
+ }
  inst = io->inst;
  if (context != io->context || context != ctx->native_context_generation ||
      inst->ctx != ctx || !inst->native_initialized ||
@@ -661,16 +695,20 @@ static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 context, bool stopped
      ctx->native_ipi_readers || atomic_read(&ctx->native_packet_refs) ||
      (dec_current && dec_current->ref.io == io)) goto out;
  spin_lock_irqsave(&io->state, flags);
- if (io->unknown || io->destroying || io->frozen || io->epoch ||
+ if (io->unknown || io->destroying || io->frozen != !!epoch || io->epoch != epoch ||
      io->borrowers || !list_empty(&io->senders) ||
      !list_empty(&io->activities) || !list_empty(&io->cpu_ops)) ret = -EBUSY;
  else {
   ret = 0;
-  for (h = 0; h < MTK_VDEC_HW_NUM; h++)
-   if (io->job[h].reserved || !counts_zero(&io->job[h])) {
+  for (h = 0; h < MTK_VDEC_HW_NUM; h++) {
+   struct io_job *j = &io->job[h];
+   if (!counts_zero(j) || j->reserved != !!epoch ||
+       (epoch && (!j->sealed || !j->drained || j->key.context != context ||
+                  j->key.epoch != epoch || j->key.engine != h || !j->key.sequence))) {
     ret = -EBUSY;
     break;
    }
+  }
  }
  if (!ret) io->frozen = true;
  spin_unlock_irqrestore(&io->state, flags);
@@ -683,9 +721,14 @@ static int completion_lock(struct mtk_vcodec_ctx *ctx, u64 context, bool stopped
  mutex_unlock(&ctx->native_decoder_fd_lock); io->held &= ~HOLD_FD;
  return 0;
 out:
- release_barriers(io);
+ if (epoch) tb132fu_vdec_io_epoch_unlock(ctx, false);
+ else release_barriers(io);
  return ret < 0 ? ret : -EPROTO;
 }
+/* Keep the existing private BTF prototype shared with the stopped path.
+ * For live completion the context here is the driver's expected power
+ * epoch (or zero for parked). The owner generation is checked separately
+ * under call_lock, the binding lock and the publication barriers. */
 int tb132fu_vdec_io_completion_lock(struct mtk_vcodec_ctx *ctx, u64 context)
 {
  return completion_lock(ctx, context, false);
@@ -815,7 +858,8 @@ int tb132fu_vdec_io_source_free_unlock(struct mtk_vcodec_ctx *ctx)
 }
 int tb132fu_vdec_io_completion_lock_stopped(struct mtk_vcodec_ctx *ctx, u64 context)
 {
- return completion_lock(ctx, context, true);
+ if (context != ctx->native_context_generation) return -ESTALE;
+ return completion_lock(ctx, 0, true);
 }
 void tb132fu_vdec_io_completion_unlock(struct mtk_vcodec_ctx *ctx)
 {
@@ -1204,7 +1248,7 @@ int tb132fu_vdec_io_firmware_lock_retired(struct mtk_vcodec_ctx *ctx,
  bool pending,unknown;
  int ret=-EBUSY;
  if(!io || !inst) return -ENODEV;
- if(!mutex_trylock(&io->final_mutex))return -EBUSY;
+ if(!mutex_trylock(&io->final_mutex)) return TB_VDEC_RETIRE_LOCK_BUSY;
  io->held=0;io->barrier_inst=inst;
  if(inst->ctx!=ctx || ctx->drv_handle!=(unsigned long)inst ||
     !inst->native_initialized || inst->native_temporary || inst->native_retired ||
@@ -1213,7 +1257,13 @@ int tb132fu_vdec_io_firmware_lock_retired(struct mtk_vcodec_ctx *ctx,
     (io->inst && (io->inst!=inst || io->instance_id!=ctx->id)) ||
     (!io->inst && io->instance_id) ||
     (!never && !io->inst)) {ret=-ESTALE;goto out;}
-#define TRY_FW(m,b) do {if(!mutex_trylock(m)){ret=-EBUSY;goto out;}io->held|=(b);}while(0)
+#define TRY_FW(m,b) do { \
+ if (!mutex_trylock(m)) { \
+  release_barriers(io); \
+  return TB_VDEC_RETIRE_LOCK_BUSY; \
+ } \
+ io->held |= (b); \
+} while (0)
  /* A failure before vcu_dec_init can have no binding pointer. Only the
   * positively proven never-entered normal path may omit that one barrier. */
  if(inst->vcu.ctx_ipi_binding)TRY_FW(inst->vcu.ctx_ipi_binding,HOLD_BINDING);
@@ -1257,14 +1307,23 @@ void tb132fu_vdec_io_firmware_unlock_retired(struct mtk_vcodec_ctx *ctx)
 int tb132fu_vdec_io_closed_retired(struct mtk_vcodec_ctx *ctx)
 {
  struct tb132fu_vdec_io *io;
- unsigned long flags;
+ unsigned long flags, until = jiffies + msecs_to_jiffies(TB_VDEC_RETIRE_OBSERVE_MS);
+ bool waited = false;
  int ret=0;
  if(!ctx) return -EINVAL;
  io=ctx->native_io;
  if(!io) return 0; /* only virgin/no IO; driver/ctx predicate still mandatory */
- if(!mutex_trylock(&io->final_mutex)) return -EBUSY;
- if(!mutex_trylock(&dec_registry_mutex)) {
-  mutex_unlock(&io->final_mutex);return -EBUSY;
+ /* dec_registry_mutex also serves live senders on other files. Only
+  * retry acquisition. A busy snapshot below is still final. */
+ for (;;) {
+  if (mutex_trylock(&io->final_mutex)) {
+   if (mutex_trylock(&dec_registry_mutex)) break;
+   mutex_unlock(&io->final_mutex);
+  }
+  if (!READ_ONCE(ctx->native_closing) || !READ_ONCE(ctx->native_buffer_stopping) ||
+      time_after_eq(jiffies, until)) return -EBUSY;
+  waited = true;
+  usleep_range(500, 1000);
  }
  spin_lock_irqsave(&io->state,flags);
  if(io->unknown || io->destroying || io->frozen || io->inst || io->epoch ||
@@ -1272,6 +1331,8 @@ int tb132fu_vdec_io_closed_retired(struct mtk_vcodec_ctx *ctx)
     !list_empty(&io->cpu_ops) || (dec_current && dec_current->ref.io==io)) ret=-EBUSY;
  spin_unlock_irqrestore(&io->state,flags);
  mutex_unlock(&dec_registry_mutex);mutex_unlock(&io->final_mutex);
+ if (waited && !ret)
+  printk_deferred_once(KERN_INFO "TB132FU_VDEC_OBSERVED closed registry checked after contention\n");
  return ret;
 }
 

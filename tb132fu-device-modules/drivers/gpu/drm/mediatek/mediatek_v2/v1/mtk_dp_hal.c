@@ -1034,8 +1034,11 @@ void mhal_DPTx_Audio_PG_EN(struct mtk_dp *mtk_dp, BYTE Channel,
 	} else {
 		msWrite2ByteMask(mtk_dp, REG_3088_DP_ENCODER0_P0,
 			0, AU_GEN_EN_DP_ENCODER0_P0_FLDMASK);
-		msWrite2ByteMask(mtk_dp, REG_3324_DP_ENCODER1_P0,
-			0, AUDIO_SOURCE_MUX_DP_ENCODER1_P0_FLDMASK);
+		/* K52 uses the two-bit MT6885 source mux. Bit 10 and the
+		 * separate 0x331c TDM controls belong to later transmitters. */
+		msWrite2ByteMask(mtk_dp, REG_3324_DP_ENCODER1_P0, 0,
+			mtk_dp->native ? GENMASK(9, 8) :
+			AUDIO_SOURCE_MUX_DP_ENCODER1_P0_FLDMASK);
 	}
 	DPTXMSG("fs = %d, ch = %d\n", Fs, Channel);
 
@@ -1133,8 +1136,10 @@ void mhal_DPTx_Audio_PG_EN(struct mtk_dp *mtk_dp, BYTE Channel,
 	//enable audio reset
 	msWriteByteMask(mtk_dp, REG_33F4_DP_ENCODER1_P0, BIT(0), BIT(0));
 
-	// enable audio sample arrange
-	mhal_DPTx_audio_sample_arrange(mtk_dp, TRUE);
+	/* K52 completes the front-end latch here. Keep the extra blanking
+	 * arrangement register out of the MT6885 sequence. */
+	if (!mtk_dp->native)
+		mhal_DPTx_audio_sample_arrange(mtk_dp, TRUE);
 }
 
 void mhal_DPTx_Audio_TDM_PG_EN(struct mtk_dp *mtk_dp, BYTE Channel,

@@ -11,6 +11,7 @@
 #include <linux/sched/signal.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include <media/v4l2-mem2mem.h>
 #include "mtk_vcodec_drv.h"
 #include "mtk_vcodec_util.h"
 #include "mtk_vcodec_dec.h"
@@ -587,14 +588,89 @@ int tb132fu_vdec_driver_callback_check(const struct tb132fu_vdec_callback_ticket
   ret=-ESTALE;
  spin_unlock_irqrestore(&b->gate,flags);return ret;
 }
+/* The fitted HEVC and AV1 paths use LAT and CORE. A retained power vote
+ * can cover many pictures. Check both slots in the same active epoch.
+ * Neither this check nor a scheduler hint authorizes buffer publication.
+ */
+static __always_inline bool pair_finished(struct tb132fu_vdec_driver *b, u32 fourcc)
+{
+ struct mtk_vcodec_ctx *ctx = b->ctx;
+ const struct mtk_video_fmt *fmt;
+ unsigned int h;
+
+ lockdep_assert_held(&b->call_lock);
+ lockdep_assert_held(&b->gate);
+ if (!b->epoch || b->epoch != b->arm_epoch || !b->manager_active ||
+     b->sealed || b->frontends || b->poison || b->first_error ||
+     b->destroying || b->completion_stopping || b->retiring ||
+     b->retire_inst || b->file_retirement ||
+     b->generation != ctx->native_context_generation ||
+     READ_ONCE(ctx->state) != MTK_STATE_HEADER ||
+     READ_ONCE(ctx->native_closing) || READ_ONCE(ctx->native_ipi_draining) ||
+     READ_ONCE(ctx->native_queue_mutating) || READ_ONCE(ctx->native_buffer_stopping))
+  return false;
+ fmt = READ_ONCE(ctx->q_data[MTK_Q_DATA_SRC].fmt);
+ if (!fmt || fmt->fourcc != fourcc)
+  return false;
+ for (h = 0; h < MTK_VDEC_HW_NUM; h++) {
+  struct driver_job *j = &b->job[h];
+  if (!j->reserved || !j->admitted || !j->irq_seen ||
+      !j->sealed || !j->retired || !j->finished || j->hw_held ||
+      j->irq_enabled || j->producers || j->isr ||
+      j->key.context != b->generation || j->key.epoch != b->epoch ||
+      j->key.engine != h || !j->key.sequence)
+   return false;
+ }
+ return true;
+}
+
+/* The asynchronous AV1 core can finish after the sender yielded its
+ * mem2mem turn. If a different decoder has that turn, let the existing
+ * park worker try now, without waiting for its 10 ms retry timer.
+ * call_lock and gate exclude new requests and destruction. Only a
+ * successful nonblocking cancellation transfers the pending invocation.
+ * A running worker keeps its reference and its own retry decision.
+ */
+static __always_inline int expedite_av1_park(struct tb132fu_vdec_driver *b,
+ const struct tb132fu_vdec_callback_ticket *t)
+{
+ lockdep_assert_held(&b->call_lock);
+ lockdep_assert_held(&b->gate);
+ if (!b->park_queued || b->park_epoch != b->epoch ||
+     b->park_sequence != latest_sequence_locked(b) ||
+     callback_engine(t->message, t->key.engine) ||
+     !same_key(&b->job[t->key.engine].key, &t->key) ||
+     !pair_finished(b, V4L2_PIX_FMT_AV1))
+  return 0;
+ if (!cancel_delayed_work(&b->park_work))
+  return 0;
+ /* Keep the exact deadline, epoch, sequence and one context reference.
+  * park_epoch still checks readers, AP requests and every resource.
+  */
+ if (!queue_delayed_work(system_unbound_wq, &b->park_work, 0))
+  return error_locked(b, -EUCLEAN); /* Unknown queue owner retains ref. */
+ return 0;
+}
+
 int tb132fu_vdec_driver_callback_leave(struct tb132fu_vdec_callback_ticket *t)
 {
  struct tb132fu_vdec_driver *b;
  unsigned long flags;
  int ret=0;
+ bool notify = false, unlock, peer = false;
  if(!t || !t->active || !t->ctx) return -EINVAL;
  b=t->ctx->native_backend;
  if(!b) return -ESTALE;
+ unlock = t->message == VCU_IPIMSG_DEC_UNLOCK_CORE ||
+          t->message == VCU_IPIMSG_DEC_UNLOCK_LAT;
+ /* The admitted frontend pins the context and device. Take the scheduler
+  * snapshot before any driver lock. Never dereference the returned token.
+  * A stale hint changes only the timing of a fully checked park attempt.
+  */
+ if (unlock && atomic_read(&t->ctx->dev->native_decoder_contexts) > 1) {
+  void *running = v4l2_m2m_get_curr_priv(t->ctx->dev->m2m_dev_dec);
+  peer = running && running != t->ctx;
+ }
  /* No callback mutex or IPI reader is held here. Keep backend lifetime
   * through the decrement/wake; no b access follows call_lock release. */
  mutex_lock(&b->call_lock);spin_lock_irqsave(&b->gate,flags);
@@ -604,8 +680,14 @@ int tb132fu_vdec_driver_callback_leave(struct tb132fu_vdec_callback_ticket *t)
  } else {
   b->frontends--;t->active=false;t->ctx=NULL;
   queue_park_locked(b);
+  notify = unlock && pair_finished(b, V4L2_PIX_FMT_H265);
+  if (peer && !notify)
+   ret = expedite_av1_park(b, t);
  }
  spin_unlock_irqrestore(&b->gate,flags);wake_up_all(&b->wait);
+ /* call_lock excludes destruction until the ordinary completion worker
+  * has acquired its own reference. Keep the existing park request intact. */
+ if (notify) tb132fu_vdec_driver_completion_notify(b->ctx);
  mutex_unlock(&b->call_lock);return ret;
 }
 int tb132fu_vdec_driver_activate(struct mtk_vcodec_ctx *ctx)
@@ -991,12 +1073,16 @@ static int completion_lock(struct mtk_vcodec_ctx *ctx, bool stopped)
  struct tb132fu_vdec_driver *b;
  unsigned long flags;
  unsigned int h;
+ u64 epoch = 0;
  int ret = 0;
  if (!ctx || !(b = ctx->native_backend)) return -ENODEV;
  mutex_lock(&b->call_lock);
  spin_lock_irqsave(&b->gate, flags);
  if (b->ctx != ctx || b->generation != ctx->native_context_generation ||
      b->poison || b->destroying) ret = -ESHUTDOWN;
+ else if (!stopped && b->epoch && pair_finished(b, V4L2_PIX_FMT_H265) &&
+          ctx->dec_flush_buf && READ_ONCE(ctx->dec_flush_buf->lastframe) == NON_EOS)
+  epoch = b->epoch;
  else if (b->epoch || b->manager_active || !b->sealed || b->frontends ||
           b->retiring || b->retire_inst) ret = -EAGAIN;
  for (h = 0; !ret && h < MTK_VDEC_HW_NUM; h++) {
@@ -1005,9 +1091,23 @@ static int completion_lock(struct mtk_vcodec_ctx *ctx, bool stopped)
       (j->reserved && !j->retired)) ret = -EAGAIN;
  }
  spin_unlock_irqrestore(&b->gate, flags);
+ /* A retired slot must be the very same submission in both registries.
+  * call_lock prevents another prepare from replacing either key. No new
+  * timeout or renewed lease is derived from this identity check. */
+ if (!ret && epoch) {
+  for (h = 0; h < MTK_VDEC_HW_NUM; h++) {
+   u64 deadline;
+   ret = tb132fu_vdec_io_job_deadline(ctx, &b->job[h].key, &deadline);
+   if (ret) break;
+   if (!deadline || deadline != b->prepared_deadline[h]) {
+    ret = -ESTALE;
+    break;
+   }
+  }
+ }
  if (!ret) ret = stopped ?
   tb132fu_vdec_io_completion_lock_stopped(ctx, b->generation) :
-  tb132fu_vdec_io_completion_lock(ctx, b->generation);
+  tb132fu_vdec_io_completion_lock(ctx, epoch);
  if (ret) mutex_unlock(&b->call_lock);
  return ret;
 }
@@ -1476,6 +1576,36 @@ int tb132fu_vdec_driver_never_submitted(struct mtk_vcodec_ctx *ctx,
  mutex_unlock(&vcu->native_callback_lock);mutex_unlock(&vcu->native_ipc_lock);
  tb132fu_vdec_inst_put(inst);return ret<0?ret:ret?-EPROTO:0;
 }
+/* Other contexts share the decoder binding and registry. A trylock miss
+ * tells us nothing about this sealed instance. Retry only that observation,
+ * never the DEINIT, manager park, or a negative result from a real snapshot.
+ * The caller retains the instance reference through the full operation.
+ */
+static __always_inline int lock_retired_firmware(struct mtk_vcodec_ctx *ctx,
+ struct vdec_inst *inst, bool never)
+{
+ unsigned long until = jiffies + msecs_to_jiffies(TB_VDEC_RETIRE_OBSERVE_MS);
+ bool waited = false;
+ int ret;
+
+ for (;;) {
+  if (mutex_trylock(&ctx->hw_status)) {
+   ret = tb132fu_vdec_io_firmware_lock_retired(ctx, inst, never);
+   if (!ret) {
+    if (waited)
+     printk_deferred_once(KERN_INFO "TB132FU_VDEC_OBSERVED firmware barriers acquired after contention\n");
+    return 0;
+   }
+   mutex_unlock(&ctx->hw_status);
+   if (ret != TB_VDEC_RETIRE_LOCK_BUSY)
+    return ret < 0 ? ret : -EPROTO;
+  }
+  if (time_after_eq(jiffies, until)) return -EBUSY;
+  waited = true;
+  usleep_range(500, 1000);
+ }
+}
+
 /* Called only AFTER successful DEINIT (or proven never-submitted init) and
  * checked release_all. The ACK seals CPU lookups, NOT device DMA retirement.
  * Only real checked park + terminal CPU publication barriers permits clear. */
@@ -1517,13 +1647,10 @@ int tb132fu_vdec_driver_complete_firmware_retirement(struct mtk_vcodec_ctx *ctx,
    tb132fu_vdec_driver_retirement_end(ctx,inst,AP_IPIMSG_DEC_DEINIT);
   if(ret)goto out;
  }
- if(!mutex_trylock(&ctx->hw_status)) {ret=-EBUSY;goto out;}
+ ret=lock_retired_firmware(ctx,inst,never);
+ if(ret)goto out;
  hw_held=true;
- /* Takes TRY-held actual binding/IPC/callback/registry/FD/buffer/PM barriers;
-  * permits exact original sealed inst, epoch0 and no active publications.
-  * Returns with PM held; no map/manager/put callback is invoked under it. */
- ret=tb132fu_vdec_io_firmware_lock_retired(ctx,inst,never);
- if(ret)goto out;io_held=true;
+ io_held=true;
  ret=fw_snapshot(ctx,inst,&again);
  if(ret)goto out;
  if(again!=never || ctx->drv_handle!=(unsigned long)inst ||
@@ -1616,8 +1743,8 @@ int tb132fu_vdec_driver_live_mask(struct mtk_vcodec_ctx *ctx,u64 context,u64 epo
  if(!ret && !m)ret=-ESHUTDOWN;if(!ret)*mask=m;return ret;
 }
 
-/* Only callers owning a live V4L2 file operation or this backend's retained
- * park-work lifetime may notify. A ctx reference alone cannot borrow b.
+/* Only callers owning a live V4L2 file operation, the backend call_lock or
+ * its retained park-work lifetime may notify. A ctx reference alone cannot borrow b.
  * One successful queue owns one ctx reference; pending requests coalesce,
  * and queue_work can enqueue one rerun while the ordered callback executes. */
 static void completion_queue(struct mtk_vcodec_ctx *ctx, unsigned long delay)

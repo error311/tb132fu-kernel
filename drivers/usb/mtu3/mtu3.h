@@ -25,6 +25,7 @@
 #include <linux/usb/gadget.h>
 #include <linux/usb/otg.h>
 #include <linux/usb/role.h>
+#include <linux/workqueue.h>
 
 struct mtu3;
 struct mtu3_ep;
@@ -242,7 +243,7 @@ struct otg_switch_mtk {
  * @uwk_vers: the version of the wakeup glue layer
  */
 struct ssusb_mtk {
-	struct work_struct attachment_work;
+	struct delayed_work attachment_work;
 	bool attachment_managed, attachment_paused, attachment_stopping;
 	bool fitted_drd, fitted_role_switching, fitted_role_closing;
 	bool fitted_role_work_ready, fitted_role_irq_held, fitted_host_bound;

@@ -69,7 +69,8 @@ int tb132fu_vdec_driver_release_all(struct mtk_vcodec_ctx *);
 /* Called AFTER sender clears pending and drops callback/ipc locks + reader.
  * Also call at queue starvation, pause, streamoff and final close. */
 int tb132fu_vdec_driver_park(struct mtk_vcodec_ctx *);
-/* Nonterminal, checked parked epoch. Success retains publication barriers
+/* Nonterminal completion after park or a fully drained HEVC engine pair.
+ * Success retains publication barriers
  * until completion_unlock; no manager entry or final-capable put while held.
  * Caller pins every selected buffer through unlock, then delivers/puts it.
  */

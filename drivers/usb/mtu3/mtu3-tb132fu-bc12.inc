@@ -2,17 +2,45 @@
 /* Fitted peripheral-only synchronous detector lease. Refuse active data; never
  * flush outstanding DMA or disconnect an enumerated host to obtain admission. */
 /* TCPM holds port.lock. Publication never waits for USB or PMU. */
-struct attachment_state { u64 epoch, generation, detach; bool attached, fault; };
+struct attachment_state {
+ u64 epoch, generation, detach, connect_after_ns;
+ bool attached, fault;
+};
 static DEFINE_SPINLOCK(attachment_lock);
 static struct attachment_state attachment = { .detach = 1 };
 static struct ssusb_mtk *attachment_consumer;
+/* The fitted PC produced successive revoke/republish pairs 255 and 49 ms
+ * apart while negotiating power. Do not pulse D+ during those transitions.
+ * Wait at most one sink-capability interval per new positive attachment.
+ * Silent non-PD hosts do not need a contract. A detach, fault or old DMA
+ * owner must run immediately, even if a positive edge is already pending. */
+static __always_inline unsigned long attachment_connect_delay(struct ssusb_mtk *s)
+{
+ u64 now;
+
+ lockdep_assert_held(&attachment_lock);
+ if (!attachment.attached || attachment.fault ||
+     s->attachment_initialized == attachment.detach)
+  return 0;
+ now = ktime_get_boottime_ns();
+ if (now >= attachment.connect_after_ns) return 0;
+ return max_t(unsigned long, 1, nsecs_to_jiffies(attachment.connect_after_ns - now));
+}
+
 static void attachment_queue_locked(struct ssusb_mtk *s)
 {
  lockdep_assert_held(&attachment_lock);
  if (s && s->attachment_managed && attachment_consumer == s &&
      !s->attachment_paused && !s->attachment_stopping &&
-     !s->fitted_role_closing && !READ_ONCE(s->u3d->attachment_quarantined))
-  schedule_work(&s->attachment_work);
+     !s->fitted_role_closing && !READ_ONCE(s->u3d->attachment_quarantined)) {
+  unsigned long delay = s->attachment_retired == attachment.detach ?
+                        attachment_connect_delay(s) : 0;
+
+  if (delay)
+   queue_delayed_work(system_wq, &s->attachment_work, delay);
+  else
+   mod_delayed_work(system_wq, &s->attachment_work, 0);
+ }
 }
 void mtu3_attachment_kick(struct ssusb_mtk *s)
 {
@@ -29,6 +57,9 @@ void tb132fu_usb_attachment_publish(u64 epoch, u64 generation, bool attached, bo
  if (!epoch || epoch < attachment.epoch) { spin_unlock_irqrestore(&attachment_lock, flags); return; }
  if (epoch != attachment.epoch) attachment.fault = false;
  if (epoch != attachment.epoch || boundary || (attachment.attached && !attached)) attachment.detach++;
+ if (attached && !attachment.fault &&
+     (!attachment.attached || epoch != attachment.epoch || boundary))
+  attachment.connect_after_ns = ktime_get_boottime_ns() + PD_T_SINK_WAIT_CAP * NSEC_PER_MSEC;
  attachment.epoch = epoch; attachment.generation = generation;
  attachment.attached = epoch && attached && !attachment.fault;
  attachment_queue_locked(attachment_consumer);
@@ -261,12 +292,12 @@ void mtu3_attachment_role_publish(struct ssusb_mtk *s)
 
 static void attachment_worker(struct work_struct *work)
 {
- struct ssusb_mtk *s = container_of(work, struct ssusb_mtk, attachment_work);
+ struct ssusb_mtk *s = container_of(to_delayed_work(work), struct ssusb_mtk, attachment_work);
  struct mtu3 *m = s->u3d;
  struct attachment_state state;
  unsigned long flags, irqflags;
  int ret;
- bool same, initialized, restore, dma_idle = false, irq_masked = false;
+ bool same, initialized, settling, restore, dma_idle = false, irq_masked = false;
  bool retain_pm = false;
  const char *phase = "runtime_pm";
 
@@ -297,8 +328,12 @@ static void attachment_worker(struct work_struct *work)
    spin_unlock_irqrestore(&attachment_lock, flags);
    break;
   }
+  /* An immediate revoke can be followed by a positive publication
+   * before this worker runs. Retire the old state in this invocation,
+   * then drop every lock and PM reference for the remaining interval. */
+  settling = attachment_connect_delay(s) != 0;
   spin_unlock_irqrestore(&attachment_lock, flags);
-  restore = state.epoch && state.attached && !state.fault && !initialized;
+  restore = state.epoch && state.attached && !state.fault && !initialized && !settling;
   spin_lock_irqsave(&m->lock, irqflags);
   if (m->bc12_busy || m->attachment_quarantined) {
    spin_unlock_irqrestore(&m->lock, irqflags);
@@ -343,6 +378,7 @@ static void attachment_worker(struct work_struct *work)
   same = attachment_same_locked(&state) &&
          !s->attachment_stopping && !s->attachment_paused;
   if (restore && same) s->attachment_initialized = state.detach;
+  if (same && settling) attachment_queue_locked(s);
   spin_unlock(&attachment_lock);
   if (same && mtu3_attachment_ready(s) && m->gadget_driver) {
    if (!m->is_active) mtu3_start(m);
@@ -370,7 +406,7 @@ static void attachment_unregister(struct ssusb_mtk *s)
  spin_lock_irqsave(&attachment_lock, flags); s->attachment_stopping = true;
  if (attachment_consumer == s) attachment_consumer = NULL;
  spin_unlock_irqrestore(&attachment_lock, flags);
- cancel_work_sync(&s->attachment_work); /* No bc12/gadget lock held. */
+ cancel_delayed_work_sync(&s->attachment_work); /* No bc12/gadget lock held. */
 }
 
 static int bc12_idle_locked(struct mtu3 *m)
@@ -404,17 +440,33 @@ int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
  u64 now = ktime_get_boottime_ns();
  if (!result) return -EINVAL;
  memset(result, 0, sizeof(*result));
- if (!detect || deadline <= now || deadline - now > 3 * NSEC_PER_SEC)
-  return -EINVAL;
+ if (!detect) return -EINVAL;
+ /* No controller or detector state has been acquired. A delayed
+  * worker gets a new admission, never a longer hardware deadline. */
+ if (deadline <= now) return -EAGAIN;
+ if (deadline - now > 3 * NSEC_PER_SEC) return -EINVAL;
  node = of_find_node_by_path("/usb0@11201000");
  if (!node) return -ENODEV;
  pdev = of_find_device_by_node(node); of_node_put(node);
  if (!pdev) return -EPROBE_DEFER;
- device_lock(&pdev->dev);
+ if (!device_trylock(&pdev->dev)) {
+  put_device(&pdev->dev); return -EAGAIN;
+ }
  s = platform_get_drvdata(pdev);
- if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, MTU3_DRIVER_NAME) ||
-     !s || !mtu3_device_mode(s) || s->fitted_role_switching || s->fitted_role_closing ||
-     !s->u3d || s->num_phys < 1 || !s->phys[0]) goto device_out;
+ if (!pdev->dev.driver) { ret = -EPROBE_DEFER; goto device_out; }
+ if (strcmp(pdev->dev.driver->name, MTU3_DRIVER_NAME) ||
+     !s || s->fitted_role_closing || !s->u3d ||
+     s->num_phys < 1 || !s->phys[0]) goto device_out;
+ /* A live dual-role controller may still be switching back from a dock.
+  * As in tb132fu_usb_configured_sink(), no peripheral is available yet.
+  * No detector, PM, data-path or IRQ ownership has been taken. Preserve
+  * hard failures on removal, a missing provider or a failed transition. */
+ if (s->fitted_role_switching || !mtu3_device_mode(s)) {
+  if (s->fitted_drd && !READ_ONCE(s->fitted_role_error) &&
+      !READ_ONCE(s->u3d->attachment_quarantined))
+   ret = -ENOLINK;
+  goto device_out;
+ }
  m = s->u3d; phy = s->phys[0];
  phy_node = of_find_node_by_path("/usb-phy0@11e40000/usb2-phy0@11e40000");
  ret = phy_node && phy->dev.of_node == phy_node ? 0 : -EXDEV;
@@ -443,13 +495,16 @@ int tb132fu_usb_bc12_run_report(int (*detect)(void *, u64, bool *),
  spin_lock_irqsave(&m->lock, flags);
  ret = bc12_idle_locked(m);
  spin_unlock_irqrestore(&m->lock, flags);
- if (ret || ktime_get_boottime_ns() >= deadline) { ret = ret ?: -ETIME; goto restore; }
+ if (ret || ktime_get_boottime_ns() >= deadline) { ret = ret ?: -EAGAIN; goto restore; }
  /* Parent PM gate and PHY supplier device lock preserve existing init/power
   * references. No reinit or USB role transition is performed. */
  ret = phy_set_mode_ext(phy, PHY_MODE_USB_DEVICE, 1);
  phy_dirty = !ret || ret == -EIO;
  if (!ret) { detector_off = false; ret = detect(context, deadline, &detector_off); }
- if (!ret && ktime_get_boottime_ns() >= deadline) ret = -ETIME;
+ if (!ret && ktime_get_boottime_ns() >= deadline) {
+  result->window_expired = true;
+  ret = -ETIMEDOUT;
+ }
 restore:
  result->operation_error = ret;
  if (!detector_off) inverse = -EUCLEAN;
@@ -489,7 +544,7 @@ held_out:
  mutex_unlock(&s->bc12_gate);
  if (s->attachment_managed) {
   spin_lock_irqsave(&attachment_lock, flags);
-  if (!s->attachment_stopping && !s->attachment_paused) schedule_work(&s->attachment_work);
+  attachment_queue_locked(s);
   spin_unlock_irqrestore(&attachment_lock, flags);
  }
 pm_out:
@@ -519,12 +574,18 @@ int tb132fu_usb_configured_sink(const struct tb132fu_sink_snapshot *source)
  if (!node) return -ENODEV;
  pdev = of_find_device_by_node(node); of_node_put(node);
  if (!pdev) return -EPROBE_DEFER;
- device_lock(&pdev->dev);
+ if (!device_trylock(&pdev->dev)) {
+  put_device(&pdev->dev); return -EAGAIN;
+ }
  s = platform_get_drvdata(pdev);
- if (!pdev->dev.driver || strcmp(pdev->dev.driver->name, MTU3_DRIVER_NAME) ||
-     !s || !s->u3d)
+ if (!pdev->dev.driver) { ret = -EPROBE_DEFER; goto out; }
+ if (strcmp(pdev->dev.driver->name, MTU3_DRIVER_NAME) || !s || !s->u3d)
   goto out;
- if (!mtu3_device_mode(s) || s->fitted_role_switching || s->fitted_role_closing) {
+ if (s->fitted_role_switching || s->fitted_role_closing) {
+  ret = -EBUSY; /* Role transition is not evidence of an idle data path. */
+  goto out;
+ }
+ if (!mtu3_device_mode(s)) {
   ret = -ENOLINK; /* Valid controller, no configured PC gadget in this role. */
   goto out;
  }
@@ -538,6 +599,7 @@ int tb132fu_usb_configured_sink(const struct tb132fu_sink_snapshot *source)
      source->owner_epoch != attachment.epoch || source->generation != attachment.generation ||
      s->attachment_retired != attachment.detach || m->attachment_udc_stopping ||
      m->attachment_quarantined || m->bc12_busy) ret = -ESTALE;
+ else if (s->attachment_initialized != attachment.detach) ret = -EAGAIN;
  else if (!m->gadget_driver || !m->is_active || !m->connected ||
           m->g.speed == USB_SPEED_UNKNOWN || m->g.state != USB_STATE_CONFIGURED)
   ret = -ENOLINK;

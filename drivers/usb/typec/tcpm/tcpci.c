@@ -14,6 +14,8 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/usb/pd.h>
+#include <linux/usb/pd_ado.h>
+#include <linux/usb/pd_ext_sdb.h>
 #include <linux/usb/tcpci.h>
 #include <linux/usb/tcpm.h>
 #include <linux/usb/typec.h>
@@ -727,6 +729,48 @@ static int tcpci_init(struct tcpc_dev *tcpc)
 	return 0;
 }
 
+/* Diagnostic only. The TCPCI buffer length is the wire observation. The
+ * payload fields are printed only when those bytes were actually received. */
+static void tb132fu_log_pd_status(struct tcpci *tcpci,
+				 const struct pd_message *msg,
+				 unsigned int bytes)
+{
+	unsigned int type = pd_header_type_le(msg->header);
+	unsigned int msgid = pd_header_msgid_le(msg->header);
+	unsigned int count = pd_header_cnt_le(msg->header);
+	unsigned int ext_header, data_size;
+
+	if (!tcpci->dev->driver ||
+	    strcmp(tcpci->dev->driver->name, "tb132fu-mt6360-sink"))
+		return;
+
+	if (!(le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)) {
+		if (type == PD_DATA_ALERT && count == 1 && bytes == sizeof(__le32))
+			dev_info_ratelimited(tcpci->dev,
+				"PPS source alert msgid=%u type=%#x\n", msgid,
+				usb_pd_ado_type(le32_to_cpu(msg->payload[0])));
+		return;
+	}
+	if (type != PD_EXT_STATUS || bytes < sizeof(msg->ext_msg.header))
+		return;
+	ext_header = le16_to_cpu(msg->ext_msg.header);
+	data_size = pd_ext_header_data_size_le(msg->ext_msg.header);
+	if (bytes == count * sizeof(__le32) &&
+	    data_size >= USB_PD_EXT_SDB_DATA_SIZE &&
+	    data_size <= bytes - sizeof(msg->ext_msg.header) &&
+	    !(ext_header & PD_EXT_HDR_REQ_CHUNK) &&
+	    !pd_ext_header_chunk_num(ext_header))
+		dev_info_ratelimited(tcpci->dev,
+			"PPS source status msgid=%u ext=%#x flags=%#x temp=%#x\n",
+			msgid, ext_header,
+			msg->ext_msg.data[USB_PD_EXT_SDB_EVENT_FLAGS],
+			msg->ext_msg.data[USB_PD_EXT_SDB_TEMP_STATUS]);
+	else
+		dev_info_ratelimited(tcpci->dev,
+			"PPS source status incomplete msgid=%u ext=%#x bytes=%u\n",
+			msgid, ext_header, bytes);
+}
+
 irqreturn_t tcpci_irq(struct tcpci *tcpci)
 {
 	u16 status;
@@ -826,8 +870,14 @@ process_status:
 			goto fault;
 
 		rx_type &= TCPC_RX_BUF_FRAME_TYPE_MASK;
-		if (tcpci->rx_type_mask & BIT(rx_type))
-			tcpm_pd_receive(tcpci->port, &msg, rx_type);
+		if (tcpci->rx_type_mask & BIT(rx_type)) {
+			if (rx_type == TCPC_TX_SOP)
+				tb132fu_log_pd_status(tcpci, &msg, payload_cnt);
+			/* Preserve the controller's byte count for fitted status
+			 * validation, including a count that had to be clamped. */
+			tcpm_pd_receive_with_length(tcpci->port, &msg, rx_type,
+						    cnt > 3 ? cnt - 3 : 0);
+		}
 	}
 
 	if (tcpci->data->vbus_vsafe0v && (status & TCPC_ALERT_EXTENDED_STATUS)) {

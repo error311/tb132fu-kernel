@@ -180,16 +180,24 @@ static bool vdec_message_is_rpc(u32 message)
 {
  return message >= VCU_IPIMSG_DEC_WAITISR && message <= VCU_IPIMSG_DEC_UNLOCK_LAT;
 }
-/* Deployed VPUD's bounded INIT retry and actual K52 Main10 operation agree:
- * -1 + NEED_SEQ_HEADER is a codec result, not a failed transport. Restrict
- * this classification to the authenticated initial H265 header transaction.
- * No predicate here establishes DMA retirement or releases an input slot. */
+/* A clear VP9 MP4 can start with CodecPrivate alone. As for HEVC,
+ * K52 consumes the prelude and waits for a sequence header. Accept only
+ * the exact initial START result. A transport failure, an unsupported
+ * stream or a mixed change mask must still fail. The negative codec
+ * result stays attached to the submitted input until checked retirement.
+ */
 static bool vdec_need_sequence_result(struct vdec_vcu_inst *vcu, int status)
 {
  struct vdec_vsi *vsi = vcu->vsi;
- return status == -1 && vcu->id == IPI_VDEC_H265 &&
-  vcu->ctx->state == MTK_STATE_INIT && vcu->native_vsi_pin && vsi &&
-  READ_ONCE(vsi->dec.vdec_changed_info) == VDEC_NEED_SEQ_HEADER;
+
+ if (status != -1 || vcu->ctx->state != MTK_STATE_INIT ||
+     !vcu->native_vsi_pin || !vsi)
+  return false;
+ if (vcu->id != IPI_VDEC_H265 &&
+     (vcu->id != IPI_VDEC_VP9 || vcu->ctx->dec_params.svp_mode))
+  return false;
+
+ return READ_ONCE(vsi->dec.vdec_changed_info) == VDEC_NEED_SEQ_HEADER;
 }
 static int vdec_pending_message(struct vdec_vcu_inst *vcu, u32 message)
 {

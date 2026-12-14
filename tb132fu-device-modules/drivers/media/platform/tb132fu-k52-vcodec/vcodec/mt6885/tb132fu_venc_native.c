@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/soc/mediatek/mtk_tb132fu_mm_demand.h>
+#include <linux/soc/mediatek/mtk_tb132fu_pg_idle.h>
 /* Fitted K52 encoder resource transaction, using the native 6.12 providers.
  * Discovery is CPU-only. A live typed frame/packet owns every hardware vote;
  * a failed inverse retains DMA backing and never triggers a device reset.
@@ -172,22 +173,32 @@ static int enc_memory(void)
  return ret;
 }
 
-/* All four clients retain the very same real domain1 mapping table. No SMI,
- * power, clock, IRQ or DMA permission is obtained by this memory check. */
+/* The software mapping pin outlives a frame. While the panel is idle the
+ * paired MM translators and their IRQs may be parked despite that pin.
+ * The VENC floor owns the synchronous MM wake. Hold it across validation,
+ * the packet, and the checked gate/SMI inverse, including partial startup.
+ * A valid pin by itself never authorizes a hardware operation. */
 static int enc_resources_get(void)
 {
  struct device *larb;
  struct mtk_smi_larb_iommu *state;
  struct clk *clock[2] = { enc.dev->pm.clk_MT_CG_VENC0,
                           enc.dev->pm.clk_MT_CG_VENC1 };
- unsigned int i;
+ const char *stage = "floor";
+ u64 parked = mtk_tb132fu_pg_idle_parked_generation();
+ unsigned int i = 0;
  int ret;
- ret = enc_memory(); if (ret) return ret;
+
  ret = mtk_tb132fu_venc_floor_get(&enc.dev->plat_dev->dev, &enc.floor);
- if (ret) return ret;
+ if (ret) goto failed;
+ stage = "memory";
+ ret = enc_memory();
+ if (ret) goto failed;
  for (i = 0; i < 2; i++) {
+  stage = "smi-state";
   ret = mtk_iommu_tb132fu_venc_smi_state(&enc.memory, 7 + i, &larb, &state);
-  if (ret) return ret;
+  if (ret) goto failed;
+  stage = "smi";
   { u64 end = ktime_get_boottime_ns() + 20 * NSEC_PER_MSEC;
    do {
     ret = mtk_smi_tb132fu_venc_get(larb, state, &enc.dev->plat_dev->dev,
@@ -196,12 +207,23 @@ static int enc_resources_get(void)
     usleep_range(100, 200);
    } while (true);
   }
-  if (ret) return ret;
+  if (ret) goto failed;
+  stage = "clock";
   ret = clk_prepare_enable(clock[i]);
-  if (ret) return ret;
+  if (ret) goto failed;
   enc.gate[i] = true;
  }
- return tb132fu_venc_power_error();
+ stage = "power";
+ ret = tb132fu_venc_power_error();
+ if (ret) goto failed;
+ if (parked)
+  pr_info_once("TB132FU_VENC resumed paired MM before memory check parked=%llu\n",
+   parked);
+ return 0;
+failed:
+ pr_err_ratelimited("TB132FU_VENC resource error=%d stage=%s index=%u parked=%llu\n",
+  ret, stage, i, parked);
+ return ret;
 }
 
 static int enc_resources_put(void)
@@ -330,8 +352,9 @@ static int enc_begin(const struct tb132fu_venc_session_identity *caller,
    */
   ret = tb132fu_camera_guard_codec_get(&enc.capture);
   if (ret == -EAGAIN || ret == -EACCES)
-   ret = tb132fu_vdec_guard_begin(encoder->tgid, caller->tgid,
-    encoder->generation, caller->generation, &enc_guard_ops, &enc, &enc.codec_guard);
+   ret = tb132fu_venc_guard_begin(encoder->tgid, caller->tgid,
+    encoder->generation, caller->generation, &enc_guard_ops, &enc,
+    &enc.codec_guard, !!client);
   mutex_lock(&enc_lock);
   if (!ret) ret = enc_resources_get();
   if (ret) {

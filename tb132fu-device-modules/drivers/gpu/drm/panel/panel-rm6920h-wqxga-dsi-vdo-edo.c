@@ -1755,6 +1755,9 @@ static int edo_range_bpg_ofs[] = {
 };
 
 static struct mtk_panel_params ext_params = {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	.lcm_color_mode = MTK_DRM_COLOR_MODE_DISPLAY_P3,
+#endif
 	.cust_esd_check = 1,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {
@@ -1835,6 +1838,9 @@ static struct mtk_panel_params ext_params = {
 
 #if LCM_CHANGE_FPS
 static struct mtk_panel_params ext_params_1 = {
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	.lcm_color_mode = MTK_DRM_COLOR_MODE_DISPLAY_P3,
+#endif
 	.cust_esd_check = 1,
 	.esd_check_enable = 1,
 	.lcm_esd_check_table[0] = {

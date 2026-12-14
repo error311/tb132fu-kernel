@@ -1,0 +1,208 @@
+MediaTek Gen4m Wi-Fi Direct scan fix
+Copyright(C) 2016 MediaTek Inc.
+The affected source files carry GPLv2 or BSD license terms.
+
+diff --git a/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/include/mgmt/p2p_dev.h b/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/include/mgmt/p2p_dev.h
+index b9c43ea5173d39e40354270871a28b3ef0eb8f07..9637687c99e5431b65f97498a489791d71d8c39c 100644
+--- a/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/include/mgmt/p2p_dev.h
++++ b/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/include/mgmt/p2p_dev.h
+@@ -71,7 +71,7 @@ struct MSG_P2P_SCAN_REQUEST {
+ 	uint32_t u4IELen;
+ 	u_int8_t fgIsAbort;
+ 	enum ENUM_SCAN_REASON eScanReason;
+-	struct RF_CHANNEL_INFO arChannelListInfo[1];
++	struct RF_CHANNEL_INFO arChannelListInfo[] __counted_by(u4NumChannel);
+ };
+ 
+ struct MSG_P2P_CHNL_REQUEST {
+diff --git a/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c b/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+index d57bdf46b5129e0766c4c36538fde16cb6198cae..ae5d7ee884cee16a216288917e90da2bf222d23e 100644
+--- a/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
++++ b/vendor/mediatek/kernel_modules/connectivity/wlan/core/gen4m/os/linux/gl_p2p_cfg80211.c
+@@ -77,6 +77,7 @@
+ #if CFG_ENABLE_WIFI_DIRECT && CFG_ENABLE_WIFI_DIRECT_CFG_80211
+ #include <linux/kernel.h>
+ #include <linux/netdevice.h>
++#include <linux/overflow.h>
+ #include <linux/wireless.h>
+ #include <linux/ieee80211.h>
+ #include <net/cfg80211.h>
+@@ -1095,23 +1096,22 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 		(struct GL_P2P_DEV_INFO *) NULL;
+ 	struct MSG_P2P_SCAN_REQUEST *prMsgScanRequest = (
+ 		struct MSG_P2P_SCAN_REQUEST *) NULL;
+-	uint32_t u4MsgSize = 0, u4Idx = 0;
++	size_t ssid_offset, ie_offset, msg_size;
++	uint32_t u4NumChannel, u4Idx;
+ 	int32_t i4RetRslt = -EINVAL;
+ 	struct RF_CHANNEL_INFO *prRfChannelInfo =
+ 		(struct RF_CHANNEL_INFO *) NULL;
+ 	struct P2P_SSID_STRUCT *prSsidStruct = (struct P2P_SSID_STRUCT *) NULL;
+ 	struct ieee80211_channel *prChannel = NULL;
+-	struct cfg80211_ssid *prSsid = NULL;
+ 	uint8_t ucBssIdx = 0;
+ 	uint8_t ucRoleIdx = 0;
+-	u_int8_t fgIsFullChanScan = FALSE;
+ 	uint32_t u4SetInfoLen = 0;
+ 	uint32_t rStatus;
+ 
+ 	/* [-----Channel-----] [-----SSID-----][-----IE-----] */
+ 
+ 	do {
+-		if ((wiphy == NULL) || (request == NULL))
++		if (!wiphy || !request || !request->wdev)
+ 			break;
+ 
+ 		P2P_WIPHY_PRIV(wiphy, prGlueInfo);
+@@ -1138,13 +1138,17 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 			break;
+ 		}
+ 
+-		/* Should find out why the n_channels so many? */
+-		if (request->n_channels > MAXIMUM_OPERATION_CHANNEL_LIST) {
+-			request->n_channels = MAXIMUM_OPERATION_CHANNEL_LIST;
+-			fgIsFullChanScan = TRUE;
+-			DBGLOG(P2P, TRACE,
+-				"Channel list exceed the maximun support.\n");
+-		}
++		/* Both P2P state machines copy the payload into P2P_SCAN_REQ_INFO. */
++		if (request->n_ssids < 0 || request->n_ssids > SCN_SSID_MAX_NUM ||
++		    (request->n_ssids && !request->ssids) ||
++		    request->ie_len > MAX_IE_LENGTH ||
++		    (request->ie_len && !request->ie))
++			break;
++
++		/* Keep cfg80211's request intact when the firmware needs a full scan. */
++		u4NumChannel = request->n_channels;
++		if (u4NumChannel > MAXIMUM_OPERATION_CHANNEL_LIST)
++			u4NumChannel = SCN_P2P_FULL_SCAN_PARAM;
+ 
+ 		if (prP2pGlueInfo->aprRoleHandler !=
+ 				prP2pGlueInfo->prDevHandler) {
+@@ -1167,13 +1171,17 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 			ucBssIdx = prGlueInfo->prAdapter->ucP2PDevBssIdx;
+ 		}
+ 
+-		u4MsgSize = sizeof(struct MSG_P2P_SCAN_REQUEST) +
+-		    (request->n_channels * sizeof(struct RF_CHANNEL_INFO)) +
+-		    (request->n_ssids * sizeof(struct PARAM_SSID)) +
+-		    request->ie_len;
++		/* One allocation owns the channel array, SSIDs and IE bytes. */
++		ssid_offset = struct_size(prMsgScanRequest, arChannelListInfo,
++					  u4NumChannel);
++		ie_offset = size_add(ssid_offset,
++				     array_size(request->n_ssids, sizeof(*prSsidStruct)));
++		msg_size = size_add(ie_offset, request->ie_len);
++		if (msg_size > U32_MAX)
++			break;
+ 
+ 		prMsgScanRequest = cnmMemAlloc(prGlueInfo->prAdapter,
+-			RAM_TYPE_MSG, u4MsgSize);
++					       RAM_TYPE_MSG, msg_size);
+ 
+ 		if (prMsgScanRequest == NULL) {
+ 			i4RetRslt = -ENOMEM;
+@@ -1182,15 +1190,17 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 
+ 		DBGLOG(P2P, TRACE, "Generating scan request message.\n");
+ 
++		kalMemZero(prMsgScanRequest, msg_size);
++		prMsgScanRequest->u4NumChannel = u4NumChannel;
+ 		prMsgScanRequest->rMsgHdr.eMsgId = MID_MNY_P2P_DEVICE_DISCOVERY;
+ 		prMsgScanRequest->eScanType = SCAN_TYPE_ACTIVE_SCAN;
+ 		prMsgScanRequest->ucBssIdx = ucBssIdx;
+ 
+ 		DBGLOG(P2P, INFO,
+-			"[%u] Requesting channel number:%d.\n",
+-				ucBssIdx, request->n_channels);
++			"[%u] Requesting channel number:%u.\n",
++				ucBssIdx, u4NumChannel);
+ 
+-		for (u4Idx = 0; u4Idx < request->n_channels; u4Idx++) {
++		for (u4Idx = 0; u4Idx < u4NumChannel; u4Idx++) {
+ 			/* Translate Freq from MHz to channel number. */
+ 			prRfChannelInfo =
+ 				&(prMsgScanRequest->arChannelListInfo[u4Idx]);
+@@ -1223,53 +1233,23 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 				prRfChannelInfo->eBand = BAND_NULL;
+ 				break;
+ 			}
+-
+-			/* Iteration. */
+-			prRfChannelInfo++;
+-		}
+-		prMsgScanRequest->u4NumChannel = request->n_channels;
+-		if (fgIsFullChanScan) {
+-			prMsgScanRequest->u4NumChannel =
+-				SCN_P2P_FULL_SCAN_PARAM;
+-			DBGLOG(P2P, INFO,
+-				"request->n_channels = SCN_P2P_FULL_SCAN_PARAM\n");
+-		}
+-		DBGLOG(P2P, TRACE, "Finish channel list.\n");
+-
+-		/* SSID */
+-		prSsid = request->ssids;
+-		prSsidStruct = (struct P2P_SSID_STRUCT *) prRfChannelInfo;
+-		if (request->n_ssids) {
+-			ASSERT((unsigned long) prSsidStruct
+-				== (unsigned long)
+-				&(prMsgScanRequest->arChannelListInfo[u4Idx]));
+-
+-			prMsgScanRequest->prSSID = prSsidStruct;
+ 		}
+ 
++		prSsidStruct = (void *)prMsgScanRequest + ssid_offset;
++		prMsgScanRequest->prSSID = prSsidStruct;
++		prMsgScanRequest->i4SsidNum = request->n_ssids;
+ 		for (u4Idx = 0; u4Idx < request->n_ssids; u4Idx++) {
+-			COPY_SSID(prSsidStruct->aucSsid,
+-				  prSsidStruct->ucSsidLen,
+-				  request->ssids->ssid,
+-				  request->ssids->ssid_len);
+-
+-			prSsidStruct++;
+-			prSsid++;
++			COPY_SSID(prSsidStruct[u4Idx].aucSsid,
++				  prSsidStruct[u4Idx].ucSsidLen,
++				  request->ssids[u4Idx].ssid,
++				  request->ssids[u4Idx].ssid_len);
+ 		}
+ 
+-		prMsgScanRequest->i4SsidNum = request->n_ssids;
+-
+-		DBGLOG(P2P, TRACE, "Finish SSID list:%d.\n", request->n_ssids);
+-
+-		/* IE BUFFERS */
+-		prMsgScanRequest->pucIEBuf = (uint8_t *) prSsidStruct;
+-		if (request->ie_len) {
++		prMsgScanRequest->pucIEBuf = (uint8_t *)prMsgScanRequest + ie_offset;
++		prMsgScanRequest->u4IELen = request->ie_len;
++		if (request->ie_len)
+ 			kalMemCopy(prMsgScanRequest->pucIEBuf,
+-				request->ie, request->ie_len);
+-			prMsgScanRequest->u4IELen = request->ie_len;
+-		} else {
+-			prMsgScanRequest->u4IELen = 0;
+-		}
++				   request->ie, request->ie_len);
+ 
+ 		DBGLOG(P2P, TRACE, "Finish IE Buffer.\n");
+ 
+@@ -1279,10 +1259,13 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy,
+ 			&ucBssIdx, sizeof(ucBssIdx),
+ 			FALSE, FALSE, TRUE, &u4SetInfoLen);
+ 
+-		if (rStatus != WLAN_STATUS_SUCCESS)
+-			DBGLOG(REQ, ERROR,
+-				"mtk_p2p_cfg80211_scan abort scan fail 0x%x\n",
+-				rStatus);
++		if (rStatus != WLAN_STATUS_SUCCESS) {
++			DBGLOG(REQ, ERROR, "P2P scan abort failed: 0x%x\n",
++			       rStatus);
++			cnmMemFree(prGlueInfo->prAdapter, prMsgScanRequest);
++			i4RetRslt = -EIO;
++			break;
++		}
+ 
+ 		prP2pGlueDevInfo->prScanRequest = request;
+ 

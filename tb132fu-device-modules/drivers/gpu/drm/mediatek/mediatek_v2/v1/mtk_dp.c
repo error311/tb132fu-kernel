@@ -2864,7 +2864,7 @@ void mdrv_DPTx_I2S_Audio_Set_MDiv(struct mtk_dp *mtk_dp, u8 ucDiv)
 void mdrv_DPTx_I2S_Audio_Config(struct mtk_dp *mtk_dp)
 {
 	u8 ucChannel, ucFs, ucWordlength;
-	unsigned int tmp = mtk_dp->info.audio_config;
+	unsigned int tmp = READ_ONCE(mtk_dp->info.audio_config);
 
 	if (!mtk_dp->dp_ready) {
 		DPTXERR("%s, DP is not ready!\n", __func__);
@@ -2937,9 +2937,16 @@ void mdrv_DPTx_I2S_Audio_Config(struct mtk_dp *mtk_dp)
 	mdrv_DPTx_I2S_Audio_Ch_Status_Set(mtk_dp, ucChannel,
 		ucFs, ucWordlength);
 
-	mhal_DPTx_Audio_TDM_PG_EN(mtk_dp, ucChannel, ucFs, false);//DPTX audio for TDM
-
-	mdrv_DPTx_I2S_Audio_Set_MDiv(mtk_dp, 4);
+	if (mtk_dp->native) {
+		/* MT6885 receives stereo from the AFE front end. The newer
+		 * 32-bit TDM packetizer and /2 setting are a different IP path.
+		 * Keep the K49/K52 PCM16 frame and M-clock combination. */
+		mhal_DPTx_Audio_PG_EN(mtk_dp, ucChannel, ucFs, false);
+		mdrv_DPTx_I2S_Audio_Set_MDiv(mtk_dp, 5);
+	} else {
+		mhal_DPTx_Audio_TDM_PG_EN(mtk_dp, ucChannel, ucFs, false);
+		mdrv_DPTx_I2S_Audio_Set_MDiv(mtk_dp, 4);
+	}
 }
 
 void mdrv_DPTx_I2S_Audio_SDP_Channel_Setting(struct mtk_dp *mtk_dp,
@@ -4702,14 +4709,16 @@ static ssize_t native_state_show(struct device *dev,
 {
  struct mtk_dp *dp = dev_get_drvdata(dev);
  return sysfs_emit(buf,
-  "native=%u bound=%u closing=%u powered=%u link_ref=%u component_ref=%u cleanup_done=%u ready=%u state=%d training=%d power_error=%d link_error=%d first_link_error=%d pcm=%u audio_enable=%u config_valid=%u\n",
+  "native=%u bound=%u closing=%u powered=%u link_ref=%u component_ref=%u cleanup_done=%u ready=%u state=%d training=%d power_error=%d link_error=%d first_link_error=%d pcm=%u audio_enable=%u config_valid=%u audio_generation=%llu audio_applied=%llu audio_result=%d\n",
   READ_ONCE(dp->native), READ_ONCE(dp->native_bound), READ_ONCE(dp->native_closing),
   READ_ONCE(dp->native_powered), READ_ONCE(dp->native_link_ref),
   READ_ONCE(dp->native_comp_ref), READ_ONCE(dp->native_cleanup_done),
   READ_ONCE(dp->dp_ready), READ_ONCE(dp->state), READ_ONCE(dp->training_state),
   READ_ONCE(dp->native_error), READ_ONCE(dp->native_link_error),
   READ_ONCE(dp->native_first_link_error), READ_ONCE(dp->audio_pcm_running),
-  READ_ONCE(dp->audio_enable), READ_ONCE(dp->audio_config_valid));
+  READ_ONCE(dp->audio_enable), READ_ONCE(dp->audio_config_valid),
+  READ_ONCE(dp->native_audio_generation), READ_ONCE(dp->native_audio_applied),
+  READ_ONCE(dp->native_audio_result));
 }
 static DEVICE_ATTR_RO(native_state);
 

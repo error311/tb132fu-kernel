@@ -47,6 +47,7 @@
 #define TB132FU_FLED_TIMEOUT_MS 1000
 #define TB132FU_FLED_CHECK_MS 20
 #define TB132FU_FLED_OFF_GRACE_MS 100
+#define TB132FU_FLED_MAX_PACK_DISCHARGE_UA 2200000
 #define TB132FU_FLED_MAX_SAFE_DUTY 22 /* 750mA * admitted4.45V < reserved3.5W. */
 
 static unsigned int tb132fu_fled_limited_duty(unsigned int duty)
@@ -676,7 +677,7 @@ static int tb132fu_fled_power_check_classified(struct tb132fu_fled *f,
   ret = regmap_read(f->regmap, 0x11, &value);
   if (ret) return ret;
   if (value & BIT(2)) {
-   dev_info_ratelimited(&f->client->dev,
+   dev_info(&f->client->dev,
     "flash strobe refused HZ reg11=%#x\n", value);
    if (policy_stop) *policy_stop = true;
    return -EBUSY; /* K52 HZ must be clear; no charge write. */
@@ -737,7 +738,7 @@ static int tb132fu_fled_low_power_sample(const struct tb132fu_flash_battery_samp
  if ((b->flags & (BIT(15) | BIT(14) | BIT(11) | BIT(10))) ||
      b->voltage_uV < 3600000 || b->voltage_uV > 4450000 ||
      b->temperature_mC < 5000 || b->temperature_mC >= 45000 ||
-     b->soc_percent < 15 || b->current_uA < -2000000)
+     b->soc_percent < 15 || b->current_uA < -TB132FU_FLED_MAX_PACK_DISCHARGE_UA)
   return 2;
  if ((b->flags & (BIT(2) | BIT(1))) || b->voltage_uV < 3700000 ||
      b->soc_percent < 20)
@@ -884,7 +885,7 @@ static int tb132fu_fled_battery_check_common(const struct tb132fu_flash_battery_
      b->temperature_mC < 5000 || b->temperature_mC >= (admission ? 40000 : 45000) ||
      b->soc_percent < (admission ? 20 : 15) ||
      (controlled_charge_tail ? b->current_uA > 3000000 : b->current_uA >= 0) ||
-     b->current_uA < -2000000) {
+     b->current_uA < -TB132FU_FLED_MAX_PACK_DISCHARGE_UA) {
   if (policy_stop) *policy_stop = true;
   return -ERANGE;
  }
@@ -939,8 +940,14 @@ static int tb132fu_fled_health_common(struct tb132fu_fled *f, struct pid *owner,
   return ret;
  ret = tb132fu_fled_battery_check_common(&b, admission, preparation || usb_quiet,
                      ktime_get_boottime_ns(), policy_stop);
- if (ret)
+ if (ret) {
+  if (ret == -ERANGE)
+   dev_info_ratelimited(&f->client->dev,
+      "flash battery range rejected admission=%d controlled_charge_tail=%d voltage_uV=%d current_uA=%d temperature_mC=%d soc_percent=%d flags=%#x\n",
+      admission, preparation || usb_quiet, b.voltage_uV, b.current_uA,
+      b.temperature_mC, b.soc_percent, (unsigned int)b.flags);
   return ret;
+ }
  if (admission) {
   ret = tb132fu_camera_thermal_sample(&t);
   if (ret)

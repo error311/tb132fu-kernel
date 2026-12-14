@@ -369,11 +369,14 @@ int tb132fu_charge_pump_prepare(u64 session, u64 epoch, u64 generation)
 out: mutex_unlock(&pump_lock); return ret;
 }
 int tb132fu_charge_pump_enable(u64 session, u64 epoch, u64 generation,
-                              u32 voltage_mV, u32 current_mA)
+                              u32 voltage_mV, u32 current_mA, u32 cv_mV, int *step_mV)
 {
  struct tb132fu_charge_pump_sample s;
  struct tb132fu_sc8551 *p;
  int ret;
+
+ if (!step_mV) return -EINVAL;
+ *step_mV = 0;
  mutex_lock(&pump_lock); p=fitted_pump;
  if (!p) { ret=-ENODEV; goto out; }
  if (p->stopping) { ret=-ESHUTDOWN; goto out; }
@@ -381,11 +384,27 @@ int tb132fu_charge_pump_enable(u64 session, u64 epoch, u64 generation,
  if (voltage_mV < 7000 || voltage_mV > 11000 || current_mA != 1000) { ret=-EINVAL; goto out; }
  if (!p->watchdog_qualified || p->watchdog_testing) { ret=-EACCES; goto out; }
  ret=pump_sample_locked(p,&s); if (ret) goto out;
- if (s.enabled || s.switching || s.faults || s.vbus_error_low || s.vbus_error_high || s.vbat_mv < 3500 ||
-     s.vbat_mv >= 4450 || s.vbus_mv > 11000 ||
-     abs(s.vbus_mv - (int)voltage_mV) > 500 ||
-     s.vbus_mv * 100 < s.vbat_mv * 207 ||
-     s.vbus_mv * 100 > s.vbat_mv * 211) { ret=-ERANGE; goto out; }
+ if (s.enabled || s.switching || s.faults || s.vbus_error_low || s.vbus_error_high ||
+     s.vbat_mv < 3500 || s.vbat_mv >= 4450 || s.vbus_mv > 11000 ||
+     abs(s.vbus_mv - (int)voltage_mV) > 500) {
+  ret = -ERANGE;
+ } else if (s.vbus_mv * 100 < s.vbat_mv * 207 || s.vbus_mv * 100 > s.vbat_mv * 211) {
+  /* K52 tunes in 20 mV steps. Only a clean, still-OFF entry sample
+   * may re-enter that same loop. Keep the stricter entry readings and
+   * pack headroom for this decision. No command has been attempted. */
+  if (cv_mV >= 4200 && cv_mV <= 4450 && s.vbat_mv < (int)cv_mV - 100 &&
+      abs(s.vbus_mv - (int)voltage_mV) <= 250 &&
+      s.ibus_ma >= 0 && s.ibus_ma <= 1100 && s.ibat_ma >= 0 && s.ibat_ma <= 2200)
+   *step_mV = s.vbus_mv * 100 < s.vbat_mv * 207 ? 20 : -20;
+  ret = -ERANGE;
+ }
+ if (ret) {
+  dev_info(&p->client->dev,
+   "CP before enable session=%llu contract_mV=%u vbus_mV=%d vbat_mV=%d ibus_mA=%d ibat_mA=%d on=%u switching=%u faults=%#x low=%u high=%u step_mV=%d result=%d\n",
+   session,voltage_mV,s.vbus_mv,s.vbat_mv,s.ibus_ma,s.ibat_ma,s.enabled,s.switching,
+   s.faults,s.vbus_error_low,s.vbus_error_high,*step_mV,ret);
+  goto out;
+ }
  ret=pump_update(p,0x0b,0x07,WD_5S); if (ret) goto out;
  ret=pump_activate(p,voltage_mV,current_mA,&s);
 out: mutex_unlock(&pump_lock); return ret;

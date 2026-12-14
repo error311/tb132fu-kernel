@@ -1166,6 +1166,14 @@ eos_failed:
 		if (IS_ERR(dst_owner)) { ret = PTR_ERR(dst_owner); dst_owner = NULL; goto owner_error; }
 		if (dst_owner->state != TB_VDEC_BUFFER_READY) { ret = -EBUSY; goto owner_error; }
 	}
+	/* Last pre-START decision, before used flags, timestamps or FDs.
+	 * Leave both heads intact for the selected queue's normal inverse.
+	 * Once admitted here, worker_lock keeps STREAMOFF from sealing the
+	 * buffer list in the middle of this START. */
+	if (READ_ONCE(ctx->state) != MTK_STATE_HEADER) {
+		v4l2_m2m_job_finish(dev->m2m_dev_dec, ctx->m2m_ctx);
+		goto owner_exit;
+	}
 	if (!ctx->input_driven) {
 		dst_vb2_v4l2 = container_of(dst_buf,
 			struct vb2_v4l2_buffer, vb2_buf);
@@ -3674,7 +3682,9 @@ static int vidioc_vdec_streamon_owned(struct file *file, void *priv,
 /* The selected queue cannot be destroyed until its native owners have
  * completed the real RESET/park and per-buffer FREE inverses. Other-queue
  * owners stay pinned for their later normal completion/replay or STREAMOFF. */
-static int mtk_vdec_drain_stopped_buffers(struct mtk_vcodec_ctx *ctx,
+/* Keep the stopped drain and its temporary owner array out of the
+ * STREAMOFF frame, as in the common module build. */
+static noinline int mtk_vdec_drain_stopped_buffers(struct mtk_vcodec_ctx *ctx,
  enum v4l2_buf_type type, bool reset_acked)
 {
  struct tb132fu_vdec_buffer_owner *owners[DEC_MAX_BS_NUM + DEC_MAX_FB_NUM];
@@ -3749,7 +3759,21 @@ unlock:
  }
  tb132fu_vdec_gce_put_detached(&deferred);
  if (first) return first;
- return tb132fu_vdec_queue_empty_stopped(ctx, type);
+ /* A deferred IO reference can outlive the hardware and FD inverses.
+  * No completion fence or owner lock spans the wait. A passive node
+  * may already have zero refs, so only re-read the checked queue state.
+  */
+ ret = tb132fu_vdec_queue_empty_stopped(ctx, type);
+ if (ret != TB_VDEC_BACKING_PENDING) return ret;
+ until = jiffies + msecs_to_jiffies(100);
+ do {
+  if (time_after_eq(jiffies, until)) return -EBUSY;
+  usleep_range(500, 1000);
+  ret = tb132fu_vdec_queue_empty_stopped(ctx, type);
+ } while (ret == TB_VDEC_BACKING_PENDING);
+ if (!ret)
+  printk_deferred_once(KERN_INFO "TB132FU_VDEC_DRAINED passive teardown finished before STREAMOFF\n");
+ return ret;
 
 }
 
@@ -3808,12 +3832,22 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
   if (ret == -EBUSY) ret = mtk_vdec_cancel_provisional_capture(ctx);
   return ret ? ret : v4l2_m2m_ioctl_streamoff(file, priv, type);
  }
- if (ctx->state == MTK_STATE_ABORT) return -EIO;
- tb132fu_vdec_buffers_stop(ctx);
- /* Wake an active GET_FRAME with the existing no-frame FLUSH protocol.
-  * The per-context ioctl mutex does not obstruct any other context's QBUF. */
- if (ctx->state >= MTK_STATE_HEADER) WRITE_ONCE(ctx->state, MTK_STATE_FLUSH);
+ /* First close scheduling and wake EOS/GET_FRAME. Never overwrite a
+  * simultaneous ABORT. An admitted worker owns worker_lock through
+  * descriptor installation, both buffer publications and START. Let
+  * it finish before sealing the buffer list. No worker lock may span
+  * m2m cancellation or the flush of the worker's final puts.
+  */
+ /* Use the existing word type for the atomic transition. The shared
+  * module BTF does not carry an enum mtk_instance_state pointer. */
+ static_assert(sizeof(ctx->state) == sizeof(unsigned int));
+ if (cmpxchg((unsigned int *)&ctx->state, MTK_STATE_HEADER,
+             MTK_STATE_FLUSH) == MTK_STATE_ABORT)
+  return -EIO;
  wake_up_all(&ctx->fm_wq);
+ mutex_lock(&ctx->worker_lock);
+ tb132fu_vdec_buffers_stop(ctx);
+ mutex_unlock(&ctx->worker_lock);
  v4l2_m2m_cancel_job(ctx->m2m_ctx);
  flush_work(&ctx->decode_work);
  mutex_lock(&ctx->worker_lock);
@@ -3832,7 +3866,7 @@ static int vidioc_vdec_streamoff_owned(struct file *file, void *priv,
  }
  stage = "selected_queue_empty";
  ret = tb132fu_vdec_queue_empty_stopped(ctx, type);
- if (ret == -EBUSY) {
+ if (ret == -EBUSY || ret == TB_VDEC_BACKING_PENDING) {
   stage = "selected_backing_drain";
   ret = mtk_vdec_drain_stopped_buffers(ctx, type, reset_acked);
  }

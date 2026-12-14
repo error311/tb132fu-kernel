@@ -598,7 +598,7 @@ static int native_begin(struct tb132fu_vdec_native *n, void *context,
   tb132fu_vdec_guard_begin_retirement(codec,daemon,session,daemon_generation,
    &native_guard_ops,n,&guard) :
   tb132fu_vdec_guard_begin(codec,daemon,session,daemon_generation,
-   &native_guard_ops,n,&guard);
+   &native_guard_ops,n,&guard,observation_until);
  mutex_lock(&n->lock);
  raw_spin_lock_irqsave(&n->publish_lock, flags);
  n->guard = guard;

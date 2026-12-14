@@ -339,6 +339,8 @@ static int venc_packet_begin(struct tb132fu_venc_packet *packet)
    return -ETIMEDOUT;
   }
   usleep_range(1000, 2000);
+  /* Scheduling delay is part of this packet's original retry window. */
+  if (ktime_get_boottime_ns() >= end) return -ETIMEDOUT;
  }
 }
 /* A short unrelated V4L2 ioctl may hold dev_mutex. It is backpressure,

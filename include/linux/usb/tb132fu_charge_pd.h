@@ -41,6 +41,7 @@ struct tb132fu_pps_snapshot {
  u32 voltage_mV, current_mA, min_mV, max_mV, max_mA;
  u32 fixed_pd_mV, fixed_pd_mA;
  bool pd, pps_supported, pps_active, direct_power_only;
+ bool mode_refreshed, mode_saw_current_limit;
  /* Physical CC-connected -> both-open sequence, distinct from the more
   * conservative operation boundary. Zero is valid before the first detach.
   * Pair with source.owner_epoch; a PD reset/PM pause does not change it.
@@ -60,10 +61,16 @@ enum tb132fu_pd_request {
  TB132FU_PD_FIXED,
 };
 int tcpm_tb132fu_pps_snapshot(struct tcpm_port *, struct tb132fu_pps_snapshot *);
+int tcpm_tb132fu_confirm_accepted_pps(struct tcpm_port *,
+ const struct tb132fu_pps_snapshot *, int *transport_error, const char **stage);
+int tcpm_tb132fu_pps_mode_refresh(struct tcpm_port *,
+ const struct tb132fu_pps_snapshot *, struct tb132fu_pps_snapshot *, bool *current_limited);
 int tcpm_tb132fu_pd_request(struct tcpm_port *,
  const struct tb132fu_pps_snapshot *, enum tb132fu_pd_request, u32, u32,
  struct tb132fu_pps_snapshot *);
 int tb132fu_fitted_pps_snapshot(struct tb132fu_pps_snapshot *);
+int tb132fu_fitted_pps_mode_refresh(const struct tb132fu_pps_snapshot *,
+ struct tb132fu_pps_snapshot *, bool *current_limited);
 int tb132fu_fitted_pps_request(const struct tb132fu_pps_snapshot *,
  bool, u32, u32, struct tb132fu_pps_snapshot *);
 int tb132fu_fitted_fixed_request(const struct tb132fu_pps_snapshot *, bool,

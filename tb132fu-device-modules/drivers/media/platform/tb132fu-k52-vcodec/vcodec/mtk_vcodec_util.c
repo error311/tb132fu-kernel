@@ -177,7 +177,8 @@ struct vdec_fb *mtk_vcodec_get_fb(struct mtk_vcodec_ctx *ctx)
  struct mtk_video_dec_buf *buf;
  struct vdec_fb *frame;
  if (!ctx || READ_ONCE(ctx->native_closing) || READ_ONCE(ctx->native_queue_mutating) ||
-     READ_ONCE(ctx->native_buffer_stopping)) return NULL;
+     READ_ONCE(ctx->native_buffer_stopping) ||
+     READ_ONCE(ctx->state) == MTK_STATE_FLUSH) return NULL;
  src = tb132fu_m2m_next_src_buf(ctx->m2m_ctx);
  dst = tb132fu_m2m_next_dst_buf(ctx->m2m_ctx);
  if (!src || !dst) return NULL;

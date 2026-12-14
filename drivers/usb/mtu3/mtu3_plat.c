@@ -12,6 +12,7 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/usb/pd.h>
 #include <linux/usb/tb132fu_bc12.h>
 #include <linux/soc/mediatek/tb132fu-aee.h>
 #include <linux/platform_device.h>
@@ -736,7 +737,7 @@ static int mtu3_probe(struct platform_device *pdev)
 
 	mutex_init(&ssusb->bc12_gate);
 	spin_lock_init(&ssusb->fitted_role_request);
-	INIT_WORK(&ssusb->attachment_work, attachment_worker);
+	INIT_DELAYED_WORK(&ssusb->attachment_work, attachment_worker);
 	{
 	 struct device_node *fitted = of_find_node_by_path("/usb0@11201000");
 	 ssusb->attachment_managed = fitted && fitted == node &&
@@ -1181,7 +1182,7 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
  }
  if (ret) {
   spin_lock_irqsave(&attachment_lock, flags); s->attachment_paused = false;
-  if (s->attachment_managed && !s->attachment_stopping) schedule_work(&s->attachment_work);
+  attachment_queue_locked(s);
   spin_unlock_irqrestore(&attachment_lock, flags);
  }
  mutex_unlock(&s->bc12_gate); return ret;
@@ -1198,7 +1199,7 @@ static int mtu3_resume_common(struct device *dev, pm_message_t msg)
  ret = __mtu3_resume_common(dev, msg);
  if (!ret) {
   spin_lock_irqsave(&attachment_lock, flags);
-  if (s->attachment_managed && !s->attachment_stopping) schedule_work(&s->attachment_work);
+  attachment_queue_locked(s);
   spin_unlock_irqrestore(&attachment_lock, flags);
  } else {
   spin_lock_irqsave(&attachment_lock, flags); s->attachment_paused = true;

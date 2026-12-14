@@ -121,16 +121,23 @@ int tb132fu_vdec_vcu_record_view(struct tb132fu_vdec_vcu_record *,
 int tb132fu_vdec_vcu_submit_frame(struct mtk_vcodec_ctx *, struct vdec_fb *);
 int tb132fu_vdec_vcu_record_frames(struct tb132fu_vdec_vcu_record *,
  struct tb132fu_vdec_buffer_owner **, unsigned int capacity, unsigned int *count);
-/* Success retains actual CPU publication barriers; only paired unlock releases. */
+/* Only contention on an actual trylock returns this positive value.
+ * All acquired observation barriers are dropped before it is reported.
+ * An incomplete or inconsistent snapshot still returns a real error.
+ * Success retains the CPU publication barriers for the paired unlock.
+ */
+#define TB_VDEC_RETIRE_LOCK_BUSY 1
+#define TB_VDEC_RETIRE_OBSERVE_MS 100
 int tb132fu_vdec_io_firmware_lock_retired(struct mtk_vcodec_ctx *,struct vdec_inst *,bool);
 void tb132fu_vdec_io_firmware_unlock_retired(struct mtk_vcodec_ctx *);
 int tb132fu_vdec_io_closed_retired(struct mtk_vcodec_ctx *);
 int tb132fu_vdec_io_reap_closed(struct mtk_vcodec_ctx *);
-/* Live-instance counterpart of terminal firmware retirement. Requires a
- * genuinely committed epoch zero, not merely a START ACK. Retains upper
- * publication locks and IO freeze; FD/owner/PM leaf locks are released.
+/* The driver holds call_lock and checks the context generation. Zero
+ * requires a committed park. A nonzero value names the exact HEVC epoch
+ * whose jobs, readers and providers must drain under the publication
+ * barriers. Success retains the freeze and upper locks in either case.
  */
-int tb132fu_vdec_io_completion_lock(struct mtk_vcodec_ctx *, u64 context);
+int tb132fu_vdec_io_completion_lock(struct mtk_vcodec_ctx *, u64 expected_epoch);
 int tb132fu_vdec_io_completion_lock_stopped(struct mtk_vcodec_ctx *, u64 context);
 /* SOURCE-free CPU exclusion, independent of unrelated hardware epochs. */
 int tb132fu_vdec_io_source_free_lock(struct mtk_vcodec_ctx *,

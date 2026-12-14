@@ -126,7 +126,9 @@ enum { TB_VDEC_REPLAY_DEFER = 1 };
 int tb132fu_vdec_buffer_allow_av1_continuation(struct tb132fu_vdec_buffer_owner *,
  u64 generation);
 int tb132fu_vdec_queue_empty(struct mtk_vcodec_ctx *, unsigned int type);
-/* STREAMOFF target queue only; all other identity/poison checks retained. */
+/* Positive only for a stopped queue blocked solely by passive teardown.
+ * Never a success, a new owner reference, or permission to reopen. */
+#define TB_VDEC_BACKING_PENDING 1
 int tb132fu_vdec_queue_empty_stopped(struct mtk_vcodec_ctx *, unsigned int type);
 int tb132fu_vdec_queue_reopen_stopped(struct mtk_vcodec_ctx *, unsigned int type);
 /* Existing typed ring structures; invalid count/read/write/index never touches

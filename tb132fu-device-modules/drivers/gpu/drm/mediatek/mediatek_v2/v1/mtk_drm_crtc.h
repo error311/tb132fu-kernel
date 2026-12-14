@@ -1414,6 +1414,7 @@ struct mtk_cmdq_cb_data {
 	u32 tb132fu_constant_format;
 	u32 tb132fu_next_plane_seq;
 	u32 tb132fu_next_plane_format;
+	u32 tb132fu_vibrant_tag;
 #endif
 };
 #define TIGGER_INTERVAL_S(x) ((unsigned long long)x*1000*1000*1000)

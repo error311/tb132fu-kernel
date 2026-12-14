@@ -1,7 +1,7 @@
-# Pure Pixel 17.2 R12 (K6) for Lenovo TB132FU
+# Pure Pixel 17.2 R13 (K7) for Lenovo TB132FU
 
 This branch contains the Linux 6.12 kernel shared by Android and the Arch
-Linux preview on the Lenovo Tab P11 Pro Gen 2. The R12/K6 kernel is based on
+Linux preview on the Lenovo Tab P11 Pro Gen 2. The R13/K7 kernel is based on
 [Linux 6.12.119](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tag/?h=v6.12.119)
 at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 
@@ -15,25 +15,45 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 ## Release information
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
-for release announcements and installation instructions. The R12/K6 source
-snapshot is tagged [purepixel17-r12-k6](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r12-k6).
+for release announcements and installation instructions. The R13/K7 source
+snapshot is tagged [purepixel17-r13-k7](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r13-k7).
 
-## Changes in K6
+## Changes in K7
 
-K6 checks the MDP outstanding-request snapshot before powering down in standby.
-For the observed register mismatch, it saves a verified settled value or defers
-that suspend attempt. The kernel still verifies the complete register on resume
-before reopening DMA admission.
+K7 improves PPS charge retention, fixed USB Power Delivery selection and
+USB reconnect behavior. The first charge-pump safety check can briefly
+interrupt input power. Charging rates still depend on the source, cable,
+dock, battery level and tablet load.
 
-USB-C charging supports usable direct fixed-PD offers through 11 V and retains
-priority for compatible PPS. The Apple A2743 held its 9 V contract through
-suspend, wake, and the earlier pack-voltage cutoff during bench testing.
-The Lenovo 30 W and powered Cable Matters dock also passed the tested charging
-and USB input checks. Available profiles vary with the charger, dock, and cable.
+The video changes cover decoder scheduling, early stream shutdown, playback
+after switching apps, and encoder resume for screen casting. Closing a
+decoder now allows an admitted job to finish and checks deferred buffer
+release before completing shutdown. Multiple active videos can still stutter.
+
+The display changes add SDR color-management options and separate Vibrant
+controls for SDR and HDR. The external display path also improves audio
+handover when connecting or reconnecting HDMI.
+
+## External Wi-Fi driver
+
+The Wi-Fi Direct fix is in the separate MediaTek Gen4m source tree.
+[The two-file patch](tb132fu/patches/gen4m-p2p-scan.patch) records the
+change against the previous radio sources. Apply it from the root of the
+matching external module checkout, with `vendor/mediatek/kernel_modules`
+below that directory. Check both input blobs before applying the change.
+The original files carry MediaTek's GPLv2 or BSD license notice.
+
+```sh
+git apply --check /path/to/gen4m-p2p-scan.patch
+git apply /path/to/gen4m-p2p-scan.patch
+```
+
+Build the module against the exact common kernel. The Android device tree
+records the expected radio module hashes in its loader configuration.
 
 ## Branch history
 
-`purepixel17-tb132fu-r12` is the current source branch. R8 through R12 extend the
+`purepixel17-tb132fu-r13` is the current source branch. R8 through R13 extend the
 kernel history preserved in `tb132fu-6.12.y`.
 
 `tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
@@ -93,9 +113,9 @@ package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin
 
 ## Related projects
 
-- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r12-k6)
-- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r12-k6)
-- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r12-k6)
-- [R6/K62 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
+- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r13-k7)
+- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r13-k7)
+- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r13-k7)
+- [R6/K52 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for kernel changes.

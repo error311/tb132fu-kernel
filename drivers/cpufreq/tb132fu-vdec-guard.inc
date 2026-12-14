@@ -20,7 +20,11 @@ struct tb132fu_vdec_guard_lease {
  bool admitted; /* Software ownership; armed remains false (no physical counter). */
  bool retirement; /* Exact dead-opener DEINIT lease; grants no jobs. */
  bool cpu_held; /* Appended: preserve all prior private member offsets. */
+ bool encoder;
 };
+enum guard_codec_client { GUARD_CODEC_DECODER, GUARD_CODEC_POWER, GUARD_CODEC_PACKET };
+static DECLARE_WAIT_QUEUE_HEAD(guard_codec_wait);
+static atomic64_t guard_codec_retired = ATOMIC64_INIT(0);
 static struct tb132fu_vdec_guard_lease *guard_dec;
 static struct workqueue_struct *guard_dec_abort_queue;
 /* Recoverable DEC stops must not occupy the reset recorder's immutable first
@@ -177,10 +181,92 @@ static bool guard_dec_pid_live(struct pid *pid)
  rcu_read_lock(); live=pid_has_task(pid,PIDTYPE_TGID); rcu_read_unlock();
  return live;
 }
+/* The ordinary H.264 screen encoder and video decoder share a single
+ * software owner. Only a healthy opposite-direction operation can yield.
+ * An error, expired job, camera, PM or incomplete inverse is never that.
+ */
+static bool guard_codec_peer_locked(enum guard_codec_client client, u64 now)
+{
+ struct tb132fu_vdec_guard_lease *l = guard_dec;
+ int phase = atomic_read(&guard_phase);
+ unsigned int i;
+
+ lockdep_assert_held(&guard_state_lock);
+ if (!l || !atomic_read(&guard_enabled) || guard_pm_pending || guard_pm_early ||
+     guard_camera_pending || guard_owner || guard_ticket_count || guard_first_stream_started ||
+     guard_idle_owner_kind != TB132FU_IDLE_OWNER_NONE ||
+     (phase != GUARD_DEC_ACTIVE && phase != GUARD_DEC_CLOSING) ||
+     l->closed != (phase == GUARD_DEC_CLOSING) || l->retirement ||
+     l->encoder == (client != GUARD_CODEC_DECODER) ||
+     !l->cpu_held || l->armed || l->error || l->stop_feed || l->drained ||
+     l->abort_pending || l->abort_returned || !l->generation ||
+     guard_generation != l->generation || guard_deadline_ns != l->owner_deadline ||
+     guard_dec_admitted_locked(l, now)) return false;
+ for (i = 0; i < DEC_ENGINES; i++)
+  if (l->job[i].active && now >= l->job[i].deadline) return false;
+ return true;
+}
+
+/* Enter and return with owner_lock. Decoder startup has dropped its
+ * manager lock and has no clocks, jobs or DMA. A wake only reports a
+ * completed retirement. Retry the entire empty-owner check under lock.
+ * The encoder holds delegated session locks here, so it returns to the
+ * existing counted packet retry loop before waiting instead.
+ */
+static int guard_codec_empty_locked(enum guard_codec_client client,
+                                    bool retirement, unsigned long until)
+{
+ unsigned long flags;
+ bool waited = false, peer;
+ long remaining;
+ s64 observed;
+ int ret;
+
+ lockdep_assert_held(&guard_owner_lock);
+ for (;;) {
+  if (waited && time_after_eq(jiffies, until)) return -ETIMEDOUT;
+  if (signal_pending(current)) return -ERESTARTSYS;
+  if (!guard_initialized || !guard_dec_abort_queue) return -ENODEV;
+  if (READ_ONCE(guard_idle_owner_kind) == TB132FU_IDLE_OWNER_BACKGROUND) {
+   ret = guard_idle_drain_locked(true);
+   if (ret) return ret;
+  }
+  raw_spin_lock_irqsave(&guard_state_lock, flags);
+  ret = guard_pm_empty_locked(GUARD_READY);
+  if (!ret && (guard_dec || guard_pm_pending || guard_pm_early || guard_camera_pending))
+   ret = -EBUSY;
+  peer = ret == -EBUSY && !retirement && client != GUARD_CODEC_POWER &&
+         guard_codec_peer_locked(client, ktime_get_boottime_ns());
+  observed = atomic64_read(&guard_codec_retired);
+  raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+  if (!peer) {
+   if (!ret && waited) {
+    if (time_after_eq(jiffies, until)) return -ETIMEDOUT;
+    pr_info_once("TB132FU_MEDIA_HANDOFF encoder retired before decoder admission\n");
+   }
+   return ret;
+  }
+  if (client == GUARD_CODEC_PACKET) {
+   pr_info_once("TB132FU_MEDIA_HANDOFF counted encoder packet deferred for active decoder\n");
+   return -EAGAIN;
+  }
+  remaining = (long)(until - jiffies);
+  if (remaining <= 0) return -ETIMEDOUT;
+  mutex_unlock(&guard_owner_lock);
+  remaining = wait_event_interruptible_timeout(guard_codec_wait,
+   atomic64_read(&guard_codec_retired) != observed, remaining);
+  mutex_lock(&guard_owner_lock);
+  if (remaining < 0) return remaining;
+  if (!remaining) return -ETIMEDOUT;
+  waited = true;
+ }
+}
+
 static int guard_dec_begin(struct pid *codec, struct pid *daemon,
  u64 session_generation, u64 daemon_generation,
  const struct tb132fu_vdec_guard_ops *ops, void *cookie,
- struct tb132fu_vdec_guard_lease **out, bool retirement)
+ struct tb132fu_vdec_guard_lease **out, bool retirement,
+ enum guard_codec_client client, unsigned long observation_until)
 {
  struct tb132fu_vdec_guard_lease *l;
  struct guard_health h;
@@ -199,13 +285,14 @@ static int guard_dec_begin(struct pid *codec, struct pid *daemon,
  l->ops = *ops; l->cookie = cookie;
  l->codec = get_pid(codec); l->daemon = get_pid(daemon);
  l->retirement = retirement;
+ l->encoder = client != GUARD_CODEC_DECODER;
  l->session_generation = session_generation; l->daemon_generation = daemon_generation;
  /* The returned handle owns one reference independently of global admission.
   * A drained/retired global owner may disappear before its backend detaches
   * this handle or finishes a callback that borrowed an explicit reference.
   */
  refcount_set(&l->refs, 1); INIT_WORK(&l->abort_work, guard_dec_abort_work);
-mutex_lock(&guard_owner_lock);
+ mutex_lock(&guard_owner_lock);
  if (!guard_initialized || !guard_dec_abort_queue) { ret = -ENODEV; goto unpublished; }
  /* No software/hardware lease has been published. CameraX closes its
   * outgoing camera asynchronously after the review activity becomes visible.
@@ -214,16 +301,7 @@ mutex_lock(&guard_owner_lock);
   */
  ret = guard_handoff_wait_locked(false);
  if (ret) goto unpublished;
- /* A background CPU-idle epoch yields before decoder admission. This
-  * handle is still unpublished and has not admitted a DMA operation. */
- if (READ_ONCE(guard_idle_owner_kind) == TB132FU_IDLE_OWNER_BACKGROUND) {
-  ret = guard_idle_drain_locked(true);
-  if (ret) goto unpublished;
- }
- raw_spin_lock_irqsave(&guard_state_lock, flags);
- ret = guard_pm_empty_locked(GUARD_READY);
- if (!ret && guard_dec) ret = -EBUSY;
- raw_spin_unlock_irqrestore(&guard_state_lock, flags);
+ ret = guard_codec_empty_locked(client, retirement, observation_until);
  if (ret) goto unpublished;
  clean=guard_dec_pid_live(daemon);
  if(clean)clean=retirement?guard_dec_codec_retiring(codec):guard_dec_pid_live(codec);
@@ -299,13 +377,27 @@ unpublished:
 int tb132fu_vdec_guard_begin(struct pid *codec, struct pid *daemon,
  u64 session_generation, u64 daemon_generation,
  const struct tb132fu_vdec_guard_ops *ops, void *cookie,
- struct tb132fu_vdec_guard_lease **out)
-{ return guard_dec_begin(codec,daemon,session_generation,daemon_generation,ops,cookie,out,false); }
+ struct tb132fu_vdec_guard_lease **out, unsigned long observation_until)
+{
+ return guard_dec_begin(codec,daemon,session_generation,daemon_generation,ops,cookie,
+                        out,false,GUARD_CODEC_DECODER,observation_until);
+}
+int tb132fu_venc_guard_begin(struct pid *codec, struct pid *daemon,
+ u64 session_generation, u64 daemon_generation,
+ const struct tb132fu_vdec_guard_ops *ops, void *cookie,
+ struct tb132fu_vdec_guard_lease **out, bool packet)
+{
+ return guard_dec_begin(codec,daemon,session_generation,daemon_generation,ops,cookie,
+                        out,false,packet ? GUARD_CODEC_PACKET : GUARD_CODEC_POWER,0);
+}
 int tb132fu_vdec_guard_begin_retirement(struct pid *codec, struct pid *daemon,
  u64 session_generation, u64 daemon_generation,
  const struct tb132fu_vdec_guard_ops *ops, void *cookie,
  struct tb132fu_vdec_guard_lease **out)
-{ return guard_dec_begin(codec,daemon,session_generation,daemon_generation,ops,cookie,out,true); }
+{
+ return guard_dec_begin(codec,daemon,session_generation,daemon_generation,ops,cookie,
+                        out,true,GUARD_CODEC_DECODER,0);
+}
 int tb132fu_vdec_guard_job_begin(struct tb132fu_vdec_guard_lease *l,
  unsigned int engine, u64 sequence, u64 deadline)
 {
@@ -480,7 +572,9 @@ int tb132fu_vdec_guard_retire_observed(struct tb132fu_vdec_guard_lease *l,
   l->admitted = false; guard_dec = NULL; guard_dec_record_owner = 0;
   guard_generation = 0; guard_deadline_ns = 0; guard_last_native_progress_ns = 0;
   guard_first_error_ns = 0; guard_first_error_reason = 0;
-  atomic_set_release(&guard_phase, GUARD_READY); committed = true;
+  atomic_set_release(&guard_phase, GUARD_READY);
+  atomic64_inc(&guard_codec_retired);
+  committed = true;
  } else {
   ret = ret ?: -EUCLEAN;
   guard_dec_stop_locked(l, ret, TB132FU_CAMREC_RETIRE_COMMIT_ABORT);
@@ -491,7 +585,10 @@ int tb132fu_vdec_guard_retire_observed(struct tb132fu_vdec_guard_lease *l,
 out:
  if (barrier) l->ops.unlock(l->cookie);
  mutex_unlock(&guard_owner_lock);
- if (committed) guard_dec_put(l);
+ if (committed) {
+  wake_up_all(&guard_codec_wait);
+  guard_dec_put(l);
+ }
  return ret;
 }
 int tb132fu_vdec_guard_retire(struct tb132fu_vdec_guard_lease *l)

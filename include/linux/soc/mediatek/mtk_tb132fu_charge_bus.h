@@ -13,7 +13,7 @@ int tb132fu_charge_bus_test_begin(void);
 int tb132fu_charge_bus_test_begin_deadline(u64 deadline_ns);
 void tb132fu_charge_bus_test_cancel(void);
 int tb132fu_charge_bus_test_abort(void);
-void tb132fu_charge_bus_silence(void);
+int tb132fu_charge_bus_silence(u64 *since);
 int tb132fu_charge_bus_recovery(void);
 void tb132fu_charge_bus_release(bool clean);
 void tb132fu_charge_bus_fault(int error);

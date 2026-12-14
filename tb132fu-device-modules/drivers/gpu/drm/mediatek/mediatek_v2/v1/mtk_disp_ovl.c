@@ -1924,6 +1924,41 @@ mtk_ovl_map_lcm_color_mode(enum mtk_drm_color_mode cm)
 	return ds;
 }
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/*
+ * The fitted OVL only has sRGB <-> P3 matrices. Its fallback for BT.2020
+ * and other unrecognized primaries is OVL_SRGB. Preserve the previous
+ * native target for those layers and HDR transfers. The MDP owns their
+ * tone mapping. Never change the source dataspace or YUV range here.
+ */
+static bool tb132fu_ovl_sdr_gamut(enum mtk_drm_dataspace ds)
+{
+	u32 transfer = ds & MTK_DRM_DATASPACE_TRANSFER_MASK;
+
+	if (transfer == MTK_DRM_DATASPACE_TRANSFER_ST2084 ||
+	    transfer == MTK_DRM_DATASPACE_TRANSFER_HLG ||
+	    (ds & MTK_DRM_DATASPACE_RANGE_MASK) == MTK_DRM_DATASPACE_RANGE_EXTENDED)
+		return false;
+
+	switch (ds & MTK_DRM_DATASPACE_STANDARD_MASK) {
+	case MTK_DRM_DATASPACE_STANDARD_BT709:
+	case MTK_DRM_DATASPACE_STANDARD_DCI_P3:
+	case MTK_DRM_DATASPACE_STANDARD_BT601_625:
+	case MTK_DRM_DATASPACE_STANDARD_BT601_625_UNADJUSTED:
+	case MTK_DRM_DATASPACE_STANDARD_BT601_525:
+	case MTK_DRM_DATASPACE_STANDARD_BT601_525_UNADJUSTED:
+		return true;
+	default:
+		return ds == MTK_DRM_DATASPACE_SRGB ||
+		       ds == MTK_DRM_DATASPACE_SRGB_LINEAR ||
+		       ds == MTK_DRM_DATASPACE_BT709 ||
+		       ds == MTK_DRM_DATASPACE_BT601_625 ||
+		       ds == MTK_DRM_DATASPACE_BT601_525 ||
+		       ds == MTK_DRM_DATASPACE_JFIF;
+	}
+}
+#endif
+
 /* WCG must on first                 */
 /* customization condition, from HWC */
 /* return default is 0 ==> WCG on    */
@@ -2178,9 +2213,14 @@ static int mtk_ovl_color_manage(struct mtk_ddp_comp *comp, unsigned int idx,
 		else
 			lcm_cm = MTK_DRM_COLOR_MODE_NATIVE;
 
-		lcm_ds = mtk_ovl_map_lcm_color_mode(lcm_cm);
 		plane_ds =
 			(enum mtk_drm_dataspace)pending->prop_val[PLANE_PROP_DATASPACE];
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+		if (lcm_cm == MTK_DRM_COLOR_MODE_DISPLAY_P3 &&
+		    !tb132fu_ovl_sdr_gamut(plane_ds))
+			lcm_cm = MTK_DRM_COLOR_MODE_NATIVE;
+#endif
+		lcm_ds = mtk_ovl_map_lcm_color_mode(lcm_cm);
 		DDPDBG("%s+ idx:%d ds:0x%08x->0x%08x\n", __func__, idx, plane_ds,
 		       lcm_ds);
 

@@ -78,7 +78,8 @@ enum tb132fu_charge_owner { TB132FU_CHARGE_NONE, TB132FU_CHARGE_FINITE, TB132FU_
 enum tb132fu_charge_retirement { TB132FU_RETIRE_NONE, TB132FU_RETIRE_SOURCE,
                                 TB132FU_RETIRE_DETECTOR };
 enum tb132fu_cp_defer_reason { TB132FU_CP_DEFER_NONE, TB132FU_CP_DEFER_VBAT,
-                              TB132FU_CP_DEFER_WD_THERMAL, TB132FU_CP_DEFER_PEER_WAIT };
+                              TB132FU_CP_DEFER_WD_THERMAL, TB132FU_CP_DEFER_PEER_WAIT,
+                              TB132FU_CP_DEFER_WD_BUSY };
 enum tb132fu_adc_failure_reason { TB132FU_ADC_FAILURE_NONE,
                                  TB132FU_ADC_LOCAL_SETUP_DEADLINE };
 struct tb132fu_adc_failure {
@@ -112,6 +113,7 @@ struct tb132fu_charge_policy {
  u64 fixed_pd_tried_epoch, fixed_pd_tried_detach;
  bool cp_owned, cp_active, cp_qualified, cp_unavailable, cp_disabled, cp_taper, cp_suspend_pause, cp_auth_reserved, cp_qualification_requested, pd_source, cp_switching;
  bool cp_hz_owned, cp_regulation_blocked, cp_entry_deferred;
+ bool cp_source_limited, cp_limit_step_pending;
  u64 cp_entry_retry_after_ns;
  enum tb132fu_cp_defer_reason cp_entry_defer_reason;
  enum tb132fu_charge_retirement retirement;
@@ -166,6 +168,13 @@ struct tb132fu_charge_policy {
  bool pc_limited;
  struct tb132fu_adc_failure adc_failure, adc_last_failure;
  u64 adc_setup_fallbacks, adc_setup_cancellations;
+ /* Retry history belongs to the physical cable, not to the shorter AUTO
+  * session. Neither a new TCPM snapshot nor a wake resets this history. */
+ unsigned int bc12_timeouts;
+ bool buck_setup_retried;
+ unsigned int bc12_learned_uA;
+ u64 bc12_step_after_ns, bc12_rejected_session;
+ bool fixed_pd_local_retried;
 };
 struct tb132fu_usb_source {
  struct regulator_dev *rdev;
@@ -641,8 +650,13 @@ static bool supply_adc_setup_recoverable(struct tb132fu_flash_supply *p, u64 now
   !tb132fu_charge_bus_quarantine_since();
 }
 
-static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_stop)
+/* The selected MT6360 exposes VBUS_DIV5 on channel 1 and IBUS on 5.
+ * Use the same exclusive bank, real completion, settling and checked
+ * inverse for both. Never publish a current sample as VBUS evidence. */
+static int supply_adc_convert(struct tb132fu_flash_supply *p, bool *policy_stop,
+			      unsigned int *ibus_uA)
 {
+	const unsigned int channel = ibus_uA ? 5 : 1;
 	bool charging = p->charge.adc_sampling;
 	bool voltage_policy_stop = false;
 	bool local_setup_timeout = false;
@@ -659,8 +673,25 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	u8 report[3] = {};
 	const char *phase = "enable";
 	unsigned int reports = 0;
-	u32 voltage = 0;
+	u32 voltage = 0, input = 0;
 	int ret, inverse;
+	if (ibus_uA) {
+		const struct tb132fu_charge_policy *c = &p->charge;
+
+		/* Only the live buck can use channel 5. A high fixed supply
+		 * needs its own accepted PDO and a retired entry transition.
+		 * The active pump still uses its independent SC measurement. */
+		if (!charging || policy_stop || !c->owned || !c->active ||
+		    c->owner != TB132FU_CHARGE_AUTO || c->cp_owned || c->cp_active ||
+		    c->cp_hz_owned || c->pps.pps_active || p->lease.published ||
+		    p->lease.prepared || c->fixed_pd_entry_open ||
+		    c->pd_source != c->fixed_pd_owned || c->pd_source != c->pps.pd ||
+		    (c->fixed_pd_owned && (!tb132fu_fixed_pd_high_mv(c->pps.voltage_mV) ||
+		     c->pps.voltage_mV != c->pps.fixed_pd_mV ||
+		     c->pps.current_mA != c->pps.fixed_pd_mA ||
+		     !supply_fixed_pd_vbus_valid(c->vbus_uV, c->pps.voltage_mV))))
+			return -EACCES;
+	}
 	if (policy_stop) *policy_stop = false;
 	if (charging) p->charge.adc_failure.reason = TB132FU_ADC_FAILURE_NONE;
 	/* Do not extend a live permission/health/qualification interval. The
@@ -686,7 +717,7 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	ret = supply_adc_setup_deadline(ret, setup_deadline, &local_setup_timeout);
 	if (!ret) {
 		phase = "report-select";
-		ret = supply_update(p, S_REPORT, 1 << 4);
+		ret = supply_update(p, S_REPORT, channel << 4);
 		ret = supply_adc_setup_deadline(ret, setup_deadline, &local_setup_timeout);
 	}
 	/* Snapshot/configuration may consume their own setup budget. Pair SC
@@ -707,7 +738,7 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 	}
 	if (!ret) {
 		phase = "channel-enable";
-		ret = supply_update(p, S_CHANNELS, BIT(1));
+		ret = supply_update(p, S_CHANNELS, BIT(channel));
 	}
 	if (!ret) {
 		enabled = ktime_get_boottime_ns();
@@ -739,8 +770,22 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 		now = ktime_get_boottime_ns();
 		phase = "report-deadline";
 		if (now >= deadline) { ret = -ETIMEDOUT; break; }
-		if ((report[0] & 0x0f) != 1 || now - enabled < SUPPLY_ADC_SETTLE_NS) {
+		if ((report[0] & 0x0f) != channel || now - enabled < SUPPLY_ADC_SETTLE_NS) {
 			reinit_completion(&p->adc_done); continue;
+		}
+		if (ibus_uA) {
+			unsigned int aicr;
+
+			/* K52 mt6360_adc_get_process_val and native 6.12
+			 * mt6360_adc_read_scale agree on the 400 mA boundary. */
+			ret = regmap_read(p->map, 0x13, &aicr);
+			if (!ret && (p->charge.fields[1].uncertain ||
+			    (aicr & 0xfd) != p->charge.fields[1].expected))
+				ret = -EUCLEAN;
+			if (!ret)
+				input = ((report[1] << 8) | report[2]) *
+					((aicr >> 2) < 6 ? 1900U : 2500U);
+			break;
 		}
 		voltage = ((report[1] << 8) | report[2]) * 6250;
 		if (p->charge.owner == TB132FU_CHARGE_AUTO && p->charge.owned &&
@@ -795,10 +840,10 @@ static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_st
 inverse:
 	if (ret == -ETIMEDOUT)
 		dev_err_ratelimited(&p->client->dev,
-			"charge ADC timeout phase=%s elapsed_ns=%llu budget_ns=%llu reports=%u report_channel=%u enabled_age_ns=%llu\n",
+			"charge ADC timeout phase=%s elapsed_ns=%llu budget_ns=%llu reports=%u report_channel=%u enabled_age_ns=%llu selected=%u\n",
 			phase, (unsigned long long)(ktime_get_boottime_ns() - started),
 			(unsigned long long)total, reports, report[0] & 0x0f,
-			(unsigned long long)(enabled ? ktime_get_boottime_ns() - enabled : 0));
+			(unsigned long long)(enabled ? ktime_get_boottime_ns() - enabled : 0), channel);
 	inverse = supply_adc_inverse(p);
 	if (inverse) return inverse;
 	now = ktime_get_boottime_ns();
@@ -812,8 +857,20 @@ inverse:
 		p->charge.adc_failure = origin;
 	}
 	if (policy_stop) *policy_stop = voltage_policy_stop;
-	if (!ret) { p->lease.vbus_uV = voltage; p->lease.adc_finished_ns = sampled; }
+	if (!ret && ibus_uA) {
+		if (now >= p->charge.health_deadline_ns) return -ETIME;
+		if (now >= deadline) return -ESTALE;
+		*ibus_uA = input;
+	} else if (!ret) {
+		p->lease.vbus_uV = voltage;
+		p->lease.adc_finished_ns = sampled;
+	}
 	return ret;
+}
+
+static int supply_adc_classified(struct tb132fu_flash_supply *p, bool *policy_stop)
+{
+	return supply_adc_convert(p, policy_stop, NULL);
 }
 
 static int supply_adc(struct tb132fu_flash_supply *p)

@@ -12559,6 +12559,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 	tb132fu_white_retire_cmdq_done(data, cb_data);
 	tb132fu_constant_cmdq_done(data, cb_data);
 	tb132fu_next_plane_cmdq_done(data, cb_data);
+	tb132fu_vibrant_done(cb_data->tb132fu_vibrant_tag, data.err);
 #endif
 	mtk_disp_signal_fence_worker_signal(crtc, data);
 	DDPINFO("%s -\n", __func__);
@@ -12615,6 +12616,7 @@ static void ddp_cmdq_cb(struct cmdq_cb_data data)
 	tb132fu_white_retire_cmdq_done(data, cb_data);
 	tb132fu_constant_cmdq_done(data, cb_data);
 	tb132fu_next_plane_cmdq_done(data, cb_data);
+	tb132fu_vibrant_done(cb_data->tb132fu_vibrant_tag, data.err);
 #endif
 
 	DDPINFO("crtc_state:0x%llx, atomic_state:%lu, crtc:%lu, pf:%u\n",
@@ -21777,6 +21779,15 @@ int mtk_crtc_gce_flush(struct drm_crtc *crtc, void *gce_cb,
 		mtk_crtc_dl_config_color_matrix(crtc, ccorr_config,
 						cmdq_handle);
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	if (crtc_index == 0 && !mtk_crtc_is_dc_mode(crtc) &&
+	    gce_cb == ddp_cmdq_cb && cb_data && !is_from_dal) {
+		struct mtk_cmdq_cb_data *frame = cb_data;
+
+		frame->tb132fu_vibrant_tag = tb132fu_vibrant_frame(mtk_crtc, cmdq_handle);
+	}
+#endif
+
 	//discrete mdp_rdma need fill full frame
 	if (mtk_crtc->path_data->is_discrete_path) {
 		first_comp = mtk_crtc_get_comp(crtc, mtk_crtc->ddp_mode, 0, 0);
@@ -23285,6 +23296,7 @@ static void mtk_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	cb_data->is_mml_dl = mtk_crtc->is_mml_dl;
 	cb_data->hrt_idx = 0;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	cb_data->tb132fu_vibrant_tag = 0;
 	cb_data->tb132fu_constant_seq = 0;
 	cb_data->tb132fu_constant_format = 0;
 	cb_data->tb132fu_next_plane_seq = 0;

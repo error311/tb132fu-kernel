@@ -9,6 +9,7 @@
 #include <linux/kref.h>
 #include <linux/overflow.h>
 #include <linux/sched/signal.h>
+#include <linux/sizes.h>
 #include <linux/soc/mediatek/mtk_tb132fu_vdec_ion_cohort.h>
 #include <linux/soc/mediatek/mtk_tb132fu_vdec_ion_cohort_internal.h>
 #include "../../../media/platform/tb132fu-k52-vcodec/include/tb132fu_k52_session.h"
@@ -141,8 +142,15 @@ static int cohort_physical(struct tb132fu_vdec_ion_cohort *c,
       check_add_overflow(iova,(u64)step,&next))return -EOVERFLOW;
    seen=iommu_iova_to_phys(c->domain,(dma_addr_t)iova);
    if(!seen || seen!=expected)return -EFAULT;
-   seen=iommu_iova_to_phys(c->domain,(dma_addr_t)last_iova);
-   if(!seen || seen!=last_phys)return -EFAULT;
+   /* The fitted ARM_V7S table preserves the low 12 offset bits for
+    * every supported entry size. One translation proves a whole aligned
+    * 4 KiB page. Never infer the next page from its neighbour. Retain
+    * both endpoint reads for partial pages or other geometries. */
+   if (PAGE_SIZE != SZ_4K || granule != SZ_4K || step != SZ_4K ||
+       !IS_ALIGNED(iova, SZ_4K) || !IS_ALIGNED(expected, SZ_4K)) {
+    seen=iommu_iova_to_phys(c->domain,(dma_addr_t)last_iova);
+    if(!seen || seen!=last_phys)return -EFAULT;
+   }
    iova=next;done+=step;remaining-=step;
    if(!(++probes&63))cond_resched();
   }
@@ -175,7 +183,17 @@ static int cohort_prepare_allocation(struct tb132fu_vdec_ion_cohort *c,
    }
   }
   if(!ret && !cohort_same_mapping(&a->original,&after))ret=-ESTALE;
-  if(!ret)ret=cohort_physical(c,&after);
+  /* GET_IOVA holds a reference to the ION allocation. Its original SG
+   * and domain-1 mapping survive until ion_mm_heap_prepare_free(). No
+   * mapping operation separates the two metadata snapshots in that path.
+   * Recheck the owner and domain before returning. For an actual cache
+   * alias, continue walking the backing both before and after the map. */
+  if(!ret && cache_alias)ret=cohort_physical(c,&after);
+  if(!ret && !cache_alias) {
+   ret=tb132fu_vdec_native_memory_check(&c->memory,&owner);
+   if(!ret && (owner!=c->decoder || iommu_get_domain_for_dev(owner)!=c->domain))
+    ret=-ESTALE;
+  }
   if(!ret)ret=tb132fu_vcu_session_owner_control(c->daemon);
   if(!ret)ret=tb132fu_vdec_native_memory_job_health(&c->memory,c->daemon_generation);
   if(ret!=-EAGAIN || a->alias.release_error || ktime_get_boottime_ns()>=end)return ret;
@@ -221,9 +239,9 @@ static int cohort_capture(struct tb132fu_vdec_ion_cohort *c,struct ion_buffer *b
  u64 address,size_t length)
 {
  struct cohort_allocation view={0};int ret;
- /* GET_IOVA publishes B, not a cache operation. No export or unused A map
-  * is needed. Caller retains the real ION buffer through both physical and
-  * owner/provider checks; actual CPU begin/end create their own cache A. */
+ /* GET_IOVA only publishes B. The caller retains the ION allocation
+  * across both snapshots, the page walk and the final owner checks.
+  * Actual CPU begin/end create their own cache alias. */
  mutex_lock(&buffer->lock);
  ret=ion_tb132fu_vdec_buffer_error_locked(buffer);
  if(!ret)ret=tb132fu_ion_vdec_cached_buffer(buffer,address,length,&view.original);

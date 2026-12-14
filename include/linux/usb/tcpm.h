@@ -188,6 +188,10 @@ void tcpm_sourcing_vbus(struct tcpm_port *port);
 void tcpm_pd_receive(struct tcpm_port *port,
 		     const struct pd_message *msg,
 		     enum tcpm_transmit_type rx_sop_type);
+void tcpm_pd_receive_with_length(struct tcpm_port *port,
+				const struct pd_message *msg,
+				enum tcpm_transmit_type rx_sop_type,
+				unsigned int payload_bytes);
 void tcpm_pd_transmit_complete(struct tcpm_port *port,
 			       enum tcpm_transmit_status status);
 void tcpm_pd_hard_reset(struct tcpm_port *port);

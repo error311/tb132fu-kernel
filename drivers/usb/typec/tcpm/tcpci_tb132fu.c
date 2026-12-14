@@ -24,6 +24,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/semaphore.h>
 #include <linux/usb/tcpci.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/soc/mediatek/tb132fu-aee.h>
 
@@ -43,6 +44,8 @@ struct fitted_tcpc {
  struct work_struct fault_work;
  atomic_t first_error, irq_active;
  atomic64_t irq_count, reads, writes;
+ atomic64_t irq_drained;
+ wait_queue_head_t alert_wait;
  bool ready, stopping, suspended, connector_registered, irq_requested;
  bool wake_armed, retained_suspend;
  int irq;
@@ -648,12 +651,17 @@ static irqreturn_t drain_alert(struct fitted_tcpc *m)
 static irqreturn_t fitted_irq(int irq, void *context)
 {
  struct fitted_tcpc *m = context;
+ irqreturn_t result;
  atomic64_inc(&m->irq_count);
  if (READ_ONCE(m->suspended)) {
   pm_wakeup_event(&m->client->dev, 5000);
   return IRQ_HANDLED; /* I2C providers have not resumed. Drain on resume. */
  }
- return drain_alert(m);
+ result = drain_alert(m);
+ /* Notification only. Never substitute an IRQ for a fresh contract check. */
+ atomic64_inc(&m->irq_drained);
+ wake_up_all(&m->alert_wait);
+ return result;
 }
 
 static int initial_drain(struct fitted_tcpc *m)
@@ -800,6 +808,8 @@ static int fitted_probe(struct i2c_client *client)
  m->first_phase = "none";
  mutex_init(&m->lifetime);
  mutex_init(&m->irq_serial);
+ init_waitqueue_head(&m->alert_wait);
+ atomic64_set(&m->irq_drained, 0);
  sema_init(&m->io_gate, 1);
  INIT_WORK(&m->fault_work, fault_work);
  i2c_set_clientdata(client, m);
@@ -1212,15 +1222,84 @@ done:
 }
 EXPORT_SYMBOL_GPL(tb132fu_fitted_sink_snapshot);
 
+/* The accepted entry may race the end of the threaded interrupt. Check
+ * immediately, then wake on drain. A short timeout also covers TCPM work
+ * completing after the IRQ. Never join the IRQ or hold irq_serial over TCPM.
+ * Both observations remain inside the original 20 ms window. */
+static int fitted_settle_pps_entry(struct fitted_tcpc *m,
+ const struct tb132fu_pps_snapshot *accepted, int *level, int *transport_error)
+{
+ u64 start = ktime_get_boottime_ns(), deadline = start + 20 * NSEC_PER_MSEC;
+ const char *stage = "deadline";
+ u64 irq, drained, now;
+ int ret;
+ bool stable;
+
+ while (ktime_get_boottime_ns() < deadline) {
+  drained = atomic64_read(&m->irq_drained);
+  stage = "readiness";
+  ret = fitted_snapshot_readiness(m);
+  if (ret) goto failed;
+  irq = atomic64_read(&m->irq_count);
+  stage = "gpio-before";
+  *level = gpiod_get_value_cansleep(m->alert_gpio);
+  if (*level < 0) { ret = *transport_error = *level; goto failed; }
+  if (!*level) goto pending;
+  stage = "irq-before";
+  if (!mutex_trylock(&m->irq_serial)) goto pending;
+  stable = irq == atomic64_read(&m->irq_count);
+  mutex_unlock(&m->irq_serial);
+  if (!stable) goto pending;
+  ret = tcpm_tb132fu_confirm_accepted_pps(tcpci_get_tcpm_port(m->port),
+                                         accepted, transport_error, &stage);
+  if (ret == -EAGAIN && !*transport_error) goto pending;
+  if (ret) goto failed;
+  stage = "irq-after";
+  if (!mutex_trylock(&m->irq_serial)) goto pending;
+  *level = gpiod_get_value_cansleep(m->alert_gpio);
+  stable = irq == atomic64_read(&m->irq_count);
+  mutex_unlock(&m->irq_serial);
+  if (*level < 0) {
+   stage = "gpio-after";
+   ret = *transport_error = *level;
+   goto failed;
+  }
+  stage = "readiness-after";
+  ret = fitted_snapshot_readiness(m);
+  if (ret) goto failed;
+  if (*level && stable && irq == atomic64_read(&m->irq_count)) {
+   if (ktime_get_boottime_ns() < deadline) return 0;
+   stage = "deadline";
+   break;
+  }
+  stage = *level ? "irq-raced" : "gpio-after";
+pending:
+  now = ktime_get_boottime_ns();
+  if (now >= deadline) break;
+  wait_event_hrtimeout(m->alert_wait,
+   atomic64_read(&m->irq_drained) != drained || atomic_read(&m->first_error),
+   ns_to_ktime(min_t(u64, deadline - now, NSEC_PER_MSEC)));
+ }
+ ret = -ESTALE;
+failed:
+ dev_info_ratelimited(&m->client->dev,
+  "PPS entry recheck failed stage=%s ret=%d wire=%llu alert=%d elapsed_ns=%llu\n",
+  stage, ret, accepted->request_sequence, *level, ktime_get_boottime_ns() - start);
+ return ret;
+}
+
 static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
- enum tb132fu_pd_request mode, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out)
+ enum tb132fu_pd_request mode, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out,
+ bool *current_limited)
 {
  struct device_node *node;
  struct i2c_client *client;
  struct fitted_tcpc *m;
  u64 irq;
  int ret = -ENODEV, level, transport_error = 0;
- bool request = expected != NULL;
+ bool refresh = current_limited != NULL;
+ bool request = expected && !refresh;
+ bool idle = false;
  if (!out) return -EINVAL;
  memset(out, 0, sizeof(*out));
  node = of_find_node_by_path(FITTED_NODE);
@@ -1241,20 +1320,57 @@ static int fitted_pps_transaction(const struct tb132fu_pps_snapshot *expected,
  if (ret) goto unlock;
  irq = atomic64_read(&m->irq_count);
  level = gpiod_get_value_cansleep(m->alert_gpio);
- if (level <= 0) {
+ if (level < 0 || (!level && !refresh)) {
   ret = level ?: -EAGAIN;
   if (level < 0) transport_error = level;
   goto unlock;
  }
+ if (refresh && level && mutex_trylock(&m->irq_serial)) {
+  idle = irq == atomic64_read(&m->irq_count);
+  mutex_unlock(&m->irq_serial);
+ }
+ /* A low alert or an IRQ still reading RX has not necessarily published
+  * its first CC event yet. Only mode observation can wait for that IRQ.
+  * Never return a cached snapshot or wait while holding the device. */
+ if (refresh && !idle) {
+  ret = -EINPROGRESS;
+  goto unlock;
+ }
  if (request)
   ret = tcpm_tb132fu_pd_request(tcpci_get_tcpm_port(m->port), expected, mode, mv, ma, out);
+ else if (refresh)
+  ret = tcpm_tb132fu_pps_mode_refresh(tcpci_get_tcpm_port(m->port),expected,out,current_limited);
  else ret = tcpm_tb132fu_pps_snapshot(tcpci_get_tcpm_port(m->port), out);
  transport_error = out->transport_error;
  level = gpiod_get_value_cansleep(m->alert_gpio);
  if (level < 0 && !transport_error) transport_error = level;
- if (!ret && (level <= 0 || (!request && irq != atomic64_read(&m->irq_count)))) ret = level < 0 ? level : -ESTALE;
+ if (!ret && refresh && level >= 0) {
+  if (idle && level && mutex_trylock(&m->irq_serial)) {
+   idle = irq == atomic64_read(&m->irq_count);
+   mutex_unlock(&m->irq_serial);
+  } else idle = false;
+  if (!idle) ret = -EINPROGRESS;
+ }
+ if (!ret && !level && !transport_error && request && mode == TB132FU_PD_PPS &&
+     !expected->pps_active && expected->voltage_mV == 5000 && ma == 1000 &&
+     out->request_sequence && out->reply == TB132FU_PPS_REPLY_ACCEPTED) {
+  ret = fitted_settle_pps_entry(m, out, &level, &transport_error);
+  if (!ret)
+   dev_info_ratelimited(&client->dev,"PPS entry verified after alert drain request=%llu\n",
+                        out->request_sequence);
+ }
+ if (!ret && (level <= 0 || (!request && irq != atomic64_read(&m->irq_count)))) {
+  dev_info_ratelimited(&client->dev,
+   "PPS observer changed request=%u alert=%d irq=%llu->%llu epoch=%llu\n",
+   request, level, irq, atomic64_read(&m->irq_count), m->owner_epoch);
+  ret = level < 0 ? level : -ESTALE;
+ }
  if (!ret && atomic_read(&m->first_error)) ret = atomic_read(&m->first_error);
- if (!ret && out->source.owner_epoch != m->owner_epoch) ret = -ESTALE;
+ if (!ret && out->source.owner_epoch != m->owner_epoch) {
+  dev_info_ratelimited(&client->dev,"PPS observer epoch stale request=%u epoch=%llu/%llu\n",
+                       request,out->source.owner_epoch,m->owner_epoch);
+  ret = -ESTALE;
+ }
 unlock:
  if (ret) {
   int first = atomic_read(&m->first_error);
@@ -1273,13 +1389,18 @@ done:
  device_unlock(&client->dev); put_device(&client->dev); return ret;
 }
 int tb132fu_fitted_pps_snapshot(struct tb132fu_pps_snapshot *out)
-{ return fitted_pps_transaction(NULL, TB132FU_PD_RETURN5, 0, 0, out); }
+{ return fitted_pps_transaction(NULL, TB132FU_PD_RETURN5, 0, 0, out, NULL); }
+int tb132fu_fitted_pps_mode_refresh(const struct tb132fu_pps_snapshot *expected,
+ struct tb132fu_pps_snapshot *out, bool *current_limited)
+{
+ return fitted_pps_transaction(expected,TB132FU_PD_PPS,0,0,out,current_limited);
+}
 int tb132fu_fitted_pps_request(const struct tb132fu_pps_snapshot *expected,
  bool enable, u32 mv, u32 ma, struct tb132fu_pps_snapshot *out)
 {
  if (!expected) return -EINVAL;
  return fitted_pps_transaction(expected, enable ? TB132FU_PD_PPS : TB132FU_PD_RETURN5,
-                               mv, ma, out);
+                               mv, ma, out, NULL);
 }
 int tb132fu_fitted_fixed_request(const struct tb132fu_pps_snapshot *expected,
  bool enable, struct tb132fu_pps_snapshot *out)
@@ -1287,7 +1408,7 @@ int tb132fu_fitted_fixed_request(const struct tb132fu_pps_snapshot *expected,
  if (!expected) return -EINVAL;
  return fitted_pps_transaction(expected, enable ? TB132FU_PD_FIXED : TB132FU_PD_RETURN5,
                                enable ? expected->fixed_pd_mV : 5000,
-                               enable ? expected->fixed_pd_mA : 0, out);
+                               enable ? expected->fixed_pd_mA : 0, out, NULL);
 }
 
 /* The blocking reboot coordinator calls this before device_shutdown holds

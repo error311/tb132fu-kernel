@@ -1452,7 +1452,7 @@ static int queue_empty(struct mtk_vcodec_ctx *ctx, unsigned int type,
  struct tb132fu_vdec_buffer_owner *o;
  unsigned int listed = 0;
  int first = 0;
- bool busy;
+ bool busy, retiring = false;
  if (!ctx || (type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
               type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) return -EINVAL;
  lockdep_assert_held(&ctx->native_ioctl_lock);
@@ -1480,15 +1480,22 @@ static int queue_empty(struct mtk_vcodec_ctx *ctx, unsigned int type,
       o->context_generation != ctx->native_context_generation ||
       (o->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
        o->type != V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) ||
-      o->state != TB_VDEC_BUFFER_RETIRING || o->type == type)
+      o->state != TB_VDEC_BUFFER_RETIRING)
    busy = true;
+  else if (o->type == type) {
+   retiring = true;
+   if (!first && o->first_error)
+    first = o->first_error < 0 ? o->first_error : -EIO;
+  }
   if (!first && o->state == TB_VDEC_BUFFER_QUARANTINED)
    first = o->first_error < 0 ? o->first_error : -EIO;
  }
  if (listed != ctx->native_buffer_owner_count) busy = true;
- if (!first && !busy && reopen) ctx->native_buffer_stopping = false;
+ if (!first && !busy && !retiring && reopen) ctx->native_buffer_stopping = false;
  mutex_unlock(&ctx->native_buffer_owner_lock);
- return first ?: (busy ? -EBUSY : 0);
+ if (first || busy) return first ?: -EBUSY;
+ if (retiring) return stopped && !reopen ? TB_VDEC_BACKING_PENDING : -EBUSY;
+ return 0;
 }
 
 int tb132fu_vdec_queue_empty(struct mtk_vcodec_ctx *ctx, unsigned int type)

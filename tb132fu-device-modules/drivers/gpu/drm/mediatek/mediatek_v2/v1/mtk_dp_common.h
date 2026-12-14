@@ -357,6 +357,8 @@ struct mtk_dp {
  u64 native_audio_generation;
  unsigned long native_audio_deadline;
  bool native_audio_accept, audio_pcm_running, audio_config_valid;
+ u64 native_audio_applied;
+ int native_audio_result;
 };
 
 #endif /*__DRTX_TYPE_H__*/

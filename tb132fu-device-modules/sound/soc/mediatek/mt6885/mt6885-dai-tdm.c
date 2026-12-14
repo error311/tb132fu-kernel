@@ -21,6 +21,8 @@ struct mtk_afe_tdm_priv {
 	int mclk_multiple; /* according to sample rate */
 	int mclk_rate;
 	int mclk_apll;
+	unsigned int pad_before;
+	bool pad_owned, pad_restore_failed, stop_pending;
 };
 
 enum {
@@ -557,6 +559,65 @@ static int mtk_dai_tdm_cal_mclk(struct mtk_base_afe *afe,
 	return 0;
 }
 
+/* K52 46c760d9c89d sets these MT6885 pad bits after HDMI_CH_NUM.
+ * AUDIO_TOP_CON3 is volatile and shared. Re-latch on each real setup,
+ * leave unrelated bits alone and return the borrowed fields on hw_free.
+ * Both operations run under the ASoC backend's runtime power ownership.
+ */
+#define TB132FU_DPTX_PAD_MASK 0x0600000cU
+
+static int tb132fu_dptx_pad_set(struct mtk_base_afe *afe, unsigned int target)
+{
+	unsigned int observed;
+	int ret;
+
+	ret = regmap_write_bits(afe->regmap, AUDIO_TOP_CON3,
+				TB132FU_DPTX_PAD_MASK, target);
+	if (!ret)
+		ret = regmap_read(afe->regmap, AUDIO_TOP_CON3, &observed);
+	if (!ret && (observed & TB132FU_DPTX_PAD_MASK) != target) {
+		dev_err(afe->dev, "DPTX pad readback expected=%08x observed=%08x\n",
+			target, observed);
+		ret = -EIO;
+	}
+	return ret;
+}
+
+static int tb132fu_dptx_pad_restore(struct mtk_base_afe *afe,
+				    struct mtk_afe_tdm_priv *priv)
+{
+	int ret;
+
+	if (!priv->pad_owned)
+		return 0;
+	ret = tb132fu_dptx_pad_set(afe, priv->pad_before);
+	priv->pad_restore_failed = !!ret;
+	if (!ret)
+		priv->pad_owned = false;
+	else
+		dev_err(afe->dev, "DPTX pad restore failed %d\n", ret);
+	return ret;
+}
+
+static int mtk_dai_tdm_stop(struct mtk_base_afe *afe, bool dptx);
+
+static int mtk_dai_tdm_hw_free(struct snd_pcm_substream *substream,
+			       struct snd_soc_dai *dai)
+{
+	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	struct mtk_afe_tdm_priv *tdm = priv->dai_priv[dai->id];
+	bool dptx = dai->id == MT6885_DAI_TDM_DPTX;
+	int ret;
+
+	if (tdm->stop_pending) {
+		ret = mtk_dai_tdm_stop(afe, dptx);
+		if (ret)
+			return ret;
+	}
+	return dptx ? tb132fu_dptx_pad_restore(afe, tdm) : 0;
+}
+
 static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 				 struct snd_pcm_hw_params *params,
 				 struct snd_soc_dai *dai)
@@ -569,21 +630,46 @@ static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 	unsigned int channels = params_channels(params);
 	snd_pcm_format_t format = params_format(params);
 	unsigned int tdm_con = 0;
+	struct mtk_afe_tdm_priv *dp = afe_priv->dai_priv[MT6885_DAI_TDM_DPTX];
+	struct mtk_afe_tdm_priv *spk = afe_priv->dai_priv[MT6885_DAI_TDM];
 	bool tb132fu_cirrus = IS_ENABLED(CONFIG_SND_SOC_CS35L43_TB132FU) &&
 			     tdm_id == MT6885_DAI_TDM;
+	bool tb132fu_dp = IS_ENABLED(CONFIG_SND_SOC_CS35L43_TB132FU) &&
+			  tdm_id == MT6885_DAI_TDM_DPTX;
+	int width = snd_pcm_format_physical_width(format);
+	int ret;
+
+	if (width <= 0 || !rate || !channels)
+		return -EINVAL;
+	if (dp->stop_pending) {
+		ret = mtk_dai_tdm_stop(afe, true);
+		if (ret)
+			return ret;
+	}
+	if (spk->stop_pending) {
+		ret = mtk_dai_tdm_stop(afe, false);
+		if (ret)
+			return ret;
+	}
+	/* A failed restore can be retried under the next powered setup.
+	 * A live DP owner must first reach its own hw_free. */
+	if ((tb132fu_cirrus || tb132fu_dp) && dp->pad_owned) {
+		if (!dp->pad_restore_failed)
+			return -EBUSY;
+		ret = tb132fu_dptx_pad_restore(afe, dp);
+		if (ret)
+			return ret;
+	}
 
 	/* calculate mclk_rate, if not set explicitly */
 	if (!tdm_priv->mclk_rate) {
-		tdm_priv->mclk_rate = rate * tdm_priv->mclk_multiple;
-		mtk_dai_tdm_cal_mclk(afe,
-				     tdm_priv,
-				     tdm_priv->mclk_rate);
+		ret = mtk_dai_tdm_cal_mclk(afe, tdm_priv, rate * tdm_priv->mclk_multiple);
+		if (ret)
+			return ret;
 	}
 
 	/* calculate bck */
-	tdm_priv->bck_rate = rate *
-			     channels *
-			     snd_pcm_format_physical_width(format);
+	tdm_priv->bck_rate = rate * channels * width;
 
 	if (tdm_priv->bck_rate > tdm_priv->mclk_rate)
 		AUDIO_AEE("bck_rate > mclk_rate rate");
@@ -598,30 +684,39 @@ static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 
 	/* set tdm */
 	tdm_con = 1 << BCK_INVERSE_SFT;
-	if (!tb132fu_cirrus)
+	/* The fitted K52 CS35L43 build uses the same LRCK polarity and
+	 * zero width on both sides of the shared PCM21 handoff. */
+	if (!tb132fu_cirrus && !tb132fu_dp)
 		tdm_con |= 1 << LRCK_INVERSE_SFT;
 	tdm_con |= 1 << DELAY_DATA_SFT;
 	tdm_con |= 1 << LEFT_ALIGN_SFT;
 	tdm_con |= get_tdm_wlen(format) << WLEN_SFT;
 	tdm_con |= get_tdm_ch(channels) << CHANNEL_NUM_SFT;
 	tdm_con |= get_tdm_channel_bck(format) << CHANNEL_BCK_CYCLES_SFT;
-	tdm_con |= (tb132fu_cirrus ? 0 : get_tdm_lrck_width(format)) <<
-		   LRCK_TDM_WIDTH_SFT;
-	regmap_write(afe->regmap, AFE_TDM_CON1, tdm_con);
+	if (!tb132fu_cirrus && !tb132fu_dp)
+		tdm_con |= get_tdm_lrck_width(format) << LRCK_TDM_WIDTH_SFT;
+	ret = regmap_write(afe->regmap, AFE_TDM_CON1, tdm_con);
+	if (ret)
+		return ret;
 
 	/* set dptx */
 	if (tdm_id == MT6885_DAI_TDM_DPTX) {
-		regmap_update_bits(afe->regmap, AFE_DPTX_CON,
-				   DPTX_CHANNEL_ENABLE_MASK_SFT,
-				   get_dptx_ch_enable_mask(channels) <<
-				   DPTX_CHANNEL_ENABLE_SFT);
-		regmap_update_bits(afe->regmap, AFE_DPTX_CON,
-				   DPTX_CHANNEL_NUM_MASK_SFT,
-				   get_dptx_ch(channels) <<
-				   DPTX_CHANNEL_NUM_SFT);
-		regmap_update_bits(afe->regmap, AFE_DPTX_CON,
-				   DPTX_16_BIT_MASK_SFT,
-				   get_dptx_wlen(format) << DPTX_16_BIT_SFT);
+		ret = regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+					 DPTX_CHANNEL_ENABLE_MASK_SFT,
+					 get_dptx_ch_enable_mask(channels) <<
+					 DPTX_CHANNEL_ENABLE_SFT);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+					 DPTX_CHANNEL_NUM_MASK_SFT,
+					 get_dptx_ch(channels) << DPTX_CHANNEL_NUM_SFT);
+		if (ret)
+			return ret;
+		ret = regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+					 DPTX_16_BIT_MASK_SFT,
+					 get_dptx_wlen(format) << DPTX_16_BIT_SFT);
+		if (ret)
+			return ret;
 	} else {
 		switch (channels) {
 		case 1:
@@ -656,68 +751,95 @@ static int mtk_dai_tdm_hw_params(struct snd_pcm_substream *substream,
 		default:
 			tdm_con = 0;
 		}
-		regmap_write(afe->regmap, AFE_TDM_CON2, tdm_con);
+		ret = regmap_write(afe->regmap, AFE_TDM_CON2, tdm_con);
+		if (ret)
+			return ret;
 	}
 
-	regmap_update_bits(afe->regmap, AFE_HDMI_OUT_CON0,
-			   HDMI_CH_NUM_MASK_SFT,
-			   channels << HDMI_CH_NUM_SFT);
-	return 0;
+	ret = regmap_update_bits(afe->regmap, AFE_HDMI_OUT_CON0,
+				 HDMI_CH_NUM_MASK_SFT, channels << HDMI_CH_NUM_SFT);
+	if (ret || !tb132fu_dp)
+		return ret;
+	ret = regmap_read(afe->regmap, AUDIO_TOP_CON3, &dp->pad_before);
+	if (ret)
+		return ret;
+	dp->pad_before &= TB132FU_DPTX_PAD_MASK;
+	dp->pad_owned = true;
+	ret = tb132fu_dptx_pad_set(afe, TB132FU_DPTX_PAD_MASK);
+	if (ret)
+		tb132fu_dptx_pad_restore(afe, dp);
+	return ret;
+}
+
+static int mtk_dai_tdm_stop(struct mtk_base_afe *afe, bool dptx)
+{
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	struct mtk_afe_tdm_priv *tdm = priv->dai_priv[
+		dptx ? MT6885_DAI_TDM_DPTX : MT6885_DAI_TDM];
+	int ret = 0, err;
+
+	if (dptx)
+		ret = mtk_tb132fu_dp_pcm(false);
+	err = regmap_update_bits(afe->regmap, AFE_TDM_CON1, TDM_EN_MASK_SFT, 0);
+	if (!ret)
+		ret = err;
+	if (dptx) {
+		err = regmap_update_bits(afe->regmap, AFE_DPTX_CON, DPTX_ON_MASK_SFT, 0);
+		if (!ret)
+			ret = err;
+	}
+	err = regmap_update_bits(afe->regmap, AFE_DAC_CON0, HDMI_OUT_ON_MASK_SFT, 0);
+	ret = ret ?: err;
+	tdm->stop_pending = !!ret;
+	if (ret) {
+		if (dptx)
+			tdm->pad_restore_failed = true;
+		dev_err(afe->dev, "TDM stop incomplete dptx=%u result=%d\n", dptx, ret);
+	}
+	return ret;
 }
 
 static int mtk_dai_tdm_trigger(struct snd_pcm_substream *substream,
-			       int cmd,
-			       struct snd_soc_dai *dai)
+			       int cmd, struct snd_soc_dai *dai)
 {
 	struct mtk_base_afe *afe = snd_soc_dai_get_drvdata(dai);
-	int tdm_id = dai->id;
+	struct mt6885_afe_private *priv = afe->platform_priv;
+	struct mtk_afe_tdm_priv *tdm = priv->dai_priv[dai->id];
+	bool dptx = dai->id == MT6885_DAI_TDM_DPTX;
+	int ret, inverse;
 
-	dev_info(afe->dev, "%s(), cmd %d, tdm_id %d\n", __func__, cmd, tdm_id);
+	dev_info(afe->dev, "%s(), cmd %d, tdm_id %d\n", __func__, cmd, dai->id);
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
-		/* enable Out control */
-		regmap_update_bits(afe->regmap, AFE_DAC_CON0,
-				   HDMI_OUT_ON_MASK_SFT,
-				   0x1 << HDMI_OUT_ON_SFT);
-
-		/* enable dptx */
-		if (tdm_id == MT6885_DAI_TDM_DPTX) {
-			regmap_update_bits(afe->regmap, AFE_DPTX_CON,
-					   DPTX_ON_MASK_SFT, 0x1 <<
-					   DPTX_ON_SFT);
-		}
-
-		/* enable tdm */
-		regmap_update_bits(afe->regmap, AFE_TDM_CON1,
-				   TDM_EN_MASK_SFT, 0x1 << TDM_EN_SFT);
-		if (tdm_id == MT6885_DAI_TDM_DPTX)
-			mtk_tb132fu_dp_pcm(true);
-		break;
+		if (tdm->stop_pending)
+			return -EIO;
+		ret = regmap_update_bits(afe->regmap, AFE_DAC_CON0,
+					 HDMI_OUT_ON_MASK_SFT, BIT(HDMI_OUT_ON_SFT));
+		if (!ret && dptx)
+			ret = regmap_update_bits(afe->regmap, AFE_DPTX_CON,
+						 DPTX_ON_MASK_SFT, BIT(DPTX_ON_SFT));
+		if (!ret)
+			ret = regmap_update_bits(afe->regmap, AFE_TDM_CON1,
+						 TDM_EN_MASK_SFT, BIT(TDM_EN_SFT));
+		if (!ret && dptx)
+			ret = mtk_tb132fu_dp_pcm(true);
+		if (!ret)
+			return 0;
+		/* A failed start is not a stream. Undo even a write that
+		 * reached the block before its error was reported. */
+		inverse = mtk_dai_tdm_stop(afe, dptx);
+		if (inverse)
+			dev_err(afe->dev, "TDM start failed %d, stop failed %d\n",
+				ret, inverse);
+		return ret;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
-		if (tdm_id == MT6885_DAI_TDM_DPTX)
-			mtk_tb132fu_dp_pcm(false);
-		/* disable tdm */
-		regmap_update_bits(afe->regmap, AFE_TDM_CON1,
-				   TDM_EN_MASK_SFT, 0);
-
-		/* disable dptx */
-		if (tdm_id == MT6885_DAI_TDM_DPTX) {
-			regmap_update_bits(afe->regmap, AFE_DPTX_CON,
-					   DPTX_ON_MASK_SFT, 0);
-		}
-
-		/* disable Out control */
-		regmap_update_bits(afe->regmap, AFE_DAC_CON0,
-				   HDMI_OUT_ON_MASK_SFT, 0);
-		break;
+		return mtk_dai_tdm_stop(afe, dptx);
 	default:
 		return -EINVAL;
 	}
-
-	return 0;
 }
 
 static int mtk_dai_tdm_set_sysclk(struct snd_soc_dai *dai,
@@ -744,6 +866,7 @@ static int mtk_dai_tdm_set_sysclk(struct snd_soc_dai *dai,
 
 static const struct snd_soc_dai_ops mtk_dai_tdm_ops = {
 	.hw_params = mtk_dai_tdm_hw_params,
+	.hw_free = mtk_dai_tdm_hw_free,
 	.trigger = mtk_dai_tdm_trigger,
 	.set_sysclk = mtk_dai_tdm_set_sysclk,
 };

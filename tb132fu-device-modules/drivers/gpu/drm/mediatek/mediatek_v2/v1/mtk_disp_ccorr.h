@@ -74,6 +74,10 @@ struct mtk_disp_ccorr {
 };
 
 inline struct mtk_disp_ccorr *comp_to_ccorr(struct mtk_ddp_comp *comp);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+u32 tb132fu_vibrant_frame(struct mtk_drm_crtc *crtc, struct cmdq_pkt *pkt);
+void tb132fu_vibrant_done(u32 tag, int error);
+#endif
 void disp_ccorr_notify_backlight_changed(struct mtk_ddp_comp *comp, int bl_1024, int panel_nits, bool need_lock);
 int disp_ccorr_set_color_matrix(struct mtk_ddp_comp *comp, struct cmdq_pkt *handle,
 	int32_t matrix[16], int32_t hint, bool fte_flag, bool linear);
