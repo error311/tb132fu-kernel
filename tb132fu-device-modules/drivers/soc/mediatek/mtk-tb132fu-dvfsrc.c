@@ -2269,9 +2269,17 @@ static ssize_t mm_state_show(struct device *dev,
   n += sysfs_emit_at(buf, n, "display_seen=%#lx hz=%lu/%lu/%lu/%lu max_step=%u\n",
    m->display_seen, m->display_hz[0], m->display_hz[1],
    m->display_hz[2], m->display_hz[3], m->max_step);
- n += sysfs_emit_at(buf, n, "AP_DDR_request=%u controller_DDR_index=%d parked_generation=%llu frequency_evidence=controller_table_not_independent_fmeter\n",
+ n += sysfs_emit_at(buf, n, "AP_DDR_request=%u controller_DDR_index=%d parked_generation=%llu frequency_evidence=controller_table_not_independent_fmeter\n"
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+  "cpu_ddr_active=%u cpu_ddr_error=%d cpu_ddr_raises=%llu cpu_ddr_expires=%llu cpu_ddr_handoffs=%llu\n"
+#endif
+  ,
   (readl(d->regs + BOOT_SWREQ3) >> 12) & 7, current_ddr(d),
-  mtk_tb132fu_pg_idle_parked_generation());
+  mtk_tb132fu_pg_idle_parked_generation()
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+  , cpu_ddr_voted, cpu_ddr_error, cpu_ddr_raises, cpu_ddr_expires, cpu_ddr_handoffs
+#endif
+  );
  mutex_unlock(&owner_lock);
  return n;
 }
@@ -2469,3 +2477,7 @@ static struct platform_driver tb_ddr_driver = {
  * retirement cannot silently withdraw an uncertain hardware vote.
  */
 builtin_platform_driver(tb_ddr_driver);
+
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+#include "mtk-tb132fu-cpu-vote.inc"
+#endif

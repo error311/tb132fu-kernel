@@ -34,3 +34,4 @@ CFLAGS_mtk_tinysys_ipi.o += -I$(DEVICE_MODULES_PATH)/include
 
 obj-$(CONFIG_TB132FU_MT6893_DDR_CAMERA_OWNED) += mtk-tb132fu-dvfsrc.o
 CFLAGS_mtk-tb132fu-dvfsrc.o += -I$(DEVICE_MODULES_PATH)/include
+obj-$(CONFIG_TB132FU_CPU_MEMORY) += mtk-tb132fu-cpu-ddr.o

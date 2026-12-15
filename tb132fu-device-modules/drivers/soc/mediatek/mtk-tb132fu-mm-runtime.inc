@@ -320,13 +320,34 @@ static int tb_mm_rail_lower(struct tb_ddr *d, struct tb_mm_runtime *m)
 	return ret;
 }
 
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+#include "mtk-tb132fu-cpu-ddr.h"
+
+#define TB_CPU_DDR_MASK	GENMASK(14, 12)
+static bool cpu_ddr_voted;
+static int cpu_ddr_error;
+static u64 cpu_ddr_raises, cpu_ddr_expires, cpu_ddr_handoffs;
+static int tb_mm_cpu_vote(u64 generation, u64 until_ns);
+#endif
+
 static int tb_mm_restore(struct tb_ddr *d, struct tb_mm_runtime *m)
 {
 	unsigned int floor_uv, physical_uv;
 	int ret;
 
 	mutex_lock(&owner_lock);
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+	/* Retire into the existing checked HIGH transition without an
+	 * intermediate drop to the parked request. */
+	tb_cpu_ddr_park(0, NULL);
+#endif
 	ret = sleep_vote_restore(d, &m->vote);
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+	if (!ret && cpu_ddr_voted) {
+		cpu_ddr_voted = false;
+		cpu_ddr_handoffs++;
+	}
+#endif
 	if (!ret)
 		ret = scp_normal_power_admit(d, &floor_uv, &physical_uv);
 	mutex_unlock(&owner_lock);
@@ -410,6 +431,11 @@ static int tb_mm_runtime_suspend(struct device *dev)
 		mutex_lock(&owner_lock);
 		m->low = true;
 		m->releases++;
+#ifdef CONFIG_TB132FU_CPU_MEMORY
+		if (!cpu_ddr_error && m->step == 1 && m->vote.active &&
+		    !(m->vote.released & TB_CPU_DDR_MASK))
+			tb_cpu_ddr_park(m->releases, tb_mm_cpu_vote);
+#endif
 		mutex_unlock(&owner_lock);
 		return 0;
 	}

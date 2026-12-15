@@ -19,6 +19,20 @@ config TB132FU_MT6893_DDR_CAMERA_OWNED
 	  only a live committed native camera cohort can acquire/update its vote.
 	  Shared-word drift and uncertain failures retain the lifetime and votes.
 
+config TB132FU_CPU_MEMORY
+	bool "TB132FU memory requests for CPU stalls"
+	depends on TB132FU_MT6893_DDR_CAMERA_OWNED
+	depends on PERF_EVENTS && ARM_PMUV3 && ANDROID_VENDOR_HOOKS
+	depends on HZ_250
+	help
+	  Sample user-mode memory stalls on the fitted Cortex-A78 cores
+	  during a parked display interval. Sustained stalls can request
+	  more memory bandwidth through the existing DVFSRC owner.
+	  Each request expires unless the CPU continues to need it.
+
+	  This uses a flexible PMU counter on each supported CPU. The
+	  observer skips samples if the counter is busy or unavailable.
+
 config MTK_DVFSRC
 	tristate "MediaTek DVFSRC Support"
 	depends on ARCH_MEDIATEK
