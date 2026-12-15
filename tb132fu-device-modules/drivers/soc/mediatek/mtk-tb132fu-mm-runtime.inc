@@ -325,6 +325,8 @@ static int tb_mm_rail_lower(struct tb_ddr *d, struct tb_mm_runtime *m)
 
 #define TB_CPU_DDR_MASK	GENMASK(14, 12)
 static bool cpu_ddr_voted;
+static bool cpu_ddr_peak;
+static u64 cpu_ddr_skipped;
 static int cpu_ddr_error;
 static u64 cpu_ddr_raises, cpu_ddr_expires, cpu_ddr_handoffs;
 static int tb_mm_cpu_vote(u64 generation, u64 until_ns);
@@ -345,6 +347,7 @@ static int tb_mm_restore(struct tb_ddr *d, struct tb_mm_runtime *m)
 #ifdef CONFIG_TB132FU_CPU_MEMORY
 	if (!ret && cpu_ddr_voted) {
 		cpu_ddr_voted = false;
+		cpu_ddr_peak = false;
 		cpu_ddr_handoffs++;
 	}
 #endif

@@ -9,13 +9,18 @@
  * (MT6893 CURRENT bit 4). Keep the multimedia floor independent. */
 #define TB_CPU_DDR_OPP	2
 #define TB_CPU_DDR_REQ	((7U - TB_CPU_DDR_OPP) << 12)
+/* DDR OPP0 is the trained peak. Request only the DDR field and let
+ * firmware arbitrate the calibrated rail. Never change a voltage slot,
+ * VCORE field, force bit or clock for a CPU request.
+ */
+#define TB_CPU_DDR_PEAK	(7U << 12)
 
 /* Read only. TARGET describes the shared controller, not just our AP
  * field. A consistent rail sample also spans several independent reads.
  * Keep polling exhaustion distinct from an error returned by a supplier.
  */
 static __always_inline int tb_cpu_ddr_observe(struct tb_ddr *d,
-		struct tb_sleep_vote *s, bool up, u32 word, unsigned int *where)
+		struct tb_sleep_vote *s, u32 request, u32 word, unsigned int *where)
 {
 	u32 level;
 	int ret, sample;
@@ -36,16 +41,19 @@ static __always_inline int tb_cpu_ddr_observe(struct tb_ddr *d,
 		return sample;
 	if (readl(d->regs + BOOT_SWREQ3) != word ||
 	    scp_k52_vcore_opp[__ffs(s->sleep_level)] > 2 ||
-	    (up && k52_ddr_opp[__ffs(s->sleep_level)] > TB_CPU_DDR_OPP))
+	    (request && k52_ddr_opp[__ffs(s->sleep_level)] > TB_CPU_DDR_OPP) ||
+	    (request == TB_CPU_DDR_PEAK && s->sleep_level != 1U))
 		return -EIO;
 	*where = 4;
 	return scp_power_live(d->scp_power);
 }
 
 static __always_inline int tb_cpu_ddr_write(struct tb_ddr *d,
-		struct tb_sleep_vote *s, bool up, bool *need_high)
+		struct tb_sleep_vote *s, u32 *owned, u32 request, bool *need_high,
+		bool *unsettled)
 {
-	u32 word = s->released | (up ? TB_CPU_DDR_REQ : 0);
+	u32 word = s->released | request;
+	bool raising = request > *owned;
 	unsigned int where;
 	u32 old;
 	int ret, check;
@@ -53,27 +61,29 @@ static __always_inline int tb_cpu_ddr_write(struct tb_ddr *d,
 	lockdep_assert_held(&owner_lock);
 	*need_high = false;
 	old = readl(d->regs + BOOT_SWREQ3);
-	if (old != s->released && old != (s->released | TB_CPU_DDR_REQ))
+	if (old != (s->released | *owned))
 		return -ESTALE;
 	if (old != word)
 		writel(word, d->regs + BOOT_SWREQ3);
 	if (readl(d->regs + BOOT_SWREQ3) != word)
 		return -EIO;
-	ret = tb_cpu_ddr_observe(d, s, up, word, &where);
-	if (up || ret != -ETIMEDOUT)
+	*owned = request;
+	ret = tb_cpu_ddr_observe(d, s, request, word, &where);
+	if (ret != -ETIMEDOUT)
 		return ret;
 
 	/*
-	 * Withdrawal was written and read back. Keep the reservation while
-	 * rechecking all conditions under the same ownership. Never issue a
-	 * second write or reinterpret a foreign change as our own request.
-	 * Only the two observation windows can be retried in place. A real
-	 * supplier timeout requires the normal verified HIGH transaction.
+	 * The request was written and read back. Recheck a moving TARGET or
+	 * an inconsistent rail sample once, without replaying a write. Never
+	 * retry a timeout returned by a supplier. Failed raises need a full
+	 * withdrawal, and failed withdrawals retain the HIGH recovery path.
 	 */
+	if (raising && where > 2)
+		return ret;
 	if (readl(d->regs + BOOT_SWREQ3) != word)
 		return -ESTALE;
 	if (where <= 2) {
-		check = tb_cpu_ddr_observe(d, s, false, word, &where);
+		check = tb_cpu_ddr_observe(d, s, request, word, &where);
 		if (!check)
 			return 0;
 		if (check != -ETIMEDOUT)
@@ -81,7 +91,12 @@ static __always_inline int tb_cpu_ddr_write(struct tb_ddr *d,
 		if (readl(d->regs + BOOT_SWREQ3) != word)
 			return -ESTALE;
 	}
-	*need_high = true;
+	if (raising) {
+		if (unsettled && where <= 2)
+			*unsettled = true;
+	} else {
+		*need_high = true;
+	}
 	return ret;
 }
 
@@ -147,12 +162,14 @@ static int tb_mm_cpu_vote(u64 generation, u64 until_ns)
 	struct tb_mm_runtime *m;
 	struct tb_sleep_vote *s;
 	struct tb_ddr *d;
+	u32 prior, requested, owned;
 	int ret = -ESTALE, inverse = 0;
-	bool up, need_high;
+	bool up, need_high = false, unsettled = false;
 
 	mutex_lock(&owner_lock);
 	d = owner;
-	if (!generation || !d || d->poisoned || !d->mm || tb_mm_system_held ||
+	if (!generation || generation == cpu_ddr_skipped ||
+	    !d || d->poisoned || !d->mm || tb_mm_system_held ||
 	    d->sleep_vote.active || cpu_ddr_error)
 		goto out;
 	m = d->mm;
@@ -163,22 +180,35 @@ static int tb_mm_cpu_vote(u64 generation, u64 until_ns)
 
 	ret = 0;
 	up = until_ns && ktime_get_ns() < until_ns;
-	if (up == cpu_ddr_voted)
+	prior = cpu_ddr_voted ? (cpu_ddr_peak ? TB_CPU_DDR_PEAK : TB_CPU_DDR_REQ) : 0;
+	requested = up ? TB_CPU_DDR_REQ : 0;
+	if (up && tb_cpu_ddr_peak_needed(generation, cpu_ddr_peak))
+		requested = TB_CPU_DDR_PEAK;
+	if (requested == prior)
 		goto out;
-	if (up) {
+	owned = prior;
+	/* Leave an in-flight display or multimedia wake to the existing
+	 * checked HIGH handoff. Do not interpose a tier change. A final
+	 * expiry must still run if the new client abandons its admission. */
+	if (up && (d->peak_admissions || !list_empty(&d->peak_refs) ||
+		   !list_empty(&d->decoder_floors) || d->lease || d->armed ||
+		   !mtk_tb132fu_pg_idle_parked_generation() ||
+		   tb132fu6893_mdp_power_error()))
+		goto out;
+	if (requested > prior) {
 		int opp;
 
-		if (d->peak_admissions || !list_empty(&d->peak_refs) ||
-		    !list_empty(&d->decoder_floors) || d->lease || d->armed ||
-		    !mtk_tb132fu_pg_idle_parked_generation() ||
-		    tb132fu6893_mdp_power_error())
-			goto out;
 		if (m->step != 1 || m->profile.vopp[1] != 2 ||
 		    (s->released & BOOT_FLOOR_MASK) != (2U << 4) ||
 		    !d->normal || !d->normal->ready || !d->scp_power ||
 		    s->saved != d->normal->suppliers.floor_expected ||
-		    readl(d->regs + BOOT_SWREQ3) != s->released) {
+		    (s->saved & TB_CPU_DDR_MASK) != TB_CPU_DDR_PEAK ||
+		    readl(d->regs + BOOT_SWREQ3) != (s->released | prior)) {
 			ret = -ESTALE;
+			if (prior) {
+				inverse = ret;
+				goto retain;
+			}
 			goto disable;
 		}
 		/* A bandwidth client may already have raised memory for a copy. */
@@ -187,36 +217,39 @@ static int tb_mm_cpu_vote(u64 generation, u64 until_ns)
 		opp = current_ddr(d);
 		if (opp < 0) {
 			ret = opp;
-			goto disable;
+			goto decline;
 		}
-		if (opp <= TB_CPU_DDR_OPP)
+		if (opp <= (requested == TB_CPU_DDR_PEAK ? 0 : TB_CPU_DDR_OPP))
 			goto out;
 		ret = authenticate_policy(d);
+		/* With bootstrap inactive, only the shared TARGET poll can
+		 * return a timeout from this read-only policy check. */
+		if (ret == -ETIMEDOUT && !bootstrap_wake_owned(d)) {
+			if (readl(d->regs + BOOT_SWREQ3) != (s->released | prior))
+				ret = -ESTALE;
+			else
+				ret = authenticate_policy(d);
+			if (ret == -ETIMEDOUT)
+				unsettled = true;
+		}
 		if (ret)
-			goto disable;
-		if (ktime_get_ns() >= until_ns)
+			goto decline;
+		if (ktime_get_ns() >= until_ns ||
+		    (requested == TB_CPU_DDR_PEAK &&
+		     !tb_cpu_ddr_peak_needed(generation, false)))
 			goto out;
 		/* Own the inverse before writing. A failed readback does not
 		 * establish that the write failed to reach the controller.
 		 */
 		cpu_ddr_voted = true;
 	}
-	ret = tb_cpu_ddr_write(d, s, up, &need_high);
-	if (ret) {
-		inverse = up ? tb_cpu_ddr_write(d, s, false, &need_high) : ret;
-		if (need_high) {
-			ret = tb_cpu_ddr_recover(d, m, ret);
-			goto out;
-		}
-		if (inverse) {
-			m->inverse_error = m->inverse_error ?: inverse;
-			poison(d, NULL, inverse, "CPU memory request inverse");
-		} else {
-			cpu_ddr_voted = false;
-		}
-		goto disable;
-	}
+	ret = tb_cpu_ddr_write(d, s, &owned, requested, &need_high, &unsettled);
+	if (ret)
+		goto unwind;
 	cpu_ddr_voted = up;
+	cpu_ddr_peak = requested == TB_CPU_DDR_PEAK;
+	if (prior && up)
+		goto out;
 	if (up) {
 		if (!cpu_ddr_raises++)
 			dev_info(d->dev, "CPU memory request active: level=%#x uV=%u\n",
@@ -225,10 +258,50 @@ static int tb_mm_cpu_vote(u64 generation, u64 until_ns)
 		dev_info(d->dev, "CPU memory request retired on expiry\n");
 	}
 	goto out;
+
+decline:
+	if (!prior && unsettled &&
+	    readl(d->regs + BOOT_SWREQ3) == s->released)
+		goto skip_epoch;
+	if (!prior)
+		goto disable;
+unwind:
+	/* If a promotion fails, retire the entire optional request, even
+	 * if the prior tier was already held. Never stop its expiry worker
+	 * and leave it active. A failed reduction retains its inverse.
+	 */
+	inverse = requested > prior ?
+		tb_cpu_ddr_write(d, s, &owned, 0, &need_high, NULL) : ret;
+	if (need_high) {
+		ret = tb_cpu_ddr_recover(d, m, ret);
+		goto out;
+	}
+	if (!inverse) {
+		cpu_ddr_voted = false;
+		cpu_ddr_peak = false;
+		if (prior)
+			cpu_ddr_expires++;
+		if (unsettled)
+			goto skip_epoch;
+		goto disable;
+	}
+retain:
+	m->inverse_error = m->inverse_error ?: inverse;
+	poison(d, NULL, inverse, "CPU memory request inverse");
 disable:
 	cpu_ddr_error = ret;
 	tb_cpu_ddr_park(0, NULL);
 	dev_err(d->dev, "CPU memory request disabled: error=%d inverse=%d\n", ret, inverse);
+	goto out;
+
+skip_epoch:
+	/* Both observation windows expired. No request was sent, or its
+	 * complete inverse succeeded. Return the failure and leave this
+	 * interval disarmed. Only a fresh checked HIGH/LOW cycle can give
+	 * the observer a new generation. No automatic retry timer. */
+	cpu_ddr_skipped = generation;
+	tb_cpu_ddr_park(0, NULL);
+	dev_warn_ratelimited(d->dev, "CPU memory busy: skipped idle interval error=%d\n", ret);
 out:
 	mutex_unlock(&owner_lock);
 	return ret;
