@@ -222,12 +222,51 @@ static int tb_mm_clock_restore(struct tb_mm_runtime *m)
 	return ret;
 }
 
+/* Read only, with the AP request and its inverse still owned. A moving
+ * shared TARGET or an inconsistent sample can exhaust a polling window.
+ * Keep these distinct from a timeout returned by a PMIC or SCP operation.
+ */
+static __always_inline int tb_mm_rail_observe(struct tb_ddr *d,
+		struct tb_mm_runtime *m, unsigned int opp, unsigned int *phase)
+{
+	u32 level;
+	int ret, sample;
+
+	*phase = 1;
+	udelay(1);
+	ret = readl_poll_timeout(d->regs + TARGET, level, !level, 1, WAIT_US);
+	if (ret)
+		return ret;
+	udelay(1);
+	level = readl(d->regs + CURRENT);
+	if (!level || (level & (level - 1)) || (level & ~GENMASK(23, 0)) ||
+	    k52_ddr_opp[__ffs(level)] > opp ||
+	    scp_k52_vcore_opp[__ffs(level)] > m->profile.vopp[m->step])
+		return -EIO;
+	*phase = 2;
+	ret = read_poll_timeout(sleep_vote_rail, sample, sample != -EAGAIN,
+				1, WAIT_US, false, d, &m->vote,
+				&m->vote.sleep_uv, true);
+	if (ret)
+		return ret;
+	*phase = 3;
+	if (sample)
+		return sample;
+	if (readl(d->regs + BOOT_SWREQ3) != m->vote.released)
+		return -ESTALE;
+	level = m->vote.sleep_level;
+	if (k52_ddr_opp[__ffs(level)] > opp ||
+	    scp_k52_vcore_opp[__ffs(level)] > m->profile.vopp[m->step])
+		return -EIO;
+	*phase = 4;
+	return scp_power_live(d->scp_power);
+}
+
 static int tb_mm_rail_lower(struct tb_ddr *d, struct tb_mm_runtime *m)
 {
 	struct tb_sleep_vote *s = &m->vote;
-	unsigned int ddr_opp = TB_MM_DDR_OPP;
-	u32 level;
-	int i, ret, sample;
+	unsigned int ddr_opp = TB_MM_DDR_OPP, phase;
+	int i, ret;
 
 	lockdep_assert_held(&owner_lock);
 	/* Voltage preparation ran under the original floor, before clock changes. */
@@ -267,22 +306,15 @@ static int tb_mm_rail_lower(struct tb_ddr *d, struct tb_mm_runtime *m)
 	writel(s->released, d->regs + BOOT_SWREQ3);
 	if (readl(d->regs + BOOT_SWREQ3) != s->released)
 		return -EIO;
-	udelay(1);
-	ret = readl_poll_timeout(d->regs + TARGET, level, !level, 1, WAIT_US);
-	if (ret)
-		return ret;
-	udelay(1);
-	level = readl(d->regs + CURRENT);
-	if (!level || (level & (level - 1)) || (level & ~GENMASK(23, 0)) ||
-	    k52_ddr_opp[__ffs(level)] > ddr_opp ||
-	    scp_k52_vcore_opp[__ffs(level)] > m->profile.vopp[m->step])
-		return -EIO;
-	ret = read_poll_timeout(sleep_vote_rail, sample, sample != -EAGAIN,
-		1, WAIT_US, false, d, s, &s->sleep_uv, true);
-	if (!ret)
-		ret = sample;
-	if (!ret)
-		ret = scp_power_live(d->scp_power);
+	ret = tb_mm_rail_observe(d, m, ddr_opp, &phase);
+	if (ret == -ETIMEDOUT && phase <= 2) {
+		/* One more complete observation of the same request. Do not
+		 * replay the voltage, clock, SCP or controller writes. */
+		if (readl(d->regs + BOOT_SWREQ3) != s->released)
+			ret = -ESTALE;
+		else
+			ret = tb_mm_rail_observe(d, m, ddr_opp, &phase);
+	}
 	if (!ret)
 		s->releases++;
 	return ret;
