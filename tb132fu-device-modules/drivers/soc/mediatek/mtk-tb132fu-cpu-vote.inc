@@ -5,7 +5,10 @@
  * Keep the clock and voltage requests, all seven bandwidth slots, SCP
  * ownership and the original LOW and HIGH words unchanged.
  */
-#define TB_CPU_DDR_REQ	((7U - TB_MM_DDR_OPP) << 12)
+/* CPU bursts can use DDR OPP2 at the existing VCORE OPP2 minimum
+ * (MT6893 CURRENT bit 4). Keep the multimedia floor independent. */
+#define TB_CPU_DDR_OPP	2
+#define TB_CPU_DDR_REQ	((7U - TB_CPU_DDR_OPP) << 12)
 
 /* Read only. TARGET describes the shared controller, not just our AP
  * field. A consistent rail sample also spans several independent reads.
@@ -33,7 +36,7 @@ static __always_inline int tb_cpu_ddr_observe(struct tb_ddr *d,
 		return sample;
 	if (readl(d->regs + BOOT_SWREQ3) != word ||
 	    scp_k52_vcore_opp[__ffs(s->sleep_level)] > 2 ||
-	    (up && k52_ddr_opp[__ffs(s->sleep_level)] > TB_MM_DDR_OPP))
+	    (up && k52_ddr_opp[__ffs(s->sleep_level)] > TB_CPU_DDR_OPP))
 		return -EIO;
 	*where = 4;
 	return scp_power_live(d->scp_power);
@@ -186,7 +189,7 @@ static int tb_mm_cpu_vote(u64 generation, u64 until_ns)
 			ret = opp;
 			goto disable;
 		}
-		if (opp <= TB_MM_DDR_OPP)
+		if (opp <= TB_CPU_DDR_OPP)
 			goto out;
 		ret = authenticate_policy(d);
 		if (ret)
