@@ -202,6 +202,16 @@ config MTK_GPU_MT6893_SUPPORT
 	  and set N to disable.
 	  It is additional config to separate platforms.
 
+config TB132FU_GPU_STARTUP
+	bool "Bound the initial GPU frequency scaling delay on TB132FU"
+	depends on ARM64 && OF && MTK_GPU_MT6893_SUPPORT=y
+	depends on MTK_GPU_COMMON_DVFS_SUPPORT=y && MTK_GPUFREQ_V2=y
+	help
+	  On the Lenovo TB132FU, allow normal GPU frequency selection on
+	  the next eligible callback after the initial ten second window.
+	  Time spent suspended does not count. The driver still checks
+	  the board and GPU provider before expiring the initial delay.
+
 config MTK_GPU_MT6895_SUPPORT
 	tristate "Specify Mediatek GPU Platform is mt6895"
 	depends on MTK_GPU_SUPPORT

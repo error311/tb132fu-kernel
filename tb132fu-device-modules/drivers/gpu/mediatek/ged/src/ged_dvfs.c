@@ -6,6 +6,9 @@
 #include <linux/slab.h>
 #include <linux/sched.h>
 #include <linux/module.h>
+#ifdef CONFIG_TB132FU_GPU_STARTUP
+#include <linux/of.h>
+#endif
 
 #if defined(CONFIG_MTK_GPUFREQ_V2)
 #include <ged_gpufreq_v2.h>
@@ -70,6 +73,9 @@ static struct mutex gsVSyncOffsetLock;
 struct mutex gsPolicyLock;
 
 static unsigned int g_iSkipCount;
+#ifdef CONFIG_TB132FU_GPU_STARTUP
+static u64 tb132fu_ged_start_ns;
+#endif
 static int g_dvfs_skip_round;
 
 static unsigned int gpu_power;
@@ -3436,7 +3442,7 @@ static bool ged_dvfs_policy(
 #if IS_ENABLED(CONFIG_MTK_GPU_COMMON_DVFS_SUPPORT) /* ENABLE_COMMON_DVFS */
 static void ged_dvfs_freq_input_boostCB(unsigned int ui32BoostFreqID)
 {
-	if (g_iSkipCount > 0)
+	if (READ_ONCE(g_iSkipCount) > 0)
 		return;
 
 	if (boost_gpu_enable == 0)
@@ -3969,12 +3975,33 @@ void ged_dvfs_run(
 	if (g_dvfs_skip_round > 0)
 		g_dvfs_skip_round--;
 
+#ifdef CONFIG_TB132FU_GPU_STARTUP
+	/*
+	 * The loading timer stops with an idle GPU and its interval can
+	 * change. At the first normal policy callback after the startup
+	 * window, expire any unused count. Leave the actual utilization,
+	 * frame policy, thermal arbitration and power checks in charge.
+	 */
+	if (g_iSkipCount) {
+		/* Pair with successful GED initialization before checking the hooks. */
+		u64 start = smp_load_acquire(&tb132fu_ged_start_ns);
+		u64 now = ktime_get_ns();
+
+		if (start && now >= start &&
+		    now - start >= (u64)MTK_DEFER_DVFS_WORK_MS * NSEC_PER_MSEC &&
+		    READ_ONCE(ged_dvfs_cal_gpu_utilization_ex_fp) &&
+		    READ_ONCE(ged_dvfs_gpu_freq_commit_fp)) {
+			WRITE_ONCE(g_iSkipCount, 0);
+		}
+	}
+#endif
+
 	if (g_iSkipCount > 0) {
 		gpu_power = 0;
 		gpu_loading = 0;
 		gpu_block = 0;
 		gpu_idle = 0;
-		g_iSkipCount -= 1;
+		WRITE_ONCE(g_iSkipCount, g_iSkipCount - 1);
 	} else {
 		spin_lock_irqsave(&gsGpuUtilLock, ui32IRQFlags);
 
@@ -4566,7 +4593,12 @@ GED_ERROR ged_dvfs_system_init(void)
 
 	gpu_util_history_init();
 
-	g_iSkipCount = MTK_DEFER_DVFS_WORK_MS / MTK_DVFS_SWITCH_INTERVAL_MS;
+#ifdef CONFIG_TB132FU_GPU_STARTUP
+	/* An earlier initialization must not age a replacement instance. */
+	smp_store_release(&tb132fu_ged_start_ns, 0);
+#endif
+	WRITE_ONCE(g_iSkipCount,
+		   MTK_DEFER_DVFS_WORK_MS / MTK_DVFS_SWITCH_INTERVAL_MS);
 
 	g_ulvsync_period = get_ns_period_from_fps(60);
 	g_max_core_num = gpufreq_get_core_num();
@@ -4742,11 +4774,23 @@ GED_ERROR ged_dvfs_system_init(void)
 		g_ged_dvfs_commit_top_idx = gpufreq_get_opp_num(TARGET_GPU) - 1;
 	g_ged_dvfs_commit_dual = (g_ged_dvfs_commit_top_idx << 8) | g_ged_dvfs_commit_idx;
 
+#ifdef CONFIG_TB132FU_GPU_STARTUP
+	/* Monotonic time does not consume the startup window in suspend. */
+	if (IS_ENABLED(CONFIG_MTK_GPU_MT6893_SUPPORT) &&
+	    of_machine_is_compatible("lenovo,tb132fu") &&
+	    !g_is_bringup && !g_ged_gpueb_support && !g_async_ratio_support)
+		/* Publish only the initialized instance to ged_dvfs_run(). */
+		smp_store_release(&tb132fu_ged_start_ns, ktime_get_ns());
+#endif
 	return GED_OK;
 }
 
 void ged_dvfs_system_exit(void)
 {
+#ifdef CONFIG_TB132FU_GPU_STARTUP
+	/* Withdraw this instance's timestamp before releasing GED state. */
+	smp_store_release(&tb132fu_ged_start_ns, 0);
+#endif
 	mutex_destroy(&gsDVFSLock);
 	mutex_destroy(&gsPolicyLock);
 	mutex_destroy(&gsVSyncOffsetLock);
