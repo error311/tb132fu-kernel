@@ -103,6 +103,11 @@ enum MTK_FMT_MODIFIER {
 	MTK_FMT_SECURE = 2,
 };
 
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+/* The fitted composer signals premultiplied alpha with this legacy token. */
+#define TB132FU_HWC_PREMULT_MODIFIER 0x0a00000000000001ULL
+#endif
+
 enum MTK_PLANE_PROP {
 	PLANE_PROP_NEXT_BUFF_IDX,	/* 0 */
 	PLANE_PROP_LYE_BLOB_IDX,

@@ -75,12 +75,9 @@ static const u32 formats[] = {
 };
 
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
-/* Exact legacy HWC token observed on XBGR8888, ABGR8888, C8 and YUYV. */
-#define TB132FU_V84_XBGR_MODIFIER 0x0a00000000000001ULL
-
 static const u64 tb132fu_v84_plane_modifiers[] = {
 	DRM_FORMAT_MOD_LINEAR,
-	TB132FU_V84_XBGR_MODIFIER,
+	TB132FU_HWC_PREMULT_MODIFIER,
 	DRM_FORMAT_MOD_INVALID,
 };
 
@@ -90,8 +87,9 @@ static bool tb132fu_v84_format_mod_supported(struct drm_plane *plane,
 	return modifier == DRM_FORMAT_MOD_LINEAR ||
 		((format == DRM_FORMAT_XBGR8888 ||
 		  format == DRM_FORMAT_ABGR8888 ||
+		  format == DRM_FORMAT_ARGB8888 ||
 		  format == DRM_FORMAT_C8 || format == DRM_FORMAT_YUYV) &&
-		 modifier == TB132FU_V84_XBGR_MODIFIER);
+		 modifier == TB132FU_HWC_PREMULT_MODIFIER);
 }
 #endif
 
@@ -273,7 +271,7 @@ static void tb132fu_plane_resolve_legacy_blend(struct mtk_plane_state *state)
 	if (state->tb132fu_legacy_alpha_disabled || !fb ||
 	    !fb->format->has_alpha)
 		state->base.pixel_blend_mode = DRM_MODE_BLEND_PIXEL_NONE;
-	else if (fb->modifier == 0x0a00000000000001ULL)
+	else if (fb->modifier == TB132FU_HWC_PREMULT_MODIFIER)
 		state->base.pixel_blend_mode = DRM_MODE_BLEND_PREMULTI;
 	else
 		state->base.pixel_blend_mode = DRM_MODE_BLEND_COVERAGE;

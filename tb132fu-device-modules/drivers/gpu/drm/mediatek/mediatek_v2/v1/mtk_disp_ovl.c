@@ -3022,7 +3022,7 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 			 */
 			if (!state->tb132fu_legacy_alpha_disabled &&
 			    pixel_blend_mode == DRM_MODE_BLEND_PIXEL_NONE &&
-			    pending->modifier == 0x0a00000000000001ULL)
+			    pending->modifier == TB132FU_HWC_PREMULT_MODIFIER)
 				pixel_blend_mode = DRM_MODE_BLEND_PREMULTI;
 #endif
 			DDPINFO("Blending:real alpha exist X mode(%x)\n", fmt);
@@ -3036,6 +3036,13 @@ static void mtk_ovl_layer_config(struct mtk_ddp_comp *comp, unsigned int idx,
 
 	con = ovl_fmt_convert(ovl, fmt, modifier,
 			pending->prop_val[PLANE_PROP_COMPRESS]);
+#if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
+	/* Match MT6893's K52 channel order for this premultiplied ARGB path. */
+	if (fmt == DRM_FORMAT_ARGB8888 &&
+	    pending->modifier == TB132FU_HWC_PREMULT_MODIFIER &&
+	    (modifier & MTK_FMT_PREMULTIPLIED))
+		con |= OVL_CON_BYTE_SWAP | OVL_CON_RGB_SWAP;
+#endif
 	con |= (alpha_con << 8) | alpha;
 #if IS_ENABLED(CONFIG_MTK_TB132FU_DRM_V1_COHORT)
 	TB132FU_ALPHA_BOOT_MARK("ovl-blend-selected",
