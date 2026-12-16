@@ -42,10 +42,13 @@ static inline bool tb_stall_sample(struct tb_stall_window *w, u64 gen,
 	w->count = count;
 	w->enabled = enabled;
 	w->running = running;
-	/* Two 250 Hz ticks of substantial waiting. Renew at a lower rate to
-	 * allow for the stall time saved by a successful transition.
+	/* A task alternating between DRAM and cache can still spend much of
+	 * each sample waiting. Admit the middle tier after two samples at
+	 * one stall cycle per four ns. Keep the same 2/3 renewal ratio so
+	 * the reduction in latency doesn't immediately cancel the request.
+	 * Intense demand is qualified independently below.
 	 */
-	if (!valid || delta < (w->hits == 2 ? dt / 2 : dt - dt / 4))
+	if (!valid || delta < (w->hits == 2 ? dt / 6 : dt / 4))
 		w->hits = 0;
 	else if (w->hits < 2)
 		w->hits++;
