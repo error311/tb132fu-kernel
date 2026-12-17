@@ -1093,11 +1093,29 @@ static int i2c_hid_fetch_hid_descriptor(struct i2c_hid *ihid)
 		ihid->hdesc =
 			*i2c_hid_get_dmi_i2c_hid_desc_override(client->name);
 	} else {
+		unsigned int attempt;
+
 		i2c_hid_dbg(ihid, "Fetching the HID descriptor\n");
-		error = i2c_hid_read_register(ihid,
-					      ihid->wHIDDescRegister,
-					      &ihid->hdesc,
-					      sizeof(ihid->hdesc));
+		/*
+		 * The fitted TB132FU keyboard sometimes reports version 0xffff
+		 * at boot. Its HID IDs are unavailable until this read succeeds.
+		 * Use Lenovo's retry budget for that reply only.
+		 */
+		for (attempt = 0; attempt < 3; attempt++) {
+			if (attempt) {
+				dev_warn(&client->dev,
+					 "keyboard HID descriptor version 0xffff on read %u, retrying\n",
+					 attempt);
+				usleep_range(15000, 16000);
+			}
+
+			error = i2c_hid_read_register(ihid, ihid->wHIDDescRegister,
+						      hdesc, sizeof(*hdesc));
+			if (error || hdesc->bcdVersion != cpu_to_le16(0xffff) ||
+			    !ihid->tb132fu_accessory || client->addr != 0x60 ||
+			    ihid->wHIDDescRegister != cpu_to_le16(1))
+				break;
+		}
 		if (error) {
 			dev_err(&ihid->client->dev,
 				"failed to fetch HID descriptor: %d\n",
