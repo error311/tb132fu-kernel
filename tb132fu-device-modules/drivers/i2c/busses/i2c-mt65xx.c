@@ -2006,8 +2006,8 @@ static bool tb132fu_i2c_error_ready(struct mtk_i2c *i2c)
 
 /* K52 leaves a completed multi-channel NACK alone after clearing the FIFO.
  * Resetting/kicking shared arbitration here can strand the following HID
- * wake retry. Only the fitted AP FIFO path with this exact completed status
- * uses that inverse; DMA and serious/incomplete failures keep their reset.
+ * wake retry. Keep the FIFO case distinct from the checked touchpad DMA
+ * release below. Other DMA and serious/incomplete failures keep their reset.
  */
 static bool tb132fu_i2c_completed_fifo_nack(struct mtk_i2c *i2c, bool is_dma)
 {
@@ -2019,6 +2019,81 @@ static bool tb132fu_i2c_completed_fifo_nack(struct mtk_i2c *i2c, bool is_dma)
 	       i2c->ch_offset_i2c == i2c->i2c_offset_ap &&
 	       (status & I2C_TRANSAC_COMP) && (status & nack) &&
 	       !(status & ~(I2C_TRANSAC_COMP | nack));
+}
+
+/*
+ * K52 masks early NACK notification on the AP channel, waits for completion
+ * and clears the FIFO before inspecting the channel again. Extend that
+ * sequence only to the fitted touchpad's 11-byte HID feature writes.
+ */
+static bool tb132fu_pad_write(struct mtk_i2c *i2c, const struct i2c_msg *msg,
+			      bool dma, bool polling, int num, int left)
+{
+	struct device_node *pad;
+	bool fitted;
+	u32 reg;
+
+	if (!i2c->tb132fu_k52_io || !dma || polling || num != 1 || left ||
+	    i2c->auto_restart || i2c->ignore_restart_irq ||
+	    i2c->op != I2C_MASTER_WR ||
+	    i2c->ch_offset_i2c != I2C_OFFSET_AP ||
+	    i2c->ch_offset_i2c != i2c->i2c_offset_ap ||
+	    i2c->ch_offset_dma || i2c->speed_hz != I2C_MAX_FAST_MODE_FREQ ||
+	    msg->addr != 0x61 || msg->len != 11 || msg->flags != I2C_M_DMA_SAFE ||
+	    READ_ONCE(i2c->tb132fu_dma_quarantined))
+		return false;
+
+	pad = of_find_node_by_path("/i2c9@11CB1000/keyboard@61");
+	fitted = pad && pad->parent == i2c->dev->of_node &&
+		 of_device_is_available(pad) &&
+		 of_device_is_compatible(pad, "hid-over-i2c") &&
+		 !of_property_read_u32(pad, "reg", &reg) && reg == msg->addr;
+	of_node_put(pad);
+	return fitted;
+}
+
+/*
+ * The completed NACK can still show START=3 before the multi-channel FIFO
+ * clear. Require the DMA engine to be off and the interrupt retired first.
+ * Check the AP channel after the clear. Only the arbitration bit may remain,
+ * as on completed FIFO NACKs. Do not acknowledge or restart arbitration
+ * here. The caller still reports the NACK and independently checks DMA
+ * retirement before releasing any mapping.
+ */
+static bool tb132fu_pad_completed_nack(struct mtk_i2c *i2c, bool pad_write)
+{
+	u32 start, enable, pending, post, fifo;
+	bool released;
+
+	if (!pad_write || !READ_ONCE(i2c->tb132fu_fifo_comp_only) ||
+	    !READ_ONCE(i2c->tb132fu_retiring) ||
+	    READ_ONCE(i2c->tb132fu_dma_quarantined) ||
+	    i2c->irq_stat != (I2C_ACKERR | I2C_TRANSAC_COMP))
+		return false;
+
+	start = mtk_i2c_read(i2c, OFFSET_START);
+	enable = readl(i2c->pdmabase + OFFSET_EN);
+	pending = mtk_i2c_read(i2c, OFFSET_INTR_STAT);
+	if (enable || pending ||
+	    (start && start != I2C_RESUME_ARBIT &&
+	     start != (I2C_RESUME_ARBIT | I2C_TRANSAC_START))) {
+		dev_info_ratelimited(i2c->dev,
+				     "touchpad DMA reset start=%#x enable=%#x pending=%#x\n",
+				     start, enable, pending);
+		return false;
+	}
+
+	mtk_i2c_write(i2c, I2C_FIFO_ADDR_CLR_MCH | I2C_FIFO_ADDR_CLR,
+		      OFFSET_FIFO_ADDR_CLR);
+	post = mtk_i2c_read(i2c, OFFSET_START);
+	fifo = mtk_i2c_read(i2c, OFFSET_FIFO_STAT);
+	enable = readl(i2c->pdmabase + OFFSET_EN);
+	pending = mtk_i2c_read(i2c, OFFSET_INTR_STAT);
+	released = !(post & ~I2C_RESUME_ARBIT) && !fifo && !enable && !pending;
+	dev_info_ratelimited(i2c->dev,
+			     "touchpad DMA clear start=%#x post=%#x fifo=%#x enable=%#x pending=%#x released=%u\n",
+			     start, post, fifo, enable, pending, (unsigned int)released);
+	return released;
 }
 
 /* Fitted DMA owns its backing even when the caller supplied DMA_SAFE memory.
@@ -2118,6 +2193,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 	u32 intr_statb;
 	u32 intr_stat_reg_chn;
 	bool poll_en = false;
+	bool pad_write;
 	u64 cur_time = 0;
 
 	i2c->irq_stat = 0;
@@ -2433,6 +2509,13 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 		if (left_num >= 1)
 			start_reg |= I2C_RS_MUL_CNFG;
 	}
+	/* Select the DMA completion policy only after mapping succeeded.
+	 * Interrupts on the fitted channel are still masked here.
+	 */
+	pad_write = tb132fu_pad_write(i2c, msgs, isDMA, poll_en, num, left_num);
+	if (pad_write)
+		WRITE_ONCE(i2c->tb132fu_fifo_comp_only, true);
+
 	/* flush before sending i2c start */
 	mb();
 	if ((i2c->ch_offset_i2c == i2c->i2c_offset_scp) &&
@@ -2608,7 +2691,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
 					 READ_ONCE(i2c->tb132fu_first_irq), i2c->irq_stat,
 					 programmed_irq_mask, post_start, post_fifo, post_debug);
 			}
-		} else {
+		} else if (!tb132fu_pad_completed_nack(i2c, pad_write)) {
 			mtk_i2c_init_hw(i2c);
 			if (i2c->ch_offset_i2c)
 				mtk_i2c_write_shadow(i2c, I2C_RESUME_ARBIT, OFFSET_START);
