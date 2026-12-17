@@ -593,8 +593,31 @@ static int i2c_hid_set_power_command(struct i2c_hid *ihid, int power_state)
 	return i2c_hid_xfer(ihid, ihid->cmdbuf, length, NULL, 0);
 }
 
-static int i2c_hid_set_power(struct i2c_hid *ihid, int power_state)
+/* Both wake-capable folio endpoints can NACK their first power-on after
+ * system sleep. They share the board resources, but either bus can go
+ * first. Match the fitted clients and keep cold startup and resets separate.
+ */
+static __always_inline bool tb132fu_folio_resume(struct i2c_hid *ihid)
 {
+	const struct hid_device *hid = ihid->hid;
+
+	if (!ihid->tb132fu_accessory || ihid->is_panel_follower ||
+	    !hid || ihid->hdesc.wCommandRegister != cpu_to_le16(5) ||
+	    !device_may_wakeup(&ihid->client->dev))
+		return false;
+
+	return (ihid->client->addr == 0x60 && ihid->tb132fu_keyboard &&
+		hid->vendor == 0x17ef && hid->product == 0x613d) ||
+	       (ihid->client->addr == 0x61 &&
+		hid->vendor == 0x04f3 && hid->product == 0x31a8);
+}
+
+static __always_inline int i2c_hid_power_request(struct i2c_hid *ihid,
+						 int power_state, bool resume)
+{
+	static const char failure[] = "failed to change power setting.\n";
+	bool folio = resume && power_state == I2C_HID_PWR_ON &&
+		     tb132fu_folio_resume(ihid);
 	int ret;
 
 	i2c_hid_dbg(ihid, "%s\n", __func__);
@@ -608,13 +631,18 @@ static int i2c_hid_set_power(struct i2c_hid *ihid, int power_state)
 	 */
 	ret = i2c_hid_set_power_command(ihid, power_state);
 	if (ret && power_state == I2C_HID_PWR_ON) {
-		usleep_range(400, 500);
+		/* The usual 400 us is too early for a sleeping folio MCU. */
+		if (folio && ret == -EREMOTEIO)
+			usleep_range(6500, 7000);
+		else {
+			folio = false;
+			usleep_range(400, 500);
+		}
 		ret = i2c_hid_set_power_command(ihid, I2C_HID_PWR_ON);
 	}
 
 	if (ret)
-		dev_err(&ihid->client->dev,
-			"failed to change power setting.\n");
+		dev_err(&ihid->client->dev, failure);
 
 	/*
 	 * The HID over I2C specification states that if a DEVICE needs time
@@ -625,10 +653,20 @@ static int i2c_hid_set_power(struct i2c_hid *ihid, int power_state)
 	 * PWR_ON requests. Testing has confirmed that several devices
 	 * will not work properly without a delay after a PWR_ON request.
 	 */
-	if (!ret && power_state == I2C_HID_PWR_ON)
-		msleep(60);
+	if (!ret && power_state == I2C_HID_PWR_ON) {
+		/* A retained, already enumerated folio needs no RESET here. */
+		if (folio)
+			usleep_range(1000, 1500);
+		else
+			msleep(60);
+	}
 
 	return ret;
+}
+
+static __always_inline int i2c_hid_set_power(struct i2c_hid *ihid, int power_state)
+{
+	return i2c_hid_power_request(ihid, power_state, false);
 }
 
 static int i2c_hid_start_hwreset(struct i2c_hid *ihid)
@@ -1244,7 +1282,7 @@ static int i2c_hid_core_resume(struct i2c_hid *ihid)
 			ret = i2c_hid_finish_hwreset(ihid);
 		mutex_unlock(&ihid->reset_lock);
 	} else {
-		ret = i2c_hid_set_power(ihid, I2C_HID_PWR_ON);
+		ret = i2c_hid_power_request(ihid, I2C_HID_PWR_ON, true);
 	}
 
 	if (ret) {
