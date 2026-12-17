@@ -16,4 +16,5 @@ obj-$(CONFIG_I2C_HID_OF_GOODIX)			+= i2c-hid-of-goodix.o
 # Fixed-board GPIO ownership is builtin and shared with the fitted pen charger.
 ifeq ($(CONFIG_I2C_HID_OF),y)
 obj-y += tb132fu-accessory.o
+CFLAGS_i2c-hid-core.o += -I$(srctree)/tb132fu-device-modules/drivers/gpu/drm/mediatek/mediatek_v2
 endif

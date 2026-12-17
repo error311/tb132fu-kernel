@@ -9,6 +9,10 @@
 
 static BLOCKING_NOTIFIER_HEAD(disp_notifier_list);
 static int primary_blank_state = -EAGAIN;
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_V2) && IS_BUILTIN(CONFIG_I2C_HID_OF)
+DEFINE_SPINLOCK(tb132fu_screen_lock);
+struct work_struct *tb132fu_screen_work;
+#endif
 
 int mtk_disp_notifier_blank_state(void)
 {
@@ -42,8 +46,17 @@ int mtk_disp_notifier_call_chain(unsigned long val, void *v)
 	if (v && ((val == MTK_DISP_EARLY_EVENT_BLANK &&
 		*(int *)v == MTK_DISP_BLANK_POWERDOWN) ||
 	    (val == MTK_DISP_EVENT_BLANK &&
-		*(int *)v == MTK_DISP_BLANK_UNBLANK)))
+		*(int *)v == MTK_DISP_BLANK_UNBLANK))) {
 		WRITE_ONCE(primary_blank_state, *(int *)v);
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_V2) && IS_BUILTIN(CONFIG_I2C_HID_OF)
+		/* Serialize publication with withdrawal before HID suspend
+		 * and removal. All bus activity remains in the HID worker.
+		 */
+		guard(spinlock_irqsave)(&tb132fu_screen_lock);
+		if (tb132fu_screen_work)
+			schedule_work(tb132fu_screen_work);
+#endif
+	}
 	return blocking_notifier_call_chain(&disp_notifier_list, val, v);
 }
 EXPORT_SYMBOL_GPL(mtk_disp_notifier_call_chain);

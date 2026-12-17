@@ -44,6 +44,9 @@
 
 #include "../hid-ids.h"
 #include "i2c-hid.h"
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_V2) && IS_BUILTIN(CONFIG_I2C_HID_OF)
+#include "mtk_disp_notify.h"
+#endif
 
 /* quirks to control the device */
 #define I2C_HID_QUIRK_NO_IRQ_AFTER_RESET	BIT(0)
@@ -67,6 +70,7 @@
 /* flags */
 #define I2C_HID_STARTED		0
 #define I2C_HID_RESET_PENDING	1
+#define TB132FU_SCREEN_PENDING	2
 
 #define I2C_HID_PWR_ON		0x00
 #define I2C_HID_PWR_SLEEP	0x01
@@ -169,6 +173,128 @@ static void tb132fu_hid_io_fault(struct i2c_hid *ihid, int error)
  }
 }
 
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_V2) && IS_BUILTIN(CONFIG_I2C_HID_OF)
+/* Private display-report comparison. Only the fitted keyboard has this
+ * connection worker. Withdraw the display source before cancel_work_sync().
+ * The notifier only schedules work. It never touches the bus or PM state.
+ */
+static __always_inline void tb132fu_screen_listen(struct i2c_hid *ihid, bool enable)
+{
+	struct work_struct *work = &ihid->tb132fu_connection_work;
+
+	if (!ihid->tb132fu_accessory || !ihid->tb132fu_keyboard ||
+	    ihid->is_panel_follower || ihid->client->addr != 0x60)
+		return;
+	spin_lock(&tb132fu_screen_lock);
+	if (enable && !tb132fu_screen_work)
+		tb132fu_screen_work = work;
+	else if (!enable && tb132fu_screen_work == work)
+		tb132fu_screen_work = NULL;
+	spin_unlock(&tb132fu_screen_lock);
+}
+
+static __always_inline bool tb132fu_screen_link(struct i2c_hid *ihid)
+{
+	unsigned long flags;
+	bool ready;
+
+	spin_lock_irqsave(&ihid->tb132fu_connection_lock, flags);
+	ready = ihid->tb132fu_input_ready && ihid->tb132fu_connected &&
+		!ihid->tb132fu_connection_report_required;
+	spin_unlock_irqrestore(&ihid->tb132fu_connection_lock, flags);
+	return ready && !READ_ONCE(ihid->tb132fu_first_error) &&
+		!READ_ONCE(ihid->tb132fu_irq_disabled);
+}
+
+/* The fitted CN and ROW output reports use literal selector 7 even though
+ * the HID descriptor's ordinary data register is 6. Use the existing
+ * command buffer and serialization. Keep this separate from SET_POWER.
+ */
+static __always_inline int tb132fu_screen_xfer(struct i2c_hid *ihid, bool on)
+{
+	static const char tx_fmt[] = "folio-display tx=%*phN rc=%d\n";
+	int state = on ? MTK_DISP_BLANK_UNBLANK : MTK_DISP_BLANK_POWERDOWN;
+	u8 *cmd;
+	int ret;
+
+	guard(mutex)(&ihid->reset_lock);
+	guard(mutex)(&ihid->cmd_lock);
+	if (!ihid->hid->driver || !ihid->cmdbuf || ihid->bufsize < 10 ||
+	    test_bit(I2C_HID_RESET_PENDING, &ihid->flags) ||
+	    !tb132fu_screen_link(ihid))
+		return -ENODEV;
+	if (mtk_disp_notifier_blank_state() != state)
+		return -EAGAIN;
+
+	cmd = ihid->cmdbuf;
+	put_unaligned_le16(5, cmd);
+	cmd[2] = 0x22;
+	cmd[3] = I2C_HID_OPCODE_SET_REPORT;
+	put_unaligned_le16(7, cmd + 4);
+	put_unaligned_le16(4, cmd + 6);
+	cmd[8] = on;
+	cmd[9] = 5;
+	if (READ_ONCE(ihid->tb132fu_first_error))
+		return READ_ONCE(ihid->tb132fu_first_error);
+
+	/* A failed transfer may still have reached the controller. */
+	if (!on)
+		set_bit(TB132FU_SCREEN_PENDING, &ihid->flags);
+	ret = i2c_master_send_dmasafe(ihid->client, cmd, 10);
+	if (ret >= 0)
+		ret = ret == 10 ? 0 : -EIO;
+	if (on && !ret)
+		clear_bit(TB132FU_SCREEN_PENDING, &ihid->flags);
+	dev_info(&ihid->client->dev, tx_fmt, 10, cmd, ret);
+	return ret;
+}
+
+static __always_inline void tb132fu_screen_sync(struct i2c_hid *ihid)
+{
+	static const char err_fmt[] = "folio-display on=%d rc=%d\n";
+	int blank, ret, i;
+	bool on;
+
+	if (!ihid->tb132fu_keyboard || !ihid->tb132fu_accessory ||
+	    ihid->is_panel_follower || ihid->client->addr != 0x60 ||
+	    ihid->hid->vendor != 0x17ef || ihid->hid->product != 0x613d ||
+	    ihid->hdesc.wCommandRegister != cpu_to_le16(5) ||
+	    ihid->hdesc.wDataRegister != cpu_to_le16(6) ||
+	    ihid->hdesc.wVersionID != cpu_to_le16(1))
+		return;
+	blank = mtk_disp_notifier_blank_state();
+	if (blank != MTK_DISP_BLANK_UNBLANK && blank != MTK_DISP_BLANK_POWERDOWN)
+		return;
+	on = blank == MTK_DISP_BLANK_UNBLANK;
+	if (on != test_bit(TB132FU_SCREEN_PENDING, &ihid->flags))
+		return;
+
+	/* One OFF per blank. Retry ON only after a NACK or lock contention.
+	 * No hold over suspend, no polling and no traffic on dark resumes.
+	 */
+	for (i = 0; i < 5; i++) {
+		if (i)
+			msleep(50);
+		if (mtk_disp_notifier_blank_state() != blank ||
+		    !tb132fu_screen_link(ihid))
+			return;
+		ret = -EBUSY;
+		if (device_trylock(&ihid->hid->dev)) {
+			ret = tb132fu_screen_xfer(ihid, on);
+			device_unlock(&ihid->hid->dev);
+		}
+		if (!ret || ret == -EAGAIN)
+			return;
+		if (!on || (ret != -EBUSY && ret != -EREMOTEIO))
+			break;
+	}
+	dev_err(&ihid->client->dev, err_fmt, on, ret);
+}
+#else
+static inline void tb132fu_screen_listen(struct i2c_hid *ihid, bool enable) {}
+static inline void tb132fu_screen_sync(struct i2c_hid *ihid) {}
+#endif
+
 /* K52 report0x06 gives physical pogo attachment. Keep hidraw alive while
  * retiring only input endpoints, and serialize list changes against HID input
  * reports and HID driver removal using the native driver_input_lock.
@@ -214,9 +340,11 @@ static void tb132fu_keyboard_connection_work(struct work_struct *work)
 	}
 unlock:
 	up(&hid->driver_input_lock);
+	if (allowed && connected && ihid->tb132fu_input_registered)
+		tb132fu_screen_sync(ihid);
 }
 
-static void tb132fu_keyboard_quiesce(struct i2c_hid *ihid)
+static __always_inline void tb132fu_keyboard_quiesce(struct i2c_hid *ihid)
 {
 	unsigned long flags;
 
@@ -224,12 +352,13 @@ static void tb132fu_keyboard_quiesce(struct i2c_hid *ihid)
 		return;
 	spin_lock_irqsave(&ihid->tb132fu_connection_lock, flags);
 	ihid->tb132fu_input_ready = false;
+	tb132fu_screen_listen(ihid, false);
 	spin_unlock_irqrestore(&ihid->tb132fu_connection_lock, flags);
 	synchronize_irq(ihid->client->irq);
 	cancel_work_sync(&ihid->tb132fu_connection_work);
 }
 
-static void tb132fu_keyboard_ready(struct i2c_hid *ihid)
+static __always_inline void tb132fu_keyboard_ready(struct i2c_hid *ihid)
 {
 	unsigned long flags;
 
@@ -238,6 +367,7 @@ static void tb132fu_keyboard_ready(struct i2c_hid *ihid)
 	spin_lock_irqsave(&ihid->tb132fu_connection_lock, flags);
 	if (!READ_ONCE(ihid->tb132fu_first_error)) {
 		ihid->tb132fu_input_ready = true;
+		tb132fu_screen_listen(ihid, true);
 		schedule_work(&ihid->tb132fu_connection_work);
 	}
 	spin_unlock_irqrestore(&ihid->tb132fu_connection_lock, flags);

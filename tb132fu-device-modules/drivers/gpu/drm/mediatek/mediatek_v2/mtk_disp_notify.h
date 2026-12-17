@@ -11,6 +11,15 @@
 #include <linux/list.h>
 #include <linux/notifier.h>
 
+#if IS_BUILTIN(CONFIG_DRM_MEDIATEK_V2) && IS_BUILTIN(CONFIG_I2C_HID_OF)
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+
+/* Private built-in keyboard test. Only the connection worker is published. */
+extern spinlock_t tb132fu_screen_lock;
+extern struct work_struct *tb132fu_screen_work;
+#endif
+
 /* A hardware display blank change occurred */
 #define MTK_DISP_EARLY_EVENT_BLANK	0x00
 #define MTK_DISP_EVENT_BLANK		0x01
