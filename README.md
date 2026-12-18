@@ -1,7 +1,7 @@
-# Pure Pixel 17.2 R13 (K7) for Lenovo TB132FU
+# Pure Pixel 17.2 R14 (K8) for Lenovo TB132FU
 
 This branch contains the Linux 6.12 kernel shared by Android and the Arch
-Linux preview on the Lenovo Tab P11 Pro Gen 2. The R13/K7 kernel is based on
+Linux ARM desktop on the Lenovo Tab P11 Pro Gen 2. The R14/K8 kernel is based on
 [Linux 6.12.119](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tag/?h=v6.12.119)
 at `e2e4b92c2b2a3ae78423cb343951cb5d2241b405`.
 
@@ -15,24 +15,23 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 ## Release information
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
-for release announcements and installation instructions. The R13/K7 source
-snapshot is tagged [purepixel17-r13-k7](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r13-k7).
+for release announcements and installation instructions. The R14/K8 source
+snapshot is tagged [purepixel17-r14-k8](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8).
 
-## Changes in K7
+## Changes in K8
 
-K7 improves PPS charge retention, fixed USB Power Delivery selection and
-USB reconnect behavior. The first charge-pump safety check can briefly
-interrupt input power. Charging rates still depend on the source, cable,
-dock, battery level and tablet load.
+K8 requests more memory bandwidth for demanding CPU workloads, releases
+the request as demand falls and checks for a late controller response
+before reporting a timeout. GPU frequency scaling now uses elapsed time to
+limit the startup delay. The display handles premultiplied ARGB8888 layers.
 
-The video changes cover decoder scheduling, early stream shutdown, playback
-after switching apps, and encoder resume for screen casting. Closing a
-decoder now allows an admitted job to finish and checks deferred buffer
-release before completing shutdown. Multiple active videos can still stutter.
+The pogo keyboard can retry an invalid startup reply and receives screen
+state changes. The touchpad driver verifies transfer completion and gives
+the touchpad more time to respond on resume.
 
-The display changes add SDR color-management options and separate Vibrant
-controls for SDR and HDR. The external display path also improves audio
-handover when connecting or reconnecting HDMI.
+The common release string is `6.12.119-tb132fu-K8`. Use
+`tb132fu/configs/purepixel.config` for this version. The historical K1
+configuration remains available for older branches.
 
 ## External Wi-Fi driver
 
@@ -50,10 +49,11 @@ git apply /path/to/gen4m-p2p-scan.patch
 
 Build the module against the exact common kernel. The Android device tree
 records the expected radio module hashes in its loader configuration.
+Use the user build variant for the R14 external connectivity modules.
 
 ## Branch history
 
-`purepixel17-tb132fu-r13` is the current source branch. R8 through R13 extend the
+`purepixel17-tb132fu-r14` is the current source branch. R8 through R14 extend the
 kernel history preserved in `tb132fu-6.12.y`.
 
 `tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
@@ -69,24 +69,53 @@ redistribution provenance.
 
 ## Build the kernel
 
-Use the AOSP Clang r536225 toolchain, its LLVM tools, and compatible Rust and
-bindgen tools on PATH. Install the host build dependencies and run these
-commands from the source root.
+Start with a clean checkout on an x86-64 Linux host. Install Git, GNU
+Make, a host C toolchain, bc, flex, bison, Perl, Python 3, OpenSSL with
+development headers, libelf, zlib, cpio and the usual archive utilities.
+
+These are the AOSP prebuilts used for K8. Check each one out at its listed
+revision in a separate directory below a common toolchain directory.
+Choose that directory for `TOOLS` below. The host sysroot is listed for
+builders who also want to reproduce the Android build host setup.
+
+| Directory | AOSP repository | Revision |
+| --- | --- | --- |
+| aosp-clang | [Clang](https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/) | `2d4dcbff7cb42f360f368bacf51cfe711fd1cb0f` |
+| aosp-rust | [Rust](https://android.googlesource.com/platform/prebuilts/rust/) | `5c78b1e636b2bf68d46a6980437590fddca64147` |
+| clang-tools | [Clang tools](https://android.googlesource.com/platform/prebuilts/clang-tools/) | `c03d5bc912878cdcbdc38fcb003e94116b978956` |
+| kernel-build-tools | [Kernel build tools](https://android.googlesource.com/kernel/prebuilts/build-tools/) | `811c6e2938d53b3c318d7635b03931601a68c765` |
+| host-sysroot | [Host sysroot](https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8/) | `81777ac458f7a91041c810dff65d1cdf3f41d790` |
+
+Use Clang r536225, Rust 1.82.0, bindgen 0.69.5 and pahole 1.25. Run the
+following commands from the kernel source root. Set `TOOLS` to the
+absolute path of your toolchain directory first. The Mali makefiles
+require an absolute source path when the output directory is inside the
+checkout. `KBUILD_ABS_SRCTREE=1` handles that case.
 
 ```sh
 mkdir -p out
-cp tb132fu/configs/r7-k1.config out/.config
+cp tb132fu/configs/purepixel.config out/.config
+export PATH="$TOOLS/aosp-clang/clang-r536225/bin:$TOOLS/aosp-rust/linux-x86/1.82.0/bin:$TOOLS/clang-tools/linux-x86/bin:$TOOLS/kernel-build-tools/linux-x86/bin:$PATH"
+export LIBCLANG_PATH="$TOOLS/aosp-clang/clang-r536225/lib"
+export RUST_LIB_SRC="$TOOLS/aosp-rust/linux-x86/1.82.0/lib/rustlib/src/rust/library"
 export KCONFIG_EXT_PREFIX=tb132fu-device-modules/
 export KCFLAGS=-D__ANDROID_COMMON_KERNEL__
+export KBUILD_ABS_SRCTREE=1
+export KBUILD_BUILD_USER=tb132fu-arch
+export KBUILD_BUILD_HOST=arch-isolated-host
+export KBUILD_BUILD_VERSION=1
 export LOCALVERSION=
+export KBUILD_BUILD_TIMESTAMP='Fri Dec 18 00:00:00 UTC 2026'
 make ARCH=arm64 LLVM=1 LLVM_IAS=1 O="$PWD/out" olddefconfig
 make ARCH=arm64 LLVM=1 LLVM_IAS=1 O="$PWD/out" Image.gz modules
 ```
 
-Keep kernel modules paired with the image and configuration used to build
-them. Prepared Android images require the device build, the fitted Lenovo
-device-tree inputs, and the appropriate locally obtained firmware. The kernel
-configuration refers to a local module-signing key path.
+Check `out/include/config/kernel.release` for `6.12.119-tb132fu-K8`.
+The compressed kernel is `out/arch/arm64/boot/Image.gz`. A new module
+certificate changes the binary hash. Keep your modules paired with the
+kernel that built them. The separate connectivity drivers, Android
+device tree, Lenovo device tree inputs and locally obtained firmware
+are needed to assemble a complete tablet installation.
 
 ## Module signing for local builds
 
@@ -113,9 +142,9 @@ package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin
 
 ## Related projects
 
-- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r13-k7)
-- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r13-k7)
-- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r13-k7)
+- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r14-k8)
+- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8)
+- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r14-k8)
 - [R6/K52 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for kernel changes.
