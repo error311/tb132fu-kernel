@@ -16,9 +16,14 @@ Lenovo Tab P11 Pro Gen 2 (TB132FU), including the **CN (PRC)** and **ROW** varia
 
 See the [Pure Pixel XDA thread](https://xdaforums.com/t/rom-17-tb132fu-pure-pixel-17-r6-cp2a-260605-016.4798867/)
 for release announcements and installation instructions. The R14/K8 source
-snapshot is tagged [purepixel17-r14-k8](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8).
+snapshot is tagged [purepixel17-r14-k8-rev2](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8-rev2).
 
 ## Changes in K8
+
+Revision 2 fixes two video playback problems. Switching between live
+VP9 streams could leave the player showing a single frame while audio
+continued. Closing picture-in-picture could also stall the Android
+interface when the display driver rejected a 10-bit layer.
 
 K8 requests more memory bandwidth for demanding CPU workloads, releases
 the request as demand falls and checks for a late controller response
@@ -53,7 +58,7 @@ Use the user build variant for the R14 external connectivity modules.
 
 ## Branch history
 
-`purepixel17-tb132fu-r14` is the current source branch. R8 through R14 extend the
+`purepixel17-tb132fu-r14-rev2` is the current source branch. R8 through R14 extend the
 kernel history preserved in `tb132fu-6.12.y`.
 
 `tb132fu-6.12-bringup` ends at the reconstructed R514 assembly. That commit
@@ -105,7 +110,7 @@ export KBUILD_BUILD_USER=tb132fu-arch
 export KBUILD_BUILD_HOST=arch-isolated-host
 export KBUILD_BUILD_VERSION=1
 export LOCALVERSION=
-export KBUILD_BUILD_TIMESTAMP='Fri Dec 18 00:00:00 UTC 2026'
+export KBUILD_BUILD_TIMESTAMP='Sat Dec 19 00:00:00 UTC 2026'
 make ARCH=arm64 LLVM=1 LLVM_IAS=1 O="$PWD/out" olddefconfig
 make ARCH=arm64 LLVM=1 LLVM_IAS=1 O="$PWD/out" Image.gz modules
 ```
@@ -142,9 +147,9 @@ package signing. [Linux module-signing guide](https://docs.kernel.org/6.12/admin
 
 ## Related projects
 
-- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r14-k8)
-- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8)
-- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r14-k8)
+- [Native Arch Linux integration](https://github.com/error311/tb132fu-arch/tree/purepixel17-r14-k8-rev2)
+- [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8-rev2)
+- [Android platform integration](https://github.com/error311/purepixel17-tb132fu-platform/tree/purepixel17-r14-k8-rev2)
 - [R6/K52 kernel branch](https://github.com/error311/tb132fu-kernel/tree/tb132fu-purepixel17-r6-k52)
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for kernel changes.
