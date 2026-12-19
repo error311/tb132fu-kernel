@@ -260,9 +260,11 @@ static bool tb_vdec_can_replace_capture(struct tb132fu_vdec_buffer_owner *o)
  const struct mtk_video_fmt *source = ctx->q_data[MTK_Q_DATA_SRC].fmt;
 
  lockdep_assert_held(&ctx->native_buffer_owner_lock);
- /* The old frame was already delivered and this slot is being queued
-  * again. Its DPB reference remains tied to the old native maps. */
- return source && source->fourcc == V4L2_PIX_FMT_AV1 &&
+ /* VP9 and AV1 can retain an already displayed reference across a
+  * surface change. Stage the new image separately. The old maps stay
+  * with the reference until FREE and checked backend retirement. */
+ return source && (source->fourcc == V4L2_PIX_FMT_AV1 ||
+                   source->fourcc == V4L2_PIX_FMT_VP9) &&
   ctx->state == MTK_STATE_HEADER && o->displayed && o->display_delivered;
 }
 
