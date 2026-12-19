@@ -254,7 +254,7 @@ static bool tb_vdec_same_image(struct tb132fu_vdec_buffer_owner *o,
  return true;
 }
 
-static bool tb_vdec_can_replace_capture(struct tb132fu_vdec_buffer_owner *o)
+static __always_inline bool tb_vdec_can_replace_capture(struct tb132fu_vdec_buffer_owner *o)
 {
  struct mtk_vcodec_ctx *ctx = o->ctx;
  const struct mtk_video_fmt *source = ctx->q_data[MTK_Q_DATA_SRC].fmt;
