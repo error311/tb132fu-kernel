@@ -87,6 +87,7 @@ static bool tb132fu_v84_format_mod_supported(struct drm_plane *plane,
 	return modifier == DRM_FORMAT_MOD_LINEAR ||
 		((format == DRM_FORMAT_XBGR8888 ||
 		  format == DRM_FORMAT_ABGR8888 ||
+		  format == DRM_FORMAT_ABGR2101010 ||
 		  format == DRM_FORMAT_ARGB8888 ||
 		  format == DRM_FORMAT_C8 || format == DRM_FORMAT_YUYV) &&
 		 modifier == TB132FU_HWC_PREMULT_MODIFIER);
